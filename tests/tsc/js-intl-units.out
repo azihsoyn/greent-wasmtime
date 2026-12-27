@@ -1,0 +1,45 @@
+en short "1 ms|2 ms,1 sec|2 sec,1 min|2 min,1 hr|2 hr,1 day|2 days,1 wk|2 wks,1 mth|2 mths,1 yr|2 yrs,1 bit|2 bit,1 byte|2 byte,1 kB|2 kB,1 MB|2 MB,1 GB|2 GB,1 TB|2 TB,1%|2%,1°C|2°C,1°F|2°F,1 deg|2 deg,1 mm|2 mm,1 cm|2 cm,1 m|2 m,1 km|2 km,1 in|2 in,1 ft|2 ft,1 yd|2 yd,1 mi|2 mi,1 g|2 g,1 kg|2 kg,1 oz|2 oz,1 lb|2 lb,1 mL|2 mL,1 L|2 L,1 gal|2 gal,1 ac|2 ac,1 ha|2 ha"
+en long "1 millisecond|2 milliseconds,1 second|2 seconds,1 minute|2 minutes,1 hour|2 hours,1 day|2 days,1 week|2 weeks,1 month|2 months,1 year|2 years,1 bit|2 bits,1 byte|2 bytes,1 kilobyte|2 kilobytes,1 megabyte|2 megabytes,1 gigabyte|2 gigabytes,1 terabyte|2 terabytes,1 percent|2 percent,1 degree Celsius|2 degrees Celsius,1 degree Fahrenheit|2 degrees Fahrenheit,1 degree|2 degrees,1 millimeter|2 millimeters,1 centimeter|2 centimeters,1 meter|2 meters,1 kilometer|2 kilometers,1 inch|2 inches,1 foot|2 feet,1 yard|2 yards,1 mile|2 miles,1 gram|2 grams,1 kilogram|2 kilograms,1 ounce|2 ounces,1 pound|2 pounds,1 milliliter|2 milliliters,1 liter|2 liters,1 gallon|2 gallons,1 acre|2 acres,1 hectare|2 hectares"
+en narrow "1ms|2ms,1s|2s,1m|2m,1h|2h,1d|2d,1w|2w,1m|2m,1y|2y,1bit|2bit,1B|2B,1kB|2kB,1MB|2MB,1GB|2GB,1TB|2TB,1%|2%,1°C|2°C,1°|2°,1°|2°,1mm|2mm,1cm|2cm,1m|2m,1km|2km,1″|2″,1′|2′,1yd|2yd,1mi|2mi,1g|2g,1kg|2kg,1oz|2oz,1#|2#,1mL|2mL,1L|2L,1gal|2gal,1ac|2ac,1ha|2ha"
+ja short "1 ms|2 ms,1 秒|2 秒,1 分|2 分,1 時間|2 時間,1 日|2 日,1 週間|2 週間,1 か月|2 か月,1 年|2 年,1 bit|2 bit,1 byte|2 byte,1 KB|2 KB,1 MB|2 MB,1 GB|2 GB,1 TB|2 TB,1%|2%,1°C|2°C,1°F|2°F,1 度|2 度,1 mm|2 mm,1 cm|2 cm,1 m|2 m,1 km|2 km,1 in|2 in,1 ft|2 ft,1 yd|2 yd,1 mi|2 mi,1 g|2 g,1 kg|2 kg,1 oz|2 oz,1 lb|2 lb,1 ml|2 ml,1 L|2 L,1 gal|2 gal,1 ac|2 ac,1 ha|2 ha"
+ja long "1 ミリ秒|2 ミリ秒,1 秒|2 秒,1 分|2 分,1 時間|2 時間,1 日|2 日,1 週間|2 週間,1 か月|2 か月,1 年|2 年,1 ビット|2 ビット,1 バイト|2 バイト,1 キロバイト|2 キロバイト,1 メガバイト|2 メガバイト,1 ギガバイト|2 ギガバイト,1 テラバイト|2 テラバイト,1 パーセント|2 パーセント,摂氏 1 度|摂氏 2 度,華氏 1 度|華氏 2 度,1 度|2 度,1 ミリメートル|2 ミリメートル,1 センチメートル|2 センチメートル,1 メートル|2 メートル,1 キロメートル|2 キロメートル,1 インチ|2 インチ,1 フィート|2 フィート,1 ヤード|2 ヤード,1 マイル|2 マイル,1 グラム|2 グラム,1 キログラム|2 キログラム,1 オンス|2 オンス,1 ポンド|2 ポンド,1 ミリリットル|2 ミリリットル,1 リットル|2 リットル,1 ガロン|2 ガロン,1 エーカー|2 エーカー,1 ヘクタール|2 ヘクタール"
+ja narrow "1ms|2ms,1s|2s,1m|2m,1h|2h,1d|2d,1w|2w,1m|2m,1y|2y,1b|2b,1B|2B,1KB|2KB,1MB|2MB,1GB|2GB,1TB|2TB,1%|2%,1°C|2°C,1°F|2°F,1°|2°,1mm|2mm,1cm|2cm,1m|2m,1km|2km,1″|2″,1′|2′,1yd|2yd,1mi|2mi,1g|2g,1kg|2kg,1oz|2oz,1lb|2lb,1ml|2ml,1L|2L,1gal|2gal,1ac|2ac,1ha|2ha"
+[
+  { type: 'minusSign', value: '-' },
+  { type: 'integer', value: '1' },
+  { type: 'group', value: ',' },
+  { type: 'integer', value: '234' },
+  { type: 'decimal', value: '.' },
+  { type: 'fraction', value: '5' },
+  { type: 'literal', value: ' ' },
+  { type: 'unit', value: 'hours' }
+] 1.5 hours 0 hours -1 hour 1 hour 1.0 hr {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'unit',
+  unit: 'hour',
+  unitDisplay: 'long',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+[ { type: 'integer', value: '5' }, { type: 'unit', value: '°C' } ] [ { type: 'integer', value: '5' }, { type: 'unit', value: '°C' } ]
+TypeError Invalid unit argument for Intl.NumberFormat() ''
+RangeError Invalid unit argument for Intl.NumberFormat() 'foo'
+5 km/h 5 km/h 5 kilometers per hour
+[{"type":"integer","value":"5"},{"type":"unit","value":"%"}]
+[{"type":"unit","value":"摂氏"},{"type":"literal","value":" "},{"type":"minusSign","value":"-"},{"type":"integer","value":"5"},{"type":"literal","value":" "},{"type":"unit","value":"度"}]
+[{"type":"minusSign","value":"-"},{"type":"integer","value":"5"},{"type":"literal","value":" "},{"type":"unit","value":"degrees Celsius"}]
+[{"type":"integer","value":"12"},{"type":"compact","value":"K"},{"type":"literal","value":" "},{"type":"unit","value":"m"}]
+[{"type":"integer","value":"1"},{"type":"literal","value":" "},{"type":"compact","value":"million"},{"type":"literal","value":" "},{"type":"unit","value":"meters"}]
+[{"type":"integer","value":"5"},{"type":"unit","value":"d"}]
+[{"type":"nan","value":"NaN"},{"type":"literal","value":" "},{"type":"unit","value":"days"}]
+[{"type":"plusSign","value":"+"},{"type":"integer","value":"1"},{"type":"literal","value":" "},{"type":"unit","value":"day"}]
+[{"type":"integer","value":"1"},{"type":"unit","value":"mph"}]

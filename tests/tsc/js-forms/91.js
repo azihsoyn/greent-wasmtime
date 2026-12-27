@@ -1,0 +1,1 @@
+var c = Function.prototype.call, a = Function.prototype.apply, b = Function.prototype.bind; function f(x, y) { return [this.k, x, y]; } console.log(c.call(f, { k: 1 }, 2, 3), a.call(f, { k: 2 }, [4, 5]), b.call(f, { k: 3 }, 6)(7)); console.log(Function.prototype.apply.call(Math.max, null, [1, 9, 3]));

@@ -1,0 +1,1 @@
+function ap(f, t, a) { return f.call(t, a[0]); } function rest(func) { return function () { return ap(func, this, [[1, 2]]); }; } const g = rest(function (funcs) { var i = 3; while (i--) { if (!w) { var w = { n: 1 }; } } return w.n; }); console.log(g());

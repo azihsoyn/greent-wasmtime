@@ -1,0 +1,1 @@
+const p = Object.defineProperties(() => {}, { a: { get() { return this.n + 1; } }, b: { value: 5, enumerable: true } }); const f = (x) => x * 2; Object.setPrototypeOf(f, p); f.n = 3; console.log(f(4), f.a, f.b);

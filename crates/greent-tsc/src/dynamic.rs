@@ -44,6 +44,10 @@ const OF_LISTS: [&str; 32] = [
     "map", "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toReversed", "toSorted", "toSpliced", "unshift", "with",
 ];
 
+/// Classes of the library (without the `__`) whose objects a program never has
+/// as values.
+const INNER: [&str; 11] = ["Awaited", "Inbox", "Inspector", "JsonParser", "JsonWriter", "Loop", "Pattern", "Shared", "Sleeper", "Table", "Template"];
+
 /// The methods that change an array, so they are called on the array itself.
 const CHANGE: [&str; 8] = ["fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
 
@@ -219,10 +223,10 @@ impl<'a> Compiler<'a> {
         if number {
             func.emit(&format!("local.get {x_at}\nlocal.get {i_at}\ncall $v_at"));
         } else {
-            func.emit(&format!("local.get {i_at}\nref.test (ref $Num)\nif (result anyref i32)\nlocal.get {x_at}\nlocal.get {i_at}\nref.cast (ref $Num)\nstruct.get $Num 0\ncall $v_at\nelse\nref.null none\ni32.const 0\nend"));
+            func.emit(&format!("local.get {i_at}\nref.test (ref $Num)\nif (result eqref i32)\nlocal.get {x_at}\nlocal.get {i_at}\nref.cast (ref $Num)\nstruct.get $Num 0\ncall $v_at\nelse\nref.null none\ni32.const 0\nend"));
         }
         let v = func.temp(unknown);
-        func.emit(&format!("local.set {found}\nlocal.set {v}\nlocal.get {found}\nif (result anyref)\nlocal.get {v}\nelse"));
+        func.emit(&format!("local.set {found}\nlocal.set {v}\nlocal.get {found}\nif (result eqref)\nlocal.get {v}\nelse"));
         self.expr(func, &ident(&x))?;
         let r = self.library_call(func, span, "__indexed", unknown, vec![arg(ident(&i))], None);
         func.emit("end");
@@ -308,11 +312,11 @@ impl<'a> Compiler<'a> {
             t if t.iter().all(|t| matches!(t, Ty::Num | Ty::Int | Ty::Opt | Ty::Undef)) => Ty::Opt,
             _ => self.union_of(types),
         };
-        func.emit(&format!("block $read (param anyref) (result {})", self.wt(gives)));
+        func.emit(&format!("block $read (param eqref) (result {})", self.wt(gives)));
         for (c, f) in &shapes {
             let Some((i, t)) = *f else { continue };
             let cn = self.cname(*c);
-            func.emit(&format!("block $other (param anyref) (result anyref)\nbr_on_cast_fail $other anyref (ref ${cn})\nstruct.get ${cn} {i}"));
+            func.emit(&format!("block $other (param eqref) (result eqref)\nbr_on_cast_fail $other eqref (ref ${cn})\nstruct.get ${cn} {i}"));
             match (t, gives) {
                 (Ty::Int, Ty::Num | Ty::Opt) => func.emit("f64.convert_i32_s"),
                 (_, Ty::Union(_)) => func.code.push_str(super::unions::to_union_code(t)),
@@ -368,7 +372,7 @@ impl<'a> Compiler<'a> {
         let x = if union && !cast { func.temp(ty) } else { String::new() };
         if cast {
             let there = one.replace("ref null", "ref");
-            func.emit(&format!("block $there (param anyref) (result {there})\nbr_on_cast $there anyref {there}"));
+            func.emit(&format!("block $there (param eqref) (result {there})\nbr_on_cast $there eqref {there}"));
         } else if !union {
             // It can be null. The branch is the only test: a read needs none
             // of its own after it.
@@ -475,7 +479,7 @@ impl<'a> Compiler<'a> {
                 let fns: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Fn(_))).collect();
                 if let [Ty::Fn(f)] = fns[..] {
                     let v = func.temp(unknown);
-                    func.emit(&format!("local.tee {v}\ncall $is_fn\nif (result anyref)\nlocal.get {v}"));
+                    func.emit(&format!("local.tee {v}\ncall $is_fn\nif (result eqref)\nlocal.get {v}"));
                     self.views = true;
                     self.give_function(func, f)?;
                     func.emit(&format!("else\nlocal.get {v}"));
@@ -833,6 +837,25 @@ impl<'a> Compiler<'a> {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
             func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
         }
+        if let (Some(p), true) = (place.filter(|p| !matches!(*p, "length" | "name")), self.decls.contains_key("__ownOf")) {
+            // A property that the program gave a function.
+            let (unknown, scopes) = (self.unknown(), func.scopes.len());
+            func.emit("local.get $p_x\nref.test (ref $CL)\nif");
+            func.scopes.push(Default::default());
+            func.emit("local.get $p_x");
+            let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None })));
+            if n == 0 {
+                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, near(p)], None)?;
+                func.emit("local.tee $own\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get $own\nreturn\nend");
+                func.raw_locals.push(("$own".into(), "eqref".into()));
+            } else {
+                let v = self.piece_arg(&mut func, 0, unknown)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, near(p), arg(ident(&v))], None)?;
+                func.emit("if\nglobal.get $undef\nreturn\nend");
+            }
+            func.scopes.truncate(scopes);
+            func.emit("end");
+        }
         if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() {
             // The classes that have it come first: `$o_id` has to go through
             // all, or ask the runtime.
@@ -1094,6 +1117,9 @@ impl<'a> Compiler<'a> {
             } else {
                 let v = self.piece_arg(func, 0, value)?;
                 self.expr(func, &ident("%o"))?;
+                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), near(p), arg(ident(&v))])?;
+                func.emit("if\nglobal.get $undef\nreturn\nend");
+                self.expr(func, &ident("%o"))?;
                 let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__put", vec![key, arg(ident(&v))])?;
                 self.piece_return(func, ty)?;
             }
@@ -1155,6 +1181,9 @@ impl<'a> Compiler<'a> {
                 self.give(&mut func, e)?;
                 func.emit(&format!("array.set $A{k}"));
             }
+            // No program has one of these, so nothing is stored in it here, and
+            // its fields can stay int32s.
+            Ty::Obj(c) if self.classes[c].name.strip_prefix("__").and_then(|n| n.split("__c").next()).is_some_and(|n| INNER.contains(&n)) => {}
             Ty::Obj(c) => {
                 let n = self.cname(c);
                 for (i, (_, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
@@ -1180,17 +1209,17 @@ impl<'a> Compiler<'a> {
         let test = |k: usize| if self.grows(k) { format!("(ref.test (ref $V{k}) (local.get $x))") } else { format!("(ref.test (ref $A{k}) (local.get $x))") };
         let params = |n: usize| match n {
             LIST => format!(" (param $p_a {list})"),
-            n => (0..n).map(|i| format!(" (param $p_a{i} anyref)")).collect(),
+            n => (0..n).map(|i| format!(" (param $p_a{i} eqref)")).collect(),
         };
         for (name, n) in d.members.iter().filter(|m| CHANGE.contains(&&*m.0)) {
-            let _ = writeln!(out, "(func $da_{name}_{n} (param $x anyref){} (result anyref)", params(*n));
+            let _ = writeln!(out, "(func $da_{name}_{n} (param $x eqref){} (result eqref)", params(*n));
             for (_, _, k) in d.arrays_made.iter().filter(|m| (&m.0, &m.1) == (name, n)) {
                 let _ = writeln!(out, "(if {} (then local.get $x{} call $da_{name}_{n}_{k} return))", test(*k), passed(*n).replace('\n', " "));
             }
             out.push_str("unreachable)\n");
         }
         for n in &d.calls {
-            let _ = writeln!(out, "(func $v_call_{n} (param $x anyref){} (result anyref)", params(*n));
+            let _ = writeln!(out, "(func $v_call_{n} (param $x eqref){} (result eqref)", params(*n));
             let pass = passed(*n).replace('\n', " ");
             if self.has_closures() {
                 out.push_str("(if (ref.test (ref $CL) (local.get $x)) (then\n");
@@ -1202,7 +1231,7 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "local.get $x{pass} call $v_none_{n})");
         }
         if d.puts {
-            let _ = writeln!(out, "(func $v_put (param $x anyref) (param $i i32) (param $v anyref)\n(local $id i32)");
+            let _ = writeln!(out, "(func $v_put (param $x eqref) (param $i i32) (param $v eqref)\n(local $id i32)");
             let mut arrays: Vec<usize> = (super::typed::STORES.len()..super::typed::STORES.len() + d.arrays_put).collect();
             arrays.sort_by_key(|k| Ty::Arr(*k) != self.array(self.unknown()));
             for k in arrays {

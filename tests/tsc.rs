@@ -1635,3 +1635,77 @@ fn file_texts_match_node() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(file.with_extension("out")).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Prototypes of functions and objects, functions used as methods, and
+/// callbacks of `replace` that return nothing.
+#[test]
+fn js_forms_2_match_node() {
+    run_file("js-forms-2", "js");
+}
+
+/// Classes from functions that are called with arguments, functions stored on
+/// classes that use `this`, and symbols as names on prototypes.
+#[test]
+fn js_forms_3_match_node() {
+    run_file("js-forms-3", "js");
+}
+
+/// Threads that use the same objects as keys for the first time at once, and
+/// `Symbol.for` on several threads.
+#[test]
+fn threads_agree_on_keys_and_symbols() {
+    run("thread-identity");
+    run_file("js-thread-symbols", "mjs");
+}
+
+/// Programs in which every thread waits for another end with an error: a
+/// channel that nobody sends to, two channels, two locks, a thread that never
+/// gives its result, and a lock taken twice.
+#[test]
+fn deadlocks_end_the_program() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/deadlock");
+    for n in 1..=5 {
+        let file = dir.join(format!("{n}.ts"));
+        let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg(&file).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("deadlock: all threads wait"), "{n}: {err}");
+    }
+}
+
+/// Many locks and channels that are no deadlock.
+#[test]
+fn waiting_threads_are_no_deadlock() {
+    for _ in 0..5 {
+        run("thread-waits");
+    }
+}
+
+/// `Atomics.waitAsync`, alone and between threads.
+#[test]
+fn wait_async_gives_promises() {
+    run_file("js-wait-async", "mjs");
+    run("wait-async-threads");
+}
+
+/// Properties of functions, whose places are remembered by their names.
+#[test]
+fn js_function_places_match_node() {
+    run_file("js-function-places", "js");
+    run_file("js-function-places-2", "js");
+}
+
+/// More of `Intl`: relative times, parts, units, locales and the options in
+/// use, and programs that ask what is there.
+#[test]
+fn intl_parts_match_node() {
+    run_file("js-intl-2", "js");
+    run_file("js-intl-units", "js");
+    run_file("js-intl-asked", "js");
+}
+
+/// Namespaces of compiled TypeScript, `new.target`, and a package whose main
+/// file asks V8 for the callers of a function.
+#[test]
+fn commonjs_namespaces_match_node() {
+    run_file("commonjs/namespaces/main", "js");
+}

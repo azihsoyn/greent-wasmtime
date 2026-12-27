@@ -1,0 +1,1 @@
+function rest(func) { return function () { return func.call(this, 1); }; } const g = rest(function (funcs) { var i = 3; while (i--) { if (!w) { var w = { n: 1 }; } } return function () { return w.n; }; }); console.log(g()());

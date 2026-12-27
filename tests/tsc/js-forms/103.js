@@ -1,0 +1,1 @@
+function A(v) { this.v = v; } A.prototype.t = function () { return "A" + this.v; }; if (typeof Symbol == "function") { A.prototype.w = 5; A.prototype.u = A.prototype.t; } console.log(new A(3).u(), new A(1).w);

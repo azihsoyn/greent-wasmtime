@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use swc_common::Span;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -29,7 +29,53 @@ impl Visit for Own {
 
 struct Rewrite(HashSet<String>);
 
+/// The classes of `intl.ts`, with what their prototypes have.
+const CLASSES: [(&str, &[&str]); 7] = [
+    ("Collator", &["compare", "resolvedOptions"]),
+    ("DateTimeFormat", &["format", "formatToParts", "resolvedOptions"]),
+    ("ListFormat", &["format", "formatToParts", "resolvedOptions"]),
+    ("Locale", &["baseName", "getWeekInfo", "language", "region", "toString"]),
+    ("NumberFormat", &["format", "formatToParts", "resolvedOptions"]),
+    ("PluralRules", &["resolvedOptions", "select"]),
+    ("RelativeTimeFormat", &["format", "formatToParts", "resolvedOptions"]),
+];
+
 impl Rewrite {
+    /// `x` of `Intl.x`.
+    fn member<'a>(&self, e: &'a ast::Expr) -> Option<&'a str> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) else { return None };
+        (matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Intl") && !self.0.contains("Intl")).then_some(&*p.sym)
+    }
+
+    /// Answers `Intl.x` where a program only asks whether it is there.
+    fn asked(&self, e: &mut ast::Expr) {
+        let Some(name) = self.member(e) else { return };
+        let there = CLASSES.iter().any(|c| c.0 == name);
+        *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: e.span(), value: there }));
+    }
+
+    /// `typeof Intl.x` and `"m" in Intl.x.prototype`.
+    fn answer(&self, e: &ast::Expr) -> Option<ast::Lit> {
+        let span = e.span();
+        match e {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf => {
+                let name = self.member(&u.arg)?;
+                let text = if CLASSES.iter().any(|c| c.0 == name) { "function" } else { "undefined" };
+                Some(ast::Lit::Str(ast::Str { span, value: text.into(), raw: None }))
+            }
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In => {
+                let (ast::Expr::Lit(ast::Lit::Str(key)), ast::Expr::Member(m)) = (super::strip(&b.left), super::strip(&b.right)) else { return None };
+                if !matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") {
+                    return None;
+                }
+                let name = self.member(&m.obj)?;
+                let has = CLASSES.iter().find(|c| c.0 == name)?.1.iter().any(|k| key.value == *k);
+                Some(ast::Lit::Bool(ast::Bool { span, value: has }))
+            }
+            _ => None,
+        }
+    }
+
     fn named(&self, of: &ast::Ident, name: &ast::IdentName) -> Option<ast::Ident> {
         (&*of.sym == "Intl" && !self.0.contains("Intl")).then(|| ast::Ident::new_no_ctxt(format!("__Intl_{}", name.sym).into(), name.span))
     }
@@ -40,7 +86,22 @@ fn number(n: f64, span: Span) -> ast::Expr {
 }
 
 impl VisitMut for Rewrite {
+    fn visit_mut_if_stmt(&mut self, i: &mut ast::IfStmt) {
+        self.asked(&mut i.test);
+        i.visit_mut_children_with(self);
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let Some(l) = self.answer(e) {
+            *e = ast::Expr::Lit(l);
+            return;
+        }
+        match e {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.asked(&mut u.arg),
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd => self.asked(&mut b.left),
+            ast::Expr::Cond(c) => self.asked(&mut c.test),
+            _ => {}
+        }
         e.visit_mut_children_with(self);
         match e {
             ast::Expr::Member(m) => {

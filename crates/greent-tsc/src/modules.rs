@@ -367,9 +367,12 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
         }
         if name != "library.ts" && !name.starts_with("node:") {
+            super::compiled::called(&mut module);
             super::by_name::instances(&mut module);
             if javascript {
+                super::set_protos::plain(&mut module);
                 super::prototypes::quoted_in(&mut module);
+                super::compiled::answered(&mut module);
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
                 super::globals::aliases_in(&mut module);
@@ -741,6 +744,15 @@ impl Joiner<'_> {
                     return vec![normal(&base.join(to))];
                 }
             }
+            // V8 gives the callers of a function to `Error.prepareStackTrace`,
+            // which `depd` needs; its file for browsers does without them.
+            let looks_up = |p: &PathBuf| (self.load)(p).is_some_and(|t| t.contains("Error.prepareStackTrace"));
+            let plain = about.as_ref().filter(|_| rest.is_empty()).and_then(|a| Some((a.browser.as_ref()?, a.main.as_deref().unwrap_or("index.js"))));
+            if let Some((browser, main)) = plain {
+                if self.paths(normal(&base.join(main)), true).iter().any(looks_up) {
+                    return self.paths(normal(&base.join(browser)), true);
+                }
+            }
             let paths = match (rest, about.and_then(|a| a.main)) {
                 ("", Some(main)) => [self.paths(normal(&base.join(main)), true), vec![base.join("index.js")]].concat(),
                 ("", None) => vec![base.join("index.js"), base.join("index.ts")],
@@ -934,7 +946,7 @@ impl Joiner<'_> {
             }
             at.to_string()
         };
-        let found = super::class_values::replace(scripts, shown);
+        let found = super::class_values::replace(scripts, shown, reflects);
         let values = found.is_some();
         if let Some(found) = found {
             let mut module = self.parse("classes.js", found.text)?;
@@ -1023,6 +1035,7 @@ impl Joiner<'_> {
         let mut body = Vec::new();
         // Where the statements of each file of JavaScript go in `body`.
         let (mut scripts, mut places) = (Vec::new(), Vec::new());
+        let mut own_locale = false;
         let mut required: HashSet<usize> = self.files.iter().flat_map(|f| &f.requires).copied().collect();
         self.files.iter().flat_map(|f| &f.runs).for_each(|id| _ = required.remove(id));
         for (k, id) in orders.iter().enumerate().flat_map(|(k, o)| o.iter().enumerate().map(move |(i, id)| ((i == 0).then_some(k), *id))) {
@@ -1127,6 +1140,9 @@ impl Joiner<'_> {
                     library_text = library_text.replace("//%g ", "");
                 }
             }
+            if super::set_protos::any(&scripts) {
+                library_text = library_text.replace("//%z ", "").replace("//%q ", "");
+            }
             if in_functions {
                 library_text = library_text.replace("//%q ", "");
             }
@@ -1156,6 +1172,7 @@ impl Joiner<'_> {
             let mut names = Idents::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
             wanted = names.0;
+            own_locale = super::primitives::has_key(&scripts, "toLocaleString");
             // A file runs where the first statement that runs it is.
             let mut runs = Runs { files: places.iter().map(|p| p.1).zip(scripts).collect() };
             let mut ready = Vec::new();
@@ -1212,6 +1229,10 @@ impl Joiner<'_> {
         if wanted.contains("__symbolsOf") {
             library_text = library_text.replace("//%e ", "");
         }
+        // Threads of `go` have the same symbols.
+        if wanted.contains("__go") {
+            library_text = library_text.replace("//%o ", "");
+        }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
         }
@@ -1241,7 +1262,13 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%l ", "") + include_str!("list.ts");
         }
         if super::intl::wanted(&wanted) {
-            library_text.push_str(include_str!("intl.ts"));
+            let text = include_str!("intl.ts");
+            // The rewritten calls no longer have the name.
+            if own_locale {
+                library_text.push_str(&text.replace("//%y ", ""));
+            } else {
+                library_text.push_str(text);
+            }
         }
         let mut items: Vec<(HashSet<String>, HashSet<String>, bool, ast::ModuleItem)> = Vec::new();
         let mut properties = super::unicode::Properties::default();

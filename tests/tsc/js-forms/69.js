@@ -1,0 +1,1 @@
+function clear() { this.n = 0; } function add(x) { this.n += x; } function C(e) { this.clear(); if (e) this.add(e); } C.prototype.clear = clear; C.prototype["add"] = add; const c = new C(3); c.add(4); console.log(c.n, c);

@@ -1,0 +1,1 @@
+const O = [Object]; const own = Object.prototype.hasOwnProperty; function plain(v) { const p = Object.getPrototypeOf(v); if (p === null) return true; const C = own.call(p, "constructor") && p.constructor; return typeof C == "function" && C instanceof C; } class A {} console.log(plain({}), plain(Object.create(null)), plain(new A()));

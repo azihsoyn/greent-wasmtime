@@ -118,7 +118,9 @@ fn created(e: &ast::Expr) -> Option<&str> {
         ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd && name(&b.left).is_some() && name(&b.left) == prototype(&b.right) => &b.right,
         e => e,
     };
-    (fits && super::is_member(&c.callee, "Object", "create")).then(|| prototype(of))?
+    // Also `create(Q.prototype)` of a function that does the same.
+    let own = matches!((&c.callee, &c.args[..]), (ast::Callee::Expr(f), [a]) if f.is_ident() && prototype(super::strip(&a.expr)).is_some());
+    (fits && (own || super::is_member(&c.callee, "Object", "create"))).then(|| prototype(of))?
 }
 
 /// What a statement says of a class.
@@ -579,8 +581,99 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, span: S
     Some(ast::Class { span, body: vec![ast::ClassMember::Constructor(made)], super_class: parent, ..Default::default() })
 }
 
-/// Makes classes of the functions of `stmts` that are used as such.
+/// What one file has to know of the others.
+#[derive(Default)]
+struct Others {
+    /// The functions that something extends.
+    extended: HashSet<String>,
+    /// Those that do nothing.
+    empty: HashSet<String>,
+}
+
+/// `classes` for all files, whose names differ.
+pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
+    let mut others = Others::default();
+    let shared: HashMap<String, String> = files.iter().flatten().filter_map(shared).collect();
+    if !shared.is_empty() {
+        for f in files.iter_mut() {
+            f.retain(|s| self::shared(s).is_none() && !matches!(own_constructor(s), Some(p) if shared.contains_key(p)));
+        }
+        others.extended.extend(shared.values().cloned());
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Shared(&shared)));
+    }
+    for s in files.iter().flatten() {
+        if let Some((_, Says::Extends(q))) = says(s) {
+            others.extended.insert(q);
+        }
+        others.empty.extend(nothing(s));
+    }
+    files.iter_mut().for_each(|f| classes_with(f, &others));
+}
+
+/// `P` and `Q` in `P.prototype = Q.prototype;`: what is an instance of one is
+/// one of the other, so `P` is only a function that makes some.
+fn shared(s: &ast::Stmt) -> Option<(String, String)> {
+    let (to, value) = stored(s)?;
+    let (p, q) = (prototype(&to)?, prototype(value)?);
+    (p != q).then(|| (p.to_string(), q.to_string()))
+}
+
+/// `P` in `P.prototype.constructor = P;`
+fn own_constructor(s: &ast::Stmt) -> Option<&str> {
+    let (to, value) = stored(s)?;
+    let p = name(value)?;
+    let (of, what) = member(&to)?;
+    (what == "constructor" && prototype(of) == Some(p)).then_some(p)
+}
+
+fn stored(s: &ast::Stmt) -> Option<(ast::Expr, &ast::Expr)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Assign(a) = &*e.expr else { return None };
+    match &a.left {
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign => Some((ast::Expr::Member(m.clone()), &a.right)),
+        _ => None,
+    }
+}
+
+/// `P.prototype` and `x instanceof P` as those of `Q`, and `new P(x)`, which
+/// gives what `P` returns, as a call.
+struct Shared<'n>(&'n HashMap<String, String>);
+
+impl VisitMut for Shared<'_> {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        if let Some(q) = prototype(&ast::Expr::Member(m.clone())).and_then(|p| self.0.get(p)) {
+            m.obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(q.as_str().into(), m.obj.span())));
+            return;
+        }
+        m.visit_mut_children_with(self);
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        match e {
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf => {
+                if let Some(q) = name(&b.right).and_then(|p| self.0.get(p)) {
+                    b.right = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(q.as_str().into(), b.right.span())));
+                }
+            }
+            ast::Expr::New(n) if name(&n.callee).is_some_and(|p| self.0.contains_key(p)) => {
+                *e = ast::Expr::Call(ast::CallExpr { span: n.span, callee: ast::Callee::Expr(n.callee.clone()), args: n.args.take().unwrap_or_default(), ..Default::default() });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The name of a function that does nothing.
+fn nothing(s: &ast::Stmt) -> Option<String> {
+    function(s).filter(|(_, f)| f.body.as_ref().is_some_and(|b| b.stmts.is_empty())).map(|(i, _)| i.sym.to_string())
+}
+
 pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
+    classes_with(stmts, &Others::default());
+}
+
+/// Makes classes of the functions of `stmts` that are used as such.
+fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
     for s in stmts.iter_mut() {
         if let Some(new) = unwrapped(s) {
             *s = new;
@@ -611,7 +704,7 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
             said[at] = None;
         }
     }
-    let mut is_class: HashSet<&str> = HashSet::new();
+    let mut is_class: HashSet<&str> = others.extended.iter().map(|q| &**q).collect();
     for (p, what) in said.iter().flatten() {
         match what {
             Says::Static(..) => {}
@@ -621,8 +714,7 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
             }
         }
     }
-    let empty = |s: &ast::Stmt| function(s).filter(|(_, f)| f.body.as_ref().is_some_and(|b| b.stmts.is_empty())).map(|(i, _)| i.sym.to_string());
-    let empty: HashSet<String> = stmts.iter().filter_map(empty).collect();
+    let empty: HashSet<String> = stmts.iter().filter_map(nothing).chain(others.empty.iter().cloned()).collect();
     let mut made: HashSet<String> = HashSet::new();
     let mut called = HashSet::new();
     for s in stmts.iter_mut() {
@@ -916,7 +1008,21 @@ impl VisitMut for Quoted {
     }
 }
 
+/// `Symbol["for"]` as `Symbol.for`, which compilers write for old engines.
+struct Symbols;
+
+impl VisitMut for Symbols {
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        m.visit_mut_children_with(self);
+        let ast::MemberProp::Computed(c) = &m.prop else { return };
+        if let (Some("Symbol"), ast::Expr::Lit(ast::Lit::Str(s))) = (name(&m.obj), super::strip(&c.expr)) {
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new((&*s.value.to_string_lossy()).into(), c.span));
+        }
+    }
+}
+
 pub(super) fn quoted_in(module: &mut ast::Module) {
+    module.visit_mut_with(&mut Symbols);
     let mut names = Quoted::default();
     module.visit_with(&mut names);
     if !names.0.is_empty() {

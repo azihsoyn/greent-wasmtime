@@ -514,7 +514,7 @@ impl<'a> Compiler<'a> {
         self.classes.iter().all(|k| k.parent != Some(c))
     }
 
-    /// Whether the `anyref` on the stack is a value of class `c`.
+    /// Whether the `eqref` on the stack is a value of class `c`.
     pub(super) fn is_class(&self, c: usize) -> String {
         if self.open(c) || !self.last(c) { self.call_access(Access::Is(c)) } else { format!("ref.test (ref ${})", self.cname(c)) }
     }
@@ -591,7 +591,7 @@ impl<'a> Compiler<'a> {
                 }
                 Access::Is(c) => (c, Vec::new(), Ty::Bool),
             };
-            let _ = write!(out, "(func {name} (param $o {})", if matches!(a, Access::Is(_)) { "anyref" } else { "(ref null $O)" });
+            let _ = write!(out, "(func {name} (param $o {})", if matches!(a, Access::Is(_)) { "eqref" } else { "(ref null $O)" });
             for (i, t) in params.iter().enumerate() {
                 let _ = write!(out, " (param $a{i} {})", self.wt(*t));
             }
@@ -622,7 +622,7 @@ impl<'a> Compiler<'a> {
             }
             let ids = self.implementers(c);
             if let Access::Is(_) = a {
-                out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is anyref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");
+                out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is eqref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");
                 let _ = writeln!(out, "{}\nlocal.set $id\ni32.const 0", self.class_number());
                 for id in ids {
                     let _ = writeln!(out, "local.get $id\ni32.const {id}\ni32.eq\ni32.or");
@@ -884,7 +884,7 @@ impl<'a> Compiler<'a> {
             let span = props[at].2.span();
             let test = is_one_of(&ident(&names[at], span), &self.classes[*c].literals[&props[at].1], span);
             self.cond(func, &test)?;
-            func.emit("if (result anyref)");
+            func.emit("if (result eqref)");
             self.object_lit(func, &made, Some(Ty::Obj(*c)))?;
             func.emit("else");
         }

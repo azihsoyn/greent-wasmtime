@@ -1,0 +1,1 @@
+class A { static n = 1; static get twice() { return this.n * 2; } static set twice(v) { this.n = v / 2; } } const as = [A]; as[0].twice = 20; console.log(A.n, as[0].twice); as[0].n = 3; console.log(A.twice);

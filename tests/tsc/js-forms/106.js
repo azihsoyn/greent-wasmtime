@@ -1,0 +1,1 @@
+function max() { return pick(this, arguments, 1); } function pick(C, a, n) { var x = new C(a[0]); for (var i = 1; i < a.length; i++) { var y = new C(a[i]); if (y.v > x.v) x = y; } return x; } function D(v) { this.v = v; } D.max = max; console.log(D.max(1, 5, 3).v);

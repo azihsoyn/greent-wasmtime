@@ -1,0 +1,1 @@
+function clear() { this.d = new L(); this.size = 0; } function L() { this.k = 1; } function S(x) { this.d = new L(x); this.size = 5; } S.prototype.clear = clear; const s = new S(); s.clear(); console.log(s, s.size);

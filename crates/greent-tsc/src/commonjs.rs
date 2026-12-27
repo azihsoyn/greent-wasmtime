@@ -433,6 +433,13 @@ impl File<'_> {
                     return;
                 }
                 let value = value.clone();
+                if is_undefined(&value) {
+                    // Each has a variable of its own: they are set apart.
+                    for n in names.iter().rev() {
+                        self.give(span, own(n), Box::new(value.clone()));
+                    }
+                    return;
+                }
                 let mut names = names.iter().rev();
                 let first = own(names.next().expect("has one")).to_string();
                 self.give(span, &first, Box::new(value));

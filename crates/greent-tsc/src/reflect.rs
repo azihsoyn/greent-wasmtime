@@ -2,6 +2,8 @@
 //! in JavaScript. Their code is in `reflect.ts`. Only a program that uses one
 //! gets it, with the lines of `library.ts` that start with `//%p `.
 
+use std::collections::HashMap;
+
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
@@ -175,6 +177,13 @@ impl VisitMut for Accessors {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         let name = self.name.take();
         e.visit_mut_children_with(self);
+        if let ast::Expr::Call(c) = e {
+            if matches!(on_object(c), Some("defineProperty" | "defineProperties")) {
+                if let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut() {
+                    in_table(expr);
+                }
+            }
+        }
         let ast::Expr::Object(o) = e else { return };
         let mut open = super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
         let mut has = false;
@@ -207,6 +216,31 @@ impl VisitMut for Accessors {
     }
 }
 
+/// An object literal whose methods use `this` has a type of its own. Where
+/// properties are defined later, `Object.assign({}, literal)` makes a table.
+fn in_table(e: &mut ast::Expr) {
+    let ast::Expr::Object(o) = e else { return };
+    let takes = |p: &ast::PropOrSpread| match p {
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::Method(m) => super::this::takes(&m.function),
+            ast::Prop::KeyValue(kv) => matches!(super::strip(&kv.value), ast::Expr::Fn(f) if super::this::takes(&f.function)),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !o.props.iter().any(takes) {
+        return;
+    }
+    let span = o.span;
+    let prop = ast::MemberProp::Ident(ast::IdentName::new("assign".into(), span));
+    let f = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("Object", span)), prop });
+    // The inference knows them by where they start: this is the last brace.
+    let end = Span::new(span.hi - swc_common::BytePos(1), span.hi);
+    let empty = ast::Expr::Object(ast::ObjectLit { span: end, props: Vec::new() });
+    let args = vec![arg(empty), arg(std::mem::replace(e, ast::Expr::Invalid(ast::Invalid { span })))];
+    *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+}
+
 fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
     let on = |f: &str, args: Vec<ast::Expr>, span: Span| {
         let prop = ast::MemberProp::Ident(ast::IdentName::new(f.into(), span));
@@ -221,7 +255,11 @@ fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
     let close = |made: &mut Option<ast::Expr>, plain: &mut Vec<ast::PropOrSpread>| {
         let props = std::mem::take(plain);
         *made = Some(match made.take() {
-            None => literal(props, o.span),
+            None => {
+                let mut first = literal(props, o.span);
+                in_table(&mut first);
+                first
+            }
             Some(m) if props.is_empty() => m,
             Some(m) => {
                 let span = props[0].span();
@@ -286,12 +324,60 @@ fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
     of(a).is_some() && of(a) == of(b)
 }
 
+/// `k in A.prototype` for a class `A`, whose methods are known.
+fn in_prototypes(files: &mut [Vec<ast::Stmt>]) {
+    #[derive(Default)]
+    struct Classes(HashMap<String, (Option<String>, Vec<String>)>);
+    impl Visit for Classes {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            let names = c.class.body.iter().filter_map(|m| match m {
+                ast::ClassMember::Method(m) if !m.is_static => super::objects::prop_name(&m.key),
+                _ => None,
+            });
+            let parent = c.class.super_class.as_deref().and_then(|e| super::strip(e).as_ident()).map(|i| i.sym.to_string());
+            self.0.insert(c.ident.sym.to_string(), (parent, names.collect()));
+            c.class.visit_with(self);
+        }
+    }
+    struct In(HashMap<String, (Option<String>, Vec<String>)>);
+    impl VisitMut for In {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Bin(b) = &*e else { return };
+            if b.op != ast::BinaryOp::In || !is_prototype(&b.right) {
+                return;
+            }
+            let ast::Expr::Member(m) = super::strip(&b.right) else { return };
+            let mut names: Vec<String> = ["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"].map(String::from).into();
+            let (mut at, mut far) = (m.obj.as_ident().map(|i| i.sym.to_string()), 0);
+            while let Some(c) = at {
+                // One of the language, or whose parent is computed.
+                let Some((parent, own)) = self.0.get(&c).filter(|_| far < 100) else { return };
+                names.extend(own.iter().cloned());
+                (at, far) = (parent.clone(), far + 1);
+            }
+            let span = b.span;
+            let list = super::records::text(&format!("\n{}\n", names.join("\n")), span);
+            let includes = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(list), prop: ast::MemberProp::Ident(ast::IdentName::new("includes".into(), span)) });
+            let line = || Box::new(super::records::text("\n", span));
+            let add = |left, right| Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::Add, left, right }));
+            let key = *add(add(line(), b.left.clone()), line());
+            *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(includes)), args: vec![arg(key)], ..Default::default() });
+        }
+    }
+    let mut classes = Classes::default();
+    files.iter().for_each(|f| f.visit_with(&mut classes));
+    let mut rewrite = In(classes.0);
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut rewrite));
+}
+
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
-pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> bool {
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], sets: bool) -> bool {
+    in_prototypes(files);
     let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
-    let mut uses = Uses::default();
+    let mut uses = Uses { any: sets, creates: sets };
     files.iter().for_each(|f| f.visit_with(&mut uses));
     if !uses.any && !uses.creates {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut Never));

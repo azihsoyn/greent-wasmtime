@@ -1495,6 +1495,18 @@ function __constructorOf(x: unknown): any {
 //%q   const t = __ownOf(f);
 //%q   if (t !== null) t.__put(key, v);
 //%q }
+//%q // The same for a name in the program, with its number; undefined or false if
+//%q // the property has to be looked for in another way.
+//%q function __ownNear(f: unknown, key: string, name: number): unknown {
+//%q   const own = __ownOf(f);
+//%q   if (own === null) return undefined;
+//%z   if (own.__under !== undefined || own.__special) return undefined;
+//%q   return own.__getNear(key, name);
+//%q }
+//%q function __ownPutNear(f: unknown, key: string, name: number, v: unknown): boolean {
+//%q   const own = __ownOf(f);
+//%q   return own !== null && own.__putNear(key, name, v);
+//%q }
 function __functionLength(f: unknown): number { return __fnLength(f); }
 
 // What the function that is called next has as `this`; see `this.rs`.
@@ -2447,7 +2459,7 @@ function __text(x: unknown): string {
   if (kind < 2) return kind === 0 ? "null" : "undefined";
   //%n if (x instanceof __BigInt) return __bigText(x, 10);
   //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
-  if (kind === 5) return "function () { [native code] }";
+  if (kind === 5) return "function " + __functionName(x) + "() { [native code] }";
   if (kind === 6) {
     let s = "";
     const n = __size(x);
@@ -2963,11 +2975,23 @@ class __Record<V> {
   //%p __special: boolean = false;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
+  // The prototype that `Object.setPrototypeOf` gave it.
+  //%z __under: unknown = undefined;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
   //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
-  //%p __read(key: string, of: unknown): unknown { const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []); }
+  //%p __read(key: string, of: unknown): unknown {
+  //%z   if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
+  //%p   const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []);
+  //%p }
   //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
-  //%p __define(key: string, d: __Defined): void { this.__special = false; this.__put(key, d as unknown as V); this.__special = true; }
+  //%p __define(key: string, d: __Defined): void {
+  //%z   const under = this.__under;
+  //%z   this.__under = undefined;
+  //%p   this.__special = false;
+  //%p   this.__put(key, d as unknown as V);
+  //%p   this.__special = true;
+  //%z   this.__under = under;
+  //%p }
   //%p __every(): string[] { const map = this.__map; return __ordered(map !== null ? [...map.keys()] : this.__names.slice()); }
   //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
@@ -2977,6 +3001,7 @@ class __Record<V> {
   }
   __get(key: string): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
     if (map !== null) return map.get(key);
@@ -2986,6 +3011,7 @@ class __Record<V> {
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
     if (map === null) {
@@ -3003,9 +3029,34 @@ class __Record<V> {
     __near[name] = e;
     return map.__items[e];
   }
+  // Stores in what is there, with the number of its name; false if there is
+  // none, or if it is not a plain value.
+  __putNear(key: string, name: number, value: V): boolean {
+    //%p if (this.__special) return false;
+    const map = this.__map, at = __near[name];
+    if (map === null) {
+      const names = this.__names;
+      if (at < names.length && names[at] === key) { this.__items[at] = value; return true; }
+      const i = this.__at(key);
+      if (i < 0) return false;
+      __near[name] = i;
+      this.__items[i] = value;
+      return true;
+    }
+    const table = map.__table;
+    let e = at | 0;
+    if (!(at < table.used && table.hashes[at] >= 0 && table.keys[at] === key)) {
+      e = table.find(key, __hash(key)) | 0;
+      if (e < 0) return false;
+      __near[name] = e;
+    }
+    map.__items[e] = value;
+    return true;
+  }
   __put(key: string, value: V): V {
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
+    //%z if (this.__under !== undefined && !this.__has(key) && __inheritedSet(this.__under, key, this, value)) return value;
     const map = this.__map;
     if (map !== null) { map.set(key, value); return value; }
     const i = this.__at(key);
@@ -3112,6 +3163,16 @@ function __pairs(x: unknown): [string, unknown][] {
   return first;
 }
 
+// `Function.prototype.toString.call(x)`. The text of a function is not known.
+function __sourceOf(x: unknown): string {
+  if (__kind(x) !== 5) throw new TypeError("Function.prototype.toString requires that 'this' be a Function");
+  return "function " + __functionName(x) + "() { [native code] }";
+}
+// `Object.keys(x)`
+function __namesOf(x: unknown): string[] {
+  if (__kind(x) < 2) throw new TypeError("Cannot convert undefined or null to object");
+  return typeof x === "string" ? __keysOfText(x) : typeof x === "number" ? [] : __keysOf(x);
+}
 function __keysOf(x: unknown): string[] {
   //%p if (x instanceof __Proxy) return x.__keys();
   //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
@@ -3142,8 +3203,11 @@ function __within(x: unknown, key: string): boolean {
 }
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
+  //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
@@ -3202,6 +3266,10 @@ function __noOtherClass(name: string): any { throw new Error("a class cannot be 
 // `Object.setPrototypeOf(x, p)`. A class has the static members of what it
 // extends already.
 function __setProto(x: unknown, p: unknown): any {
+  //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
+  //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
+  //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
+  //%z if (x instanceof __Proxy && x.__made) { x.__h = p; return x; }
   if (__kind(x) === 5 || (p === null && __isRecord(x))) return x;
   throw new TypeError("Object.setPrototypeOf of this object is not supported yet");
 }
@@ -3559,6 +3627,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
+  //%z if (__kind(x) === 5 && __inheritedSet(x, key, x, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
@@ -3634,10 +3703,10 @@ function __entriesOfText(s: string): [string, unknown][] {
   for (let i = 0; i < s.length; i++) out.push(["" + i, s.charAt(i)]);
   return out;
 }
-function __valuesOf(x: unknown): unknown[] { return __keysOf(x).map((k) => __property(x, k)); }
+function __valuesOf(x: unknown): unknown[] { return __namesOf(x).map((k) => __property(x, k)); }
 function __entriesOf(x: unknown): [string, unknown][] {
   const out: [string, unknown][] = [];
-  for (const k of __keysOf(x)) out.push([k, __property(x, k)]);
+  for (const k of __namesOf(x)) out.push([k, __property(x, k)]);
   return out;
 }
 // (A `Record` as the type of `to` would put that class in every program.)
@@ -3678,6 +3747,7 @@ function __property(x: unknown, key: string): unknown {
     if (kind === 6) return __size(x);
   }
   //%q const own = kind === 5 ? __ownOf(x) : null;
+  //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
@@ -4189,6 +4259,7 @@ class __Loop {
     }
     if (this.waiting <= 0) return false;
     __sleep(next - this.now);
+    //%o if (__stuck()) __deadlocked();
     const now = performance.now();
     this.now = now < next ? next : now;
     return true;
@@ -4264,6 +4335,16 @@ function __threadMain(): void {
   const job = __sharedState.starting.pop();
   __unlock(220);
   if (job !== undefined) job();
+}
+// When a thread has nothing left to do.
+function __threadLeft(): void {
+  //%o if (__last()) __deadlocked();
+}
+
+// Ends the program when every thread waits for another.
+function __deadlocked(): void {
+  console.error("Error: deadlock: all threads wait");
+  __wasi_proc_exit(1);
 }
 
 function __go<T>(f: () => T | Promise<T>): Promise<T> {
@@ -4845,12 +4926,15 @@ function __Atomics_exchange(a: Int32Array, i: number, x: number): number { const
 function __Atomics_compareExchange(a: Int32Array, i: number, old: number, x: number): number { const at = __word(a, i); return __atomic("cmpxchg", a.data, at, old, x); }
 function __Atomics_isLockFree(size: number): boolean { return size === 1 || size === 2 || size === 4 || size === 8; }
 
-// A thread in `Atomics.wait`.
+// A thread in `Atomics.wait`, or what `Atomics.waitAsync` waits for.
 class __Sleeper {
   data: __I32 | null;
   at: number;
   block: number = __block();
   woken: boolean = false;
+  // Of `Atomics.waitAsync`: what to do on the thread of `home`.
+  home: __Inbox | null = null;
+  job: (() => void) | null = null;
   constructor(data: __I32 | null, at: number) { this.data = data; this.at = at; }
 }
 const __sharedStateOfWaits: __Sleeper[] = [];
@@ -4866,6 +4950,7 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
   const end = performance.now() + (ms !== ms ? Infinity : Math.max(ms, 0));
   while (true) {
     __waitFor(me.block + 228, end - performance.now());
+    //%o if (__stuck()) __deadlocked();
     __lock(220);
     const woken = me.woken, late = !woken && performance.now() >= end;
     if (late) __sharedStateOfWaits.splice(__sharedStateOfWaits.indexOf(me), 1);
@@ -4873,6 +4958,42 @@ function __Atomics_wait(a: Int32Array, i: number, x: number, ms: number = Infini
     if (woken) return "ok";
     if (late) return "timed-out";
   }
+}
+
+function __Atomics_waitAsync(a: Int32Array, i: number, x: number, ms: number = Infinity): { async: false; value: "not-equal" | "timed-out" } | { async: true; value: Promise<"ok" | "timed-out"> } {
+  const at = __word(a, i);
+  const me = new __Sleeper(a.data, at);
+  let timer: __Timer | null = null;
+  let done: (r: "ok" | "timed-out") => void = (r) => {};
+  const value = new Promise<"ok" | "timed-out">((resolve) => { done = resolve; });
+  me.home = __here();
+  me.job = () => {
+    //%o __loop.waiting--;
+    if (timer !== null) __loop.stop(timer);
+    done("ok");
+  };
+  __lock(220);
+  const equal = __atomic("get", a.data, at) === (x | 0), now = ms <= 0;
+  if (equal && !now) __sharedStateOfWaits.push(me);
+  __unlock(220);
+  if (!equal) return { async: false, value: "not-equal" };
+  if (now) return { async: false, value: "timed-out" };
+  // As in Node, this alone does not keep the program running. A thread of
+  // `go` has to stay for it.
+  //%o __loop.waiting++;
+  if (ms < Infinity) {
+    timer = __loop.start(() => {
+      __lock(220);
+      const late = !me.woken;
+      if (late) __sharedStateOfWaits.splice(__sharedStateOfWaits.indexOf(me), 1);
+      __unlock(220);
+      if (!late) return;
+      //%o __loop.waiting--;
+      done("timed-out");
+    }, ms, false);
+    timer.unref();
+  }
+  return { async: true, value };
 }
 
 function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): number {
@@ -4884,7 +5005,8 @@ function __Atomics_notify(a: Int32Array, i: number, count: number = Infinity): n
     if (s.at !== at || s.data !== a.data) { k++; continue; }
     all.splice(k, 1);
     s.woken = true;
-    __wake(s.block + 228);
+    if (s.home !== null && s.job !== null) s.home.post(s.job);
+    else __wake(s.block + 228);
     n++;
   }
   __unlock(220);
@@ -5504,7 +5626,7 @@ class __Pattern {
         return true;
       }
       if (only) return false;
-      i++;
+      i = (i + 1) | 0;
     }
     return false;
   }
@@ -5668,7 +5790,7 @@ class __Pattern {
         case 16: {
           const mark = sp, negative = code[(pc + 1) | 0] === 1;
           this.sp = sp;
-          const found = this.run(u, n, pc + 3, at) >= 0;
+          const found = this.run(u, n, (pc + 3) | 0, at) >= 0;
           if (found && !negative) this.keep(mark);
           else if (found) this.unwind(mark);
           sp = this.sp | 0;
@@ -5840,27 +5962,34 @@ class __Symbol {
   valueOf(): __Symbol { return this; }
 }
 let __symbolCount = 0;
-const __symbolsFor: Map<string, __Symbol> = new Map<string, __Symbol>();
+const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {
   // Two threads can read the same count.
   const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
-  //%e __symbolsMade.set(s.__key, s);
+  //%o __lock(220);
+  //%e __sharedStateOfMade.set(s.__key, s);
+  //%o __unlock(220);
   return s;
 }
 // The one symbol with this key.
 function __symbolAt(key: string, description: string): __Symbol {
-  const old = __symbolsFor.get(key);
-  if (old !== undefined) return old;
-  const s = new __Symbol(key, description);
-  __symbolsFor.set(key, s);
+  //%o __lock(220);
+  let s = __sharedStateOfSymbols.get(key);
+  if (s === undefined) {
+    s = new __Symbol(key, description);
+    __sharedStateOfSymbols.set(key, s);
+  }
+  //%o __unlock(220);
   return s;
 }
 function __symbolFor(name: unknown): __Symbol { return __symbolAt("@@:for:" + __text(name), __text(name)); }
 function __symbolKeyFor(s: __Symbol): string | undefined { return s.__key.startsWith("@@:for:") ? s.description : undefined; }
 //%e // The symbols of a program that asks for those of an object.
-//%e const __symbolsMade: Map<string, __Symbol> = new Map<string, __Symbol>();
+//%e const __sharedStateOfMade: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbolNamed(key: string): __Symbol {
-  //%e const made = __symbolsMade.get(key);
+  //%o __lock(220);
+  //%e const made = __sharedStateOfMade.get(key);
+  //%o __unlock(220);
   //%e if (made !== undefined) return made;
   return new __Symbol(key, undefined);
 }

@@ -13,7 +13,7 @@ use super::{unions, Compiler, Func, R, Ty};
 
 /// Set in the index that `$v_key` is given, to get every name.
 const ALL: i32 = 1 << 30;
-const ANY: &str = "(func $is_any (param $v anyref) (result i32) (i32.ge_u (call $v_kind (local.get $v)) (i32.const 6)))\n";
+const ANY: &str = "(func $is_any (param $v eqref) (result i32) (i32.ge_u (call $v_kind (local.get $v)) (i32.const 6)))\n";
 
 /// Follows `$id`: what is done for an object.
 const OBJECT: &str = "(if (i32.ge_s (local.get $id) (i32.const 0)) (then\n";
@@ -169,7 +169,7 @@ impl<'a> Compiler<'a> {
     /// class that nothing extends compares two numbers, so these go first.
     fn object_id(&self, out: &mut String, arrays: &[(usize, bool)]) {
         const MOST: usize = 24;
-        out.push_str("(func $o_id (param $v anyref) (result i32)\n");
+        out.push_str("(func $o_id (param $v eqref) (result i32)\n");
         let none = |out: &mut String, t: &str| {
             let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return (i32.const -1))))");
         };
@@ -187,7 +187,7 @@ impl<'a> Compiler<'a> {
         }
         grows.for_each(|t| none(out, &t));
         let mask = self.class_number().replace('\n', " ");
-        let _ = writeln!(out, "(block $no (result anyref) (return (struct.get $O 0 (br_on_cast_fail $no anyref (ref $O) (local.get $v))){mask}))\ndrop\n(i32.const -1))");
+        let _ = writeln!(out, "(block $no (result eqref) (return (struct.get $O 0 (br_on_cast_fail $no eqref (ref $O) (local.get $v))){mask}))\ndrop\n(i32.const -1))");
     }
 
     pub(super) fn view_funcs(&mut self) -> String {
@@ -205,7 +205,7 @@ impl<'a> Compiler<'a> {
         let count = self.classes.len();
         self.object_id(&mut out, &arrays);
 
-        out.push_str("(func $v_kind (param $v anyref) (result i32)\n(local $id i32)\n");
+        out.push_str("(func $v_kind (param $v eqref) (result i32)\n(local $id i32)\n");
         for (test, k) in [("ref.is_null", 0), ("ref.test (ref $Und)", 1), ("ref.test (ref i31)", 2), ("ref.test (ref $Num)", 3), ("ref.test (ref $S)", 4)] {
             let _ = writeln!(out, "(if ({test} (local.get $v)) (then (return (i32.const {k}))))");
         }
@@ -226,10 +226,10 @@ impl<'a> Compiler<'a> {
         out.push_str("(i32.const 6))\n");
 
         let test = if self.has_closures() { "(ref.test (ref $CL) (local.get $v))" } else { "(i32.const 0)" };
-        let _ = writeln!(out, "(func $is_fn (param $v anyref) (result i32) {test})");
+        let _ = writeln!(out, "(func $is_fn (param $v eqref) (result i32) {test})");
 
         // The number of a function in the table; -1 for anything else.
-        out.push_str("(func $v_fn (param $v anyref) (result i32)\n");
+        out.push_str("(func $v_fn (param $v eqref) (result i32)\n");
         if self.has_closures() {
             let f = "(ref.cast (ref $CL) (local.get $v))";
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then\n");
@@ -242,16 +242,16 @@ impl<'a> Compiler<'a> {
         let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).cloned().unwrap_or_default()).collect();
         let shown: Vec<usize> = own.iter().map(|f| self.lit_index(f.0.encode_utf16().collect())).collect();
         let empty = self.lit_index(Vec::new());
-        out.push_str("(func $v_fname (param $v anyref) (result (ref null $S))\n");
+        out.push_str("(func $v_fname (param $v eqref) (result (ref null $S))\n");
         Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (call $lit{}))", shown[f]));
         let _ = writeln!(out, "(call $lit{empty}))");
-        out.push_str("(func $v_flength (param $v anyref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
-        out.push_str("(func $v_fkind (param $v anyref) (result i32)\n");
+        out.push_str("(func $v_flength (param $v eqref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
+        out.push_str("(func $v_fkind (param $v eqref) (result i32)\n");
         Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (i32.const {}))", own[f].1));
         out.push_str("(i32.const 0))\n");
 
         // The name of its class; "" for an object type.
-        out.push_str("(func $v_name (param $v anyref) (result (ref null $S))\n(local $id i32)\n");
+        out.push_str("(func $v_name (param $v eqref) (result (ref null $S))\n(local $id i32)\n");
         out.push_str(id);
         out.push_str(OBJECT);
         let names: Vec<String> = self
@@ -266,13 +266,13 @@ impl<'a> Compiler<'a> {
         let _ = writeln!(out, "))\n(call $lit{empty}))");
         lits.clear();
 
-        out.push_str("(func $v_length (param $v anyref) (result i32)\n");
+        out.push_str("(func $v_length (param $v eqref) (result i32)\n");
         for &(a, grows) in &arrays {
             let get = if grows { format!("struct.get $V{a} 1") } else { "array.len".into() };
             let t = of(a, grows);
             let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $v)) (then (return ({get} (ref.cast (ref {t}) (local.get $v))))))");
         }
-        out.push_str("(i32.const -1))\n(func $v_size (param $v anyref) (result i32)\n(local $id i32)\n");
+        out.push_str("(i32.const -1))\n(func $v_size (param $v eqref) (result i32)\n(local $id i32)\n");
         out.push_str("(local.set $id (call $v_length (local.get $v)))\n(if (i32.ge_s (local.get $id) (i32.const 0)) (then (return (local.get $id))))\n");
         out.push_str(id);
         out.push_str(OBJECT);
@@ -280,7 +280,7 @@ impl<'a> Compiler<'a> {
         out.push_str("))\n(i32.const 0))\n");
 
         let tables: Vec<Option<usize>> = (0..count).map(|c| self.field(c, super::grown::MORE).map(|f| f.0)).collect();
-        out.push_str("(func $v_table (param $v anyref) (result anyref)\n(local $id i32)\n");
+        out.push_str("(func $v_table (param $v eqref) (result eqref)\n(local $id i32)\n");
         if tables.iter().any(|t| t.is_some()) {
             out.push_str(id);
             Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match tables[c] {
@@ -291,7 +291,7 @@ impl<'a> Compiler<'a> {
         out.push_str("(global.get $undef))\n");
 
         // The name of field `i`; "" if it is not there (an optional one).
-        out.push_str("(func $v_key (param $v anyref) (param $i i32) (result (ref null $S))\n(local $id i32) (local $all i32)\n");
+        out.push_str("(func $v_key (param $v eqref) (param $i i32) (result (ref null $S))\n(local $id i32) (local $all i32)\n");
         let _ = writeln!(out, "(local.set $all (i32.and (local.get $i) (i32.const {ALL})))\n(local.set $i (i32.xor (local.get $i) (local.get $all)))");
         out.push_str(id);
         for c in 0..count {
@@ -327,7 +327,7 @@ impl<'a> Compiler<'a> {
         });
         let _ = writeln!(out, "(call $lit{empty}))");
 
-        out.push_str("(func $v_optional (param $v anyref) (param $i i32) (result i32)\n(local $id i32)\n");
+        out.push_str("(func $v_optional (param $v eqref) (param $i i32) (result i32)\n(local $id i32)\n");
         out.push_str(id);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let mut inner = String::new();
@@ -340,7 +340,7 @@ impl<'a> Compiler<'a> {
         });
         out.push_str("(i32.const 0))\n");
 
-        out.push_str("(func $v_accessor (param $v anyref) (param $i i32) (result i32)\n(local $id i32)\n");
+        out.push_str("(func $v_accessor (param $v eqref) (param $i i32) (result i32)\n(local $id i32)\n");
         out.push_str(id);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let fields = &self.classes[c].fields;
@@ -354,7 +354,7 @@ impl<'a> Compiler<'a> {
         });
         out.push_str("(i32.const 0))\n");
 
-        out.push_str("(func $v_value (param $v anyref) (param $i i32) (result anyref)\n(local $id i32)\n");
+        out.push_str("(func $v_value (param $v eqref) (param $i i32) (result eqref)\n(local $id i32)\n");
         for &(a, grows) in &arrays {
             let t = of(a, grows);
             let mut items = format!("(ref.cast (ref {t}) (local.get $v))");
@@ -390,10 +390,10 @@ impl<'a> Compiler<'a> {
         let plain = self.unknown();
         let plain = self.wt(self.array(plain));
         let one = plain.replacen("(ref null ", "(ref ", 1);
-        let _ = writeln!(out, "(func $v_plain (param $v anyref) (result {plain})\n(block $no (result anyref) (return (br_on_cast_fail $no anyref {one} (local.get $v))))\ndrop\n(ref.null none))");
+        let _ = writeln!(out, "(func $v_plain (param $v eqref) (result {plain})\n(block $no (result eqref) (return (br_on_cast_fail $no eqref {one} (local.get $v))))\ndrop\n(ref.null none))");
 
         // Element `i` of an array, and 1; 0 if it is no array.
-        out.push_str("(func $v_at (param $v anyref) (param $i f64) (result anyref i32)\n(local $at i32)\n(local.set $at (i32.trunc_sat_f64_s (local.get $i)))\n");
+        out.push_str("(func $v_at (param $v eqref) (param $i f64) (result eqref i32)\n(local $at i32)\n(local.set $at (i32.trunc_sat_f64_s (local.get $i)))\n");
         out.push_str("(if (f64.ne (f64.convert_i32_s (local.get $at)) (local.get $i)) (then (local.set $at (i32.const -1))))\n");
         for &(a, grows) in &arrays {
             let t = of(a, grows);
@@ -416,7 +416,7 @@ impl<'a> Compiler<'a> {
         }
         out.push_str("(ref.null none) (i32.const 0))\n");
 
-        out.push_str("(func $v_text (param $v anyref) (result anyref)\n(local $id i32)\n");
+        out.push_str("(func $v_text (param $v eqref) (result eqref)\n(local $id i32)\n");
         out.push_str(id);
         out.push_str(OBJECT);
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.classes[c].methods.get("toString") {
@@ -430,7 +430,7 @@ impl<'a> Compiler<'a> {
 
         for (f, method) in [("$v_json", "toJSON"), ("$v_items", "__items")] {
             let of = |c: usize| self.classes[c].methods.get(method).filter(|(sig, _)| sig.params.is_empty() && sig.ret != Ty::Void);
-            let _ = writeln!(out, "(func {f} (param $v anyref) (result anyref)\n(local $id i32)");
+            let _ = writeln!(out, "(func {f} (param $v eqref) (result eqref)\n(local $id i32)");
             if (0..count).any(|c| of(c).is_some()) {
                 out.push_str(id);
                 out.push_str(OBJECT);
@@ -461,7 +461,7 @@ impl<'a> Compiler<'a> {
         let plain = |ty: Ty| matches!(ty, Ty::Int | Ty::Num | Ty::Opt | Ty::Bool | Ty::Str | Ty::Null | Ty::Undef);
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
 
-        out.push_str("(func $v_flat (param $v anyref) (result i32)\n(local $id i32)\n");
+        out.push_str("(func $v_flat (param $v eqref) (result i32)\n(local $id i32)\n");
         out.push_str(id);
         out.push_str(OBJECT);
         Self::by_number(out, count, "(local.get $id)", &mut |c| {
@@ -478,7 +478,7 @@ impl<'a> Compiler<'a> {
 
         for c in 0..count {
             let n = self.cname(c);
-            let _ = write!(out, "(func $v_copy_{c} (param $o (ref ${n})) (result anyref)\n(struct.new ${n}");
+            let _ = write!(out, "(func $v_copy_{c} (param $o (ref ${n})) (result eqref)\n(struct.new ${n}");
             for i in 0..=self.classes[c].fields.len() {
                 let _ = write!(out, " (struct.get ${n} {i} (local.get $o))");
             }
@@ -496,7 +496,7 @@ impl<'a> Compiler<'a> {
 (ref.as_non_null (local.get $to)))"
             );
         }
-        out.push_str("(func $v_copy (param $v anyref) (result anyref)\n(local $id i32)\n");
+        out.push_str("(func $v_copy (param $v eqref) (result eqref)\n(local $id i32)\n");
         out.push_str(id);
         out.push_str(OBJECT);
         Self::by_number(out, count, "(local.get $id)", &mut |c| {
@@ -516,11 +516,11 @@ impl<'a> Compiler<'a> {
         out.push_str("(local.get $v))\n");
 
         let cast = |ty: Ty| match self.wt(ty).as_str() {
-            "anyref" => "(local.get $x)".to_string(),
+            "eqref" => "(local.get $x)".to_string(),
             t => format!("(ref.cast {t} (local.get $x))"),
         };
         let settable = |ty: Ty| !plain(ty) && !matches!(ty, Ty::Fn(_) | Ty::Void);
-        out.push_str("(func $v_set (param $v anyref) (param $i i32) (param $x anyref)\n(local $id i32)\n");
+        out.push_str("(func $v_set (param $v eqref) (param $i i32) (param $x eqref)\n(local $id i32)\n");
         for &(a, grows) in arrays.iter().filter(|(a, _)| settable(self.elem(*a))) {
             let t = of(a, grows);
             let mut items = format!("(ref.cast (ref {t}) (local.get $v))");

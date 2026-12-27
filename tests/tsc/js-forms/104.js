@@ -1,0 +1,1 @@
+function D(v) { var x = this; if (!(x instanceof D)) return new D(v); x.constructor = D; x.v = v; } D.prototype.m = function () { var x = this, C = x.constructor, p = C.precision; C.precision = p + 1; return new C(C.precision).v; }; D.precision = 3; console.log(new D(1).m(), D.precision);

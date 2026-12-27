@@ -344,16 +344,19 @@ impl<'a> Compiler<'a> {
         Ok(Ty::Int)
     }
 
-    /// The functions that `hash` calls.
+    /// The functions that `hash` calls. Threads that ask for the number of one
+    /// object at the same time must get the same.
     pub(super) fn hash_funcs(&self) -> String {
         if !self.hashes {
             return String::new();
         }
+        let threads = self.starts_threads();
+        let (hash_obj, hash_array) = (keeping(HASH_OBJ, threads), keeping(HASH_ARRAY, threads));
         let mut out = String::from(HASHES);
         let unions = !self.unions.borrow().is_empty();
         if self.spec.identity {
             let bits = self.class_bits();
-            out.push_str(&HASH_OBJ.replace("BITS", &bits.to_string()).replace("CLASS", &((1u32 << bits) - 1).to_string()));
+            out.push_str(&hash_obj.replace("BITS", &bits.to_string()).replace("CLASS", &((1u32 << bits) - 1).to_string()));
         }
         let mut arrays = String::new();
         if self.spec.array_ids {
@@ -361,7 +364,7 @@ impl<'a> Compiler<'a> {
                 out.push_str("(global $identities (mut i32) (i32.const 0))\n");
             }
             for k in super::typed::STORES.len()..self.arrays.borrow().len() {
-                out.push_str(&HASH_ARRAY.replace("$V", &format!("$V{k}")).replace("$hash", &format!("$hash_V{k}")));
+                out.push_str(&hash_array.replace("$V", &format!("$V{k}")).replace("$hash", &format!("$hash_V{k}")));
                 arrays += &format!("(if (ref.test (ref $V{k}) (local.get $v)) (then (return (call $hash_V{k} (ref.cast (ref $V{k}) (local.get $v))))))\n");
             }
         }
@@ -376,7 +379,7 @@ impl<'a> Compiler<'a> {
                     let c = self.cname(c);
                     let _ = writeln!(objects, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref ${c}) (local.get $v))))))");
                 }
-                objects += "(block $no (result anyref) (return (call $hash_obj (br_on_cast_fail $no anyref (ref $O) (local.get $v)))))\ndrop\n";
+                objects += "(block $no (result eqref) (return (call $hash_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
             }
             out.push_str(&HASH_ANY.replace("OBJECT", &objects).replace("ARRAYS", &arrays));
         }
@@ -577,6 +580,32 @@ const HASHES: &str = r#"
   (i32.shr_u (local.get $h) (i32.const 2)))
 "#;
 
+/// How a new number is kept: by one thread, and by the first of several. The
+/// others take the number of that one.
+const KEEP: [(&str, &str, &str); 2] = [
+    (
+        "KEEP_OBJ",
+        "(struct.set $O 0 (local.get $o)
+        (i32.or (i32.and (struct.get $O 0 (local.get $o)) (i32.const CLASS)) (i32.shl (local.get $h) (i32.const BITS))))",
+        "(local.set $old (i32.and (struct.get $O 0 (local.get $o)) (i32.const CLASS)))
+      (local.set $old (i32.shr_u (struct.atomic.rmw.cmpxchg seqcst $O 0 (local.get $o) (local.get $old)
+        (i32.or (local.get $old) (i32.shl (local.get $h) (i32.const BITS)))) (i32.const BITS)))
+      (if (local.get $old) (then (local.set $h (local.get $old))))",
+    ),
+    (
+        "KEEP_ARRAY",
+        "(struct.set $V 2 (local.get $a) (local.get $h))",
+        "(local.set $old (struct.atomic.rmw.cmpxchg seqcst $V 2 (local.get $a) (i32.const 0) (local.get $h)))
+      (if (local.get $old) (then (local.set $h (local.get $old))))",
+    ),
+];
+
+/// `HASH_OBJ` or `HASH_ARRAY` for a program with or without threads.
+fn keeping(text: &str, threads: bool) -> String {
+    let text = KEEP.iter().fold(text.to_string(), |t, (name, one, many)| t.replace(name, if threads { many } else { one }));
+    if threads { text.replace("(local $h i32)", "(local $h i32) (local $old i32)") } else { text }
+}
+
 const HASH_OBJ: &str = r#"
 (global $identities (mut i32) (i32.const 0))
 (func $hash_obj (param $o (ref null $O)) (result i32)
@@ -589,8 +618,7 @@ const HASH_OBJ: &str = r#"
         (global.set $identities (i32.add (global.get $identities) (i32.const 0x9E3779B1)))
         (local.set $h (i32.shr_u (global.get $identities) (i32.const BITS)))
         (br_if 0 (i32.eqz (local.get $h)))))
-      (struct.set $O 0 (local.get $o)
-        (i32.or (i32.and (struct.get $O 0 (local.get $o)) (i32.const CLASS)) (i32.shl (local.get $h) (i32.const BITS))))))
+      KEEP_OBJ))
   (i32.shr_u (local.get $h) (i32.const 1)))
 "#;
 
@@ -603,12 +631,12 @@ const HASH_ARRAY: &str = r#"
     (then
       (global.set $identities (i32.add (global.get $identities) (i32.const 0x9E3779B1)))
       (local.set $h (i32.or (global.get $identities) (i32.const 1)))
-      (struct.set $V 2 (local.get $a) (local.get $h))))
+      KEEP_ARRAY))
   (i32.shr_u (local.get $h) (i32.const 1)))
 "#;
 
 const HASH_ANY: &str = r#"
-(func $hash_any (param $v anyref) (result i32)
+(func $hash_any (param $v eqref) (result i32)
   (if (ref.test (ref $Num) (local.get $v)) (then (return (call $hash_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))))
   (if (ref.test (ref $S) (local.get $v)) (then (return (call $hash_str (ref.cast (ref $S) (local.get $v))))))
   (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))

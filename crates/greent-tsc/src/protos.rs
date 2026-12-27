@@ -36,6 +36,17 @@ fn property(e: &ast::Expr) -> Option<(&str, &str)> {
     Some((prototype(of)?, name))
 }
 
+/// `P` in `P.prototype[Symbol.x]` and `P.prototype[Symbol.for("x")]`.
+fn symbol_of(e: &ast::Expr) -> Option<&str> {
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(k), .. }) = e else { return None };
+    let is = |e: &ast::Expr| member(e).is_some_and(|(of, _)| matches!(of, ast::Expr::Ident(i) if &*i.sym == "Symbol"));
+    let symbol = match strip(&k.expr) {
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => is(f),
+        e => is(e),
+    };
+    prototype(obj).filter(|_| symbol)
+}
+
 fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
     match &a.left {
         ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign => Some(ast::Expr::Member(m.clone())),
@@ -217,7 +228,19 @@ impl Spread {
                 value = strip(&a.right);
             }
             if targets.is_empty() {
-                out.push(s.clone());
+                let mut s = s.clone();
+                // `P.prototype[Symbol.iterator] = P.prototype.m`
+                if let ast::Stmt::Expr(e) = &mut s {
+                    if let ast::Expr::Assign(a) = &mut *e.expr {
+                        if target(a).is_some_and(|t| symbol_of(&t).is_some_and(|p| own.contains(p))) {
+                            if let Some((p, x)) = property(&a.right) {
+                                let from = known.get(&(p.to_string(), x.to_string())).cloned();
+                                *a.right = from.unwrap_or_else(|| forward((*a.right).clone(), e.span));
+                            }
+                        }
+                    }
+                }
+                out.push(s);
                 continue;
             }
             if let Some(f) = property(value).and_then(|(p, x)| known.get(&(p.to_string(), x.to_string()))) {
@@ -287,7 +310,22 @@ impl Spread {
             }
         }
         let functions = nested::direct(out.iter().filter(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))));
-        let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions)).collect();
+        let own_this: HashSet<String> = out.iter().filter_map(|s| match s {
+            ast::Stmt::Decl(ast::Decl::Fn(f)) if super::this::takes(&f.function) => Some(f.ident.sym.to_string()),
+            _ => None,
+        }).collect();
+        let mut makers = Makers::default();
+        out.visit_with(&mut makers);
+        for s in &out {
+            if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                let mut fields = super::untyped::Stored(Vec::new());
+                f.function.visit_children_with(&mut fields);
+                if !fields.0.is_empty() {
+                    makers.0.insert(f.ident.sym.to_string());
+                }
+            }
+        }
+        let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions, &own_this, &makers.0)).collect();
         self.aliases(&mut out);
         let out = unrolled(plain_literals(out));
         *stmts = self.members(out);
@@ -323,9 +361,33 @@ fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
     out
 }
 
+/// The functions that seem to make instances: `new F`, `F.prototype` and
+/// `x instanceof F`.
+#[derive(Default)]
+struct Makers(HashSet<String>);
+
+impl Visit for Makers {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        let of = match e {
+            ast::Expr::New(n) => Some(&*n.callee),
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf => Some(&*b.right),
+            _ => None,
+        };
+        if let Some(ast::Expr::Ident(i)) = of.map(strip) {
+            self.0.insert(i.sym.to_string());
+        }
+        self.0.extend(prototype(e).map(str::to_string));
+        e.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        self.0.extend(prototype(&ast::Expr::Member(m.clone())).map(str::to_string));
+        m.visit_children_with(self);
+    }
+}
+
 /// `F.a = F.b = function () {}` as `F.b = function () {}; F.a = F.b;`, for a
 /// function `F` of the same list.
-fn statics_first(s: ast::Stmt, functions: &HashSet<String>) -> Vec<ast::Stmt> {
+fn statics_first(s: ast::Stmt, functions: &HashSet<String>, own_this: &HashSet<String>, makers: &HashSet<String>) -> Vec<ast::Stmt> {
     let ast::Stmt::Expr(e) = &s else { return vec![s] };
     let (mut targets, mut value) = (Vec::new(), strip(&e.expr));
     while let ast::Expr::Assign(a) = value {
@@ -334,16 +396,21 @@ fn statics_first(s: ast::Stmt, functions: &HashSet<String>) -> Vec<ast::Stmt> {
         targets.push(t);
         value = strip(&a.right);
     }
-    if targets.len() < 2 || !matches!(value, ast::Expr::Fn(_)) {
+    // `F.a = g`, where `g` is a function that uses its `this`: a method that
+    // calls `g`, if `F` makes instances.
+    let on_class = |t: &ast::Expr| member(t).is_some_and(|(of, _)| matches!(of, ast::Expr::Ident(i) if own_this.contains(&*i.sym)));
+    let called = matches!(value, ast::Expr::Ident(g) if own_this.contains(&*g.sym) && !makers.contains(&*g.sym)) && !targets.is_empty() && targets.iter().all(on_class);
+    if !called && (targets.len() < 2 || !matches!(value, ast::Expr::Fn(_))) {
         return vec![s];
     }
+    let value = if called { forward(value.clone(), e.span) } else { value.clone() };
     let set = |t: &ast::Expr, right: ast::Expr| {
         let ast::Expr::Member(m) = t.clone() else { unreachable!("it is one") };
         let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m));
         statement(ast::Expr::Assign(ast::AssignExpr { span: e.span, op: ast::AssignOp::Assign, left, right: Box::new(right) }))
     };
     let first = targets.pop().expect("there are two");
-    let mut out = vec![set(&first, value.clone())];
+    let mut out = vec![set(&first, value)];
     out.extend(targets.iter().rev().map(|t| set(t, first.clone())));
     out
 }
@@ -595,4 +662,96 @@ impl VisitMut for Spread {
         b.visit_mut_children_with(self);
         self.list(&mut b.stmts);
     }
+}
+
+/// The fields that classes get from functions that `forward` made methods, as
+/// in `function clear() { this.size = 0; } A.prototype.clear = clear;`, if
+/// the class itself does not store them.
+pub(super) fn forwarded(files: &[Vec<ast::Stmt>]) -> std::collections::BTreeSet<(String, String)> {
+    /// The functions that something calls with its own `this`.
+    #[derive(Default)]
+    struct OnThis(Vec<String>);
+    impl Visit for OnThis {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ast::Callee::Expr(f) = &c.callee {
+                let on_this = matches!(c.args.first(), Some(a) if a.spread.is_none() && matches!(&*a.expr, ast::Expr::This(_)));
+                if let (Some((ast::Expr::Ident(of), "call" | "apply")), true) = (member(f), on_this) {
+                    self.0.push(of.sym.to_string());
+                }
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    /// What a function stores in its `this`, and whom it gives it to.
+    fn of(f: &ast::Function) -> (Vec<String>, Vec<String>) {
+        let (mut stored, mut calls) = (super::untyped::Stored(Vec::new()), OnThis::default());
+        f.visit_children_with(&mut stored);
+        f.visit_children_with(&mut calls);
+        (stored.0, calls.0)
+    }
+    #[derive(Default)]
+    struct All {
+        functions: HashMap<String, (Vec<String>, Vec<String>)>,
+        classes: HashMap<String, (Option<String>, HashSet<String>, Vec<String>)>,
+        /// Variables with a function that has a name.
+        others: HashMap<String, String>,
+    }
+    impl Visit for All {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(init)) = (&d.name, d.init.as_deref().map(strip)) {
+                match init {
+                    ast::Expr::Ident(f) => _ = self.others.insert(i.id.sym.to_string(), f.sym.to_string()),
+                    ast::Expr::Fn(f) => _ = self.functions.insert(i.id.sym.to_string(), of(&f.function)),
+                    _ => {}
+                }
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+            self.functions.insert(f.ident.sym.to_string(), of(&f.function));
+            f.visit_children_with(self);
+        }
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            let mut stored = super::untyped::Stored(Vec::new());
+            c.class.body.visit_with(&mut stored);
+            let mut calls = Vec::new();
+            for m in &c.class.body {
+                if let ast::ClassMember::Method(m) = m {
+                    if !m.is_static {
+                        calls.append(&mut of(&m.function).1);
+                    }
+                }
+            }
+            let parent = c.class.super_class.as_deref().and_then(|e| strip(e).as_ident()).map(|i| i.sym.to_string());
+            self.classes.insert(c.ident.sym.to_string(), (parent, stored.0.into_iter().collect(), calls));
+            c.visit_children_with(self);
+        }
+    }
+    let mut all = All::default();
+    files.iter().for_each(|f| f.visit_with(&mut all));
+    let mut out = std::collections::BTreeSet::new();
+    for (class, (_, _, calls)) in &all.classes {
+        let (mut seen, mut todo) = (HashSet::new(), calls.clone());
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            todo.extend(all.others.get(&f).cloned());
+            let Some((stored, calls)) = all.functions.get(&f) else { continue };
+            todo.extend(calls.iter().cloned());
+            for x in stored {
+                let (mut at, mut has, mut far) = (Some(class), false, 0);
+                while let Some((parent, own, _)) = at.and_then(|c| all.classes.get(c)).filter(|_| far < 100) {
+                    has |= own.contains(x);
+                    (at, far) = (parent.as_ref(), far + 1);
+                }
+                if !has {
+                    out.insert((class.clone(), x.clone()));
+                }
+            }
+        }
+    }
+    out
 }

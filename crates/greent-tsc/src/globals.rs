@@ -303,7 +303,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 29] = [
+const STATICS: [(&str, &str, &str, &str); 35] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -333,17 +333,30 @@ const STATICS: [(&str, &str, &str, &str); 29] = [
     ("Promise", "allSettled", "x", "Promise.allSettled([...x])"),
     ("Promise", "race", "x", "Promise.race([...x])"),
     ("Promise", "any", "x", "Promise.any([...x])"),
+    ("Object", "getPrototypeOf", "x", "Object.getPrototypeOf(x)"),
+    ("Object", "create", "x, p", "p === undefined ? Object.create(x) : Object.create(x, p)"),
+    ("Object", "defineProperty", "x, k, p", "Object.defineProperty(x, k, p)"),
+    ("Object", "getOwnPropertyNames", "x", "Object.getOwnPropertyNames(x)"),
+    ("Object", "getOwnPropertySymbols", "x", "Object.getOwnPropertySymbols(x)"),
+    ("Math", "random", "", "Math.random()"),
 ];
 const PLAIN: usize = 14;
 const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
 
 /// The cases of `__classMember` for a class of the language: those of its
-/// static members that the program names.
-pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>]) -> String {
+/// static members that the program names. Some need the code of `reflect.ts`.
+pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>], reflects: bool) -> String {
     let mut said = Said::default();
     files.iter().for_each(|f| f.visit_with(&mut said));
     let mut out = String::new();
-    for (_, name, params, body) in STATICS.iter().filter(|s| s.0 == class && said.names.contains(s.1)) {
+    for &(_, name, params, body) in STATICS.iter().filter(|s| s.0 == class && said.names.contains(s.1)) {
+        let body = match name {
+            "create" | "getPrototypeOf" | "defineProperty" if !reflects => continue,
+            "create" => "__create(x, p)",
+            "getPrototypeOf" => "__protoOf(x, x === null || x === undefined ? x : x.constructor)",
+            "defineProperty" => "__define(x, k, p)",
+            _ => body,
+        };
         let typed: Vec<String> = params.split(", ").filter(|p| !p.is_empty()).map(|p| match p.split_once(" = ") {
             Some((p, v)) => format!("{p}: any = {v}"),
             None if p.starts_with("...") => format!("{p}: any[]"),
@@ -400,8 +413,8 @@ impl Visit for Counts {
 }
 
 /// What a variable can be another name of.
-pub(super) const ALIASED: [&str; 25] = [
-    "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "Symbol", "Error", "TypeError", "RangeError", "SyntaxError",
+pub(super) const ALIASED: [&str; 26] = [
+    "Function", "Object", "Array", "Number", "String", "Boolean", "Date", "Promise", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "Symbol", "Error", "TypeError", "RangeError", "SyntaxError",
     "ReferenceError", "Reflect", "Math", "JSON", "console", "Intl", "Buffer", "performance",
 ];
 

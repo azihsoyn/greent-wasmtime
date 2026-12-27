@@ -1,0 +1,2 @@
+(function (g) { 'use strict'; function A(v) { this.v = v; } var P = A.prototype; P.t = function () { return "A" + this.v; };
+if (typeof define == 'function' && define.amd) { define(function () { return A; }); } else if (typeof module != 'undefined' && module.exports) { if (typeof Symbol == 'function' && typeof Symbol.iterator == 'symbol') { A.prototype[Symbol['for']('nodejs.util.inspect.custom')] = A.prototype.t; A.prototype[Symbol.toStringTag] = 'AA'; } module.exports = A; } else { if (!g) g = 1; g.A = A; } })(this);

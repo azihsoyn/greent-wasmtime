@@ -266,12 +266,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::prototypes::quoted(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
-    files.iter_mut().for_each(super::prototypes::classes);
+    super::prototypes::classes_of_all(files);
+    let mut new_fields = super::protos::forwarded(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
-    let reflects = super::reflect::rewrite(files);
+    let reflects = super::reflect::rewrite(files, super::set_protos::any(files));
     super::mixins::forward(files);
     super::templates::keep_raw(files);
     super::class_values::statics(files);
@@ -282,7 +283,6 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
-    let mut new_fields = std::collections::BTreeSet::new();
     let infer = loop {
         let i = infer::infer(files, outside, &by_name, &new_fields);
         if i.stored_by_name.is_subset(&by_name) && i.onto.is_subset(&new_fields) {
@@ -1201,8 +1201,19 @@ impl Types {
     /// An argument of a call: what it is called with may be known there.
     fn argument(&mut self, a: &mut ast::ExprOrSpread) {
         match &mut *a.expr {
-            ast::Expr::Arrow(f) if self.infer.escapes(at(f)) => f.visit_mut_children_with(self),
-            ast::Expr::Fn(f) if self.infer.escapes(at(&f.function)) => f.function.visit_mut_children_with(self),
+            ast::Expr::Arrow(f) if self.infer.escapes(at(f)) => {
+                if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
+                    self.vars(&f.params, &mut b.stmts);
+                }
+                f.visit_mut_children_with(self);
+            }
+            ast::Expr::Fn(f) if self.infer.escapes(at(&f.function)) => {
+                let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
+                if let Some(b) = &mut f.function.body {
+                    self.vars(&params, &mut b.stmts);
+                }
+                f.function.visit_mut_children_with(self);
+            }
             e => e.visit_mut_with(self),
         }
     }

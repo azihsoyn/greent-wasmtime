@@ -185,7 +185,8 @@ pub(super) fn grows(o: &ast::ObjectLit, stored: Option<&HashSet<Option<String>>>
     methods && (used.0.iter().any(|x| !own.contains(x)) || stored.is_some_and(|s| s.iter().any(|x| x.as_ref().is_none_or(|x| !own.contains(x)))))
 }
 
-fn takes(f: &ast::Function) -> bool {
+/// Whether a function uses its `this`.
+pub(super) fn takes(f: &ast::Function) -> bool {
     let mut found = Found(false);
     f.body.visit_with(&mut found);
     found.0

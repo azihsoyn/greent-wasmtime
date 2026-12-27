@@ -256,7 +256,7 @@ pub(super) const CODE: &str = r#"
 /// 2 for what only the library can write. `$d` is how deep it is in others;
 /// those that hold themselves get too deep.
 const ANY: &str = r#"
-(func $j_start (param $v anyref) (result i32) (call $j_any (local.get $v) (i32.const 0)))
+(func $j_start (param $v eqref) (result i32) (call $j_any (local.get $v) (i32.const 0)))
 (func $j_num (param $v f64)
   (if (f64.eq (f64.sub (local.get $v) (local.get $v)) (f64.const 0))
     (then (call $out_number (local.get $v)))
@@ -381,7 +381,7 @@ impl Compiler<'_> {
             out.push_str("(call $j_close (local.get $at)))\n");
         }
 
-        out.push_str("(func $j_any (param $v anyref) (param $d i32) (result i32)\n");
+        out.push_str("(func $j_any (param $v eqref) (param $d i32) (result i32)\n");
         out.push_str("(if (ref.is_null (local.get $v)) (then (call $j_null) (return (i32.const 1))))\n");
         out.push_str("(if (ref.test (ref $S) (local.get $v)) (then (call $out_quoted (ref.cast (ref $S) (local.get $v))) (return (i32.const 1))))\n");
         out.push_str("(if (ref.test (ref $Num) (local.get $v)) (then (call $j_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))) (return (i32.const 1))))\n");
@@ -444,7 +444,7 @@ impl Compiler<'_> {
             out,
             "(func $j_c{c} (param $v (ref ${class})) (param $d i32) (result i32)
 (local $at i32) (local $m i32) (local $r i32) (local $i i32) (local $n i32) (local $x i32) (local $key (ref null $S))
-(local $names (ref null $A{na})) (local $items (ref null $A{ia})) (local $map anyref) (local $table (ref null ${table_class})) (local $hashes (ref null {int32}))
+(local $names (ref null $A{na})) (local $items (ref null $A{ia})) (local $map eqref) (local $table (ref null ${table_class})) (local $hashes (ref null {int32}))
 {special}
 (local.set $at (global.get $out_n))
 local.get $v {map}

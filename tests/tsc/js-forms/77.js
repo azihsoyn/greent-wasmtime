@@ -1,0 +1,1 @@
+class A { m() {} get g() { return 1; } } class B extends A { n() {} } const f = (k) => [k in A.prototype, k in B.prototype]; console.log(f("m"), f("n"), f("g"), f("toString"), f("zz"), "m" in A.prototype, "m\nn" in B.prototype);

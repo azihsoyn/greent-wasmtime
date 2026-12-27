@@ -1,0 +1,10 @@
+true false function undefined
+true
+a and b
+no Nope 2
+7 { minimalDays: 4, firstDay: 7, weekend: [ 6, 7 ] }
+d3 day 3 1,234.5
+[ 1, 2, 3 ] 3
+{"s":1,"a":1}
+{"s":1,"b":"x"}
+{"s":1,"a":2,"b":"y","c":[1]}

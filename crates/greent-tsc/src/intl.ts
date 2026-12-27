@@ -2,12 +2,14 @@
 // to programs that name `Intl` or give `toLocaleString` arguments, and writes
 // `Intl.X` as `__Intl_X`.
 
-function __localeOf(of: unknown): string {
+// `keep`: of an extension such as `-u-ca-gregory-nu-latn`, dates keep all (2),
+// and numbers the digits (1).
+function __localeOf(of: unknown, keep: number = 0): string {
   const first = __kind(of) === 6 ? (__size(of) > 0 ? __valueAt(of, 0) : undefined) : of;
   if (first === undefined) return "en-US";
-  const name = __text(first);
-  if (name === "en-US" || name === "en" || name === "ja-JP" || name === "ja") return name;
-  throw new RangeError("the locale " + name + " is not supported");
+  const all = __text(first), at = all.indexOf("-u-"), name = at < 0 ? all : all.slice(0, at), more = at < 0 ? "" : all.slice(at);
+  if ((name !== "en-US" && name !== "en" && name !== "ja-JP" && name !== "ja") || (more !== "" && more !== "-u-ca-gregory" && more !== "-u-nu-latn" && more !== "-u-ca-gregory-nu-latn")) throw new RangeError("the locale " + all + " is not supported");
+  return name + (keep === 2 ? more : keep === 1 && more.endsWith("nu-latn") ? "-u-nu-latn" : "");
 }
 function __localesOf(of: unknown): string[] {
   const out: string[] = [];
@@ -31,6 +33,31 @@ function __count(options: unknown, name: string, least: number, most: number): n
   const n = __asNumber(v);
   if (!(n >= least && n <= most)) throw new RangeError(name + " value is out of range.");
   return Math.floor(n);
+}
+
+// For `formatToParts`: marks `text` as a part of type `type` when `on`. The
+// marks are characters for private use.
+function __part(on: boolean, type: string, text: string): string {
+  return on && text !== "" ? "\uE000" + type + "\uE001" + text + "\uE002" : text;
+}
+function __partsOf(text: string): { type: string; value: string }[] {
+  const out: { type: string; value: string }[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const at = text.indexOf("\uE000", from);
+    if (at !== from) out.push({ type: "literal", value: text.slice(from, at < 0 ? text.length : at) });
+    if (at < 0) break;
+    const mid = text.indexOf("\uE001", at), end = text.indexOf("\uE002", mid);
+    out.push({ type: text.slice(at + 1, mid), value: text.slice(mid + 1, end) });
+    from = end + 1;
+  }
+  return out;
+}
+function __supportedOf(of: unknown): string[] {
+  const all: string[] = [], out: string[] = [];
+  if (__kind(of) === 6) { for (let i = 0; i < __size(of); i++) all.push(__text(__valueAt(of, i))); } else if (of !== undefined) all.push(__text(of));
+  for (const l of all) if ((l === "en-US" || l === "en" || l === "ja-JP" || l === "ja") && !out.includes(l)) out.push(l);
+  return out;
 }
 
 // A number of 0 or more in decimal: its digits, and how many of them are
@@ -85,6 +112,59 @@ function __currencySign(code: string, ja: boolean, narrow: boolean): string {
   return (at < 0 ? code + "_" : signs.slice(at + 4, signs.indexOf(" ", at + 1))).replace("_", "\u00a0");
 }
 
+// Each unit: its English forms (short, long, narrow), then its Japanese forms.
+// A form is two when 1 has its own.
+const __UNITS: string[] = [
+  "acre;# ac;# acre|# acres;#ac;# ac;# エーカー;#ac",
+  "bit;# bit;# bit|# bits;#bit;# bit;# ビット;#b",
+  "byte;# byte;# byte|# bytes;#B;# byte;# バイト;#B",
+  "celsius;#°C;# degree Celsius|# degrees Celsius;#°C;#°C;摂氏 # 度;#°C",
+  "centimeter;# cm;# centimeter|# centimeters;#cm;# cm;# センチメートル;#cm",
+  "day;# day|# days;# day|# days;#d;# 日;# 日;#d",
+  "degree;# deg;# degree|# degrees;#°;# 度;# 度;#°",
+  "fahrenheit;#°F;# degree Fahrenheit|# degrees Fahrenheit;#°;#°F;華氏 # 度;#°F",
+  "fluid-ounce;# fl oz;# fluid ounce|# fluid ounces;#fl oz;# fl oz;# 液量オンス;#fl oz",
+  "foot;# ft;# foot|# feet;#′;# ft;# フィート;#′",
+  "gallon;# gal;# gallon|# gallons;#gal;# gal;# ガロン;#gal",
+  "gigabit;# Gb;# gigabit|# gigabits;#Gb;# Gb;# ギガビット;#Gb",
+  "gigabyte;# GB;# gigabyte|# gigabytes;#GB;# GB;# ギガバイト;#GB",
+  "gram;# g;# gram|# grams;#g;# g;# グラム;#g",
+  "hectare;# ha;# hectare|# hectares;#ha;# ha;# ヘクタール;#ha",
+  "hour;# hr;# hour|# hours;#h;# 時間;# 時間;#h",
+  "inch;# in;# inch|# inches;#″;# in;# インチ;#″",
+  "kilobit;# kb;# kilobit|# kilobits;#kb;# kb;# キロビット;#kb",
+  "kilobyte;# kB;# kilobyte|# kilobytes;#kB;# KB;# キロバイト;#KB",
+  "kilogram;# kg;# kilogram|# kilograms;#kg;# kg;# キログラム;#kg",
+  "kilometer;# km;# kilometer|# kilometers;#km;# km;# キロメートル;#km",
+  "liter;# L;# liter|# liters;#L;# L;# リットル;#L",
+  "megabit;# Mb;# megabit|# megabits;#Mb;# Mb;# メガビット;#Mb",
+  "megabyte;# MB;# megabyte|# megabytes;#MB;# MB;# メガバイト;#MB",
+  "meter;# m;# meter|# meters;#m;# m;# メートル;#m",
+  "microsecond;# μs;# microsecond|# microseconds;#μs;# μs;# マイクロ秒;#μs",
+  "mile;# mi;# mile|# miles;#mi;# mi;# マイル;#mi",
+  "mile-scandinavian;# smi;# mile-scandinavian|# miles-scandinavian;#smi;# smi;# スカンジナビアマイル;#smi",
+  "milliliter;# mL;# milliliter|# milliliters;#mL;# ml;# ミリリットル;#ml",
+  "millimeter;# mm;# millimeter|# millimeters;#mm;# mm;# ミリメートル;#mm",
+  "millisecond;# ms;# millisecond|# milliseconds;#ms;# ms;# ミリ秒;#ms",
+  "minute;# min;# minute|# minutes;#m;# 分;# 分;#m",
+  "month;# mth|# mths;# month|# months;#m;# か月;# か月;#m",
+  "nanosecond;# ns;# nanosecond|# nanoseconds;#ns;# ns;# ナノ秒;#ns",
+  "ounce;# oz;# ounce|# ounces;#oz;# oz;# オンス;#oz",
+  "percent;#%;# percent;#%;#%;# パーセント;#%",
+  "petabyte;# PB;# petabyte|# petabytes;#PB;# PB;# ペタバイト;#PB",
+  "pound;# lb;# pound|# pounds;##;# lb;# ポンド;#lb",
+  "second;# sec;# second|# seconds;#s;# 秒;# 秒;#s",
+  "stone;# st;# stone|# stones;#st;# st;# ストーン;#st",
+  "terabit;# Tb;# terabit|# terabits;#Tb;# Tb;# テラビット;#Tb",
+  "terabyte;# TB;# terabyte|# terabytes;#TB;# TB;# テラバイト;#TB",
+  "week;# wk|# wks;# week|# weeks;#w;# 週間;# 週間;#w",
+  "yard;# yd;# yard|# yards;#yd;# yd;# ヤード;#yd",
+  "year;# yr|# yrs;# year|# years;#y;# 年;# 年;#y",
+  "kilometer-per-hour;# km/h;# kilometer per hour|# kilometers per hour;#km/h;# km/h;時速 # キロメートル;#km/h",
+  "mile-per-hour;# mph;# mile per hour|# miles per hour;#mph;# mph;時速 # マイル;#mi/h",
+  "meter-per-second;# m/s;# meter per second|# meters per second;#m/s;# m/s;秒速 # メートル;#m/s",
+];
+
 class __Intl_NumberFormat {
   __locale: string;
   __style: string;
@@ -93,6 +173,10 @@ class __Intl_NumberFormat {
   __accounting: boolean;
   __sign: string;
   __compact: string = "";
+  __unit: string = "";
+  __unitShown: string = "";
+  // The forms of the unit, with `#` for the number.
+  __around: string[] = [];
   __groups: boolean = true;
   __whole: number;
   __least: number;
@@ -102,9 +186,18 @@ class __Intl_NumberFormat {
   format: (value: unknown) => string;
   constructor(locales?: unknown, options?: unknown) {
     this.format = (value: unknown): string => this.__format(value);
-    this.__locale = __localeOf(locales);
+    this.__locale = __localeOf(locales, 1);
     this.__style = __choice(options, "style", "decimal percent currency unit") || "decimal";
-    if (this.__style === "unit") throw new RangeError("the style unit is not supported yet");
+    const unit = __option(options, "unit"), shown = __choice(options, "unitDisplay", "short long narrow") || "short";
+    if (unit !== undefined) {
+      const name = __text(unit), row = __UNITS.find((u: string): boolean => u.startsWith(name + ";"));
+      if (row === undefined) throw new RangeError("Invalid unit argument for Intl.NumberFormat() '" + name + "'");
+      if (this.__style === "unit") {
+        this.__unit = name;
+        this.__unitShown = shown;
+        this.__around = row.split(";")[(this.__locale.startsWith("ja") ? 4 : 1) + (shown === "short" ? 0 : shown === "long" ? 1 : 2)].split("|");
+      }
+    } else if (this.__style === "unit") throw new TypeError("Invalid unit argument for Intl.NumberFormat() ''");
     const code = __option(options, "currency");
     if (code !== undefined) {
       this.__currency = __text(code).toUpperCase();
@@ -136,6 +229,48 @@ class __Intl_NumberFormat {
     this.__least = least;
     this.__most = most;
   }
+  static supportedLocalesOf(of: unknown): string[] { return __supportedOf(of); }
+  formatToParts(value: unknown): { type: string; value: string }[] {
+    const s = this.__plain(value), out: { type: string; value: string }[] = [];
+    const around = this.__unit === "" ? ["", ""] : this.__form(s).split("#");
+    if (around[0] !== "") out.push({ type: "unit", value: around[0].trimEnd() }, { type: "literal", value: " " });
+    let point = false, digits = false;
+    for (let i = 0; i < s.length;) {
+      const c = s.charAt(i), from = i;
+      let type = "literal";
+      if (c >= "0" && c <= "9") {
+        while (i < s.length && s.charAt(i) >= "0" && s.charAt(i) <= "9") i++;
+        type = point ? "fraction" : "integer";
+        digits = true;
+      } else if (s.startsWith("NaN", i)) { i += 3; type = "nan"; digits = true; }
+      else if (c === "\u221E") { i++; type = "infinity"; digits = true; }
+      else if (c === "," && digits) { i++; type = "group"; }
+      else if (c === "." && digits) { i++; type = "decimal"; point = true; }
+      else if (c === "-" || c === "+" || c === "%") { i++; type = c === "-" ? "minusSign" : c === "+" ? "plusSign" : "percentSign"; }
+      else if (c === "(" || c === ")" || c === " " || c === "\u00A0") i++;
+      else {
+        while (i < s.length && !"0123456789-+%() \u00A0\u221E".includes(s.charAt(i))) i++;
+        type = digits && this.__compact !== "" ? "compact" : "currency";
+      }
+      out.push({ type, value: s.slice(from, i) });
+    }
+    if (around[1].startsWith(" ")) out.push({ type: "literal", value: " " });
+    if (around[1] !== "") out.push({ type: "unit", value: around[1].trimStart() });
+    return out;
+  }
+  resolvedOptions(): { locale: string; numberingSystem: string; style: string; currency?: string; currencyDisplay?: string; currencySign?: string; unit?: string; unitDisplay?: string; minimumIntegerDigits: number; minimumFractionDigits?: number; maximumFractionDigits?: number; minimumSignificantDigits?: number; maximumSignificantDigits?: number; useGrouping: unknown; notation: string; compactDisplay?: string; signDisplay: string; roundingIncrement: number; roundingMode: string; roundingPriority: string; trailingZeroDisplay: string } {
+    const compact = this.__compact !== "", own = compact && this.__most < 0 && this.__mostAll < 0;
+    const out: { locale: string; numberingSystem: string; style: string; currency?: string; currencyDisplay?: string; currencySign?: string; unit?: string; unitDisplay?: string; minimumIntegerDigits: number; minimumFractionDigits?: number; maximumFractionDigits?: number; minimumSignificantDigits?: number; maximumSignificantDigits?: number; useGrouping: unknown; notation: string; compactDisplay?: string; signDisplay: string; roundingIncrement: number; roundingMode: string; roundingPriority: string; trailingZeroDisplay: string } = {
+      locale: this.__locale, numberingSystem: "latn", style: this.__style, minimumIntegerDigits: this.__whole, useGrouping: this.__groups ? (compact ? "min2" : "auto") : false,
+      notation: compact ? "compact" : "standard", signDisplay: this.__sign, roundingIncrement: 1, roundingMode: "halfExpand", roundingPriority: own ? "morePrecision" : "auto", trailingZeroDisplay: "auto",
+    };
+    if (this.__style === "currency") { out.currency = this.__currency; out.currencyDisplay = this.__as; out.currencySign = this.__accounting ? "accounting" : "standard"; }
+    if (this.__unit !== "") { out.unit = this.__unit; out.unitDisplay = this.__unitShown; }
+    if (this.__mostAll < 0) { out.minimumFractionDigits = this.__least; out.maximumFractionDigits = Math.max(this.__most, 0); }
+    if (this.__mostAll >= 0 || own) { out.minimumSignificantDigits = own ? 1 : this.__leastAll; out.maximumSignificantDigits = own ? 2 : this.__mostAll; }
+    if (compact) out.compactDisplay = this.__compact;
+    return out;
+  }
   __round(d: __Decimal): void {
     if (this.__mostAll >= 0) d.keep(this.__mostAll);
     else if (this.__most >= 0) d.keep(d.point + this.__most);
@@ -155,8 +290,12 @@ class __Intl_NumberFormat {
     } else out = whole;
     return part === "" ? out : out + "." + part;
   }
-  resolvedOptions(): { locale: string; style: string; currency: string } { return { locale: this.__locale, style: this.__style, currency: this.__currency }; }
   __format(value: unknown): string {
+    const text = this.__plain(value);
+    return this.__unit === "" ? text : this.__form(text).replace("#", text);
+  }
+  __form(text: string): string { return text === "1" || text === "-1" || text === "+1" ? this.__around[0] : this.__around[this.__around.length - 1]; }
+  __plain(value: unknown): string {
     const x = typeof value === "number" ? value : typeof value === "string" ? Number(value) : value === undefined ? NaN : __asNumber(value);
     const ja = this.__locale.startsWith("ja");
     let text = "", zero = false, unit = "";
@@ -219,14 +358,17 @@ class __Intl_DateTimeFormat {
   __second: string;
   __fraction: number;
   __named: string;
+  __era: string;
   __half: boolean;
+  // Whether the parts are marked.
+  __marks: boolean = false;
   // `needs` is which parts there are if the options name none of them: 1 the
   // date, 2 the time, 3 both; for 5 and 6 that is asked of the date and of the
   // time alone.
   format: (value?: unknown) => string;
   constructor(locales?: unknown, options?: unknown, needs: number = 1) {
     this.format = (value?: unknown): string => this.__format(value);
-    this.__locale = __localeOf(locales);
+    this.__locale = __localeOf(locales, 2);
     this.__ja = this.__locale.startsWith("ja");
     this.__zone = __zoneOf(options);
     const short = "numeric 2-digit";
@@ -241,7 +383,11 @@ class __Intl_DateTimeFormat {
     this.__second = __choice(options, "second", short);
     this.__fraction = Math.max(0, __count(options, "fractionalSecondDigits", 1, 3));
     this.__named = __choice(options, "timeZoneName", "short long");
-    for (const n of ["era", "dayPeriod", "calendar", "numberingSystem"]) if (__option(options, n) !== undefined) throw new RangeError("the option " + n + " is not supported yet");
+    this.__era = __choice(options, "era", "narrow short long");
+    for (const n of ["dayPeriod", "calendar", "numberingSystem"]) {
+      const v = __option(options, n);
+      if (v !== undefined && !(n === "calendar" && v === "gregory") && !(n === "numberingSystem" && v === "latn")) throw new RangeError("the option " + n + " is not supported yet");
+    }
     const half = __option(options, "hour12"), cycle = __choice(options, "hourCycle", "h11 h12 h23 h24");
     if (cycle === "h11" || cycle === "h24") throw new RangeError("the hourCycle " + cycle + " is not supported yet");
     this.__half = half !== undefined ? __truthy(half) : cycle !== "" ? cycle === "h12" : !this.__ja;
@@ -264,33 +410,38 @@ class __Intl_DateTimeFormat {
       month = style === "short" || style === "medium" ? (ja ? "2-digit" : style === "short" ? "numeric" : "short") : "long";
       day = ja && (style === "short" || style === "medium") ? "2-digit" : "numeric";
     }
-    const number = (n: number, how: string): string => how === "" ? "" : how === "2-digit" ? __pad(n % 100, 2) : "" + n;
-    const y = number(at.__part(0), year), d = number(at.__part(2), day), m = at.__part(1);
+    const on = this.__marks, full = at.__part(0), before = this.__era !== "" && full <= 0;
+    const number = (type: string, n: number, how: string): string => __part(on, type, how === "" ? "" : how === "2-digit" ? __pad(n % 100, 2) : "" + n);
+    const y = number("year", before ? 1 - full : full, year), d = number("day", at.__part(2), day), m = at.__part(1);
+    const eras = this.__era === "" ? "" : ja ? (before ? (this.__era === "narrow" ? "BC" : "紀元前") : this.__era === "narrow" ? "AD" : "西暦") : (before ? "B,BC,Before Christ" : "A,AD,Anno Domini").split(",")[this.__era === "narrow" ? 0 : this.__era === "short" ? 1 : 2];
+    const era = __part(on, "era", eras);
     const words = month === "long" || month === "short" || month === "narrow";
     const name = (all: string, i: number, how: string): string => { const n = all.split(" ")[i]; return how === "long" ? n : n.slice(0, how === "narrow" ? 1 : 3); };
     if (ja) {
-      const w = weekday === "" ? "" : "日月火水木金土".charAt(at.__part(3)) + (weekday === "long" ? "曜日" : "");
+      const w = __part(on, "weekday", weekday === "" ? "" : "日月火水木金土".charAt(at.__part(3)) + (weekday === "long" ? "曜日" : ""));
       let text = "";
-      if (words) text = (y === "" ? "" : y + "年") + (m + 1) + "月" + (d === "" ? "" : d + "日");
+      if (words) text = (y === "" ? "" : y + "年") + number("month", m + 1, "numeric") + "月" + (d === "" ? "" : d + "日");
       else if (month === "") text = (y === "" ? "" : y + "年") + (d === "" ? "" : d + "日");
       else {
         const parts: string[] = [];
-        for (const p of [y, number(m + 1, month), d]) if (p !== "") parts.push(p);
+        for (const p of [y, number("month", m + 1, month), d]) if (p !== "") parts.push(p);
         text = parts.length === 1 ? parts[0] + "月" : parts.join("/");
       }
+      text = era + text;
       return text === "" || w === "" ? text + w : d === "" ? text + " " + w : weekday === "long" ? text + w : text + "(" + w + ")";
     }
-    const w = weekday === "" ? "" : name(__DAYS_LONG, at.__part(3), weekday);
+    const w = __part(on, "weekday", weekday === "" ? "" : name(__DAYS_LONG, at.__part(3), weekday));
     let text = "";
     if (words) {
-      text = name(__MONTHS_LONG, m, month) + (d === "" ? "" : " " + d);
+      text = __part(on, "month", name(__MONTHS_LONG, m, month)) + (d === "" ? "" : " " + d);
       if (y !== "") text += (d === "" ? " " : ", ") + y;
     } else {
       const parts: string[] = [];
-      for (const p of [number(m + 1, month), d, y]) if (p !== "") parts.push(p);
+      for (const p of [number("month", m + 1, month), d, y]) if (p !== "") parts.push(p);
       text = parts.join("/");
       if (month === "" && d !== "" && w !== "" && y === "") return d + " " + w;
     }
+    if (era !== "") text = text === "" ? era : text + " " + era;
     return w === "" ? text : text === "" ? w : d === "" ? text + " " + w : w + ", " + text;
   }
   __timeText(at: Date): string {
@@ -304,25 +455,49 @@ class __Intl_DateTimeFormat {
     }
     if (hour + minute + second === "" && this.__fraction === 0) return "";
     const h = at.__part(4), ja = this.__ja, shown = this.__half ? (h % 12 === 0 ? 12 : h % 12) : h;
-    const parts: string[] = [];
-    if (hour !== "") parts.push(hour === "2-digit" || (!this.__half && !ja) ? __pad(shown, 2) : "" + shown);
-    if (minute !== "") parts.push(hour !== "" || second !== "" || minute !== "numeric" && hour !== "" ? __pad(at.__part(5), 2) : "" + at.__part(5));
+    const parts: string[] = [], on = this.__marks;
+    if (hour !== "") parts.push(__part(on, "hour", hour === "2-digit" || (!this.__half && !ja) ? __pad(shown, 2) : "" + shown));
+    if (minute !== "") parts.push(__part(on, "minute", hour !== "" || second !== "" || minute !== "numeric" && hour !== "" ? __pad(at.__part(5), 2) : "" + at.__part(5)));
     if (second !== "" || this.__fraction > 0) {
-      let s = parts.length > 0 ? __pad(at.__part(6), 2) : "" + at.__part(6);
-      if (this.__fraction > 0) s += "." + __pad(at.__part(7), 3).slice(0, this.__fraction);
+      let s = __part(on, "second", parts.length > 0 ? __pad(at.__part(6), 2) : "" + at.__part(6));
+      if (this.__fraction > 0) s += "." + __part(on, "fractionalSecond", __pad(at.__part(7), 3).slice(0, this.__fraction));
       parts.push(s);
     }
     let text = parts.join(":");
-    if (hour !== "" && this.__half) text = ja ? (h < 12 ? "午前" : "午後") + __pad(h % 12, hour === "2-digit" ? 2 : 1) + text.slice(parts[0].length) : text + (h < 12 ? " AM" : " PM");
+    if (hour !== "" && this.__half) text = ja ? __part(on, "dayPeriod", h < 12 ? "午前" : "午後") + __part(on, "hour", __pad(h % 12, hour === "2-digit" ? 2 : 1)) + text.slice(parts[0].length) : text + " " + __part(on, "dayPeriod", h < 12 ? "AM" : "PM");
     if (ja && parts.length === 1) text += hour !== "" ? "時" : minute !== "" ? "分" : "秒";
     if (named !== "") {
       const tokyo = this.__zone !== "UTC";
-      if (ja) text = named === "long" && style !== "" ? text.replace(":", "時").replace(":", "分") + "秒 " + (tokyo ? "日本標準時" : "協定世界時") : text + " " + (named === "long" ? (tokyo ? "日本標準時" : "協定世界時") : tokyo ? "JST" : "UTC");
-      else text += " " + (named === "long" ? (tokyo ? "Japan Standard Time" : "Coordinated Universal Time") : tokyo ? "GMT+9" : "UTC");
+      if (ja) text = named === "long" && style !== "" ? text.replace(":", "時").replace(":", "分") + "秒 " + __part(on, "timeZoneName", tokyo ? "日本標準時" : "協定世界時") : text + " " + __part(on, "timeZoneName", named === "long" ? (tokyo ? "日本標準時" : "協定世界時") : tokyo ? "JST" : "UTC");
+      else text += " " + __part(on, "timeZoneName", named === "long" ? (tokyo ? "Japan Standard Time" : "Coordinated Universal Time") : tokyo ? "GMT+9" : "UTC");
     }
     return text;
   }
-  resolvedOptions(): { locale: string; timeZone: string } { return { locale: this.__locale, timeZone: this.__zone }; }
+  static supportedLocalesOf(of: unknown): string[] { return __supportedOf(of); }
+  formatToParts(value?: unknown): { type: string; value: string }[] {
+    this.__marks = true;
+    let text = "";
+    try { text = this.__format(value); } finally { this.__marks = false; }
+    return __partsOf(text);
+  }
+  resolvedOptions(): { locale: string; calendar: string; numberingSystem: string; timeZone: string; hourCycle?: string; hour12?: boolean; weekday?: string; era?: string; year?: string; month?: string; day?: string; hour?: string; minute?: string; second?: string; fractionalSecondDigits?: number; timeZoneName?: string; dateStyle?: string; timeStyle?: string } {
+    const out: { locale: string; calendar: string; numberingSystem: string; timeZone: string; hourCycle?: string; hour12?: boolean; weekday?: string; era?: string; year?: string; month?: string; day?: string; hour?: string; minute?: string; second?: string; fractionalSecondDigits?: number; timeZoneName?: string; dateStyle?: string; timeStyle?: string } = { locale: this.__locale, calendar: "gregory", numberingSystem: "latn", timeZone: this.__zone };
+    if (this.__hour !== "" || this.__time !== "") { out.hourCycle = this.__half ? (this.__ja ? "h11" : "h12") : "h23"; out.hour12 = this.__half; }
+    if (this.__weekday !== "") out.weekday = this.__weekday;
+    if (this.__era !== "") out.era = this.__era;
+    if (this.__year !== "") out.year = this.__year;
+    if (this.__month !== "") out.month = this.__ja && this.__month !== "2-digit" ? "numeric" : this.__month;
+    if (this.__day !== "") out.day = this.__day;
+    const several = (this.__hour !== "" ? 1 : 0) + (this.__minute !== "" ? 1 : 0) + (this.__second !== "" ? 1 : 0) > 1;
+    if (this.__hour !== "") out.hour = !this.__half && !this.__ja ? "2-digit" : this.__hour;
+    if (this.__minute !== "") out.minute = several ? "2-digit" : this.__minute;
+    if (this.__second !== "") out.second = several ? "2-digit" : this.__second;
+    if (this.__fraction > 0) out.fractionalSecondDigits = this.__fraction;
+    if (this.__named !== "") out.timeZoneName = this.__named;
+    if (this.__date !== "") out.dateStyle = this.__date;
+    if (this.__time !== "") out.timeStyle = this.__time;
+    return out;
+  }
   __format(value?: unknown): string {
     const t = value === undefined ? Date.now() : value instanceof Date ? value.__time : __asNumber(value);
     if (!(Math.abs(t) <= 8.64e15)) throw new RangeError("Invalid time value");
@@ -353,23 +528,103 @@ class __Intl_ListFormat {
   __ja: boolean;
   __word: string;
   __style: string;
+  __type: string;
+  __locale: string;
   constructor(locales?: unknown, options?: unknown) {
     this.__ja = __localeOf(locales).startsWith("ja");
     this.__style = __choice(options, "style", "long short narrow") || "long";
     const type = __choice(options, "type", "conjunction disjunction unit");
-    if (type === "unit") throw new RangeError("the type unit is not supported yet");
+    this.__type = type || "conjunction";
+    this.__locale = __localeOf(locales);
     this.__word = type === "disjunction" ? "or" : this.__style === "long" ? "and" : this.__style === "short" ? "&" : "";
   }
-  format(list: unknown): string {
+  static supportedLocalesOf(of: unknown): string[] { return __supportedOf(of); }
+  resolvedOptions(): { locale: string; type: string; style: string } { return { locale: this.__locale, type: this.__type, style: this.__style }; }
+  format(list: unknown): string { return this.__joined(list, false); }
+  formatToParts(list: unknown): { type: string; value: string }[] { return __partsOf(this.__joined(list, true)); }
+  __joined(list: unknown, on: boolean): string {
     const all: string[] = [];
-    for (const x of __itemsOf(list)) all.push(__text(x));
+    for (const x of __itemsOf(list)) all.push(__part(on, "element", __text(x)));
     const n = all.length;
+    if (this.__type === "unit") return all.join(this.__style === "narrow" ? (this.__ja ? "" : " ") : this.__ja ? " " : ", ");
     if (n < 2) return n === 0 ? "" : all[0];
     if (this.__ja) return this.__word === "or" ? all.slice(0, n - 1).join("、") + "、または" + all[n - 1] : all.join("、");
     const word = this.__word === "" ? "" : this.__word + " ";
     if (n === 2) return all[0] + (word === "" ? ", " : " " + word) + all[1];
     return all.slice(0, n - 1).join(", ") + ", " + word + all[n - 1];
   }
+}
+
+class __Intl_RelativeTimeFormat {
+  __locale: string;
+  __ja: boolean;
+  __style: string;
+  __auto: boolean;
+  __number: __Intl_NumberFormat;
+  constructor(locales?: unknown, options?: unknown) {
+    this.__locale = __localeOf(locales);
+    this.__ja = this.__locale.startsWith("ja");
+    this.__style = __choice(options, "style", "long short narrow") || "long";
+    this.__auto = __choice(options, "numeric", "always auto") === "auto";
+    this.__number = new __Intl_NumberFormat(this.__locale);
+  }
+  static supportedLocalesOf(of: unknown): string[] { return __supportedOf(of); }
+  resolvedOptions(): { locale: string; style: string; numeric: string; numberingSystem: string } { return { locale: this.__locale, style: this.__style, numeric: this.__auto ? "auto" : "always", numberingSystem: "latn" }; }
+  // What is around the number: the text before and after it, or one text.
+  __around(value: unknown, unit: unknown, by: string): string[] {
+    const n = __asNumber(value), given = __text(unit), name = given.endsWith("s") ? given.slice(0, given.length - 1) : given;
+    const at = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"].indexOf(name);
+    if (at < 0) throw new RangeError("Invalid unit argument for Intl.RelativeTimeFormat.prototype." + by + "() '" + given + "'");
+    if (!(Math.abs(n) < Infinity)) throw new RangeError("Value need to be finite number for Intl.RelativeTimeFormat.prototype." + by + "()");
+    const past = n < 0 || (n === 0 && 1 / n < 0), long = this.__style === "long", narrow = this.__style === "narrow";
+    if (this.__ja) {
+      if (this.__auto) {
+        if (n === 0) return ["今,1 分以内,1 時間以内,今日,今週,今月,今四半期,今年".split(",")[at]];
+        if (at > 2 && n === -1) return ["昨日,先週,先月,前四半期,昨年".split(",")[at - 3]];
+        if (at > 2 && n === 1) return ["明日,来週,来月,翌四半期,来年".split(",")[at - 3]];
+        if (at === 3 && Math.abs(n) === 2) return [n < 0 ? "一昨日" : "明後日"];
+      }
+      return ["", (narrow ? "" : " ") + "秒,分,時間,日,週間,か月,四半期,年".split(",")[at] + (past ? "前" : "後")];
+    }
+    if (this.__auto && (n === 0 || (at > 2 && Math.abs(n) === 1))) {
+      if (n === 0 && at === 0) return ["now"];
+      if (at === 3) return [n === 0 ? "today" : n < 0 ? "yesterday" : "tomorrow"];
+      return [(n === 0 ? "this " : n < 0 ? "last " : "next ") + (long || at < 3 ? name : "wk.,mo.,qtr.,yr.".split(",")[at - 4])];
+    }
+    const one = Math.abs(n) === 1;
+    const word = long || (at === 3 && !narrow) ? " " + name + (one ? "" : "s") : narrow ? "s,m,h,d,w,mo,q,y".split(",")[at] : " " + (at === 6 && !one ? "qtrs." : "sec.,min.,hr.,,wk.,mo.,qtr.,yr.".split(",")[at]);
+    return past ? ["", word + " ago"] : ["in ", word];
+  }
+  format(value: unknown, unit: unknown): string {
+    const around = this.__around(value, unit, "format");
+    return around.length === 1 ? around[0] : around[0] + this.__number.__format(Math.abs(__asNumber(value))) + around[1];
+  }
+  formatToParts(value: unknown, unit: unknown): { type: string; value: string; unit?: string }[] {
+    const around = this.__around(value, unit, "formatToParts"), out: { type: string; value: string; unit?: string }[] = [];
+    if (around[0] !== "") out.push({ type: "literal", value: around[0] });
+    if (around.length === 1) return out;
+    const given = __text(unit), name = given.endsWith("s") ? given.slice(0, given.length - 1) : given;
+    for (const p of this.__number.formatToParts(Math.abs(__asNumber(value)))) out.push({ type: p.type, value: p.value, unit: name });
+    out.push({ type: "literal", value: around[1] });
+    return out;
+  }
+}
+
+class __Intl_Locale {
+  language: string;
+  region: string | undefined;
+  baseName: string;
+  __all: string;
+  constructor(of: unknown) {
+    if (typeof of !== "string" && !(of instanceof __Intl_Locale)) throw new TypeError("First argument to Intl.Locale constructor can't be empty or missing");
+    this.baseName = __localeOf(__text(of));
+    this.__all = __localeOf(__text(of), 2);
+    const all = this.baseName.split("-");
+    this.language = all[0];
+    this.region = all.length > 1 ? all[1] : undefined;
+  }
+  toString(): string { return this.__all; }
+  getWeekInfo(): { firstDay: number; weekend: number[] } { return { firstDay: 7, weekend: [6, 7] }; }
 }
 
 class __Intl_Collator {
@@ -413,6 +668,10 @@ type __Intl_DateTimeFormatOptions = unknown;
 type __Intl_CollatorOptions = unknown;
 type __Intl_PluralRulesOptions = unknown;
 type __Intl_ListFormatOptions = unknown;
+type __Intl_RelativeTimeFormatOptions = unknown;
+type __Intl_RelativeTimeFormatUnit = string;
+type __Intl_DateTimeFormatPart = { type: string; value: string };
+type __Intl_NumberFormatPart = { type: string; value: string };
 
 // `x.toLocaleString(locales, options)` and the two of dates; see `needs`.
 function __toLocale(x: unknown, needs: number, locales?: unknown, options?: unknown): string {
@@ -421,6 +680,8 @@ function __toLocale(x: unknown, needs: number, locales?: unknown, options?: unkn
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading 'toLocaleString')");
   if (needs !== 3) throw new TypeError("x.toLocale" + (needs === 5 ? "Date" : "Time") + "String is not a function");
   if (typeof x === "number") return new __Intl_NumberFormat(locales, options).format(x);
+  // For programs with classes that have a `toLocaleString`.
+  //%y if (kind > 6) return __text((x as any).toLocaleString(locales, options));
   if (kind !== 6) return __text(x);
   let out = "";
   for (let i = 0; i < __size(x); i++) {

@@ -44,10 +44,10 @@ fn is_name(e: &ast::Expr, name: &str) -> bool {
     matches!(super::strip(e), ast::Expr::Ident(i) if *i.sym == *name)
 }
 
-/// The place in statement `s` of a call `name()`, whose value it stores in a
+/// The place in statement `s` of a call `name(...)`, whose value it stores in a
 /// variable.
 fn called<'s>(s: &'s mut ast::Stmt, name: &str) -> Option<&'s mut Box<ast::Expr>> {
-    let is = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if args.is_empty() && is_name(f, name));
+    let is = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if args.iter().all(|a| a.spread.is_none()) && is_name(f, name));
     match s {
         ast::Stmt::Expr(e) => match &mut *e.expr {
             ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign && is(&a.right) => Some(&mut a.right),
@@ -61,16 +61,44 @@ fn called<'s>(s: &'s mut ast::Stmt, name: &str) -> Option<&'s mut Box<ast::Expr>
     }
 }
 
-/// Whether statements return, or use a `this` or `arguments` of their own.
+/// `v.prototype.constructor = v;`
+fn itself(s: &ast::Stmt, v: &str) -> bool {
+    let ast::Stmt::Expr(e) = s else { return false };
+    let ast::Expr::Assign(a) = &*e.expr else { return false };
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return false };
+    let named = |m: &ast::MemberExpr, name: &str| matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == name);
+    a.op == ast::AssignOp::Assign && is_name(&a.right, v) && named(m, "constructor") && matches!(&*m.obj, ast::Expr::Member(p) if named(p, "prototype") && is_name(&p.obj, v))
+}
+
+/// The `this` of a function that is called without an object in strict code.
+struct NoThis;
+
+impl VisitMut for NoThis {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::This(t) => *e = ident("undefined", t.span),
+            e => e.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+fn strict(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().map_while(|s| s.as_expr()?.expr.as_lit()?.as_str()).any(|s| s.value == *"use strict")
+}
+
+/// Whether statements return, or use an `arguments` of their own, or a `this`
+/// that is not `undefined`.
 #[derive(Default)]
-struct Own(bool);
+struct Own(bool, bool);
 
 impl Visit for Own {
     fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
         self.0 = true;
     }
     fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
-        self.0 = true;
+        self.0 |= !self.1;
     }
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.0 |= &*i.sym == "arguments";
@@ -80,7 +108,7 @@ impl Visit for Own {
 }
 
 /// What function `f` does, and the function that it returns.
-fn makes(f: &ast::FnDecl) -> Option<(&[ast::Stmt], &str)> {
+fn makes(f: &ast::FnDecl, strict: bool) -> Option<(&[ast::Stmt], &str)> {
     let g = &f.function;
     if g.is_async || g.is_generator || !g.params.iter().all(|p| p.pat.is_ident()) {
         return None;
@@ -89,7 +117,7 @@ fn makes(f: &ast::FnDecl) -> Option<(&[ast::Stmt], &str)> {
     let ast::Stmt::Return(ast::ReturnStmt { arg: Some(back), .. }) = last else { return None };
     let ast::Expr::Ident(back) = super::strip(back) else { return None };
     let has = body.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if f.ident.sym == back.sym));
-    let mut own = Own::default();
+    let mut own = Own(false, strict);
     body.iter().for_each(|s| s.visit_with(&mut own));
     (has && !own.0 && count(&body.to_vec(), &f.ident.sym) > 0).then_some((body, &*back.sym))
 }
@@ -133,26 +161,46 @@ impl VisitMut for Prototype<'_> {
     }
 }
 
-/// Whether `name` is declared in `stmts` as `var name = {}`, which goes.
-fn take_empty(stmts: &mut [ast::Stmt], name: &str) -> bool {
+/// The object in `var name = { ... }` of `stmts`, which goes. Its values are
+/// names or literals, so that it does not matter when they are read.
+fn take_object(stmts: &mut [ast::Stmt], name: &str) -> Option<ast::ObjectLit> {
     for s in stmts {
         let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
-        let empty = |d: &ast::VarDeclarator| matches!((&d.name, d.init.as_deref()), (ast::Pat::Ident(i), Some(ast::Expr::Object(o))) if *i.id.sym == *name && o.props.is_empty());
-        if let Some(at) = v.decls.iter().position(empty) {
-            v.decls.remove(at);
+        let plain = |p: &ast::PropOrSpread| {
+            let ast::PropOrSpread::Prop(p) = p else { return false };
+            matches!(&**p, ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(_), value }) if value.is_ident() || value.is_lit())
+        };
+        let is = |d: &ast::VarDeclarator| matches!((&d.name, d.init.as_deref()), (ast::Pat::Ident(i), Some(ast::Expr::Object(o))) if *i.id.sym == *name && o.props.iter().all(plain));
+        if let Some(at) = v.decls.iter().position(is) {
+            let found = v.decls.remove(at).init.and_then(|e| e.object());
             if v.decls.is_empty() {
                 *s = ast::Stmt::Empty(ast::EmptyStmt { span: v.span });
             }
-            return true;
+            return found;
         }
     }
-    false
+    None
+}
+
+/// `class.prototype.k = v` for what is in an object.
+fn stores(o: ast::ObjectLit, class: &str) -> Vec<ast::Stmt> {
+    let member = |obj, name: ast::IdentName| ast::MemberExpr { span: name.span, obj: Box::new(obj), prop: ast::MemberProp::Ident(name) };
+    let one = |p: ast::PropOrSpread| {
+        let ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(key), value }) = *p.prop()? else { return None };
+        let span = key.span;
+        let prototype = member(ident(class, span), ast::IdentName::new("prototype".into(), span));
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member(ast::Expr::Member(prototype), key)));
+        let expr = Box::new(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: value }));
+        Some(ast::Stmt::Expr(ast::ExprStmt { span, expr }))
+    };
+    o.props.into_iter().filter_map(one).collect()
 }
 
 #[derive(Default)]
 struct Factories {
     /// The new names of functions, with those that they had.
     names: Vec<(String, String)>,
+    strict: bool,
 }
 
 impl Factories {
@@ -160,7 +208,7 @@ impl Factories {
         let declared = direct(stmts.iter());
         let (at, to) = stmts.iter().enumerate().find_map(|(at, s)| {
             let ast::Stmt::Decl(ast::Decl::Fn(f)) = s else { return None };
-            makes(f)?;
+            makes(f, self.strict)?;
             let all = count(stmts, &f.ident.sym);
             let own = count(s, &f.ident.sym);
             if all != own + 1 {
@@ -171,15 +219,26 @@ impl Factories {
         })?;
         let ast::Stmt::Decl(ast::Decl::Fn(f)) = &stmts[at] else { return None };
         let f = f.clone();
-        let (body, back) = makes(&f)?;
+        let (body, back) = makes(&f, self.strict)?;
         let mut body: Vec<ast::Stmt> = body.iter().filter(|s| !matches!(s, ast::Stmt::Expr(e) if e.expr.is_lit())).cloned().collect();
+        body.visit_mut_with(&mut NoThis);
         let span = f.function.span;
         let mut own: HashSet<String> = direct(body.iter());
-        for p in f.function.params.iter().rev() {
+        let args = match called(&mut stmts[to].clone(), &f.ident.sym).map(|e| super::strip(e).clone()) {
+            Some(ast::Expr::Call(c)) => c.args,
+            _ => return None,
+        };
+        if args.len() > f.function.params.len() || args.iter().any(|a| !a.expr.is_ident() && !a.expr.is_lit()) {
+            return None;
+        }
+        let mut given = Vec::new();
+        for (at, p) in f.function.params.iter().enumerate().rev() {
             let ast::Pat::Ident(i) = &p.pat else { return None };
             if own.insert(i.id.sym.to_string()) {
-                let d = ast::VarDeclarator { span: i.id.span, name: p.pat.clone(), init: None, definite: false };
-                body.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: i.id.span, kind: ast::VarDeclKind::Var, decls: vec![d], ..Default::default() }))));
+                let mut name = i.clone();
+                name.id.sym = format!("{}{OUT}", i.id.sym).into();
+                let d = ast::VarDeclarator { span: i.id.span, name: ast::Pat::Ident(name), init: args.get(at).map(|a| a.expr.clone()), definite: false };
+                given.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: i.id.span, kind: ast::VarDeclKind::Var, decls: vec![d], ..Default::default() }))));
             }
         }
         for name in &own {
@@ -190,9 +249,23 @@ impl Factories {
             body.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &new)));
             self.names.push((new, name.clone()));
         }
+        body.splice(0..0, given);
         let class = format!("{back}{OUT}");
         let mut all = std::mem::take(stmts);
         *called(&mut all[to], &f.ident.sym).expect("it was there") = Box::new(ident(&class, span));
+        // `V.prototype.constructor = V` for the variable that holds the class,
+        // which is so already.
+        let holder = match &all[to] {
+            ast::Stmt::Expr(e) => e.expr.as_assign().and_then(|a| Some(a.left.as_simple()?.as_ident()?.id.sym.to_string())),
+            _ => None,
+        };
+        if let Some(name) = holder {
+            for s in &mut all[to + 1..] {
+                if itself(s, &name) {
+                    *s = ast::Stmt::Empty(ast::EmptyStmt { span });
+                }
+            }
+        }
         // Calling it again would make another class.
         let ast::Stmt::Decl(ast::Decl::Fn(again)) = &mut all[at] else { unreachable!("it is one") };
         let text = super::records::text(&f.ident.sym, span);
@@ -202,8 +275,8 @@ impl Factories {
         // A prototype that is an object outside.
         let p = body.iter().enumerate().find_map(|(i, s)| Some((i, shared(s, &class)?.to_string())));
         if let Some((i, p)) = p.filter(|(_, p)| !super::nested::changes(&all, p) && !own.contains(p)) {
-            if take_empty(&mut all, &p) {
-                body.remove(i);
+            if let Some(o) = take_object(&mut all, &p) {
+                body.splice(i..=i, stores(o, &class));
                 let mut named = Prototype { p: &p, class: &class };
                 all.iter_mut().chain(&mut body).for_each(|s| s.visit_mut_with(&mut named));
             }
@@ -218,10 +291,15 @@ impl Factories {
 
 impl VisitMut for Factories {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let around = self.strict;
+        self.strict |= strict(stmts);
         stmts.visit_mut_children_with(self);
         while self.open(stmts).is_some() {}
+        self.strict = around;
     }
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        let first: Vec<ast::Stmt> = m.body.iter().map_while(|i| i.as_stmt().filter(|s| s.is_expr()).cloned()).collect();
+        self.strict = strict(&first);
         m.visit_mut_children_with(self);
         if m.body.iter().all(|i| i.is_stmt()) {
             let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();

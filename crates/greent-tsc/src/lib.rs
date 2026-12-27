@@ -97,6 +97,7 @@ mod unicode;
 mod unions;
 mod infer;
 mod json;
+mod set_protos;
 mod intl;
 mod opt;
 mod untyped;
@@ -879,7 +880,7 @@ impl<'a> Compiler<'a> {
         };
         let mut out = String::new();
         out.push_str(RUNTIME);
-        out.push_str("(tag $int_overflow)\n(tag $exc (param anyref))\n");
+        out.push_str("(tag $int_overflow)\n(tag $exc (param eqref))\n");
         out.push_str(&globals);
         for (k, func) in starts.iter().enumerate() {
             out.push_str(&self.render("", &format!("worker_{k}"), &[], func));
@@ -977,7 +978,7 @@ impl<'a> Compiler<'a> {
             out.push_str(promises::SLEEP);
         }
         if self.threaded() {
-            (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"));
+            (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"), ["__go", "__here"].iter().any(|f| self.spec.library.contains(*f)) && self.workers == 0);
         }
         let mut out = format!("(module\n{types}{out}");
         if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
@@ -3118,7 +3119,7 @@ impl<'a> Compiler<'a> {
                     format!("`{}` on {} and {}", b.op.as_str(), self.tn(l), self.tn(r)),
                 );
             }
-            // An `object` is an anyref.
+            // An `object` is an eqref.
             if l == Ty::Any {
                 func.emit("ref.cast (ref null eq)");
             }

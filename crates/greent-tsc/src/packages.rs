@@ -7,6 +7,8 @@ use swc_ecma_parser::{Parser, Syntax};
 
 pub(super) struct Package {
     pub(super) main: Option<String>,
+    /// The file for browsers.
+    pub(super) browser: Option<String>,
     exports: Option<ast::Expr>,
 }
 
@@ -56,7 +58,7 @@ impl Package {
         let ast::Expr::Paren(p) = &*e else { return None };
         let all = members(&p.expr)?;
         let get = |name: &str| all.iter().find(|(n, _)| n == name).map(|(_, e)| *e);
-        Some(Package { main: get("main").and_then(text), exports: get("exports").cloned() })
+        Some(Package { main: get("main").and_then(text), browser: get("browser").and_then(text), exports: get("exports").cloned() })
     }
 
     /// The file that `exports` gives for `path` in the package.

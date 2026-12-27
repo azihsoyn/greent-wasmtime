@@ -1,0 +1,1 @@
+const proto = { area() { return this.w * this.h; }, get size() { return `${this.w}x${this.h}`; }, set size(s) { [this.w, this.h] = s.split("x").map(Number); } }; const r = Object.create(proto); r.w = 2; r.h = 3; console.log(r.area(), r.size); r.size = "4x5"; console.log(r.area(), Object.keys(r));

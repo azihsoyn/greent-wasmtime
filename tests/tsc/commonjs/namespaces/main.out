@@ -1,0 +1,4 @@
+{ string: 'string', nan: 'nan' } 'a' | 1 2 { a: 1, b: 2 }
+called
+Issue [1,2] true true true
+1 2 true

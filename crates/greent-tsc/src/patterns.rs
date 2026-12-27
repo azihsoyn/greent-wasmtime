@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::records::arg;
 use super::{strip, Compiler, Func, Ty, R};
@@ -238,6 +238,9 @@ impl<'a> Compiler<'a> {
             ast::ArrowFunctionBody::Expr(e) => ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(e) })], ..Default::default() },
             ast::ArrowFunctionBody::FunctionBody(b) => b,
         };
+        if self.loose_arrays(func) {
+            block = as_texts(block);
+        }
         stmts.append(&mut block.stmts);
         block.stmts = stmts;
         let ty = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("RegExpMatchArray".into(), span)), type_params: None });
@@ -245,4 +248,31 @@ impl<'a> Compiler<'a> {
         let param = ast::Pat::Ident(ast::BindingIdent { id: ast::Ident::new_no_ctxt(MATCH.into(), span), type_ann: ann });
         Ok(Some(ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![param], body: Box::new(ast::ArrowFunctionBody::FunctionBody(block)), ..Default::default() })))
     }
+}
+
+/// The body of a function of JavaScript whose result becomes a text, also if
+/// it gives nothing.
+pub(super) fn as_texts(mut b: ast::FunctionBody) -> ast::FunctionBody {
+    struct Texts;
+    fn text(e: Option<Box<ast::Expr>>, span: Span) -> Option<Box<ast::Expr>> {
+        let Some(e) = e else { return Some(Box::new(ast::Expr::Lit(ast::Lit::Str("undefined".into())))) };
+        if matches!(strip(&e), ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_)) {
+            return Some(e);
+        }
+        let quasi = || ast::TplElement { span, tail: false, cooked: Some("".into()), raw: "".into() };
+        Some(Box::new(ast::Expr::Tpl(ast::Tpl { span, exprs: vec![e], quasis: vec![quasi(), ast::TplElement { tail: true, ..quasi() }] })))
+    }
+    impl VisitMut for Texts {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            r.arg = text(r.arg.take(), r.span);
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+        fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+    }
+    b.stmts.visit_mut_with(&mut Texts);
+    if !matches!(b.stmts.last(), Some(ast::Stmt::Return(_) | ast::Stmt::Throw(_))) {
+        b.stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: b.span, arg: text(None, b.span) }));
+    }
+    b
 }

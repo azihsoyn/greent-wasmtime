@@ -1,4 +1,4 @@
-//! Unions such as `number | string`: an `anyref`. A number is boxed in a
+//! Unions such as `number | string`: an `eqref`. A number is boxed in a
 //! `$Num` struct, a boolean is an `i31ref`, and the rest are their own
 //! references. `typeof`, `instanceof` and comparing with `null` narrow a
 //! variable in the branches they guard (and after an `if` that leaves).
@@ -92,12 +92,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Turns the value of type `got` on the stack into a union's `anyref`.
+    /// Turns the value of type `got` on the stack into a union's `eqref`.
     pub(super) fn to_union(&self, func: &mut Func, got: Ty) {
         func.code.push_str(to_union_code(got));
     }
 
-    /// Turns a union's `anyref` on the stack into a value of member (or
+    /// Turns a union's `eqref` on the stack into a value of member (or
     /// narrower union) `t`; traps if it is not one.
     pub(super) fn from_union(&self, func: &mut Func, t: Ty) {
         match t {
@@ -112,7 +112,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Whether the `anyref` on the stack holds a value of member `t`.
+    /// Whether the `eqref` on the stack holds a value of member `t`.
     fn test(&self, func: &mut Func, t: Ty) {
         match t {
             Ty::Num | Ty::Int => func.emit("ref.test (ref $Num)"),
@@ -130,7 +130,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// `typeof x === "name"` on a union `anyref` on the stack, as an i32.
+    /// `typeof x === "name"` on a union `eqref` on the stack, as an i32.
     fn test_typeof(&mut self, func: &mut Func, u: usize, name: &str) {
         if self.members(u).contains(&Ty::Any) {
             self.views = true;
@@ -161,13 +161,13 @@ impl<'a> Compiler<'a> {
         self.test_any(func, &hits);
     }
 
-    /// Whether the `anyref` on the stack holds a value of any of `hits`.
+    /// Whether the `eqref` on the stack holds a value of any of `hits`.
     pub(super) fn test_any(&self, func: &mut Func, hits: &[Ty]) {
         if let [t] = hits {
             return self.test(func, *t);
         }
         let t = format!("$ut{}", func.raw_locals.len());
-        func.raw_locals.push((t.clone(), "anyref".into()));
+        func.raw_locals.push((t.clone(), "eqref".into()));
         func.emit(&format!("local.set {t}\ni32.const 0"));
         for h in hits {
             func.emit(&format!("local.get {t}"));
@@ -199,7 +199,7 @@ impl<'a> Compiler<'a> {
             return Ok(self.string_units(func, self.type_name(ty).encode_utf16().collect()));
         };
         let t = format!("$ut{}", func.raw_locals.len());
-        func.raw_locals.push((t.clone(), "anyref".into()));
+        func.raw_locals.push((t.clone(), "eqref".into()));
         func.emit(&format!("local.set {t}"));
         let mut names: Vec<&str> = self.members(u).iter().map(|m| self.type_name(*m)).collect();
         if self.members(u).contains(&Ty::Any) {
@@ -322,7 +322,7 @@ impl<'a> Compiler<'a> {
     }
 }
 
-/// The code that turns a value of type `t` into a union's `anyref`.
+/// The code that turns a value of type `t` into a union's `eqref`.
 pub(super) fn to_union_code(t: Ty) -> &'static str {
     match t {
         Ty::Int => "f64.convert_i32_s\nstruct.new $Num\n",

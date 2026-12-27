@@ -1,0 +1,570 @@
+== en long
+second | 1 second ago | in 1 second | 2 seconds ago | in 2 seconds | in 0 seconds | 0 seconds ago | in 1,234.5 seconds || 2 seconds ago | 1 second ago | now | now | in 1 second | in 2 seconds
+minute | 1 minute ago | in 1 minute | 2 minutes ago | in 2 minutes | in 0 minutes | 0 minutes ago | in 1,234.5 minutes || 2 minutes ago | 1 minute ago | this minute | this minute | in 1 minute | in 2 minutes
+hour | 1 hour ago | in 1 hour | 2 hours ago | in 2 hours | in 0 hours | 0 hours ago | in 1,234.5 hours || 2 hours ago | 1 hour ago | this hour | this hour | in 1 hour | in 2 hours
+day | 1 day ago | in 1 day | 2 days ago | in 2 days | in 0 days | 0 days ago | in 1,234.5 days || 2 days ago | yesterday | today | today | tomorrow | in 2 days
+week | 1 week ago | in 1 week | 2 weeks ago | in 2 weeks | in 0 weeks | 0 weeks ago | in 1,234.5 weeks || 2 weeks ago | last week | this week | this week | next week | in 2 weeks
+month | 1 month ago | in 1 month | 2 months ago | in 2 months | in 0 months | 0 months ago | in 1,234.5 months || 2 months ago | last month | this month | this month | next month | in 2 months
+quarter | 1 quarter ago | in 1 quarter | 2 quarters ago | in 2 quarters | in 0 quarters | 0 quarters ago | in 1,234.5 quarters || 2 quarters ago | last quarter | this quarter | this quarter | next quarter | in 2 quarters
+year | 1 year ago | in 1 year | 2 years ago | in 2 years | in 0 years | 0 years ago | in 1,234.5 years || 2 years ago | last year | this year | this year | next year | in 2 years
+== en short
+second | 1 sec. ago | in 1 sec. | 2 sec. ago | in 2 sec. | in 0 sec. | 0 sec. ago | in 1,234.5 sec. || 2 sec. ago | 1 sec. ago | now | now | in 1 sec. | in 2 sec.
+minute | 1 min. ago | in 1 min. | 2 min. ago | in 2 min. | in 0 min. | 0 min. ago | in 1,234.5 min. || 2 min. ago | 1 min. ago | this minute | this minute | in 1 min. | in 2 min.
+hour | 1 hr. ago | in 1 hr. | 2 hr. ago | in 2 hr. | in 0 hr. | 0 hr. ago | in 1,234.5 hr. || 2 hr. ago | 1 hr. ago | this hour | this hour | in 1 hr. | in 2 hr.
+day | 1 day ago | in 1 day | 2 days ago | in 2 days | in 0 days | 0 days ago | in 1,234.5 days || 2 days ago | yesterday | today | today | tomorrow | in 2 days
+week | 1 wk. ago | in 1 wk. | 2 wk. ago | in 2 wk. | in 0 wk. | 0 wk. ago | in 1,234.5 wk. || 2 wk. ago | last wk. | this wk. | this wk. | next wk. | in 2 wk.
+month | 1 mo. ago | in 1 mo. | 2 mo. ago | in 2 mo. | in 0 mo. | 0 mo. ago | in 1,234.5 mo. || 2 mo. ago | last mo. | this mo. | this mo. | next mo. | in 2 mo.
+quarter | 1 qtr. ago | in 1 qtr. | 2 qtrs. ago | in 2 qtrs. | in 0 qtrs. | 0 qtrs. ago | in 1,234.5 qtrs. || 2 qtrs. ago | last qtr. | this qtr. | this qtr. | next qtr. | in 2 qtrs.
+year | 1 yr. ago | in 1 yr. | 2 yr. ago | in 2 yr. | in 0 yr. | 0 yr. ago | in 1,234.5 yr. || 2 yr. ago | last yr. | this yr. | this yr. | next yr. | in 2 yr.
+== en narrow
+second | 1s ago | in 1s | 2s ago | in 2s | in 0s | 0s ago | in 1,234.5s || 2s ago | 1s ago | now | now | in 1s | in 2s
+minute | 1m ago | in 1m | 2m ago | in 2m | in 0m | 0m ago | in 1,234.5m || 2m ago | 1m ago | this minute | this minute | in 1m | in 2m
+hour | 1h ago | in 1h | 2h ago | in 2h | in 0h | 0h ago | in 1,234.5h || 2h ago | 1h ago | this hour | this hour | in 1h | in 2h
+day | 1d ago | in 1d | 2d ago | in 2d | in 0d | 0d ago | in 1,234.5d || 2d ago | yesterday | today | today | tomorrow | in 2d
+week | 1w ago | in 1w | 2w ago | in 2w | in 0w | 0w ago | in 1,234.5w || 2w ago | last wk. | this wk. | this wk. | next wk. | in 2w
+month | 1mo ago | in 1mo | 2mo ago | in 2mo | in 0mo | 0mo ago | in 1,234.5mo || 2mo ago | last mo. | this mo. | this mo. | next mo. | in 2mo
+quarter | 1q ago | in 1q | 2q ago | in 2q | in 0q | 0q ago | in 1,234.5q || 2q ago | last qtr. | this qtr. | this qtr. | next qtr. | in 2q
+year | 1y ago | in 1y | 2y ago | in 2y | in 0y | 0y ago | in 1,234.5y || 2y ago | last yr. | this yr. | this yr. | next yr. | in 2y
+== ja long
+second | 1 秒前 | 1 秒後 | 2 秒前 | 2 秒後 | 0 秒後 | 0 秒前 | 1,234.5 秒後 || 2 秒前 | 1 秒前 | 今 | 今 | 1 秒後 | 2 秒後
+minute | 1 分前 | 1 分後 | 2 分前 | 2 分後 | 0 分後 | 0 分前 | 1,234.5 分後 || 2 分前 | 1 分前 | 1 分以内 | 1 分以内 | 1 分後 | 2 分後
+hour | 1 時間前 | 1 時間後 | 2 時間前 | 2 時間後 | 0 時間後 | 0 時間前 | 1,234.5 時間後 || 2 時間前 | 1 時間前 | 1 時間以内 | 1 時間以内 | 1 時間後 | 2 時間後
+day | 1 日前 | 1 日後 | 2 日前 | 2 日後 | 0 日後 | 0 日前 | 1,234.5 日後 || 一昨日 | 昨日 | 今日 | 今日 | 明日 | 明後日
+week | 1 週間前 | 1 週間後 | 2 週間前 | 2 週間後 | 0 週間後 | 0 週間前 | 1,234.5 週間後 || 2 週間前 | 先週 | 今週 | 今週 | 来週 | 2 週間後
+month | 1 か月前 | 1 か月後 | 2 か月前 | 2 か月後 | 0 か月後 | 0 か月前 | 1,234.5 か月後 || 2 か月前 | 先月 | 今月 | 今月 | 来月 | 2 か月後
+quarter | 1 四半期前 | 1 四半期後 | 2 四半期前 | 2 四半期後 | 0 四半期後 | 0 四半期前 | 1,234.5 四半期後 || 2 四半期前 | 前四半期 | 今四半期 | 今四半期 | 翌四半期 | 2 四半期後
+year | 1 年前 | 1 年後 | 2 年前 | 2 年後 | 0 年後 | 0 年前 | 1,234.5 年後 || 2 年前 | 昨年 | 今年 | 今年 | 来年 | 2 年後
+== ja short
+second | 1 秒前 | 1 秒後 | 2 秒前 | 2 秒後 | 0 秒後 | 0 秒前 | 1,234.5 秒後 || 2 秒前 | 1 秒前 | 今 | 今 | 1 秒後 | 2 秒後
+minute | 1 分前 | 1 分後 | 2 分前 | 2 分後 | 0 分後 | 0 分前 | 1,234.5 分後 || 2 分前 | 1 分前 | 1 分以内 | 1 分以内 | 1 分後 | 2 分後
+hour | 1 時間前 | 1 時間後 | 2 時間前 | 2 時間後 | 0 時間後 | 0 時間前 | 1,234.5 時間後 || 2 時間前 | 1 時間前 | 1 時間以内 | 1 時間以内 | 1 時間後 | 2 時間後
+day | 1 日前 | 1 日後 | 2 日前 | 2 日後 | 0 日後 | 0 日前 | 1,234.5 日後 || 一昨日 | 昨日 | 今日 | 今日 | 明日 | 明後日
+week | 1 週間前 | 1 週間後 | 2 週間前 | 2 週間後 | 0 週間後 | 0 週間前 | 1,234.5 週間後 || 2 週間前 | 先週 | 今週 | 今週 | 来週 | 2 週間後
+month | 1 か月前 | 1 か月後 | 2 か月前 | 2 か月後 | 0 か月後 | 0 か月前 | 1,234.5 か月後 || 2 か月前 | 先月 | 今月 | 今月 | 来月 | 2 か月後
+quarter | 1 四半期前 | 1 四半期後 | 2 四半期前 | 2 四半期後 | 0 四半期後 | 0 四半期前 | 1,234.5 四半期後 || 2 四半期前 | 前四半期 | 今四半期 | 今四半期 | 翌四半期 | 2 四半期後
+year | 1 年前 | 1 年後 | 2 年前 | 2 年後 | 0 年後 | 0 年前 | 1,234.5 年後 || 2 年前 | 昨年 | 今年 | 今年 | 来年 | 2 年後
+== ja narrow
+second | 1秒前 | 1秒後 | 2秒前 | 2秒後 | 0秒後 | 0秒前 | 1,234.5秒後 || 2秒前 | 1秒前 | 今 | 今 | 1秒後 | 2秒後
+minute | 1分前 | 1分後 | 2分前 | 2分後 | 0分後 | 0分前 | 1,234.5分後 || 2分前 | 1分前 | 1 分以内 | 1 分以内 | 1分後 | 2分後
+hour | 1時間前 | 1時間後 | 2時間前 | 2時間後 | 0時間後 | 0時間前 | 1,234.5時間後 || 2時間前 | 1時間前 | 1 時間以内 | 1 時間以内 | 1時間後 | 2時間後
+day | 1日前 | 1日後 | 2日前 | 2日後 | 0日後 | 0日前 | 1,234.5日後 || 一昨日 | 昨日 | 今日 | 今日 | 明日 | 明後日
+week | 1週間前 | 1週間後 | 2週間前 | 2週間後 | 0週間後 | 0週間前 | 1,234.5週間後 || 2週間前 | 先週 | 今週 | 今週 | 来週 | 2週間後
+month | 1か月前 | 1か月後 | 2か月前 | 2か月後 | 0か月後 | 0か月前 | 1,234.5か月後 || 2か月前 | 先月 | 今月 | 今月 | 来月 | 2か月後
+quarter | 1四半期前 | 1四半期後 | 2四半期前 | 2四半期後 | 0四半期後 | 0四半期前 | 1,234.5四半期後 || 2四半期前 | 前四半期 | 今四半期 | 今四半期 | 翌四半期 | 2四半期後
+year | 1年前 | 1年後 | 2年前 | 2年後 | 0年後 | 0年前 | 1,234.5年後 || 2年前 | 昨年 | 今年 | 今年 | 来年 | 2年後
+[ { type: 'literal', value: 'yesterday' } ] [
+  { type: 'integer', value: '1', unit: 'day' },
+  { type: 'group', value: ',', unit: 'day' },
+  { type: 'integer', value: '234', unit: 'day' },
+  { type: 'decimal', value: '.', unit: 'day' },
+  { type: 'fraction', value: '5', unit: 'day' },
+  { type: 'literal', value: ' days ago' }
+] [
+  { type: 'literal', value: 'in ' },
+  { type: 'integer', value: '3', unit: 'hour' },
+  { type: 'literal', value: ' hours' }
+] {
+  locale: 'en',
+  style: 'long',
+  numeric: 'auto',
+  numberingSystem: 'latn'
+}
+RangeError Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() 'foo'
+RangeError Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()
+RangeError Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() 'undefined'
+en-US {} "2/28/2024" month="2" literal="/" day="28" literal="/" year="2024"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+}
+en-US {"dateStyle":"full","timeStyle":"long"} "Wednesday, February 28, 2024 at 12:05:09 AM UTC" weekday="Wednesday" literal=", " month="February" literal=" " day="28" literal=", " year="2024" literal=" at " hour="12" literal=":" minute="05" literal=":" second="09" literal=" " dayPeriod="AM" literal=" " timeZoneName="UTC"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h12',
+  hour12: true,
+  dateStyle: 'full',
+  timeStyle: 'long'
+}
+en-US {"dateStyle":"medium","timeStyle":"short"} "Feb 28, 2024, 12:05 AM" month="Feb" literal=" " day="28" literal=", " year="2024" literal=", " hour="12" literal=":" minute="05" literal=" " dayPeriod="AM"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h12',
+  hour12: true,
+  dateStyle: 'medium',
+  timeStyle: 'short'
+}
+en-US {"hour12":false,"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","era":"short"} "02/28/2024 AD, 00:05:09" month="02" literal="/" day="28" literal="/" year="2024" literal=" " era="AD" literal=", " hour="00" literal=":" minute="05" literal=":" second="09"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  era: 'short',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
+}
+en-US {"hourCycle":"h23","hour":"numeric","minute":"numeric"} "00:05" hour="00" literal=":" minute="05"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit'
+}
+en-US {"weekday":"short","month":"long","day":"numeric","hour":"numeric","fractionalSecondDigits":2,"second":"numeric","minute":"numeric","timeZoneName":"short"} "Wed, February 28 at 12:05:09.04 AM UTC" weekday="Wed" literal=", " month="February" literal=" " day="28" literal=" at " hour="12" literal=":" minute="05" literal=":" second="09" literal="." fractionalSecond="04" literal=" " dayPeriod="AM" literal=" " timeZoneName="UTC"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h12',
+  hour12: true,
+  weekday: 'short',
+  month: 'long',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  fractionalSecondDigits: 2,
+  timeZoneName: 'short'
+}
+en-US {"era":"short"} "2/28/2024 AD" month="2" literal="/" day="28" literal="/" year="2024" literal=" " era="AD"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  era: 'short',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+}
+en-US {"era":"long","year":"numeric"} "2024 Anno Domini" year="2024" literal=" " era="Anno Domini"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  era: 'long',
+  year: 'numeric'
+}
+en-US {"weekday":"long"} "Wednesday" weekday="Wednesday"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  weekday: 'long'
+}
+en-US {"month":"short"} "Feb" month="Feb"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  month: 'short'
+}
+en-US {"hour":"numeric"} "12 AM" hour="12" literal=" " dayPeriod="AM"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h12',
+  hour12: true,
+  hour: 'numeric'
+}
+en-US {"hour":"numeric","hour12":false} "00" hour="00"
+{
+  locale: 'en-US',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  hour: '2-digit'
+}
+ja-JP {} "2024/2/28" year="2024" literal="/" month="2" literal="/" day="28"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+}
+ja-JP {"dateStyle":"full","timeStyle":"long"} "2024年2月28日水曜日 0:05:09 UTC" year="2024" literal="年" month="2" literal="月" day="28" literal="日" weekday="水曜日" literal=" " hour="0" literal=":" minute="05" literal=":" second="09" literal=" " timeZoneName="UTC"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  dateStyle: 'full',
+  timeStyle: 'long'
+}
+ja-JP {"dateStyle":"medium","timeStyle":"short"} "2024/02/28 0:05" year="2024" literal="/" month="02" literal="/" day="28" literal=" " hour="0" literal=":" minute="05"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  dateStyle: 'medium',
+  timeStyle: 'short'
+}
+ja-JP {"hour12":false,"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","era":"short"} "西暦2024/02/28 00:05:09" era="西暦" year="2024" literal="/" month="02" literal="/" day="28" literal=" " hour="00" literal=":" minute="05" literal=":" second="09"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  era: 'short',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
+}
+ja-JP {"hourCycle":"h23","hour":"numeric","minute":"numeric"} "0:05" hour="0" literal=":" minute="05"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  hour: 'numeric',
+  minute: '2-digit'
+}
+ja-JP {"weekday":"short","month":"long","day":"numeric","hour":"numeric","fractionalSecondDigits":2,"second":"numeric","minute":"numeric","timeZoneName":"short"} "2月28日(水) 0:05:09.04 UTC" month="2" literal="月" day="28" literal="日(" weekday="水" literal=") " hour="0" literal=":" minute="05" literal=":" second="09" literal="." fractionalSecond="04" literal=" " timeZoneName="UTC"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  weekday: 'short',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  fractionalSecondDigits: 2,
+  timeZoneName: 'short'
+}
+ja-JP {"era":"short"} "西暦2024/2/28" era="西暦" year="2024" literal="/" month="2" literal="/" day="28"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  era: 'short',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric'
+}
+ja-JP {"era":"long","year":"numeric"} "西暦2024年" era="西暦" year="2024" literal="年"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  era: 'long',
+  year: 'numeric'
+}
+ja-JP {"weekday":"long"} "水曜日" weekday="水曜日"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  weekday: 'long'
+}
+ja-JP {"month":"short"} "2月" month="2" literal="月"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  month: 'numeric'
+}
+ja-JP {"hour":"numeric"} "0時" hour="0" literal="時"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  hour: 'numeric'
+}
+ja-JP {"hour":"numeric","hour12":false} "0時" hour="0" literal="時"
+{
+  locale: 'ja-JP',
+  calendar: 'gregory',
+  numberingSystem: 'latn',
+  timeZone: 'UTC',
+  hourCycle: 'h23',
+  hour12: false,
+  hour: 'numeric'
+}
+[
+  { type: 'element', value: 'a' },
+  { type: 'literal', value: ', ' },
+  { type: 'element', value: 'b' },
+  { type: 'literal', value: ', and ' },
+  { type: 'element', value: 'c' }
+] [
+  { type: 'element', value: 'a' },
+  { type: 'literal', value: '、' },
+  { type: 'element', value: 'b' }
+] a b c a, b, c a, b, c a b c abc
+-1,234,567.891 [{"type":"minusSign","value":"-"},{"type":"integer","value":"1"},{"type":"group","value":","},{"type":"integer","value":"234"},{"type":"group","value":","},{"type":"integer","value":"567"},{"type":"decimal","value":"."},{"type":"fraction","value":"891"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+-$1,234.50 [{"type":"minusSign","value":"-"},{"type":"currency","value":"$"},{"type":"integer","value":"1"},{"type":"group","value":","},{"type":"integer","value":"234"},{"type":"decimal","value":"."},{"type":"fraction","value":"50"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'currency',
+  currency: 'USD',
+  currencyDisplay: 'symbol',
+  currencySign: 'standard',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+($5.00) [{"type":"literal","value":"("},{"type":"currency","value":"$"},{"type":"integer","value":"5"},{"type":"decimal","value":"."},{"type":"fraction","value":"00"},{"type":"literal","value":")"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'currency',
+  currency: 'USD',
+  currencyDisplay: 'symbol',
+  currencySign: 'accounting',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+￥1,234 [{"type":"currency","value":"￥"},{"type":"integer","value":"1"},{"type":"group","value":","},{"type":"integer","value":"234"}] {
+  locale: 'ja',
+  numberingSystem: 'latn',
+  style: 'currency',
+  currency: 'JPY',
+  currencyDisplay: 'symbol',
+  currencySign: 'standard',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+25.6% [{"type":"integer","value":"25"},{"type":"decimal","value":"."},{"type":"fraction","value":"6"},{"type":"percentSign","value":"%"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'percent',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 1,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+12K [{"type":"integer","value":"12"},{"type":"compact","value":"K"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+  minimumSignificantDigits: 1,
+  maximumSignificantDigits: 2,
+  useGrouping: 'min2',
+  notation: 'compact',
+  compactDisplay: 'short',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'morePrecision',
+  trailingZeroDisplay: 'auto'
+}
+12 million [{"type":"integer","value":"12"},{"type":"literal","value":" "},{"type":"compact","value":"million"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+  minimumSignificantDigits: 1,
+  maximumSignificantDigits: 2,
+  useGrouping: 'min2',
+  notation: 'compact',
+  compactDisplay: 'long',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'morePrecision',
+  trailingZeroDisplay: 'auto'
+}
+1.2万 [{"type":"integer","value":"1"},{"type":"decimal","value":"."},{"type":"fraction","value":"2"},{"type":"compact","value":"万"}] {
+  locale: 'ja',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+  minimumSignificantDigits: 1,
+  maximumSignificantDigits: 2,
+  useGrouping: 'min2',
+  notation: 'compact',
+  compactDisplay: 'short',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'morePrecision',
+  trailingZeroDisplay: 'auto'
+}
+NaN [{"type":"nan","value":"NaN"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+-∞ [{"type":"minusSign","value":"-"},{"type":"infinity","value":"∞"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+USD 5.00 [{"type":"currency","value":"USD"},{"type":"literal","value":" "},{"type":"integer","value":"5"},{"type":"decimal","value":"."},{"type":"fraction","value":"00"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'currency',
+  currency: 'USD',
+  currencyDisplay: 'code',
+  currencySign: 'standard',
+  minimumIntegerDigits: 1,
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
++05 [{"type":"plusSign","value":"+"},{"type":"integer","value":"05"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 2,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'always',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+12,300 [{"type":"integer","value":"12"},{"type":"group","value":","},{"type":"integer","value":"300"}] {
+  locale: 'en',
+  numberingSystem: 'latn',
+  style: 'decimal',
+  minimumIntegerDigits: 1,
+  minimumSignificantDigits: 1,
+  maximumSignificantDigits: 3,
+  useGrouping: 'auto',
+  notation: 'standard',
+  signDisplay: 'auto',
+  roundingIncrement: 1,
+  roundingMode: 'halfExpand',
+  roundingPriority: 'auto',
+  trailingZeroDisplay: 'auto'
+}
+ja JP ja-JP ja-JP en undefined { firstDay: 7, weekend: [ 6, 7 ] }
+[ 'en', 'ja' ] { locale: 'en', type: 'conjunction', style: 'long' }
+ja-u-ca-gregory gregory latn ja-u-ca-gregory ja undefined ja ja ja
+en-US-u-nu-latn gregory latn en-US-u-nu-latn en US en-US en-US-u-nu-latn en-US
+ja-u-ca-gregory-nu-latn gregory latn ja-u-ca-gregory-nu-latn ja undefined ja ja-u-nu-latn ja

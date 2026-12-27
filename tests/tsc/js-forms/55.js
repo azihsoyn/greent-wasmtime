@@ -1,0 +1,1 @@
+function A(o) { return mk(o); } const mk = (o) => { const c = {}; c.level = o; c.t = (...a) => a.length + c.level; Object.setPrototypeOf(c, A.prototype); Object.setPrototypeOf(c.t, c); return c.t; }; Object.defineProperties(A.prototype, { up: { get() { return this.level + 10; } } }); const c = A(3); console.log(c(1, 2), c.up, c.level);
