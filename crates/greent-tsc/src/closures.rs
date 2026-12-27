@@ -352,6 +352,7 @@ impl<'a> Compiler<'a> {
             let next = self.adapters.borrow().iter().find(|a| !done.contains(*a)).copied();
             let Some((w, g)) = next else { return out };
             done.insert((w, g));
+            self.note_adapted(w, g);
             let (want, got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
             let table = if self.own_properties() { "\nref.null none" } else { "" };
@@ -700,7 +701,7 @@ impl<'a> Compiler<'a> {
                     _ => unreachable!("as `own_params` says"),
                 }
                 self.type_env.borrow_mut().push(env);
-                let done = self.closure(func, &e, hint);
+                let done = self.found_result(func, &e, f).and_then(|()| self.closure(func, &e, hint));
                 self.type_env.borrow_mut().pop();
                 return done;
             }
@@ -786,6 +787,14 @@ impl<'a> Compiler<'a> {
                 },
             };
             params.push((name, ty));
+        }
+        if !self.in_javascript && !func.name.starts_with("__") {
+            let types: Vec<Ty> = params.iter().map(|p| p.1).collect();
+            match e {
+                ast::Expr::Arrow(a) => self.note_changes(&super::read_only::function(a), &types),
+                ast::Expr::Fn(f) => self.note_changes(&f.function, &types),
+                _ => {}
+            }
         }
         let mut rest = matches!(pats.last(), Some(ast::Pat::Rest(_)));
         // What it is called with and does not take.
@@ -1021,6 +1030,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> R<Ty> {
         let mut sig = self.fns[name].clone();
         let own = sig.params.clone();
+        if let (Some(f), false) = (self.decls.get(name).copied(), name.starts_with("__")) {
+            self.note_changes(f, &own);
+        }
         // A parameter with a default can be left out.
         let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).map_or(Vec::new(), |f| {
             let default = |p: &'a ast::Param| if let ast::Pat::Assign(a) = &p.pat { Some(&*a.right) } else { None };
@@ -1099,6 +1111,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
         let this = func.this_given.take();
+        let name = func.callee.take();
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
@@ -1118,7 +1131,14 @@ impl<'a> Compiler<'a> {
                 return self.err(a.span(), "only an array literal or a tuple can be spread into these parameters");
             }
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
-            self.pass(func, a.span(), *want, got)?;
+            let copied = match &name {
+                Some(name) if !(sig.rest && i + 1 == sig.params.len()) => self.wide_copy_in(func, a.span(), (name, i), (*want, got))?,
+                _ => false,
+            };
+            let copied = copied || !(sig.rest && i + 1 == sig.params.len()) && self.wide_copy_value(func, a.span(), (*want, got))?;
+            if !copied {
+                self.pass(func, a.span(), *want, got)?;
+            }
         }
         if let Some(this) = this {
             self.give_this(func, span, this, &t, Ty::Fn(f))?;

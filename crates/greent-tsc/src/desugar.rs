@@ -257,6 +257,11 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             let type_name = ast::TsEntityName::TsQualifiedName(Box::new(q));
             Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }))
         }
+        // `undefined as T`, for what gets its value later.
+        ast::Expr::TsAs(a) if matches!(&*a.expr, ast::Expr::Ident(i) if &*i.sym == "undefined") => {
+            let types = vec![a.type_ann.clone(), Box::new(keyword(K::TsUndefinedKeyword, span))];
+            Some(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+        }
         ast::Expr::TsAs(a) => Some((*a.type_ann).clone()),
         ast::Expr::New(n) => {
             let ast::Expr::Ident(c) = &*n.callee else { return None };
@@ -330,7 +335,7 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
 }
 
 /// Whether some `return` of the function itself has a value.
-fn returns_value(stmts: &[ast::Stmt]) -> bool {
+pub(super) fn returns_value(stmts: &[ast::Stmt]) -> bool {
     #[derive(Default)]
     struct Returns(bool);
     impl Visit for Returns {
@@ -507,6 +512,16 @@ impl File {
     /// that takes it apart or gives it its default.
     fn param(&mut self, p: &mut ast::Pat) -> Option<ast::Stmt> {
         let span = p.span();
+        // `...[a, b = 2]: [number, number?]`
+        if let ast::Pat::Rest(r) = p {
+            if r.type_ann.is_none() || !matches!(&*r.arg, ast::Pat::Array(_) | ast::Pat::Object(_)) {
+                return None;
+            }
+            let temp = self.temp();
+            let pat = std::mem::replace(&mut *r.arg, ast::Pat::Ident(name(&temp, span).into()));
+            let d = ast::VarDeclarator { span, name: pat, init: Some(Box::new(ident(&temp, span))), definite: false };
+            return Some(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() }))));
+        }
         let (pat, default) = match p {
             ast::Pat::Assign(a) => ((*a.left).clone(), Some((*a.right).clone())),
             ast::Pat::Array(_) | ast::Pat::Object(_) => (p.clone(), None),
@@ -524,6 +539,7 @@ impl File {
         let function = |e: &ast::Expr| match e {
             ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
             ast::Expr::Member(m) => names_built_in(m),
+            ast::Expr::Ident(i) => matches!(&*i.sym, "String" | "Number" | "Boolean"),
             _ => false,
         };
         if let (true, ast::Pat::Ident(b)) = (default.as_ref().is_some_and(function), &mut pat) {
@@ -785,8 +801,36 @@ impl Visit for Never {
     }
 }
 
+/// `const a = 1, f = (x: A) => x` as two declarations, if one is a function.
+fn one_each(v: &ast::VarDecl) -> Option<Vec<ast::VarDecl>> {
+    let function = |d: &ast::VarDeclarator| matches!(d.init.as_deref(), Some(ast::Expr::Arrow(_)));
+    if v.kind != ast::VarDeclKind::Const || v.decls.len() < 2 || !v.decls.iter().any(function) {
+        return None;
+    }
+    Some(v.decls.iter().map(|d| ast::VarDecl { decls: vec![d.clone()], ..v.clone() }).collect())
+}
+
 impl VisitMut for File {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        for item in std::mem::take(&mut m.body) {
+            let all = match &item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => one_each(v),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => one_each(v),
+                _ => None,
+            };
+            let Some(all) = all else {
+                m.body.push(item);
+                continue;
+            };
+            for v in all {
+                let decl = ast::Decl::Var(Box::new(v));
+                m.body.push(match &item {
+                    ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { span: e.span, decl })),
+                    _ => ast::ModuleItem::Stmt(ast::Stmt::Decl(decl)),
+                });
+            }
+        }
+        super::aliases::records(m);
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
         queries.annotate(m);

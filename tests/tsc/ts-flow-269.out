@@ -1,0 +1,6 @@
+11 true 5
+hull(9542.50) [0,0 .. 100,99] 9 194
+square(4.00) [0,0 .. 2,2] true 4.000
+circle(3.14) [0,0 .. 2,2] false fixed
+square(4.00) [3.59,0 .. 6.41,2.83] false 4.000
+square [ 'name', 'c', 'r', 'area' ]

@@ -23,6 +23,10 @@ use super::{Compiler, Func, Ty, R};
 /// The class that instances are kept under.
 pub(super) const ANY_CLASS: &str = "%";
 
+/// The type of what a generic function that is a value gives, if it does not
+/// say so: `%YR12<T, U>`, with all type parameters that it can use.
+pub(super) const RESULT: &str = "%YR";
+
 type Params = Option<Box<ast::TsTypeParamDecl>>;
 
 /// The name of the type of the function expression at `span`.
@@ -37,6 +41,13 @@ fn ident(name: &str, span: Span) -> ast::Ident {
 fn method(name: &str, span: Span, params: Vec<ast::TsFnParam>, type_params: Params, ret: Option<Box<ast::TsTypeAnn>>) -> ast::TsTypeElement {
     let key = Box::new(ast::Expr::Ident(ident(name, span)));
     ast::TsTypeElement::TsMethodSignature(ast::TsMethodSignature { span, key, computed: false, optional: false, params, type_ann: ret, type_params })
+}
+
+/// `() => { throw null; }`
+fn nothing(span: Span) -> ast::Expr {
+    let arg = Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span })));
+    let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Throw(ast::ThrowStmt { span, arg })], ..Default::default() };
+    ast::Expr::Arrow(ast::ArrowExpr { span, body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() })
 }
 
 /// The names in a type.
@@ -85,12 +96,20 @@ impl Lift {
         ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(id), type_params: args })
     }
 
-    /// The type of a generic function expression, if its parameters and its
-    /// result have types.
+    /// The type of a generic function expression, if its parameters have types.
     fn function(&mut self, span: Span, params: Vec<&ast::Pat>, type_params: &Params, ret: &Option<Box<ast::TsTypeAnn>>) {
-        if type_params.is_none() || ret.is_none() {
-            return;
-        }
+        let Some(own) = type_params else { return };
+        let ret = ret.clone().or_else(|| {
+            // What it gives for these types is found in `found_result`.
+            let own = own.params.iter().map(|p| p.name.sym.to_string());
+            let all: BTreeSet<String> = self.scope.iter().cloned().chain(own).collect();
+            let params = all.iter().map(|p| Box::new(super::library::type_named(p, span))).collect();
+            let mut of = super::library::type_named(&format!("{RESULT}{}", span.lo.0), span);
+            if let ast::TsType::TsTypeRef(r) = &mut of {
+                r.type_params = Some(Box::new(ast::TsTypeParamInstantiation { span, params }));
+            }
+            Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(of) }))
+        });
         let of = |p: &&ast::Pat| match p {
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
             ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
@@ -344,9 +363,21 @@ impl<'a> Compiler<'a> {
     /// The field that call `c` of generic method `name` calls.
     pub(super) fn member_called(&mut self, func: &mut Func, c: &ast::CallExpr, cid: usize, name: &str, span: Span) -> R<Option<String>> {
         let Some((f, env)) = self.generic_member(cid, name) else { return Ok(None) };
+        let own = env.clone();
         let args = self.type_args(func, c, f, name, span, env)?;
         let key = (ANY_CLASS.to_string(), name.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         if let Some(i) = self.spec.method_instances.iter().position(|k| *k == key) {
+            if let Some(ast::TsType::TsTypeRef(r)) = f.return_type.as_ref().map(|t| &*t.type_ann) {
+                let mut env = own;
+                env.extend(Self::type_param_names(&f.type_params).into_iter().zip(args));
+                self.type_env.borrow_mut().push(env);
+                let result = self.result_key(r);
+                self.type_env.borrow_mut().pop();
+                if let Some(key) = result?.filter(|k| !self.spec.guesses.contains_key(k)) {
+                    self.unsure.push(key);
+                    return self.err(span, format!("what `{name}` gives is in the next compile"));
+                }
+            }
             return Ok(Some(format!("{name}__g{i}")));
         }
         if self.spec.method_instances.len() >= MAX_CLASS_INSTANCES {
@@ -374,6 +405,24 @@ impl<'a> Compiler<'a> {
             let ours = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.fns.contains_key(&*i.sym);
             if matches!(&*i.sym, "Number" | "String" | "Boolean") && !ours {
                 return self.closure(func, &super::desugar::passing(e), hint).map(Some);
+            }
+        }
+        // `totals(rows, total)`, where `total` reads objects with some of the
+        // fields that `rows` have.
+        if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            if let Some(own) = self.fns.get(&*i.sym).filter(|_| func.binding(&i.sym).is_none() && !i.sym.starts_with("__")).cloned() {
+                let given = self.sig_of(f).params;
+                let copies = |(want, got): (&Ty, &Ty)| !self.assignable(*want, *got) && self.copies_items((*want, *got));
+                if !own.rest && own.params.len() <= given.len() && own.params.iter().zip(&given).any(copies) {
+                    return self.closure(func, &super::desugar::passing_all(e, own.params.len()), hint).map(Some);
+                }
+            }
+        }
+        // `text: (k: K) => string = String`
+        if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            let ours = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.class_ids.contains_key(&*i.sym) || self.fns.contains_key(&*i.sym) || self.generics.contains_key(&*i.sym);
+            if matches!(&*i.sym, "String" | "Number" | "Boolean") && !ours && !self.sig_of(f).params.is_empty() {
+                return self.closure(func, &super::desugar::passing_all(e, 1), hint).map(Some);
             }
         }
         // `same: (a: T, b: T) => boolean = Object.is`
@@ -420,7 +469,7 @@ impl<'a> Compiler<'a> {
                     let key = (name, args.iter().map(|t| self.ty_key(*t)).collect());
                     Ty::Obj(self.instance_with(span, "the type of a function", key)?)
                 } else {
-                    return self.err(span, "a generic function that is a value needs types for its parameters and its result");
+                    return self.err(span, "a generic function that is a value needs types for its parameters");
                 }
             }
             _ => return Ok(None),
@@ -446,13 +495,17 @@ impl<'a> Compiler<'a> {
         }
         let args = tps.iter().map(|p| found.get(p).copied().filter(|t| *t != Ty::Null).unwrap_or_else(|| self.unknown())).collect();
         let made = self.instance_for(&name.sym, args)?;
+        if !name.sym.starts_with("__") {
+            let own = self.fns[&made].params.clone();
+            self.note_changes(of, &own);
+        }
         self.fn_value(func, &made)
     }
 
     /// The literal `o` of type `id` with a property for each version of its
     /// generic methods, if the type has any.
-    pub(super) fn with_versions(&self, o: &ast::ObjectLit, id: usize) -> R<Option<ast::ObjectLit>> {
-        let named = |p: &ast::PropOrSpread| {
+    pub(super) fn with_versions(&mut self, func: &mut Func, o: &ast::ObjectLit, id: usize) -> R<Option<ast::ObjectLit>> {
+        let named = |this: &Self, p: &ast::PropOrSpread| {
             let ast::PropOrSpread::Prop(p) = p else { return None };
             let (name, value) = match &**p {
                 ast::Prop::Shorthand(i) => (i.sym.to_string(), ast::Expr::Ident(i.clone())),
@@ -460,21 +513,23 @@ impl<'a> Compiler<'a> {
                 ast::Prop::Method(m) => (prop_name(&m.key)?, ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() })),
                 _ => return None,
             };
-            self.generic_member(id, &name).map(|_| (name, value))
+            this.generic_member(id, &name).map(|_| (name, value))
         };
-        if !o.props.iter().any(|p| named(p).is_some()) {
+        if !o.props.iter().any(|p| named(self, p).is_some()) {
             return Ok(None);
         }
         let mut props = Vec::new();
         for p in &o.props {
-            let Some((name, value)) = named(p) else {
+            let Some((name, value)) = named(self, p) else {
                 props.push(p.clone());
                 continue;
             };
             if !matches!(value, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Ident(_)) {
                 return self.err(value.span(), format!("`{name}` is generic, so it must be a function that is written here or has a name"));
             }
-            for (field, _) in self.classes[id].fields.iter().filter(|(f, _)| self.method_base(f) == name) {
+            let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter(|(f, _)| self.method_base(f) == name).cloned().collect();
+            for (field, ty) in fields {
+                let value = if self.never_called(func, id, &name, &field, &value, ty)? { nothing(value.span()) } else { value.clone() };
                 let key = ast::PropName::Ident(ast::IdentName::new(field.as_str().into(), value.span()));
                 props.push(ast::PropOrSpread::Prop(Box::new(match &value {
                     ast::Expr::Fn(f) => ast::Prop::Method(ast::MethodProp { key, function: f.function.clone() }),
@@ -483,6 +538,90 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(Some(ast::ObjectLit { span: o.span, props }))
+    }
+
+    fn result_key(&self, r: &ast::TsTypeRef) -> R<Option<String>> {
+        let ast::TsEntityName::Ident(name) = &r.type_name else { return Ok(None) };
+        if !name.sym.starts_with(RESULT) {
+            return Ok(None);
+        }
+        let args = r.type_params.iter().flat_map(|p| &p.params).map(|t| self.ty(t).map(|t| self.tn(t))).collect::<R<Vec<_>>>()?;
+        Ok(Some(format!("{} {}", name.sym, args.join(","))))
+    }
+
+    /// The type that `%YR12<number, string>` stands for, as far as is known.
+    pub(super) fn result_type(&self, r: &ast::TsTypeRef) -> R<Option<Ty>> {
+        let Some(key) = self.result_key(r)? else { return Ok(None) };
+        Ok(Some(self.spec.guesses.get(&key).cloned().map_or(Ty::Undef, |k| self.key_ty(&k))))
+    }
+
+    /// Finds what the generic function `e`, a value, gives as a function of
+    /// type `f`, if no compile has found it yet. The type parameters are
+    /// bound.
+    pub(super) fn found_result(&mut self, func: &mut Func, e: &ast::Expr, f: usize) -> R<()> {
+        let Some(d) = self.generic_objects.get(&type_of(e.span())).copied().map(|d| d.members).or_else(|| {
+            let id = *self.class_ids.get(&type_of(e.span()))?;
+            if let Some(Object::Decl(d)) = &self.classes[id].object { Some(d.members) } else { None }
+        }) else {
+            return Ok(());
+        };
+        let [ast::TsTypeElement::TsMethodSignature(m)] = d else { return Ok(()) };
+        let Some(ast::TsType::TsTypeRef(r)) = m.type_ann.as_ref().map(|t| &*t.type_ann) else { return Ok(()) };
+        let Some(key) = self.result_key(r)? else { return Ok(()) };
+        // An earlier compile may have found it too early, when it did not know
+        // the types of something in the function.
+        let known = self.spec.guesses.get(&key).cloned();
+        let again = (1..=4).map(|n| format!("{key} again {n}")).find(|k| !self.spec.guesses.contains_key(k));
+        if self.sig_of(f).ret != known.as_ref().map_or(Ty::Undef, |k| self.key_ty(k)) || known.is_some() && again.is_none() {
+            return Ok(());
+        }
+        let only = std::mem::replace(&mut self.hint_params_only, true);
+        let got = self.aside_hint(func, e, Some(Ty::Fn(f)));
+        self.hint_params_only = only;
+        if known.is_some() && got.is_err() {
+            return Ok(());
+        }
+        if let Ty::Fn(got) = got?.0 {
+            let ret = match self.sig_of(got).ret {
+                Ty::Int => Ty::Num,
+                Ty::Void => return Ok(()),
+                t => t,
+            };
+            let ret = self.ty_key(ret);
+            if known.as_ref() == Some(&ret) {
+                return Ok(());
+            }
+            if let (Some(_), Some(again)) = (&known, again) {
+                self.spec.guesses.insert(again, ret.clone());
+            }
+            self.unsure.push(key.clone());
+            self.spec.guesses.insert(key, ret);
+        }
+        Ok(())
+    }
+
+    /// Whether nothing can call the version `field` of generic method `name` of
+    /// this type: its type arguments are for another object with such a method
+    /// (`Query<Order>`, where this is of a `Query<User>`), and the function
+    /// `value` does not compile with them.
+    fn never_called(&mut self, func: &mut Func, id: usize, name: &str, field: &str, value: &ast::Expr, ty: Ty) -> R<bool> {
+        let Some(at) = field.rsplit("__g").next().and_then(|i| i.parse::<usize>().ok()) else { return Ok(false) };
+        let (Some((_, _, keys)), Some((f, mut env))) = (self.spec.method_instances.get(at).cloned(), self.generic_member(id, name)) else { return Ok(false) };
+        let args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
+        let of: Vec<_> = f.type_params.iter().flat_map(|t| &t.params).collect();
+        env.extend(of.iter().map(|p| p.name.sym.to_string()).zip(args.iter().copied()));
+        self.type_env.borrow_mut().push(env);
+        let wants: R<Vec<(Ty, Ty)>> = of.iter().zip(&args).filter_map(|(p, got)| Some(self.ty(p.constraint.as_ref()?).map(|want| (want, *got)))).collect();
+        self.type_env.borrow_mut().pop();
+        let wants = wants?;
+        // A string where an object is wanted. To compile that would make
+        // instances of classes that make no sense.
+        let object = |t: Ty| matches!(t, Ty::Obj(_));
+        let plain = |t: Ty| matches!(t, Ty::Str | Ty::Lit(_) | Ty::Num | Ty::Int | Ty::Bool | Ty::Undef | Ty::Void);
+        if wants.iter().any(|&(want, got)| object(want) && plain(got) || plain(want) && (object(got) || matches!(got, Ty::Arr(_)))) {
+            return Ok(true);
+        }
+        Ok(!wants.iter().all(|&(want, got)| self.assignable(want, got)) && self.aside_hint(func, value, Some(ty)).is_err())
     }
 
     /// What the type parameters of function expression `e` stand for where a

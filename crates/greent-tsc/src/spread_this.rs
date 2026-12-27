@@ -47,7 +47,8 @@ impl Compiler<'_> {
         let (cn, cast) = (self.cname(id), self.own_struct(id));
         let new = func.temp(Ty::Obj(id));
         func.emit(&format!("local.set {new}"));
-        for (idx, (c, span)) in from {
+        // Where the function may come from one of several, each is asked.
+        for (idx, (c, span)) in from.into_iter().flat_map(|(idx, all)| all.into_iter().map(move |one| (idx, one))) {
             let (name, ty) = self.classes[id].fields[idx - 1].clone();
             self.respread.entry((c, id)).or_insert_with(|| (span, Default::default())).1.insert(name);
             let back = if matches!(ty, Ty::Fn(_)) { "\nref.cast (ref null $CL)" } else { "" };

@@ -1,0 +1,10 @@
+a -> a                               <function>
+Int                                  1
+(a -> b) -> (c -> a) -> c -> b       <function>
+Int                                  610
+TypeError: infinite type
+TypeError: Int is not Bool
+ReferenceError: foo
+a -> b -> a                          <function>
+SyntaxError: ) expected, got end
+Int                                  48

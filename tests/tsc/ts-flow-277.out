@@ -1,0 +1,11 @@
+{ b: 'x' }
+{ b: 'x', a: 1 }
+{ a: 1, c: true }
+{ b: 'x', c: true }
+{ a: 1, c: true }
+1 { a: 1 }
+1 undefined
+1 undefined
+5 10
+5
+1 x

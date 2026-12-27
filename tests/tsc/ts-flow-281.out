@@ -1,0 +1,29 @@
+[ 'read', 'count', 'net', 'report', 'bad', 'after' ]
+{
+  read: 'done',
+  count: 'done',
+  net: 'done',
+  report: 'done',
+  bad: 'failed',
+  after: 'skipped'
+}
+[
+  '+read',
+  '+net',
+  '-read done 2',
+  '+count',
+  '-count done 1',
+  '+bad',
+  'bad: try 1: bad does not depend on net',
+  '-bad failed 1',
+  '-after skipped 0',
+  'net: try 1: busy',
+  'net: try 2: busy',
+  '-net done 6',
+  '+report',
+  'report: writing',
+  '-report done 1'
+]
+a=2,b=1,c=1 { ok: true, tries: 3 } undefined
+CycleError cycle: x -> y -> z -> x [ 'x', 'y', 'z', 'x' ]
+ReferenceError: q needs nope

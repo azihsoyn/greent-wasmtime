@@ -3,7 +3,7 @@
 //! and the like, which work on object types too, and the types made from
 //! others (`Partial<T>`, `keyof T`, `T[K]`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -679,6 +679,46 @@ impl<'a> Compiler<'a> {
         if !matches!(m.prop, ast::MemberProp::Computed(_) | ast::MemberProp::Ident(_)) {
             return Ok(None);
         }
+        if let Some(of) = self.unknown_behind_record(func, m) {
+            if let Some(op) = op {
+                return self.assign_op(func, m.span, &ast::Expr::Member(m.clone()), op, right, keep).map(Some);
+            }
+            // As the value that it is, not as the record that a test told.
+            let before = func.narrow.clone();
+            if let Some((key, _)) = self.path(func, &of) {
+                func.narrow.retain(|(k, _)| *k != key);
+            }
+            let name = format!("%u{}", func.label_ids);
+            func.label_ids += 1;
+            func.scopes.push(HashMap::new());
+            let ty = self.expr(func, &of)?;
+            func.narrow = before;
+            self.bind_local(func, &name, ty);
+            let r = self.any_assign(func, m.span, &ast::MemberExpr { obj: Box::new(ident(&name, m.span)), ..m.clone() }, None, right, keep);
+            func.scopes.pop();
+            return r;
+        }
+        if let Some(m) = self.behind_record(func, m) {
+            // `(o as Record<string, unknown>)["x"] = v`
+            if let ast::MemberProp::Ident(_) = m.prop {
+                let ty = self.type_aside(func, &ast::Expr::Member(m.clone()))?;
+                let before = self.type_env.borrow().last().cloned().unwrap_or_default();
+                let mut env = before.clone();
+                env.insert("%field".into(), ty);
+                self.type_env.borrow_mut().push(env);
+                let given = ast::TsAsExpr { span: m.span, expr: Box::new(right.clone()), type_ann: Box::new(super::library::type_named("%field", m.span)) };
+                let r = match op {
+                    Some(op) => self.assign_op(func, m.span, &ast::Expr::Member(m), op, right, keep),
+                    None => {
+                        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m.clone()));
+                        self.assign(func, &ast::AssignExpr { span: m.span, op: ast::AssignOp::Assign, left, right: Box::new(ast::Expr::TsAs(given)) }, keep)
+                    }
+                };
+                self.type_env.borrow_mut().pop();
+                return r.map(Some);
+            }
+            return self.record_assign(func, &m, op, right, keep);
+        }
         if let Some(c) = self.by_key(func, m)? {
             return self.store_by_key(func, m, c, op, right, keep).map(Some);
         }
@@ -693,11 +733,7 @@ impl<'a> Compiler<'a> {
         let named = at.as_ref().and_then(|k| self.named_field(of, k));
         // `(r[k] ??= []).push(x)`: what is stored is there, though the type of
         // the values has `undefined`.
-        let there = keep && !any && !self.in_javascript && self.non_nullish(value) != value && matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr))
-            && match strip(right) {
-                ast::Expr::Array(_) | ast::Expr::Object(_) => true,
-                e => matches!(self.type_aside(func, e), Ok(t) if t != Ty::Void && t != Ty::Opt && !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t),
-            };
+        let there = keep && !any && !self.in_javascript && self.non_nullish(value) != value && matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr)) && self.sure_value(func, right);
         let r = self.bound(func, m, |this, func, of, key| {
             let right = match op {
                 None => right.clone(),
@@ -745,6 +781,14 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Whether `e` is never `null` or `undefined` by its type.
+    fn sure_value(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Array(_) | ast::Expr::Object(_) => true,
+            e => matches!(self.type_aside(func, e), Ok(t) if t != Ty::Void && t != Ty::Opt && !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t),
+        }
+    }
+
     fn has_strings(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
         Ok(self.type_aside(func, e)? == Ty::Str)
     }
@@ -756,6 +800,77 @@ impl<'a> Compiler<'a> {
         let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
         let fields: Vec<(String, Ty)> = self.classes[c].fields.iter().map(|f| (f.0.clone(), wide(f.1))).collect();
         let all = self.union_of(fields.iter().map(|f| f.1).collect());
+        // `run[k] = (...args) => ...`, where the functions of the fields take
+        // different arguments: one is made for the field that `k` names.
+        let made = super::desugar::uncast(right);
+        let functions: BTreeSet<usize> = fields.iter().filter_map(|f| if let Ty::Fn(f) = self.non_nullish(f.1) { Some(f) } else { None }).collect();
+        if op.is_none() && !keep && functions.len() > 1 && matches!(made, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+            return self.bound(func, m, |this, func, of, key| {
+                for (field, _) in &fields {
+                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                    this.cond(func, &ast::Expr::Bin(test))?;
+                    func.emit("if");
+                    let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(place));
+                    let store = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(made.clone()) };
+                    let (before, scopes) = (func.code.len(), func.scopes.len());
+                    if this.assign(func, &store, false).is_err() {
+                        // So `k` is not the name of this one.
+                        func.code.truncate(before);
+                        func.scopes.truncate(scopes);
+                        func.emit("unreachable");
+                    }
+                    func.emit("else");
+                }
+                func.emit("unreachable");
+                fields.iter().for_each(|_| func.emit("end"));
+                Ok(Ty::Void)
+            });
+        }
+        if let Some(op @ (ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd)) = op {
+            // The value is only computed where it is stored: once for each
+            // field. `(o[k] ??= []).push(x)`: it is there then, though the
+            // types of the fields have `undefined`.
+            let there = op != ast::BinaryOp::LogicalAnd && self.sure_value(func, right);
+            let result = if there { self.non_nullish(all) } else { all };
+            return self.bound(func, m, |this, func, of, key| {
+                let kept = keep.then(|| func.temp(result));
+                let mut failed = Vec::new();
+                for (field, _) in &fields {
+                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                    this.cond(func, &ast::Expr::Bin(test))?;
+                    func.emit("if");
+                    let place = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) });
+                    let (before, scopes, narrow) = (func.code.len(), func.scopes.len(), func.narrow.clone());
+                    let done = this.assign_op(func, span, &place, op, right, false).and_then(|_| {
+                        if let Some(kept) = &kept {
+                            let now = if there { ast::Expr::TsNonNull(ast::TsNonNullExpr { span, expr: Box::new(place) }) } else { place };
+                            let now = this.expr(func, &now)?;
+                            this.coerce(func, span, result, now)?;
+                            func.emit(&format!("local.set {kept}"));
+                        }
+                        Ok(())
+                    });
+                    func.narrow = narrow;
+                    if let Err(e) = done {
+                        // So `k` is not the name of this one.
+                        func.code.truncate(before);
+                        func.scopes.truncate(scopes);
+                        func.emit("unreachable");
+                        failed.push(e);
+                    }
+                    func.emit("else");
+                }
+                if failed.len() == fields.len() {
+                    return Err(failed.swap_remove(0));
+                }
+                func.emit("unreachable");
+                fields.iter().for_each(|_| func.emit("end"));
+                let Some(kept) = kept else { return Ok(Ty::Void) };
+                func.emit(&format!("local.get {kept}"));
+                Ok(result)
+            });
+        }
         self.bound(func, m, |this, func, of, key| {
             let hint = op.is_none().then_some(all);
             let got = match this.expr_hint(func, right, hint)? {
@@ -777,6 +892,7 @@ impl<'a> Compiler<'a> {
                 let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
                 // The program says that the value is one for the field it names.
                 let given = match got {
+                    _ if op.is_none() && this.is_unknown(got) && !this.is_unknown(*ty) => *ty,
                     Ty::Union(u) if op.is_none() && !this.assignable(*ty, got) => {
                         let parts = match *ty {
                             Ty::Union(t) => this.members(t),
@@ -791,7 +907,9 @@ impl<'a> Compiler<'a> {
                 let before = func.code.len();
                 func.scopes.push(HashMap::new());
                 let done = this.expr(func, &ident(&name, span)).and_then(|_| {
-                    if given != got {
+                    if given != got && this.is_unknown(got) {
+                        this.take(func, given);
+                    } else if given != got {
                         this.from_union(func, given);
                     }
                     this.bind_local(func, &part, given);
@@ -825,6 +943,55 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// `u` for `(u as Record<string, unknown>)[k]`, and for `u[k]` after a
+    /// test that `u` is such a record, where `u` can be any value.
+    fn unknown_behind_record(&mut self, func: &mut Func, m: &ast::MemberExpr) -> Option<ast::Expr> {
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        match strip(&m.obj) {
+            ast::Expr::TsAs(a) if self.ty(&a.type_ann).is_ok_and(|t| self.record_value(t).is_some()) => {
+                let of = super::desugar::uncast(&m.obj);
+                let plain = matches!(of, ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Member(_));
+                let whole = self.path(func, of).is_some_and(|(_, t)| self.is_unknown(t));
+                (plain && (whole || self.type_aside(func, of).is_ok_and(|t| self.is_unknown(t)))).then(|| of.clone())
+            }
+            of @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => {
+                let (key, whole) = self.path(func, of)?;
+                let told = func.narrowed(&key)?;
+                (self.is_unknown(whole) && !self.is_unknown(told) && self.record_value(self.non_nullish(told)).is_some()).then(|| of.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// `o[k]` for `(o as Record<string, unknown>)[k]`, where `o` is an object
+    /// with fields: the record would be a copy, and a store in it be lost.
+    fn behind_record(&mut self, func: &mut Func, m: &ast::MemberExpr) -> Option<ast::MemberExpr> {
+        let ast::Expr::TsAs(_) = strip(&m.obj) else { return None };
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let of = super::desugar::uncast(&m.obj);
+        let Ok(Ty::Obj(c)) = self.type_aside(func, of) else { return None };
+        if self.record_value(Ty::Obj(c)).is_some() || self.is_tuple(c) || self.classes[c].fields.is_empty() {
+            return None;
+        }
+        let as_record = match strip(&m.obj) {
+            ast::Expr::TsAs(a) => self.ty(&a.type_ann).is_ok_and(|t| self.record_value(t).is_some()),
+            _ => false,
+        };
+        let prop = match &m.prop {
+            ast::MemberProp::Computed(k) => match strip(&k.expr) {
+                ast::Expr::Lit(ast::Lit::Str(s)) => ast::MemberProp::Ident(ast::IdentName::new(s.value.to_string_lossy().into_owned().into(), k.span)),
+                _ => m.prop.clone(),
+            },
+            p => p.clone(),
+        };
+        let there = !matches!(&prop, ast::MemberProp::Ident(p) if self.field(c, &p.sym).is_none());
+        (as_record && there).then(|| ast::MemberExpr { span: m.span, obj: Box::new(of.clone()), prop })
+    }
+
     /// `r[key]++` and the like.
     pub(super) fn record_update(&mut self, func: &mut Func, m: &ast::MemberExpr, u: &ast::UpdateExpr, keep: bool) -> R<Option<Ty>> {
         let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };
@@ -840,7 +1007,10 @@ impl<'a> Compiler<'a> {
         if self.record_value(of).is_none() && !keyed {
             return Ok(None);
         }
+        // Not the copy that the cast makes.
+        let behind = self.unknown_behind_record(func, m).is_some() || self.behind_record(func, m).is_some();
         self.bound(func, m, |this, func, of, key| {
+            let of = if behind { &*m.obj } else { of };
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: m.span, expr: Box::new(key.clone()) });
             let place = ast::MemberExpr { span: m.span, obj: Box::new(of.clone()), prop };
             let ty = this.expr(func, &ast::Expr::Member(place.clone()))?;
@@ -1014,12 +1184,22 @@ impl<'a> Compiler<'a> {
                         if (f.starts_with("__") || f == super::objects::CALL || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
-                        if self.takes_undefined(t) || self.begun(g, &f) {
-                            return self.err(span, "an object with optional fields cannot be spread into a record yet");
+                        let mut value = dot(ident(&from, span), &f, span);
+                        let optional = self.takes_undefined(t) || self.begun(g, &f);
+                        if optional {
+                            let (left, right) = (Box::new(value.clone()), Box::new(ident("undefined", span)));
+                            self.cond(func, &ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NotEqEq, left, right }))?;
+                            func.emit("if");
+                            func.labels.push(super::Label::Other);
+                            value = ast::Expr::TsNonNull(ast::TsNonNullExpr { span, expr: Box::new(value) });
                         }
                         self.expr(func, &this(span))?;
-                        self.accessor(func, span, ty, "__put", vec![arg(text(&f, span)), arg(dot(ident(&from, span), &f, span))])?;
+                        self.accessor(func, span, ty, "__put", vec![arg(text(&f, span)), arg(value)])?;
                         func.emit("drop");
+                        if optional {
+                            func.labels.pop();
+                            func.emit("end");
+                        }
                     }
                     continue;
                 }
@@ -1173,11 +1353,22 @@ impl<'a> Compiler<'a> {
     pub(super) fn always_has(&self, ty: Ty, name: &str) -> Option<bool> {
         let Ty::Obj(c) = ty else { return None };
         // The elements of a typed array have their indexes as names.
-        if self.record_value(ty).is_some() || self.open(c) || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
+        if self.record_value(ty).is_some() || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
             return None;
         }
+        if self.open(c) {
+            // If all that can be here agree.
+            let mut all = self.implementers(c).into_iter().filter(|&k| k != c).map(|k| if self.open(k) { None } else { self.always_has(Ty::Obj(k), name) });
+            let own = self.has_of_its_own(c, name)?;
+            return all.all(|has| has == Some(own)).then_some(own);
+        }
+        self.has_of_its_own(c, name)
+    }
+
+    fn has_of_its_own(&self, c: usize, name: &str) -> Option<bool> {
         if let Some((_, t)) = self.field(c, name) {
-            let always = self.classes[c].object.is_none() && !self.added(c, name);
+            // `value: unknown` can be `undefined` and is there all the same.
+            let always = self.classes[c].object.is_none() && !self.added(c, name) || !self.in_javascript && self.always_there(c, name) && !self.begun(c, name);
             return (always || !self.takes_undefined(t) && !self.begun(c, name)).then_some(true);
         }
         let k = &self.classes[c];
@@ -1263,7 +1454,14 @@ impl<'a> Compiler<'a> {
             }
             // `[string, number][]` where a `Record<string, number | string>` is
             // expected: a record of numbers first.
-            let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| self.record_value(h));
+            let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| match h {
+                // `string | Json[] | { [k: string]: Json }`
+                Ty::Union(u) if !self.is_unknown(h) => {
+                    let all: Vec<Ty> = self.members(u).into_iter().filter_map(|t| self.record_value(t)).collect();
+                    if let [one] = all[..] { Some(one) } else { None }
+                }
+                h => self.record_value(h),
+            });
             let value = match ty {
                 Ty::Arr(k) => match self.elem(k) {
                     Ty::Obj(t) if self.is_tuple(t) && matches!(self.field(t, "0"), Some((_, Ty::Str))) => self.field(t, "1").map(|f| f.1),
@@ -1272,7 +1470,7 @@ impl<'a> Compiler<'a> {
                 _ => None,
             };
             if let (Some(to), Some(from)) = (want, value.map(|t| if t == Ty::Int { Ty::Num } else { t })) {
-                if to != from && !self.is_unknown(from) && !matches!(strip(&x.expr), ast::Expr::Array(_)) && self.assignable(to, from) {
+                if to != from && (!self.is_unknown(from) || self.is_unknown(to)) && !matches!(strip(&x.expr), ast::Expr::Array(_)) && self.assignable(to, from) {
                     let made = self.library_of(func, c.span, "__Object_fromEntries", vec![(*x.expr).clone()], &[from])?;
                     return self.with_value(func, c.span, made, |this, func, r| this.library_of(func, c.span, "__recordAs", vec![r], &[to, from])).map(Some);
                 }
@@ -1590,6 +1788,27 @@ impl<'a> Compiler<'a> {
             .filter_map(|a| if let ast::Expr::Lit(ast::Lit::Str(s)) = &*a.expr { Some(s.value.to_string_lossy().into_owned()) } else { None })
             .collect();
         if taken.len() + 1 != c.args.len() {
+            // One rest for each field that the key can name.
+            let fields: Vec<String> = self.classes[id].fields.iter().map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
+            let at = c.args.iter().skip(1).position(|a| !a.expr.is_lit()).map(|i| i + 1);
+            if let (Some(at), true) = (at.filter(|at| c.args[*at].expr.is_ident()), !self.in_javascript && fields.len() <= 16) {
+                return self.with_value(func, c.span, ty, |this, func, x| {
+                    let call = |key: Option<&str>| {
+                        let mut c = c.clone();
+                        *c.args[0].expr = x.clone();
+                        match key {
+                            Some(k) => *c.args[at].expr = text(k, c.span),
+                            None => drop(c.args.remove(at)),
+                        }
+                        ast::Expr::Call(c)
+                    };
+                    let e = fields.iter().rev().fold(call(None), |alt, name| {
+                        let test = ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::EqEqEq, left: c.args[at].expr.clone(), right: Box::new(text(name, c.span)) });
+                        ast::Expr::Cond(ast::CondExpr { span: c.span, test: Box::new(test), cons: Box::new(call(Some(name))), alt: Box::new(alt) })
+                    });
+                    this.expr(func, &e)
+                });
+            }
             return self.err(c.span, "the rest of an object without a key that is computed is not supported yet");
         }
         func.scopes.push(HashMap::new());

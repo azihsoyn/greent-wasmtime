@@ -392,6 +392,7 @@ impl Joiner<'_> {
                 super::generic_props::lift(&mut module);
                 if !javascript {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
+                    module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
                     module.visit_mut_with(&mut super::resume::FromAsync);
                     let own = super::undeclared::declared_in(&module);
@@ -1457,6 +1458,7 @@ impl Joiner<'_> {
         }
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);
+        super::heirs::arrows(&mut body);
         let mut own = HashSet::new();
         for item in &body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item {

@@ -2033,7 +2033,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=62 {
+    for i in 1..=64 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2051,7 +2051,14 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=248 {
+    for i in 1..=299 {
         run(&format!("ts-flow-{i}"));
     }
+}
+
+/// Classes in functions of JavaScript that only store in the functions'
+/// variables.
+#[test]
+fn js_class_assigns_matches_node() {
+    run_file("js-class-assigns", "js");
 }

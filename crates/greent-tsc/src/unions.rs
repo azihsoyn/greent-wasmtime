@@ -268,8 +268,10 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let before = std::mem::take(&mut func.code);
-        if matches!(super::strip(arg), ast::Expr::Member(_)) {
-            func.missing = super::records::Missing::Key;
+        if let ast::Expr::Member(m) = super::strip(arg) {
+            // `typeof xs[i] === "function"` past the end
+            let list = m.prop.is_computed() && !self.in_javascript && !func.name.starts_with("__") && matches!(self.type_aside(func, &m.obj), Ok(Ty::Arr(_)));
+            func.missing = if list { super::records::Missing::Undefined } else { super::records::Missing::Key };
         }
         let ty = self.expr_raw(func, arg);
         let code = std::mem::replace(&mut func.code, before);

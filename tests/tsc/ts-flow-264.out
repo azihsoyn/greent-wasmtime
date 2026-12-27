@@ -1,0 +1,8 @@
+/users/1 200 { id: 1, name: 'ann' }
+/users/9 200 nobody
+/users/7/posts/a%20b 200 a b of 7
+/cycle 500 a -> b -> a
+/all 200 [ 'ann', 'bob' ]
+/none 404 null
+bob {} 17 [ '> GET /users/1', 'byId {"id":1}', '< 200' ]
+{ status: 404, body: null }

@@ -1,0 +1,9 @@
+[ 'total 0', 'clean 0', 'total 7', 'clean 7', 'total 17.5' ] 3 17.5
+true { dark: true, size: 12 }
+true true true 2 true 17.5 {
+  user: { name: 'Ann', prefs: { dark: false, size: 12 } },
+  cart: [ { sku: 'tea', qty: 5, price: 3.5 } ],
+  note: 'hi'
+}
+[ false, [ { sku: 'tea', qty: 5, price: 3.5 } ], 'hi' ]
+10 clean 17.5 2 0

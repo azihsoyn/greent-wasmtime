@@ -1,0 +1,40 @@
+a
+true false
+q
+2
+null a
+a { a: 1 } undefined
+3 true
+undefined true 4
+undefined
+1x
+1x
+1
+c
+x
+undefined function
+[ 'a.b', 'c', 'a' ]
+1 1 true
+1 null x E17 { code: 'e' }
+null s y
+x e
+x e s
+x 3 s null 0
+1 null y null
+1 null x E23 { code: 'e' }
+1 null x a
+1 null x E25 { code: 'e' }
+1 null x E26 { code: 'e' }
+null true
+null true 1
+null true 1
+null true 1
+1
+u 1
+null 2 x
+null 1 s
+{ n: 5, s: 'a' }
+{ n: 2 }
+{ n: 5 }
+[ 1 ] [ 2, 'z' ]
+5

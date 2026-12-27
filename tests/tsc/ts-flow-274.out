@@ -1,0 +1,11 @@
+# | customer | month   |  total
+--+----------+---------+-------
+1 | ann      | 2026-01 | $11.50
+2 | bob      | 2026-02 |  $7.65
+3 | ann      | 2026-02 | $15.00
+2026-01 1 o1
+2026-02 2 o2,o3
+4 [ 'o1:ink', 'o2:pad', 'o1:pen', 'o3:pen' ] undefined
+[ 'car', 'card', 'care' ] [] [ 'dog' ]
+TEN undefined 0 1
+{ min: 765, max: 1500, mean: 1138.3333333333333 } { min: NaN, max: NaN, mean: NaN } { min: 4, max: 4, mean: 4 }

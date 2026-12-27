@@ -6,7 +6,7 @@
 //! `type Json = string | Json[]` does, is `unknown` there.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
@@ -200,9 +200,92 @@ fn fields(m: &mut ast::Module) {
     m.body.extend(made.into_iter().map(|a| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(a))))));
 }
 
+/// The members of generic interfaces and object types, by the type's name and
+/// their own, with the type parameters. A name that is declared twice has none.
+#[derive(Default)]
+struct Generic(HashMap<String, Option<(Box<ast::TsTypeParamDecl>, HashMap<String, ast::TsType>)>>);
+
+impl Generic {
+    fn add(&mut self, name: &ast::Ident, params: Option<&Box<ast::TsTypeParamDecl>>, members: &[ast::TsTypeElement]) {
+        let member = |m: &ast::TsTypeElement| match m {
+            ast::TsTypeElement::TsPropertySignature(p) if !p.optional => Some((p.key.as_ident()?.sym.to_string(), (*p.type_ann.as_ref()?.type_ann).clone())),
+            ast::TsTypeElement::TsMethodSignature(m) if !m.optional => {
+                let f = ast::TsFnType { span: m.span, params: m.params.clone(), type_params: m.type_params.clone(), type_ann: m.type_ann.clone()? };
+                Some((m.key.as_ident()?.sym.to_string(), ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f))))
+            }
+            _ => None,
+        };
+        let mut all = HashMap::new();
+        let mut twice = HashSet::new();
+        for (name, t) in members.iter().filter_map(member) {
+            if all.insert(name.clone(), t).is_some() {
+                twice.insert(name);
+            }
+        }
+        all.retain(|name, _| !twice.contains(name));
+        let new = params.map(|p| (p.clone(), all));
+        self.0.entry(name.sym.to_string()).and_modify(|d| *d = None).or_insert(new);
+    }
+}
+
+impl Visit for Generic {
+    fn visit_ts_interface_decl(&mut self, t: &ast::TsInterfaceDecl) {
+        self.add(&t.id, t.type_params.as_ref(), &t.body.body);
+    }
+
+    fn visit_ts_type_alias_decl(&mut self, t: &ast::TsTypeAliasDecl) {
+        let members = if let ast::TsType::TsTypeLit(l) = super::strip_ts(&t.type_ann) { &l.members[..] } else { &[] };
+        self.add(&t.id, t.type_params.as_ref(), members);
+    }
+
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.0.insert(c.ident.sym.to_string(), None);
+        c.visit_children_with(self);
+    }
+}
+
+/// `Task<T>["run"]` outside of `Task`, as the alias `Task%run<T>`: what a call
+/// says of `T` can be read from it.
+struct Members {
+    of: Generic,
+    made: BTreeMap<String, ast::TsTypeAliasDecl>,
+}
+
+impl VisitMut for Members {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let ast::TsType::TsIndexedAccessType(a) = &*t else { return };
+        let (ast::TsType::TsTypeRef(r), ast::TsType::TsLitType(l)) = (super::strip_ts(&a.obj_type), super::strip_ts(&a.index_type)) else { return };
+        let (ast::TsEntityName::Ident(of), ast::TsLit::Str(f), Some(_)) = (&r.type_name, &l.lit, &r.type_params) else { return };
+        let Some(Some((params, members))) = self.of.0.get(&*of.sym) else { return };
+        let Some(member) = members.get(&*f.value.to_string_lossy()) else { return };
+        let span = a.span;
+        let id = ast::Ident::new_no_ctxt(format!("{}%{}", of.sym, f.value.to_string_lossy()).into(), of.span);
+        self.made.entry(id.sym.to_string()).or_insert_with(|| ast::TsTypeAliasDecl { span, declare: false, id: id.clone(), type_params: Some(params.clone()), type_ann: Box::new(member.clone()) });
+        *t = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(id), type_params: r.type_params.clone() });
+    }
+}
+
+fn members(m: &mut ast::Module) {
+    let mut of = Generic::default();
+    m.visit_with(&mut of);
+    of.0.retain(|_, d| d.is_some());
+    if of.0.is_empty() {
+        return;
+    }
+    let mut all = Members { of, made: BTreeMap::new() };
+    m.visit_mut_with(&mut all);
+    // `fields` may have made it.
+    for t in m.body.iter_mut().filter_map(alias) {
+        all.made.remove(&*t.id.sym);
+    }
+    m.body.extend(all.made.into_values().map(|a| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(a))))));
+}
+
 /// Rewrites the type aliases of a file that name themselves.
 pub(super) fn rewrite(m: &mut ast::Module) {
     fields(m);
+    members(m);
     let mut names: HashMap<String, HashSet<String>> = HashMap::new();
     let used = |t: &ast::TsTypeAliasDecl| {
         let mut n = Named::default();

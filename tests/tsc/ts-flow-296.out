@@ -1,0 +1,22 @@
+[
+  { t: 'num', v: 1 },
+  { t: 'op', v: '+' },
+  { t: 'op', v: '(' },
+  { t: 'num', v: 2 },
+  { t: 'op', v: ')' }
+] 15
+[
+  { kind: 'text', value: 'a' },
+  { kind: 'count', value: 12 },
+  { kind: 'none' }
+]
+[
+  { kind: 'text', value: 'a' },
+  { kind: 'text', value: '12' },
+  { kind: 'none' }
+] 1
+[
+  { kind: 'text', value: 'a' },
+  { kind: 'text', value: '12' },
+  { kind: 'none' }
+]

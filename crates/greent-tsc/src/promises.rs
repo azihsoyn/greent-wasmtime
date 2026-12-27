@@ -112,7 +112,14 @@ impl<'a> Compiler<'a> {
 
     /// Says that the type that `name` stands for holds a `ty`.
     pub(super) fn expect(&mut self, name: &str, ty: Ty) {
+        // What `go(async () => ...)` gives is `undefined` until the function is
+        // read, which may have been in this very compile, or while there are
+        // errors.
         let known = self.guess(name);
+        let early = known.is_none() || self.new_guesses.contains(&self.guess_key(name)) || self.postponed.is_some() || !self.unsure.is_empty();
+        if matches!(ty, Ty::Undef | Ty::Void) && !self.in_javascript && early {
+            return;
+        }
         let all = known.map_or(ty, |k| self.joined(k, ty));
         if known != Some(all) {
             self.learned_type(name, all);

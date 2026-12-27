@@ -1,0 +1,5 @@
+Map(2) { 'a' => 1, 'b' => 'x' }
+2
+1 undefined false
+Map(2) { 'n' => 1, 't' => 'text' }
+1 false [ 0, 1, 2 ]

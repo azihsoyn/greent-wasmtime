@@ -1,0 +1,34 @@
+1
+1
+1
+2
+1
+1
+1
+1
+1 1
+1 0
+1
+1
+1
+1
+1
+1 1 2
+0 1
+2
+a
+true { q: 1, z: 'a' }
+1
+{ q: 1, z: 'a' }
+[ { q: 2, z: 'a' } ]
+true true [ { q: 5, z: 'a' } ] [ { q: 5, z: 'a' } ] [ { q: 5, z: 'a' } ]
+true true { q: 1, z: 'a' }
+B352 true B35 { n: 1, m: 2 }
+true [ B35 { n: 1, m: 2 } ]
+true X36 { n: 'x' } true
+1 true [ { q: 1, z: 'a' } ]
+[ { q: 7, z: 'a' }, { q: 2 } ]
+true [ { q38: 1, z: 'a' } ]
+true { q: 1, z: 'a' }
+true { q: 1, z: 'a' }
+true { q: 1, z: 'a' }

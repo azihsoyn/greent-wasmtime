@@ -1,0 +1,11 @@
+11
+got { a: 2, b: 'x' }
+{ a: 2, b: 'y' } { n: [ 1 ] }
+[ 'b', 'a' ] [ 1 ]
+[ undefined, 'c6', 3, [ 6, 9 ], [ 'c' ] ] [ undefined, 'd2', 3, [ 2, 3 ], [ 'd' ] ]
+[ '2/4', '7/4!4', 'TooMany: 9 > 4', 'plain4' ]
+3 8
+a
+b
+[ 'start a', 'start b', 'end a 4', 'end b 4' ]
+605

@@ -1,0 +1,14 @@
+[ 'admin=false age=25 id=2 name=bob' ] 3
+[] 26
+[ { name: 'cat', age: 42 }, { name: 'ann', age: 31 } ]
+ann:1 ann:7 ann:10.5 cat:45.25
+[
+  { key: 1, n: 3, sum: 18.5 },
+  { key: 2, n: 1, sum: 99 },
+  { key: 3, n: 1, sum: 45.25 }
+]
+RangeError users: no row 9
+[
+  'id=3 note=null total=7 user=1',
+  'id=4 note=null total=45.25 user=3'
+]

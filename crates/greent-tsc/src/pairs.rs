@@ -74,6 +74,67 @@ pub(super) struct Pairs {
     whole: std::collections::HashSet<String>,
 }
 
+/// The names of the lists that begin empty without a type, of those that
+/// something takes as pairs, and of those that get something else.
+#[derive(Default)]
+struct Lists {
+    begun: std::collections::HashSet<String>,
+    taken: std::collections::HashSet<String>,
+    other: std::collections::HashSet<String>,
+}
+
+/// `x` in `x.push(...)` and `x.unshift(...)`.
+fn pushed(c: &ast::CallExpr) -> Option<&str> {
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return None };
+    match &**obj {
+        ast::Expr::Ident(i) if matches!(&*p.sym, "push" | "unshift") => Some(&i.sym),
+        _ => None,
+    }
+}
+
+/// Whether `e` is `new Map(...)` or `Object.fromEntries(...)`.
+fn takes_pairs(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::New(n) => n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Map" | "WeakMap")),
+        ast::Expr::Call(c) => super::is_member(&c.callee, "Object", "fromEntries"),
+        _ => false,
+    }
+}
+
+impl swc_ecma_visit::Visit for Lists {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        d.visit_children_with(self);
+        if let ast::Pat::Ident(b) = &d.name {
+            let empty = b.type_ann.is_none() && matches!(d.init.as_deref(), Some(ast::Expr::Array(a)) if a.elems.is_empty());
+            let name = b.id.sym.to_string();
+            if !empty || !self.begun.insert(name.clone()) {
+                self.other.insert(name);
+            }
+        }
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        c.visit_children_with(self);
+        let two = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Array(a) if a.elems.len() == 2 && a.elems.iter().all(|e| e.as_ref().is_some_and(|e| e.spread.is_none())));
+        if let Some(name) = pushed(c).filter(|_| !c.args.iter().all(two)) {
+            self.other.insert(name.into());
+        }
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        e.visit_children_with(self);
+        let args = match e {
+            ast::Expr::New(n) => n.args.as_deref().unwrap_or_default(),
+            ast::Expr::Call(c) => &c.args[..],
+            _ => return,
+        };
+        if let (Some(ast::ExprOrSpread { spread: None, expr }), true) = (args.first(), takes_pairs(e)) {
+            if let ast::Expr::Ident(i) = &**expr {
+                self.taken.insert(i.sym.to_string());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Whole(std::collections::HashSet<String>);
 
@@ -279,10 +340,124 @@ fn counted(e: &mut ast::Expr) {
     *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(fill))), args, ..Default::default() });
 }
 
+/// `xs.push([a, b])` for these lists.
+struct Pushes(std::collections::HashSet<String>);
+
+impl VisitMut for Pushes {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        if pushed(c).is_some_and(|n| self.0.contains(n)) {
+            c.args.iter_mut().for_each(|a| pair(&mut a.expr));
+        }
+    }
+}
+
+/// Makes pairs of what is put into the lists that begin as `[]` in this block,
+/// get only `[a, b]` and go to `new Map` or `Object.fromEntries`.
+fn lists<T>(block: &mut T, decls: impl Fn(&T) -> Vec<&ast::VarDecl>)
+where
+    T: VisitWith<Lists> + VisitWith<Declared> + VisitMutWith<Pushes>,
+{
+    let own: std::collections::HashSet<String> = decls(block)
+        .into_iter()
+        .filter(|v| v.kind == ast::VarDeclKind::Const)
+        .flat_map(|v| &v.decls)
+        .filter(|d| matches!(d.init.as_deref(), Some(ast::Expr::Array(a)) if a.elems.is_empty()))
+        .filter_map(|d| d.name.as_ident().map(|b| b.id.sym.to_string()))
+        .collect();
+    if own.is_empty() {
+        return;
+    }
+    let (mut lists, mut declared) = (Lists::default(), Declared::default());
+    block.visit_with(&mut lists);
+    block.visit_with(&mut declared);
+    let Lists { begun, mut taken, other } = lists;
+    taken.retain(|n| own.contains(n) && begun.contains(n) && !other.contains(n) && !declared.1.contains(n));
+    if !taken.is_empty() {
+        block.visit_mut_with(&mut Pushes(taken));
+    }
+}
+
+/// `(o.n as number) += 2` as `o.n = (o.n as number) + 2`, and the same for
+/// `++` and `--`, if reading `o.n` twice makes no difference.
+fn cast_target(e: &ast::Expr) -> Option<ast::Expr> {
+    fn plain(e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Lit(_) => true,
+            ast::Expr::Member(m) => plain(&m.obj) && if let ast::MemberProp::Computed(k) = &m.prop { plain(&k.expr) } else { true },
+            ast::Expr::TsAs(a) => plain(&a.expr),
+            ast::Expr::TsNonNull(n) => plain(&n.expr),
+            _ => false,
+        }
+    }
+    let place = |e: &ast::Expr| -> Option<ast::AssignTarget> {
+        match super::desugar::uncast(e) {
+            ast::Expr::Member(m) if plain(e) => Some(m.clone().into()),
+            ast::Expr::Ident(i) => Some(ast::BindingIdent::from(i.clone()).into()),
+            _ => None,
+        }
+    };
+    let bin = |span, op, left: &ast::Expr, right| Box::new(ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(left.clone()), right }));
+    match e {
+        ast::Expr::Update(u) => {
+            let of = super::strip(&u.arg);
+            if !of.is_ts_as() {
+                return None;
+            }
+            let one = || Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span: u.span, value: 1.0, raw: None })));
+            let (to, back) = if u.op == ast::UpdateOp::PlusPlus { (ast::BinaryOp::Add, ast::BinaryOp::Sub) } else { (ast::BinaryOp::Sub, ast::BinaryOp::Add) };
+            let set = ast::Expr::Assign(ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left: place(of)?, right: bin(u.span, to, of, one()) });
+            Some(if u.prefix { set } else { *bin(u.span, back, &set, one()) })
+        }
+        ast::Expr::Assign(a) => {
+            let of = match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Paren(p)) => super::strip(&p.expr).clone(),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::TsAs(t)) => ast::Expr::TsAs(t.clone()),
+                _ => return None,
+            };
+            if !of.is_ts_as() {
+                return None;
+            }
+            let right = match a.op {
+                ast::AssignOp::Assign => a.right.clone(),
+                op => bin(a.span, op.to_update()?, &of, a.right.clone()),
+            };
+            Some(ast::Expr::Assign(ast::AssignExpr { span: a.span, op: ast::AssignOp::Assign, left: place(&of)?, right }))
+        }
+        _ => None,
+    }
+}
+
 impl VisitMut for Pairs {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        all.visit_mut_children_with(self);
+        lists(all, |all| all.iter().filter_map(|s| s.as_decl()?.as_var().map(|v| &**v)).collect());
+    }
+
+    fn visit_mut_module_items(&mut self, all: &mut Vec<ast::ModuleItem>) {
+        all.visit_mut_children_with(self);
+        lists(all, |all| all.iter().filter_map(|i| i.as_stmt()?.as_decl()?.as_var().map(|v| &**v)).collect());
+    }
+
+    /// `xs[i]!++`
+    fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
+        u.visit_mut_children_with(self);
+        if let ast::Expr::TsNonNull(n) = super::strip(&u.arg) {
+            u.arg = Box::new(super::desugar::uncast(&n.expr).clone());
+        }
+    }
+
     /// `[a, b] = c ? [x, y] : [z, w]`
     fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
         a.visit_mut_children_with(self);
+        // `xs[i]! += 1`
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::TsNonNull(n)) = &a.left {
+            match super::desugar::uncast(&n.expr) {
+                ast::Expr::Member(m) => a.left = m.clone().into(),
+                ast::Expr::Ident(i) => a.left = ast::BindingIdent::from(i.clone()).into(),
+                _ => {}
+            }
+        }
         if let (ast::AssignOp::Assign, ast::AssignTarget::Pat(ast::AssignTargetPat::Array(names))) = (a.op, &a.left) {
             if let Some(of) = self.chosen(super::strip(&a.right)).filter(|of| of.elems.len() == names.elems.len()) {
                 *a.right = ast::Expr::Array(of);
@@ -344,6 +519,9 @@ impl VisitMut for Pairs {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let Some(new) = cast_target(e) {
+            *e = new;
+        }
         e.visit_mut_children_with(self);
         // `Array(n)` is `new Array(n)`.
         if let ast::Expr::Call(c) = e {
@@ -354,13 +532,15 @@ impl VisitMut for Pairs {
             }
         }
         counted(e);
-        let first = match e {
-            ast::Expr::New(n) if n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Map" | "WeakMap")) => n.args.as_mut().and_then(|a| a.first_mut()),
-            ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "fromEntries") => c.args.first_mut(),
-            _ => None,
-        };
-        if let Some(ast::ExprOrSpread { spread: None, expr }) = first {
-            mapped(expr);
+        if takes_pairs(e) {
+            let args = match e {
+                ast::Expr::New(n) => n.args.as_mut(),
+                ast::Expr::Call(c) => Some(&mut c.args),
+                _ => None,
+            };
+            if let Some(ast::ExprOrSpread { spread: None, expr }) = args.and_then(|a| a.first_mut()) {
+                mapped(expr);
+            }
         }
     }
 }

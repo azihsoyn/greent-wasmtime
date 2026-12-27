@@ -103,11 +103,18 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 関数は、後ろで宣言する `const` を使える（`const f = () => g(); const g = () => 1;`）。その定数を値なしで先に宣言し（`desugar.rs` の `early`）、型は、型を書いていない変数と同じように推測する
 - 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
 - 無い文字列（`split` の足りない部分、当てはまらなかったグループ、範囲の外の `words[i]`）は、`string` 型のまま内部では `null` で持ち、プログラムには `undefined` に見える（`Spec::lost_strings`）。変数・フィールド・引数・戻り値・`Map` のキーのどこに置いてもよい。`.length` やメソッドの呼び出し、`<` での比較はトラップする。`null` を文字列に cast するプログラム（`Spec::null_casts`）では、`null` は `null` のまま
-- 範囲の外の数値は、計算と大小比較では `NaN` になる。`const x = xs[i]` のように変数へ置く所や、`[xs[i - 1], x]` のような配列の中では、今もトラップする
+- 範囲の外の数値は、計算と大小比較では `NaN` になる（`xs[i]!` と書いても同じ）。`const x = xs[i]` のように変数へ置く所や、`[xs[i - 1], x]` のような配列の中では、今もトラップする
 - `for (let i = 1; i < xs.length - 1; i++)` の中の `xs[i - 1]`・`xs[i]`・`xs[i + 1]` は必ずあるので、無い場合のコードを作らない（`records.rs` の `Each`）
 - `{} as User` は、フィールドを後から入れる `User` になる。ジェネリック関数の中の `{} as T` も同じ。無いことがありうるフィールドには、無いことを表す値を入れる（`Spec::begun`）。数値は専用の NaN、真偽値は 2、ほかは `null`。表示・比較・検査では `undefined` に見え、`Object.keys`・`in`・JSON には出ない。型に `null` があるフィールドは `undefined` との union で持つ。ほかの型のフィールドには費用がかからない（`begun.rs`）
 - `T extends Record<string, (s: S, n: number) => S>` への `create({ add: (s, n) => s + n })`: 関数の引数の型は制約から取り、`T` はそうして決まるリテラルの型になる（`arms.rs`）
 - 型を書かない `const out = [];` は、`push`・`unshift`・`splice`・`out[i] = x`・`out = xs` で入れる値の配列になる。内側の関数で入れる場合や、`rows[y].push(x)` も同じ。前のコンパイルが知らなかった型を記録して、次のコンパイルで使う（`Spec::guesses`、`filled.rs`）。そのあと、async 関数の戻り値の型は学び直す。何も入れない配列は数値の配列になる
+- 型を書かない `let best = null;` は、あとから入れる値の型と `null` の union になる。型を書かない `const counts = {};` は、`counts[k] = x` で入れる値の `Record` になる。学び方は `const out = []` と同じ（`filled.rs`）
+- 型を書かない引数は `any` になる（rest は `any[]`）。クラスの型のないフィールドも `any` で、`items = []` は `any[]`、`table = {}` は `any` の `Record` になる（`untyped_params.rs`）。引数の型が使う側で決まる `xs.map(x => …)` のような関数は変わらない
+- 戻り値の型を書かずに自分を呼ぶ関数は、中では自分の結果を `unknown` と見る。それで結果が数値・文字列・真偽値に決まればその型に、決まらなければ `any` になる（`returns.rs`）
+- `const xs = []; xs.push([k, v]);` が `new Map(xs)` か `Object.fromEntries(xs)` に渡るとき、`xs` の要素は組になる。見るのは `xs` を宣言したブロックの中だけ（`pairs.rs`）
+- オブジェクトの中のジェネリック関数は、結果の型を書かなくてもよい（`array: <T>(of: Schema<T>) => new List(of)`）。結果の型は型引数ごとに学んで `Spec::guesses` に貯める（`generic_members.rs` の `RESULT`）。制約に合わない型引数の版は呼ばれることがないので、中身は `throw` だけになる
+- ジェネリックな型の外で書いた `Task<T>["run"]` は `Task%run<T>` という別名になり、引数から `T` を推論できる（`cycles.rs` の `Members`）
+- 表示するフィールドの順番は、同じ型のリテラルの順番がどれも矛盾しなければ、全部に合う 1 つの順番にする（`Spec::literal_orders`、`objects.rs`）
 - `Omit<A | B, K>` と `Pick<A | B, K>` は `A` と `B` のフィールドを全部持ち、片方にしかないものは無くてもよい。`Array.fromAsync(xs, f)` は `for await` のループとしてコンパイルする（`resume.rs`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
@@ -131,6 +138,15 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `Handler<any>[]` に入れた `(e: Event<User>) => …` を呼ぶと、`Event<any>` は `Event<User>` の写しになる（`instances.rs`）。書き込みが失われないように、プログラムがその型のフィールドのどれかに書き込むときは写さず、これまでどおりトラップする
 - `T[]` は `any[]` として使えない。写しになり、`push` や `sort` が元に届かないから。`(rows: Order[]) => …` を `(rows: any[]) => any[]` として使うこともできない。`any` なら使える
 - 例外は、`deps: readonly Target<any>[]` のように `readonly` と書かれた引数に、プログラムがどこでも変えない配列の変数を渡すとき。写しができるが、変わらないので違いは見えない（`read_only.rs`）。`Target<number>` の要素は、`Target<any>` として代入できて、そのフィールドに書き込む所がないときだけ
+- フィールドの多いオブジェクトの配列（`readonly { price: number }[]` に渡す `Order[]` など）は、プログラムの関数がそれを読むだけなら渡せる。同じオブジェクトが入った新しい配列を渡す。`Order[]` を受ける関数が要る所に、もっと少ないフィールドだけを読む関数を置くこともできる。配列をしまっておくコンストラクタにも、引数が `readonly` で、プログラムがその配列をどこでも変えないときは渡せる
+- `createStore({ n: 1 }, { add: (s, k: number) => ... })` の 2 つ目の型引数が `A extends Record<string, (s: S, ...args: any[]) => S>` のとき、`s` の型はこの制約から決まる
+- `MailJob | ReportJob` の `job.tries++` のように、共用体のプロパティに書き込むときは、オブジェクトがどれなのかを調べて書く。どれにもそのプロパティが要る
+- `(o as Record<string, unknown>)[k] = v` は、`k` が指す `o` のフィールドに書く。そのフィールドが無いときと、`v` がそのフィールドの値にならないときはトラップする。`const r = o as Record<string, unknown>` のように変数に入れたときも、`r` への書き込みで `o` が変わる（`aliases.rs`）。`r["extra"] = 1` のように、`o` のフィールドにない名前がプログラムに書いてあると、`r` は写しになる
+- `unknown` の `u as Point` は、別の型のオブジェクトでも `Point` のフィールドを持っていればそのまま使うので、どちらの名前も同じオブジェクトを指す。その型のフィールドがどれも省略できるとき、そのオブジェクトにないフィールドにプログラムが書き込むとき、写しにしないとコンパイルできないときは、写しになる
+- `x is Record<string, unknown>` と宣言した `isObject` で `if (isObject(u))` と調べたあとも、`u` は `unknown` のままで、`u[k] = v` は元のオブジェクトに書く。フィールドを持つオブジェクトに新しいプロパティを足すと `TypeError` になる
+- `Record` の `r as { limit?: number }` は、その中身を持つ新しいオブジェクトになる
+- 上のクラスにメソッド `area()` があるときの `area = () => ...` は、メソッドとフィールドの両方になる。呼び出しはメソッドを使い、`xs.map(c.area)` はフィールドを読む。その名前のフィールドに書き込む所があれば、フィールドだけになる
+- インターフェースの `transform?(m: M): S` に対して、メソッド `transform` を持つクラスは、そのインスタンスで呼び出す関数を返す。JavaScript の `const f = s.transform` は `this` を失うが、ここでは失わない
 - `providers.get(key) as Provider<T>` のような、`any` のインスタンスから別のインスタンスへの型変換も写しになる。条件は `Handler<any>` と同じ
 - `(...ns: number[]) => …` は `(...args: any[]) => …` として使える。残余引数の配列は呼び出しごとに新しいので、写してよい
 - `xs[0].kind === "text"` のあと、`xs[0]` はその種類として読める。配列を変えるかもしれない呼び出しや、`xs[i] = …` のあとは忘れる
@@ -145,6 +161,19 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `x instanceof Map` のあとの `x.get(k)` は、キーの型が合わない `Map` では `undefined` になる
 - 条件型の `infer` は、メソッド（`run(i: I): infer O`）と `O | Promise<O>` の中でも使える。以前は当てはまらないとされ、値が黙って `undefined` になることがあった
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
+- 関数の値（`tests.every(t => t(row))` の `t` など）に渡すオブジェクトや配列も、同じように写しを渡す。どの関数が呼ばれるかは分からないので、その引数の型を受け取る関数の値のうち 1 つでも、引数を変えたり取っておいたりするなら、エラーのままにする（`Spec.changing`）。引数をそのまま名前のある関数に渡すときは、渡した先も調べる
+- 自分の関数の中で自分を使う表（`const FN = { SUM: …, AVG: … FN.SUM(xs) … }`）は、`satisfies` が付いていても、`keyof typeof FN` を先に使っていてもよい
+- `undefined as T` は、後で値を入れる変数やフィールドのためのもので、型は `T | undefined` になる
+- `(t["n"] as number)++` や `(o.n as number) += 2` は、`t["n"] = (t["n"] as number) + 1` と同じになる（`pairs.rs`）。`f().n` のように 2 回読むと結果が変わりうるものは、まだエラーになる
+- `const { [k]: _, ...rest } = x` の `k` は、文字列リテラルの型か、フィールドの名前のどれかになる。どれかは実行するまで分からないときは、フィールドごとに場合分けする（`records.rs`）。フィールドが 17 個以上の型では、まだエラーになる
+- `function (this: unknown, ...a: A) { return f.apply(this, a); }` の `this` は、`f` に渡すだけなら使える。関数の値は `this` を持たないので、渡しても結果は変わらない（`applied.rs` の `hands_on`）。`this` をほかのことに使うと、まだエラーになる
+- `typeof xs[i] === "function"` は、`i` が配列の終わりより先なら `undefined` を調べたことになる。以前は、ユニオン型の要素で止まっていた
+- `const ts: Token[] = words.map(w => c ? { t: "num", v: 1 } : { t: "op", v: w })` のように、結果に求められる型が、文字列リテラルで見分けるオブジェクトのユニオンなら、関数が返すオブジェクトをその中の 1 つとして作る（`generics.rs`）
+- `new (class extends A { … })()` のように値として書いたクラスは、その文の前で宣言したものとして扱う（`nested.rs`）
+- 関数の中のクラスは、その関数の変数と型引数を使える。変数は、コンストラクターが先頭の引数として受け取り、private フィールドに持つ（`captures.rs`）。その型は、`new` する場所で分かった型を `Spec` が覚えて、次のコンパイルで使う。途中で変わる変数は、共有のオブジェクトに入れる。型引数は、クラス自身の型引数として受け取る（`around_types.rs`）。変数を使うクラスを値として渡すこと（`return class { … }`）と、外のクラスの `#x` を読むことは、まだできない
+- `(o[k] ??= []).push(x)` の `??=` は、`k` が指すフィールドが空のときだけ右辺を計算する。結果の型は、右辺が `undefined` にならなければ `undefined` を含まない（`records.rs`）
+- `x: number[] | string[]` の `x[i]` は、どちらの配列かを調べてから読む。型は `number | string` になる
+- `{}` から始まる変数の型を調べている間は、`yield` や `await` の型の推測を取り消すことがある。必要なクラスがまだ無いだけの回で取り消すと、コンパイルが終わらなくなる（`Filled::missing`）
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
 - `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない

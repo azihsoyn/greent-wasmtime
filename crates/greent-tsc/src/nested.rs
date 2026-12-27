@@ -32,6 +32,13 @@ impl Visit for Bound {
             d.visit_children_with(self);
         }
     }
+    // What gets a value is declared elsewhere.
+    fn visit_assign_target(&mut self, _: &ast::AssignTarget) {}
+    fn visit_for_head(&mut self, h: &ast::ForHead) {
+        if !matches!(h, ast::ForHead::Pat(_)) {
+            h.visit_children_with(self);
+        }
+    }
     fn visit_function(&mut self, _: &ast::Function) {}
     fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
     fn visit_class(&mut self, _: &ast::Class) {}
@@ -606,6 +613,8 @@ struct Lift {
     needs: super::captures::Needs,
     /// The names that are assigned to in a TypeScript file.
     changed: HashSet<String>,
+    /// The classes at the top level of a TypeScript file.
+    tops: HashMap<String, ast::Class>,
 }
 
 impl Lift {
@@ -639,12 +648,12 @@ impl Lift {
                 }
             }
         }
+        self.expressions(stmts);
         if self.javascript {
-            self.expressions(stmts);
             super::prototypes::classes(stmts);
             later(stmts);
         }
-        let needs = if self.javascript { super::captures::close(stmts, &self.needs) } else { Default::default() };
+        let needs = super::captures::close(stmts, &self.needs, &self.tops);
         if !self.javascript {
             super::closed::close(stmts, &self.around, &self.changed);
         }
@@ -708,7 +717,7 @@ impl VisitMut for Lift {
         self.within(bound(f), f);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
-        if let (true, ast::ArrowFunctionBody::Expr(e)) = (self.javascript, &mut *f.body) {
+        if let ast::ArrowFunctionBody::Expr(e) = &mut *f.body {
             // `() => class { ... }`
             let mut found = Expressions::default();
             e.visit_mut_with(&mut found);
@@ -1262,7 +1271,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();
@@ -1278,6 +1287,28 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
         let mut capture = super::captures::Capture::default();
         m.visit_mut_with(&mut capture);
         lift.names.append(&mut capture.names);
+    }
+    if !javascript {
+        // Those at the top level; `Lift` finds the others.
+        let mut body = Vec::new();
+        for mut i in std::mem::take(&mut m.body) {
+            let mut found = Expressions::default();
+            i.visit_mut_with(&mut found);
+            body.extend(found.classes.into_iter().map(|c| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c)))));
+            body.push(i);
+            lift.names.append(&mut found.names);
+        }
+        m.body = body;
+        m.visit_mut_with(&mut super::around_types::AroundTypes::default());
+        let mut capture = super::captures::Capture { typescript: true, ..Default::default() };
+        m.visit_mut_with(&mut capture);
+        lift.names.append(&mut capture.names);
+        for i in &m.body {
+            let (ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) | ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: d, .. }))) = i else { continue };
+            if let ast::Decl::Class(c) = d {
+                lift.tops.insert(c.ident.sym.to_string(), (*c.class).clone());
+            }
+        }
     }
     m.visit_mut_with(&mut lift);
     take_apart(m, &lift.lifted, javascript.then_some(&bare.0), &mut lift.names);

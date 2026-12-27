@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::objects::prop_name;
 use super::records::index_and_others;
@@ -222,5 +222,81 @@ pub(super) fn getters(items: &mut [ast::ModuleItem]) {
                 class.body.push(setter(&name, ty, true, span));
             }
         }
+    }
+}
+
+/// `area = () => this.r * this.r` in a class below one with
+/// `area(): number` is also a method, which replaces that one: the `this` of the arrow
+/// function is the instance. The field stays for `xs.map(c.area)`.
+pub(super) fn arrows(items: &mut [ast::ModuleItem]) {
+    let class = |i: &ast::ModuleItem| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i { Some(c.clone()) } else { None };
+    let parent = |c: &ast::Class| if let Some(ast::Expr::Ident(p)) = c.super_class.as_deref() { Some(p.sym.to_string()) } else { None };
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut asked: HashSet<(String, String)> = HashSet::new();
+    for c in items.iter().filter_map(class) {
+        parents.insert(c.ident.sym.to_string(), parent(&c.class));
+        for m in &c.class.body {
+            if let ast::ClassMember::Method(m) = m {
+                if let (false, ast::MethodKind::Method, Some(name)) = (m.is_static, m.kind, prop_name(&m.key)) {
+                    asked.insert((c.ident.sym.to_string(), name));
+                }
+            }
+        }
+    }
+    if asked.is_empty() {
+        return;
+    }
+    // A field that is stored later can be another function.
+    let mut stored = Stored::default();
+    items.iter().for_each(|i| i.visit_with(&mut stored));
+    for i in items {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        let mut made = Vec::new();
+        let mut above = Vec::new();
+        let mut at = parent(&c.class);
+        while let Some(p) = at.filter(|p| !above.contains(p)) {
+            at = parents.get(&p).cloned().flatten();
+            above.push(p);
+        }
+        for m in &c.class.body {
+            let ast::ClassMember::ClassProp(p) = m else { continue };
+            let Some(name) = prop_name(&p.key).filter(|n| !p.is_static && !p.is_abstract && !stored.0.contains(n)) else { continue };
+            let Some(ast::Expr::Arrow(f)) = p.value.as_deref().map(super::strip) else { continue };
+            if !above.iter().any(|a| asked.contains(&(a.clone(), name.clone()))) {
+                continue;
+            }
+            let span = p.span;
+            let mut f = f.clone();
+            // `area: (k: number) => number = (k) => …`
+            if let Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(t))) = p.type_ann.as_ref().map(|t| super::strip_ts(&t.type_ann)) {
+                f.return_type = f.return_type.or_else(|| Some(t.type_ann.clone()));
+                for (own, of) in f.params.iter_mut().zip(&t.params) {
+                    if let (ast::Pat::Ident(own), ast::TsFnParam::Ident(of)) = (own, of) {
+                        own.type_ann = own.type_ann.take().or_else(|| of.type_ann.clone());
+                    }
+                }
+            }
+            let body = match *f.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => b,
+                ast::ArrowFunctionBody::Expr(e) => ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(e) })], ..Default::default() },
+            };
+            let params = f.params.into_iter().map(|pat| ast::Param { span, decorators: Vec::new(), pat }).collect();
+            let function = Box::new(ast::Function { span, params, body: Some(body), is_async: f.is_async, type_params: f.type_params, return_type: f.return_type, ..Default::default() });
+            made.push(ast::ClassMember::Method(ast::ClassMethod { span, key: p.key.clone(), function, kind: ast::MethodKind::Method, ..Default::default() }));
+        }
+        c.class.body.extend(made);
+    }
+}
+
+/// The names of the properties that something is assigned to.
+#[derive(Default)]
+struct Stored(HashSet<String>);
+
+impl Visit for Stored {
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) = t {
+            self.0.insert(p.sym.to_string());
+        }
+        t.visit_children_with(self);
     }
 }

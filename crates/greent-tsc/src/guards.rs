@@ -65,7 +65,15 @@ impl<'a> Compiler<'a> {
                 let left: Vec<Ty> = self.members(u).into_iter().filter(|m| m.nullish() == negate).collect();
                 (!left.is_empty()).then(|| self.union_of(left))
             }
-            Some(t) => self.told(ty, self.ty(&t.type_ann).ok()?, negate),
+            Some(t) => {
+                let want = self.ty(&t.type_ann).ok()?;
+                // An object of any type passes the test for a record of
+                // `unknown`s. It is used as what it is.
+                if !negate && !self.in_javascript && self.is_unknown(ty) && self.record_value(want).is_some_and(|v| self.is_unknown(v)) {
+                    return None;
+                }
+                self.told(ty, want, negate)
+            }
             None => None,
         }?;
         (told != ty).then_some((key, told))
