@@ -230,11 +230,11 @@ jobs:
           # greent main, then the same patches on Wasmtime of 2026-12-24.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin db64fc7419b9aae26997c0784a4ab3ebbaa24e6f d5861be10983eeb35e412b1ced3a85acce98a76d
           git -C vendor/wasmtime-src checkout -q db64fc7419b9aae26997c0784a4ab3ebbaa24e6f
-          (cd exp/sg && cargo build --release --locked)
+          (cd exp/sg && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
           cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-old"
           git -C vendor/wasmtime-src checkout -q d5861be10983eeb35e412b1ced3a85acce98a76d
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
-          (cd exp/sg && cargo build --release --locked)
+          (cd exp/sg && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
           cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-new"
 
       - name: Measure Sightglass
@@ -245,3 +245,12 @@ jobs:
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
           SGBIN="$RUNNER_TEMP/sg-old" SGNEW="$RUNNER_TEMP/sg-new" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/base.py | tee -a "$GITHUB_STEP_SUMMARY"
+          # Where the component benchmark spends its time in each build.
+          sudo apt-get install -y -q "linux-tools-$(uname -r)" linux-tools-common > /dev/null
+          PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          W="$RUNNER_TEMP/sightglass/benchmarks/cm-online-stats/cm-online-stats.wasm"
+          for v in old new old new; do
+            sudo "$PERF" record -q -e cpu-clock -F 9999 -o "$RUNNER_TEMP/p.data" -- "$RUNNER_TEMP/sg-$v" "$W" "$W" "$W" "$W" "$W" "$W" "$W" "$W" "$W" "$W" > /dev/null 2>&1 || true
+            sudo "$PERF" report -i "$RUNNER_TEMP/p.data" --sort sym --stdio 2>/dev/null | grep -v '^#' | grep . | cut -c1-150 | awk 'NR <= 25' | sed "s/^/PROF $v /" || true
+          done
