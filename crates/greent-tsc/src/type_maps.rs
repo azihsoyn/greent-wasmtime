@@ -266,6 +266,16 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Whether `t` is a `Record<string, "int" | "text">`.
+    fn holds_literals(&self, t: &ast::TsType, depth: usize) -> bool {
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params, .. }) = strip_ts(t) else { return false };
+        match (&*i.sym, type_params) {
+            ("Record", Some(p)) => matches!(&p.params[..], [_, v] if !self.literals(v, 0).is_empty()),
+            (name, None) if depth < 8 => self.aliases.get(name).is_some_and(|a| a.type_params.is_none() && self.holds_literals(&a.type_ann, depth + 1)),
+            _ => false,
+        }
+    }
+
     /// The type of `{ port: { type: "number" } }` for a `T extends
     /// Record<string, { type: "number" | "string" }>` or a `const T`: its
     /// literals keep their types.
@@ -326,7 +336,7 @@ impl<'a> Compiler<'a> {
                 };
                 Some(all.iter().any(|t| matches!(t, Ty::Obj(c) if !me.classes[*c].literals.is_empty())))
             };
-            if !p.is_const && kinds(self) != Some(true) {
+            if !p.is_const && kinds(self) != Some(true) && !p.constraint.as_ref().is_some_and(|c| self.holds_literals(c, 0)) {
                 continue;
             }
             if let Ok(t) = self.type_aside(func, &super::objects::const_values(o)) {
@@ -721,6 +731,14 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 return Ok(!literals.is_empty());
+            }
+            // `T extends object`: no string, number or boolean.
+            ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsObjectKeyword && !self.in_javascript && !(self.at)(k.span).starts_with("library.ts:") => {
+                let object = |t: &Ty| matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_));
+                return Ok(match ty {
+                    Ty::Union(u) if !self.is_unknown(ty) => self.members(u).iter().all(object),
+                    t => object(&t),
+                });
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
             // `O | Promise<infer O>`: the `infer` that stands alone comes last.

@@ -1,0 +1,22 @@
+[ 'Cy', 'Ann', 'Bob' ] [ { id: 1, name: 'Ann', age: 31, tags: [ 'a' ] } ]
+[ 1, 3 ] Cy
+1 { id: 2, name: 'Bob', age: 40, tags: [] }
+1 2
+1 [ 'Hi there' ]
+3 [ 'hi again' ]
+users.id: 1.5 is not int
+[
+  'users:insert',
+  'users:insert',
+  'users:insert',
+  'posts:insert',
+  'posts:insert',
+  'posts:insert',
+  'users:update',
+  'posts:delete'
+] {
+  table: 'users',
+  kind: 'update',
+  before: { id: 2, name: 'Bob', age: null, tags: [] },
+  after: { id: 2, name: 'Bob', age: 40, tags: [] }
+}

@@ -85,6 +85,10 @@ impl<'a> Compiler<'a> {
         } else {
             self.union_of(vec![a, b])
         };
+        // `{ .. } | number` takes a `null` as an object, but a `typeof` test
+        // of the value has to know of it.
+        let null = |t: Ty| t == Ty::Null || matches!(t, Ty::Union(u) if self.members(u).contains(&Ty::Null));
+        let ty = if matches!(ty, Ty::Union(_)) && !self.is_unknown(ty) && !null(ty) && (null(a) || null(b)) { self.union_of(vec![ty, Ty::Null]) } else { ty };
         if a == Ty::Null || b == Ty::Null {
             self.with_null_too(ty);
         }

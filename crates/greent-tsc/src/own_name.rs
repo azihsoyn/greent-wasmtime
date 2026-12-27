@@ -74,11 +74,44 @@ pub(super) fn used_inside(s: &ast::Stmt, name: &str) -> bool {
     later.found
 }
 
+/// The object in `{ f: (x: A) => ... } satisfies T`, if `T` tells nothing
+/// about it that it does not say itself.
+fn satisfied(e: &ast::Expr) -> Option<&ast::Expr> {
+    fn typed(p: &ast::Pat) -> bool {
+        match p {
+            ast::Pat::Ident(b) => b.type_ann.is_some(),
+            ast::Pat::Array(a) => a.type_ann.is_some(),
+            ast::Pat::Object(o) => o.type_ann.is_some(),
+            ast::Pat::Rest(r) => r.type_ann.is_some(),
+            ast::Pat::Assign(a) => typed(&a.left),
+            _ => false,
+        }
+    }
+    fn says(e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Arrow(a) => a.params.iter().all(typed),
+            ast::Expr::Fn(f) => f.function.params.iter().all(|p| typed(&p.pat)),
+            ast::Expr::Lit(l) => !matches!(l, ast::Lit::Null(_)),
+            ast::Expr::Object(o) => o.props.iter().all(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::KeyValue(kv) => says(&kv.value),
+                    ast::Prop::Method(m) => m.function.params.iter().all(|p| typed(&p.pat)),
+                    _ => false,
+                },
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+    let ast::Expr::TsSatisfies(s) = e else { return None };
+    Some(super::strip(&s.expr)).filter(|o| o.is_object() && says(o))
+}
+
 /// The statement that stores the object, if `v` is to be split.
 fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
     let [d] = v.decls.as_mut_slice() else { return None };
     let ast::Pat::Ident(b) = &d.name else { return None };
-    if v.kind != ast::VarDeclKind::Const || b.type_ann.is_some() || !matches!(d.init.as_deref(), Some(ast::Expr::Object(_))) {
+    if v.kind != ast::VarDeclKind::Const || b.type_ann.is_some() || !d.init.as_deref().is_some_and(|e| e.is_object() || satisfied(e).is_some()) {
         return None;
     }
     let mut later = Later { name: &b.id.sym, inside: false, found: false };
@@ -87,6 +120,7 @@ fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
         return None;
     }
     let (left, right) = (ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b.id.clone().into())), d.init.take()?);
+    let right = satisfied(&right).cloned().map_or(right, Box::new);
     d.definite = true;
     v.kind = ast::VarDeclKind::Let;
     let set = ast::Expr::Assign(ast::AssignExpr { span: d.span, op: ast::AssignOp::Assign, left, right });

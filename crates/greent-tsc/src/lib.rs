@@ -382,6 +382,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             any_classes,
             relearn,
             top_vars: HashMap::new(),
+            split_values: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
             late_error: None,
             heir: Cell::new(None),
@@ -584,6 +585,9 @@ struct Spec {
     /// Classes whose instances go where an object type is expected (from,
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
+    /// The record types of which some function that is a value may change one
+    /// that it gets, or keep it.
+    changing: BTreeSet<String>,
     /// `u as Point` of an `unknown` copies an object of another type.
     copies: bool,
     made: BTreeSet<String>,
@@ -847,6 +851,7 @@ struct Compiler<'a> {
     /// The top-level variables, and those that a closure used before they
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
+    split_values: HashMap<String, &'a ast::Expr>,
     used_early: RefCell<BTreeSet<String>>,
     /// What a class lacked, if `find_types` can find it.
     late_error: Option<String>,
@@ -1189,6 +1194,14 @@ impl<'a> Compiler<'a> {
         }
         // Before the classes, which can name `typeof x`.
         for s in &stmts {
+            // The value of a `const` that `own_name.rs` split.
+            if let ast::Stmt::Expr(ast::ExprStmt { span, expr }) = s {
+                if let (true, ast::Expr::Assign(a)) = (span.is_dummy(), &**expr) {
+                    if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(n)) = &a.left {
+                        self.split_values.insert(n.id.sym.to_string(), &a.right);
+                    }
+                }
+            }
             if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
                 for d in &v.decls {
                     if let ast::Pat::Ident(n) = &d.name {
@@ -1518,7 +1531,11 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().pop();
             self.found_type(&name, init.span(), got, &mut first);
         }
-        for name in self.used_early.take() {
+        // `const User = s.object(...)`, where the type of `s` is not known
+        // either: that comes first.
+        let mut seen = BTreeSet::new();
+        while let Some(name) = { let mut early = self.used_early.borrow_mut(); early.retain(|n| !seen.contains(n)); early.pop_first() } {
+            seen.insert(name.clone());
             let d = self.top_vars[&name];
             let got = match (self.binding(&d.name), &d.init) {
                 (Ok((_, Some(ty))), _) => Ok((ty, String::new())),
@@ -1539,6 +1556,26 @@ impl<'a> Compiler<'a> {
                         Ok((self.union_of(vec![Ty::Str, Ty::Undef]), String::new()))
                     } else {
                         self.aside(&mut func, init)
+                    }
+                }
+                (Ok(_), None) if d.definite && !self.in_javascript && self.split_values.contains_key(&name) => {
+                    let guess = evolving_name("_start", d.span);
+                    match self.spec.guesses.get(&guess).cloned() {
+                        Some(key) => Ok((self.key_ty(&key), String::new())),
+                        None => {
+                            let value = self.split_values[&name];
+                            let mut func = Func::new("_start", Kind::Plain, Ty::Void);
+                            self.begin_body(&mut func, value);
+                            // Its functions use it.
+                            self.globals.insert(name.clone(), self.unknown());
+                            let got = self.aside(&mut func, value);
+                            self.globals.remove(&name);
+                            if let Ok((ty, _)) = &got {
+                                let key = self.ty_key(*ty);
+                                self.spec.guesses.insert(guess, key);
+                            }
+                            got
+                        }
                     }
                 }
                 (Ok(_), None) => self.err(d.span, format!("`{name}` needs a type")),
@@ -3594,6 +3631,12 @@ impl<'a> Compiler<'a> {
             return Ok(want);
         }
         match (want, got) {
+            // `undefined as T`, for what gets its value later.
+            (_, Ty::Undef) if !self.in_javascript && !func.name.starts_with("__") && !self.takes_undefined(want) && want != Ty::Void => {
+                let to = if want.numeric() { Ty::Opt } else { self.optional(want) };
+                func.emit(&format!("drop\n{}", self.undefined_of(to)));
+                Ok(to)
+            }
             _ if want == got || (want.numeric() && got.numeric()) => Ok(got),
             _ if self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void => {
                 self.take(func, want);
@@ -3644,6 +3687,15 @@ impl<'a> Compiler<'a> {
             }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
                 self.from_union(func, want);
+                Ok(want)
+            }
+            // `v as string | null` of a `string | boolean`: one that both have.
+            (Ty::Union(w), Ty::Union(g)) if !self.in_javascript && !self.is_unknown(want) && self.members(w).iter().any(|m| self.members(g).contains(m)) => {
+                let both: Vec<Ty> = self.members(w).into_iter().filter(|m| self.members(g).contains(m)).collect();
+                let t = func.temp(got);
+                func.emit(&format!("local.tee {t}"));
+                self.test_any(func, &both);
+                func.emit(&format!("i32.eqz\nif\nunreachable\nend\nlocal.get {t}"));
                 Ok(want)
             }
             // `shape as { radius: number }`: one of those that have it.

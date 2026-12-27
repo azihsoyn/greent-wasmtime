@@ -257,6 +257,11 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             let type_name = ast::TsEntityName::TsQualifiedName(Box::new(q));
             Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None }))
         }
+        // `undefined as T`, for what gets its value later.
+        ast::Expr::TsAs(a) if matches!(&*a.expr, ast::Expr::Ident(i) if &*i.sym == "undefined") => {
+            let types = vec![a.type_ann.clone(), Box::new(keyword(K::TsUndefinedKeyword, span))];
+            Some(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+        }
         ast::Expr::TsAs(a) => Some((*a.type_ann).clone()),
         ast::Expr::New(n) => {
             let ast::Expr::Ident(c) = &*n.callee else { return None };

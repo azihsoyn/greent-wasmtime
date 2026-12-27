@@ -20,6 +20,10 @@ const READS: [&str; 26] = [
 /// The same for a `Map` or a `Set`.
 const LOOKS: [&str; 6] = ["entries", "forEach", "get", "has", "keys", "values"];
 
+/// In `Spec::changing`: a function of the library that keeps an `unknown`.
+/// The program has these only as functions that the library gives it.
+const LIBRARY: &str = "%library";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Array,
@@ -34,6 +38,8 @@ struct Uses<'n> {
     kind: Kind,
     /// The parameters that are arrays.
     arrays: Vec<String>,
+    /// The functions that get it, each with the number of the parameter.
+    given: Vec<(String, usize)>,
     others: bool,
 }
 
@@ -67,6 +73,15 @@ impl Visit for Uses<'_> {
         }
     }
 
+    // `const [a, b] = xs;`
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        let apart = matches!((&d.name, self.kind), (ast::Pat::Array(_), Kind::Array) | (ast::Pat::Object(_), Kind::Record));
+        d.name.visit_with(self);
+        if !(apart && d.init.as_deref().is_some_and(|e| self.is(e))) {
+            d.init.visit_with(self);
+        }
+    }
+
     fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
         f.left.visit_with(self);
         if !(self.kind == Kind::Record && self.is(&f.right)) {
@@ -77,6 +92,21 @@ impl Visit for Uses<'_> {
 
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let ast::Callee::Expr(f) = &c.callee {
+            // `sum(xs)`: what that function does with it is looked at too.
+            if let ast::Expr::Ident(f) = &**f {
+                if *f.sym != *self.name && c.args.iter().all(|a| a.spread.is_none()) {
+                    for (i, a) in c.args.iter().enumerate() {
+                        // `([a, b]) => ...`: its elements are taken out.
+                        if self.is(&a.expr) && self.kind == Kind::Array && &*f.sym == "__firsts" {
+                        } else if self.is(&a.expr) {
+                            self.given.push((f.sym.to_string(), i));
+                        } else {
+                            a.visit_with(self);
+                        }
+                    }
+                    return;
+                }
+            }
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
                 let of = |name: &str| matches!(&**obj, ast::Expr::Ident(o) if *o.sym == *name);
                 let looks = match self.kind {
@@ -300,7 +330,7 @@ impl Visit for Functions {
 }
 
 /// The function `(p) => e`, for looking at what it does.
-fn function(a: &ast::ArrowExpr) -> ast::Function {
+pub(super) fn function(a: &ast::ArrowExpr) -> ast::Function {
     let span = a.span;
     let body = match &*a.body {
         ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
@@ -498,36 +528,151 @@ impl Compiler<'_> {
         }
     }
 
-    fn copy_items(&mut self, func: &mut Func, span: Span, all: &[&ast::Function], i: usize, (want, got): (Ty, Ty)) -> R<bool> {
-        let collections = self.collections(want, got);
-        let kind = match (&collections, want) {
-            (Some((kind, ..)), _) => *kind,
-            (None, Ty::Obj(_)) => Kind::Record,
-            _ => Kind::Array,
+    /// How a value of this type is used if it is only read.
+    fn kind_of(&self, want: Ty, collections: Option<Kind>) -> Kind {
+        match (collections, want) {
+            (Some(kind), _) => kind,
+            (None, Ty::Arr(_)) => Kind::Array,
+            _ => Kind::Record,
+        }
+    }
+
+    /// Whether `f` only reads its parameter `i`, and so do the functions that
+    /// it gives it to; `seen` are those that are being looked at.
+    fn only_reads(&self, f: &ast::Function, i: usize, kind: Kind, seen: &mut HashSet<(String, usize)>) -> bool {
+        let Some(p) = f.params.get(i).map(|p| &p.pat) else {
+            // It does not take it.
+            return !matches!(f.params.last().map(|p| &p.pat), Some(ast::Pat::Rest(_)));
         };
-        let reads = |f: &&ast::Function| {
-            let (Some(ast::Pat::Ident(p)), Some(body), false, false) = (f.params.get(i).map(|p| &p.pat), &f.body, f.is_async, f.is_generator) else { return false };
-            let array = |p: &ast::Param| match &p.pat {
-                ast::Pat::Ident(p) if matches!(super::strip_ts(&p.type_ann.as_ref()?.type_ann), ast::TsType::TsArrayType(_) | ast::TsType::TsTypeOperator(_)) => Some(p.id.sym.to_string()),
-                _ => None,
+        let (Some(body), false, false) = (&f.body, f.is_async, f.is_generator) else { return false };
+        let p = match p {
+            ast::Pat::Ident(p) => p,
+            // `([a, b = 1]: T[]) => ...` takes the elements out.
+            ast::Pat::Array(_) => return kind == Kind::Array,
+            ast::Pat::Object(_) => return kind == Kind::Record,
+            _ => return false,
+        };
+        let array = |p: &ast::Param| match &p.pat {
+            ast::Pat::Ident(p) if matches!(super::strip_ts(&p.type_ann.as_ref()?.type_ann), ast::TsType::TsArrayType(_) | ast::TsType::TsTypeOperator(_)) => Some(p.id.sym.to_string()),
+            _ => None,
+        };
+        let mut uses = Uses { name: &p.id.sym, kind, arrays: f.params.iter().filter_map(array).collect(), given: Vec::new(), others: false };
+        body.visit_with(&mut uses);
+        f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
+        let named = self.named_functions;
+        !uses.others
+            && uses.given.into_iter().all(|(name, i)| {
+                let Some(Some(all)) = named.get(&name) else { return false };
+                !seen.insert((name, i)) || all.iter().all(|f| self.only_reads(f, i, kind, seen))
+            })
+    }
+
+    /// What `Spec::changing` calls a parameter of type `ty`.
+    fn changing_name(&self, ty: Ty) -> String {
+        self.tn(if self.is_unknown(ty) { self.unknown() } else { self.non_nullish(ty) })
+    }
+
+    /// The types of the parameters of `f`, a function that is a value, that
+    /// are records or arrays which `f` may change or keep.
+    pub(super) fn note_changes(&mut self, f: &ast::Function, types: &[Ty]) {
+        // One that the compiler made around another: that is looked at itself.
+        if f.span.is_dummy() {
+            return;
+        }
+        for (i, ty) in types.iter().enumerate() {
+            // A `(r: any) => void` also goes where it gets a record
+            // (`note_adapted`).
+            let any = self.is_unknown(*ty);
+            let own = self.non_nullish(*ty);
+            let kinds: &[Kind] = match own {
+                _ if any => &[Kind::Record, Kind::Array],
+                // `(x: string | Record<string, unknown>) => void`
+                Ty::Union(u) if self.members(u).iter().any(|m| matches!(m, Ty::Arr(_) | Ty::Any) || self.record_value(*m).is_some()) => &[Kind::Record, Kind::Array],
+                Ty::Arr(_) => &[Kind::Array],
+                _ if self.record_value(own).is_some() => &[Kind::Record],
+                _ => continue,
             };
-            let mut uses = Uses { name: &p.id.sym, kind, arrays: f.params.iter().filter_map(array).collect(), others: false };
+            if !kinds.iter().all(|k| self.only_reads(f, i, *k, &mut HashSet::new())) {
+                let library = any && (self.at)(f.span).starts_with("library.ts:");
+                self.spec.changing.insert(if library { LIBRARY.into() } else { self.changing_name(*ty) });
+            }
+        }
+    }
+
+    /// A function of type `g` is also one of type `w`: what it may change or
+    /// keep as the one, it may as the other.
+    pub(super) fn note_adapted(&mut self, w: usize, g: usize) {
+        if self.in_javascript || self.spec.changing.is_empty() {
+            return;
+        }
+        let (want, got) = (self.sig_of(w), self.sig_of(g));
+        for (to, from) in want.params.iter().zip(&got.params) {
+            if self.spec.changing.contains(&self.changing_name(*from)) || self.is_unknown(*from) && self.spec.changing.contains(LIBRARY) {
+                self.spec.changing.insert(self.changing_name(*to));
+            }
+        }
+    }
+
+    /// A function of type `f` comes out of an `unknown`: it can be any one of
+    /// the program, also one that changes or keeps its parameter.
+    pub(super) fn note_taken(&mut self, f: usize) {
+        if self.in_javascript || self.spec.changing.iter().all(|n| n == LIBRARY) {
+            return;
+        }
+        for t in self.sig_of(f).params.clone() {
+            let t = self.non_nullish(t);
+            if matches!(t, Ty::Arr(_)) || self.record_value(t).is_some() {
+                self.spec.changing.insert(self.tn(t));
+            }
+        }
+    }
+
+    /// The object or the array on the stack as the record or the wider array
+    /// that a function value takes, if no such function of the program changes
+    /// or keeps one.
+    pub(super) fn wide_copy_value(&mut self, func: &mut Func, span: Span, (want, got): (Ty, Ty)) -> R<bool> {
+        if func.name.starts_with("__") || !self.copies_items((want, got)) {
+            return Ok(false);
+        }
+        let array = matches!((want, got), (Ty::Arr(_), Ty::Arr(_))) && !self.assignable(want, got);
+        if !array && (self.record_value(want).is_none() || self.record_value(got).is_some()) {
+            return Ok(false);
+        }
+        if self.spec.changing.contains(&self.tn(want)) {
+            return Ok(false);
+        }
+        if array {
+            self.copy_as(func, span, (want, got))?;
+        } else {
+            self.cast(func, span, want, got)?;
+        }
+        Ok(true)
+    }
+
+    fn copy_items(&mut self, func: &mut Func, span: Span, all: &[&ast::Function], i: usize, (want, got): (Ty, Ty)) -> R<bool> {
+        let kind = self.kind_of(want, self.collections(want, got).map(|c| c.0));
+        let reads = |f: &&ast::Function| {
             // `deps: readonly Target<any>[]` may keep one that never changes.
             let readonly = |t: &ast::TsType| match t {
                 ast::TsType::TsTypeOperator(o) => o.op == ast::TsTypeOperatorOp::ReadOnly,
                 ast::TsType::TsTypeRef(r) => r.type_name.as_ident().is_some_and(|i| &*i.sym == "ReadonlyArray"),
                 _ => false,
             };
-            if kind == Kind::Array && self.steady.contains(&span.lo.0) && p.type_ann.as_ref().is_some_and(|t| readonly(&t.type_ann)) {
-                return true;
-            }
-            body.visit_with(&mut uses);
-            f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
-            !uses.others
+            let steady = kind == Kind::Array && self.steady.contains(&span.lo.0) && f.body.is_some() && !f.is_async && !f.is_generator;
+            let of = f.params.get(i).and_then(|p| p.pat.as_ident()).and_then(|p| p.type_ann.as_ref());
+            steady && of.is_some_and(|t| readonly(&t.type_ann)) || f.params.len() > i && self.only_reads(f, i, kind, &mut HashSet::new())
         };
         if all.is_empty() || !all.iter().all(reads) {
             return Ok(false);
         }
+        self.copy_as(func, span, (want, got))?;
+        Ok(true)
+    }
+
+    /// Makes what is on the stack, a `got`, a new `want` with the same items.
+    fn copy_as(&mut self, func: &mut Func, span: Span, (want, got): (Ty, Ty)) -> R<()> {
+        let collections = self.collections(want, got);
+        let kind = self.kind_of(want, collections.as_ref().map(|c| c.0));
         self.same_items(want, got);
         let Ty::Arr(to) = want else {
             self.with_value(func, span, got, |this, func, x| {
@@ -547,9 +692,9 @@ impl Compiler<'_> {
                 let copy = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: null(), alt: Box::new(ast::Expr::Object(copy)) });
                 this.expr_hint(func, &copy, Some(want))
             })?;
-            return Ok(true);
+            return Ok(());
         };
         self.library_call_as(func, span, "__array_filterAs", got, Vec::new(), self.elem(to))?;
-        Ok(true)
+        Ok(())
     }
 }

@@ -1,0 +1,19 @@
+Ann 3 [] 123-4567 admin {
+  name: 'Ann',
+  age: 3,
+  tags: [],
+  address: { street: 'x', zip: '123-4567' },
+  role: 'admin'
+}
+name => expected string, got number
+age => negative
+tags.1 => expected string, got number
+tags.2 => expected string, got null
+address.zip => bad zip 12
+role => no match (expected "admin" | expected "user")
+extra => unknown key
+SchemaError value: expected object, got array 1
+[ 2, 4 ] {
+  ok: false,
+  issues: [ { path: [], message: 'expected string, got undefined' } ]
+} 7

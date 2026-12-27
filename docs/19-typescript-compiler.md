@@ -161,6 +161,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `x instanceof Map` のあとの `x.get(k)` は、キーの型が合わない `Map` では `undefined` になる
 - 条件型の `infer` は、メソッド（`run(i: I): infer O`）と `O | Promise<O>` の中でも使える。以前は当てはまらないとされ、値が黙って `undefined` になることがあった
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
+- 関数の値（`tests.every(t => t(row))` の `t` など）に渡すオブジェクトや配列も、同じように写しを渡す。どの関数が呼ばれるかは分からないので、その引数の型を受け取る関数の値のうち 1 つでも、引数を変えたり取っておいたりするなら、エラーのままにする（`Spec.changing`）。引数をそのまま名前のある関数に渡すときは、渡した先も調べる
+- 自分の関数の中で自分を使う表（`const FN = { SUM: …, AVG: … FN.SUM(xs) … }`）は、`satisfies` が付いていても、`keyof typeof FN` を先に使っていてもよい
+- `undefined as T` は、後で値を入れる変数やフィールドのためのもので、型は `T | undefined` になる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
 - `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない

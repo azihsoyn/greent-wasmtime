@@ -352,6 +352,7 @@ impl<'a> Compiler<'a> {
             let next = self.adapters.borrow().iter().find(|a| !done.contains(*a)).copied();
             let Some((w, g)) = next else { return out };
             done.insert((w, g));
+            self.note_adapted(w, g);
             let (want, got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
             let table = if self.own_properties() { "\nref.null none" } else { "" };
@@ -787,6 +788,14 @@ impl<'a> Compiler<'a> {
             };
             params.push((name, ty));
         }
+        if !self.in_javascript && !func.name.starts_with("__") {
+            let types: Vec<Ty> = params.iter().map(|p| p.1).collect();
+            match e {
+                ast::Expr::Arrow(a) => self.note_changes(&super::read_only::function(a), &types),
+                ast::Expr::Fn(f) => self.note_changes(&f.function, &types),
+                _ => {}
+            }
+        }
         let mut rest = matches!(pats.last(), Some(ast::Pat::Rest(_)));
         // What it is called with and does not take.
         if let Some(h) = &hint {
@@ -1021,6 +1030,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn fn_value(&mut self, func: &mut Func, name: &str) -> R<Ty> {
         let mut sig = self.fns[name].clone();
         let own = sig.params.clone();
+        if let (Some(f), false) = (self.decls.get(name).copied(), name.starts_with("__")) {
+            self.note_changes(f, &own);
+        }
         // A parameter with a default can be left out.
         let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).map_or(Vec::new(), |f| {
             let default = |p: &'a ast::Param| if let ast::Pat::Assign(a) = &p.pat { Some(&*a.right) } else { None };
@@ -1123,6 +1135,7 @@ impl<'a> Compiler<'a> {
                 Some(name) if !(sig.rest && i + 1 == sig.params.len()) => self.wide_copy_in(func, a.span(), (name, i), (*want, got))?,
                 _ => false,
             };
+            let copied = copied || !(sig.rest && i + 1 == sig.params.len()) && self.wide_copy_value(func, a.span(), (*want, got))?;
             if !copied {
                 self.pass(func, a.span(), *want, got)?;
             }

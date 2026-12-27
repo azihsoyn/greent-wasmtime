@@ -1,0 +1,4 @@
+144 10 12 [ 'f9', 'f11', 'f10' ] 9 [ 'f0=0', 'f1=1', 'f2=1' ] [object LRU] [object LRU]
+[ '1:first', '3:nested', '5:tick1', '10:high', '10:tick2', '10:low' ] []
+[ 'y', 'z', 'x' ] 3 [ 'y', 1 ] 3 3 undefined
+[ 'the:3', 'brown:1', 'dog:1' ]

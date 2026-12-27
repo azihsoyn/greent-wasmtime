@@ -495,6 +495,10 @@ impl<'a> Compiler<'a> {
         }
         let args = tps.iter().map(|p| found.get(p).copied().filter(|t| *t != Ty::Null).unwrap_or_else(|| self.unknown())).collect();
         let made = self.instance_for(&name.sym, args)?;
+        if !name.sym.starts_with("__") {
+            let own = self.fns[&made].params.clone();
+            self.note_changes(of, &own);
+        }
         self.fn_value(func, &made)
     }
 

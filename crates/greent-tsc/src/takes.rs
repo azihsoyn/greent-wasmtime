@@ -74,8 +74,10 @@ impl<'a> Compiler<'a> {
         func.scopes.push(HashMap::new());
         let wants = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
         for t in wants {
-            if let Ty::Obj(c) = t {
-                self.flow_unknown(c);
+            match t {
+                Ty::Obj(c) => self.flow_unknown(c),
+                Ty::Fn(f) => self.note_taken(f),
+                _ => {}
             }
         }
         match ty {
