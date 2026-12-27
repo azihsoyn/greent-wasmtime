@@ -288,9 +288,15 @@ impl<'a> Compiler<'a> {
 
     /// The type a read of the variable or field `key` (declared `ty`) gives
     /// here, converting the value on the stack if it is narrowed.
-    pub(super) fn narrowed_read(&self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
+    pub(super) fn narrowed_read(&mut self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
         let (false, Ty::Union(_) | Ty::Obj(_), Some(key)) = (raw, ty, key) else { return ty };
         match func.narrowed(key) {
+            // A group that took no part, or the like.
+            Some(Ty::Str) if func.perhaps.iter().any(|n| self.var_key(func, n).is_some_and(|k| k.0 == key)) && self.lose_strings(func) => {
+                let t = func.temp(ty);
+                func.emit(&format!("local.tee {t}\nref.test (ref $S)\nif (result (ref null $S))\nlocal.get {t}\nref.cast (ref $S)\nelse\nref.null none\nend"));
+                Ty::Str
+            }
             Some(t) => {
                 // An `unknown` can be a record where `t` is an object type.
                 if self.is_unknown(ty) && !matches!(t, Ty::Obj(c) if self.classes[c].object.is_none()) {

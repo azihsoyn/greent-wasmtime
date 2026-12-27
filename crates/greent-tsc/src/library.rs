@@ -189,7 +189,7 @@ impl<'a> Compiler<'a> {
         let spread = args.iter().any(|a| a.spread.is_some());
         let method = &*name.sym;
         if let ("includes" | "indexOf" | "lastIndexOf", [a], false) = (method, &args[..], spread) {
-            if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) {
+            if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) && !(elem == Ty::Str && self.lost_strings()) {
                 return self.search_missing(func, ty, name, &a.expr);
             }
         }

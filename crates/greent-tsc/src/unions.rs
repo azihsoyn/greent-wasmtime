@@ -104,6 +104,7 @@ impl<'a> Compiler<'a> {
             Ty::Num => func.emit("ref.cast (ref $Num)\nstruct.get $Num 0"),
             Ty::Bool => func.emit("ref.cast (ref i31)\ni31.get_s"),
             Ty::Opt => func.emit("call $opt_take"),
+            Ty::Str if self.lost_strings() => func.emit("call $any_text"),
             Ty::Str => func.emit("ref.cast (ref $S)"),
             Ty::Union(_) | Ty::Any => {}
             Ty::Null => func.emit("drop\nref.null none"),
@@ -212,7 +213,7 @@ impl<'a> Compiler<'a> {
         let ty = self.expr(func, e)?;
         let Ty::Union(u) = ty else {
             if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
-                let [null, string] = ["object", "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
+                let [null, string] = [if self.lost_strings() { "undefined" } else { "object" }, "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
                 func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{string}\nend"));
                 return Ok(Ty::Str);
             }
@@ -411,6 +412,7 @@ pub(super) fn to_union_code(t: Ty) -> &'static str {
         Ty::Num => "struct.new $Num\n",
         Ty::Opt => "call $opt_box\n",
         Ty::Bool => "ref.i31\n",
+        Ty::Str => super::strings::TEXT_AS_ANY,
         _ => "",
     }
 }

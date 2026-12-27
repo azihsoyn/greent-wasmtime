@@ -25,6 +25,10 @@ pub(super) enum Missing {
     Key,
     /// `undefined`, for elements too.
     Undefined,
+    /// For strings in an array: `null` (`Spec::lost_strings`).
+    Lost,
+    /// For numbers in an array, where `undefined` counts as NaN: NaN.
+    NaN,
     /// For elements: any value that is false, with the element's type.
     False,
     /// For elements: any value that is true, with the element's type.
@@ -206,19 +210,55 @@ impl Visit for Tested {
     }
 }
 
-/// Whether `m` is `xs[i]` in a loop with the test `i < xs.length`.
-pub(super) fn in_loop(func: &Func, m: &ast::MemberExpr) -> bool {
-    let each = |(i, of): &(String, ast::Expr)| matches!(&m.prop, ast::MemberProp::Computed(c) if matches!(strip(&c.expr), ast::Expr::Ident(x) if *x.sym == **i)) && swc_common::EqIgnoreSpan::eq_ignore_span(of, &*m.obj);
-    func.each_of.iter().flatten().any(each)
+/// A loop over the indexes of an array: `for (let i = 1; i < xs.length - 1; i++)`.
+pub(super) struct Each {
+    pub(super) i: String,
+    pub(super) xs: ast::Expr,
+    /// How far below and above `i` there is an element: 1 and 1.
+    below: f64,
+    above: f64,
 }
 
-/// `i` and `xs`, if `test` is `i < xs.length`.
-pub(super) fn each_of(test: &ast::Expr) -> Option<(String, ast::Expr)> {
-    let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::Lt, left, right, .. }) = strip(test) else { return None };
-    match (strip(left), strip(right)) {
-        (ast::Expr::Ident(i), ast::Expr::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") => Some((i.sym.to_string(), (*m.obj).clone())),
+fn literal(e: &ast::Expr) -> Option<f64> {
+    match strip(e) {
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
         _ => None,
     }
+}
+
+/// Whether `m` is `xs[i]`, or a neighbour such as `xs[i + 1]`, in a loop over
+/// `xs` where it is there.
+pub(super) fn in_loop(func: &Func, m: &ast::MemberExpr) -> bool {
+    let ast::MemberProp::Computed(c) = &m.prop else { return false };
+    let (i, by) = match strip(&c.expr) {
+        ast::Expr::Ident(i) => (i, 0.0),
+        ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub) => match (strip(&b.left), literal(&b.right)) {
+            (ast::Expr::Ident(i), Some(n)) => (i, if b.op == ast::BinaryOp::Add { n } else { -n }),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    func.each_of.iter().flatten().any(|e| *i.sym == *e.i && -e.below <= by && by <= e.above && swc_common::EqIgnoreSpan::eq_ignore_span(&e.xs, &*m.obj))
+}
+
+pub(super) fn each_of(f: &ast::ForStmt) -> Option<Each> {
+    let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::Lt, left, right, .. }) = strip(f.test.as_deref()?) else { return None };
+    let ast::Expr::Ident(i) = strip(left) else { return None };
+    let (of, above) = match strip(right) {
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::Sub => (strip(&b.left), literal(&b.right)?),
+        of => (of, 0.0),
+    };
+    let ast::Expr::Member(m) = of else { return None };
+    if !matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") {
+        return None;
+    }
+    let start = match &f.init {
+        Some(ast::VarDeclOrExpr::VarDecl(v)) => v.decls.iter().find(|d| matches!(&d.name, ast::Pat::Ident(n) if n.id.sym == i.sym)).and_then(|d| literal(d.init.as_deref()?)),
+        _ => None,
+    };
+    // It only counts up.
+    let up = matches!(f.update.as_deref(), Some(ast::Expr::Update(u)) if u.op == ast::UpdateOp::PlusPlus);
+    Some(Each { i: i.sym.to_string(), xs: (*m.obj).clone(), below: start.filter(|_| up).unwrap_or(0.0), above })
 }
 
 impl<'a> Compiler<'a> {
@@ -456,6 +496,13 @@ impl<'a> Compiler<'a> {
         let same = ast::BinExpr { left: Box::new(ident(&name, b.span)), right: other.clone(), ..b.clone() };
         let ty = self.expr(func, &ast::Expr::Bin(same));
         func.scopes.pop();
+        if self.lost_strings() {
+            // The other one can be missing, too.
+            func.emit("else");
+            self.expr(func, other)?;
+            func.emit(if b.op == B::NotEqEq { "ref.is_null\ni32.eqz\nend" } else { "ref.is_null\nend" });
+            return ty.map(Some);
+        }
         func.emit(&format!("else\ni32.const {}\nend", i32::from(b.op == B::NotEqEq)));
         ty.map(Some)
     }
@@ -507,13 +554,19 @@ impl<'a> Compiler<'a> {
             }
         }
         let one = missing == Missing::True && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
-        let typed = flag || one || missing == Missing::False;
+        let nan = missing == Missing::NaN && elem == Ty::Num;
+        let lost = missing == Missing::Lost && elem == Ty::Str;
+        let typed = flag || one || nan || lost || missing == Missing::False;
         let ty = if typed { elem } else { self.optional(elem) };
         func.emit(&format!("{there}if (result {})", self.wt(ty)));
         func.emit(&format!("local.get {v}{items}\nlocal.get {i}\narray.get $A{k}\nelse"));
         if typed {
-            if elem == Ty::Str {
+            if lost {
+                func.emit("ref.null none");
+            } else if elem == Ty::Str {
                 self.string_units(func, if one { vec![0] } else { Vec::new() });
+            } else if nan {
+                func.emit("f64.const nan");
             } else if one {
                 func.emit(if elem == Ty::Num { "f64.const 1" } else { "i32.const 1" });
             } else {

@@ -121,7 +121,7 @@ impl<'a> Compiler<'a> {
             }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
             Ty::Undef if undef => func.emit("drop\ni32.const 1"),
-            Ty::Str if null && self.spec.null_strings && !func.name.starts_with("__") => {
+            Ty::Str if (if self.lost_strings() { undef } else { null }) && self.spec.null_strings && !func.name.starts_with("__") => {
                 if undef && self.spec.no_char {
                     let t = func.temp(Ty::Str);
                     func.emit(&format!("local.tee {t}\nref.is_null\nlocal.get {t}\nglobal.get $no_char\nref.eq\ni32.or"));

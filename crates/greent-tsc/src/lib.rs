@@ -565,6 +565,11 @@ struct Spec {
     /// Whether TypeScript code says that `null` is a string, as in
     /// `null as unknown as string`: tests ask then whether one is.
     null_strings: bool,
+    /// Whether `null_strings` is only for strings that are missing: a group of a
+    /// match that took no part, or `words[i]` past the end. Such a `null` is
+    /// `undefined`, unless `null_casts`.
+    lost_strings: bool,
+    null_casts: bool,
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
     promise_casts: HashSet<TyKey>,
@@ -857,6 +862,9 @@ const OLD: &str = "%old";
 struct Func {
     /// The expression that may give an `Opt` (`opt::id`).
     opt: usize,
+    /// Which read of an element is the object of a member or a method: it
+    /// traps where nothing is there, as this would.
+    receiver: usize,
     name: String,
     kind: Kind,
     /// The class of `this`, in methods and constructors.
@@ -941,7 +949,7 @@ struct Func {
     /// the end of an array: TypeScript takes them for elements.
     past_end: HashSet<String>,
     /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
-    each_of: Vec<Option<(String, ast::Expr)>>,
+    each_of: Vec<Option<records::Each>>,
     /// The only strings that parameters and what is captured (by name), and
     /// constants (by key), can have, as `Class::strings`.
     param_strings: HashMap<String, Vec<String>>,
@@ -995,6 +1003,7 @@ impl Func {
             this_given: None,
             raw: false,
             opt: 0,
+            receiver: 0,
             missing: Default::default(),
             present: None,
             arms_missing: records::Missing::Trap,
@@ -1389,6 +1398,7 @@ impl<'a> Compiler<'a> {
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }
+        out = strings::texts_as_any(out, self.lost_strings());
         // Types last: arrays are added as they are met.
         let mut types = self.types();
         if ["$undef", "$Und"].iter().any(|n| out.contains(n) || types.contains(n)) {
@@ -2228,10 +2238,10 @@ impl<'a> Compiler<'a> {
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
             S::For(f) => {
-                let each = f.test.as_deref().and_then(records::each_of);
+                let each = records::each_of(f);
                 // Not where the body moves on by itself, or changes the array's variable.
                 let set = captures::assigned(&*f.body);
-                let same = |(i, xs): &(String, ast::Expr)| !set.contains(i) && !matches!(strip(xs), ast::Expr::Ident(x) if set.contains(&*x.sym));
+                let same = |e: &records::Each| !set.contains(&e.i) && !matches!(strip(&e.xs), ast::Expr::Ident(x) if set.contains(&*x.sym));
                 func.each_of.push(each.filter(same));
                 func.scopes.push(HashMap::new());
                 // The cells of `let` variables that closures capture: each
@@ -3015,7 +3025,8 @@ impl<'a> Compiler<'a> {
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str if self.spec.null_strings => {
                     let t = func.temp(Ty::Str);
-                    func.emit(&format!("local.tee {t}\nref.is_null\nif\ni32.const 8201\ni32.const 4\ncall $rt_str\nelse\nlocal.get {t}\ncall $str_print\nend"));
+                    let (at, len) = if self.lost_strings() { (8205, 9) } else { (8201, 4) };
+                    func.emit(&format!("local.tee {t}\nref.is_null\nif\ni32.const {at}\ni32.const {len}\ncall $rt_str\nelse\nlocal.get {t}\ncall $str_print\nend"));
                 }
                 Ty::Str => func.emit("call $str_print"),
                 Ty::Union(u) if self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Str | Ty::Bool | Ty::Null | Ty::Undef)) => {
@@ -3179,6 +3190,7 @@ impl<'a> Compiler<'a> {
                 // `null as unknown as string`
                 if let (Ty::Str, false, ast::Expr::Lit(ast::Lit::Null(_))) = (want, self.in_javascript, desugar::uncast(&a.expr)) {
                     self.spec.null_strings = true;
+                    self.spec.null_casts = true;
                     func.emit("ref.null none");
                     return Ok(Ty::Str);
                 }
@@ -3439,6 +3451,7 @@ impl<'a> Compiler<'a> {
             // `name as string` of a `string | null` may still be `null`.
             (Ty::Str, Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.members(u).contains(&Ty::Null) && self.assignable(got, Ty::Str) => {
                 self.spec.null_strings = true;
+                self.spec.null_casts = true;
                 func.emit("ref.cast (ref null $S)");
                 Ok(want)
             }
@@ -3612,6 +3625,11 @@ impl<'a> Compiler<'a> {
         right: &ast::Expr,
     ) -> R<Ty> {
         use ast::BinaryOp as B;
+        if self.as_nan(func, right, op != B::Add || l.numeric() || l == Ty::Opt) {
+            func.missing = records::Missing::NaN;
+        } else if op == B::Add && l == Ty::Str && self.may_be_past_end(func, right, true) {
+            func.missing = records::Missing::Undefined;
+        }
         let (mut r, mut code) = self.aside_opt(func, right)?;
         let mut l = l;
         if let Some(ty) = self.big_binary(func, span, op, l, (r, &code))? {
@@ -4008,7 +4026,13 @@ impl<'a> Compiler<'a> {
                 if let Some(missing) = self.beside_literal(func, b).filter(|_| !li) {
                     func.missing = missing;
                 }
+                if order && self.as_nan(func, &b.left, !li) {
+                    func.missing = records::Missing::NaN;
+                }
                 let (l, left) = self.side(func, &b.left, li)?;
+                if order && self.as_nan(func, &b.right, !ri) {
+                    func.missing = records::Missing::NaN;
+                }
                 let (r, right) = self.side(func, &b.right, ri)?;
                 if l.numeric() && r.numeric() {
                     func.code.push_str(&left);
@@ -4042,6 +4066,16 @@ impl<'a> Compiler<'a> {
         if lack_l {
             func.missing = records::Missing::Undefined;
         }
+        let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
+        if (compares || matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod)) && self.as_nan(func, &b.left, true) {
+            if b.op != B::Add || matches!(self.type_aside(func, &b.right), Ok(t) if t.numeric() || t == Ty::Opt) {
+                func.missing = records::Missing::NaN;
+            }
+        }
+        // `xs[i] + "a"` shows `undefined`.
+        if b.op == B::Add && func.missing == records::Missing::Trap && self.may_be_past_end(func, &b.left, true) && self.type_aside(func, &b.right) == Ok(Ty::Str) {
+            func.missing = records::Missing::Undefined;
+        }
         let mut l = match self.beside_literal(func, b) {
             Some(missing) => self.expr_missing(func, &b.left, missing)?,
             None => self.expr_opt(func, &b.left)?,
@@ -4064,9 +4098,11 @@ impl<'a> Compiler<'a> {
         if lack_r {
             func.missing = records::Missing::Undefined;
         }
+        if compares && self.as_nan(func, &b.right, l.numeric() || l == Ty::Opt) {
+            func.missing = records::Missing::NaN;
+        }
         let (mut r, mut code) = self.aside_opt(func, &b.right)?;
         if l == Ty::Opt || r == Ty::Opt {
-            let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
             let equal = matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq);
             if (l, r) == (Ty::Opt, Ty::Opt) && equal {
                 func.code.push_str(&code);
@@ -4617,7 +4653,8 @@ impl<'a> Compiler<'a> {
             }
             // A default, which is a constant, takes the place of `undefined`.
             if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") && func.name.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
-                if self.takes_undefined(got) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
+                let lost = got == Ty::Str && want == Ty::Str && self.lost_strings() && !callee.starts_with("__") && matches!(strip(a), ast::Expr::Ident(_) | ast::Expr::Member(_));
+                if (self.takes_undefined(got) || lost) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
                     self.or_constant(func, a.span(), (want, got), value)?;
                     continue;
                 }

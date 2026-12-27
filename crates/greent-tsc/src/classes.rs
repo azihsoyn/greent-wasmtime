@@ -1680,6 +1680,9 @@ impl<'a> Compiler<'a> {
             return Ok(Self::number(func, v));
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
+        // Something is asked of what this reads.
+        let asked = func.receiver == super::opt::of_member(m);
+        func.receiver = super::opt::receiver(&m.obj);
         let obj = self.expr(func, &m.obj)?;
         if let Some(ty) = self.shapes_read(func, m, obj)? {
             return Ok(ty);
@@ -1794,8 +1797,23 @@ impl<'a> Compiler<'a> {
         match (obj, &m.prop) {
             (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
+            // `words[i]` past the end, where any string can be.
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if missing == Missing::Trap && self.elem(k) == Ty::Str && !super::records::in_loop(func, m) && !asked && self.lose_strings(func) => {
+                let v = func.temp(obj);
+                func.emit(&format!("local.set {v}"));
+                let i = match self.element_index(func, &c.expr)? {
+                    Some((i, _)) => i,
+                    None => {
+                        self.index(func, &c.expr)?;
+                        let i = func.temp(Ty::Int);
+                        func.emit(&format!("local.set {i}"));
+                        i
+                    }
+                };
+                Ok(self.element_or(func, k, &v, &i, Missing::Lost))
+            }
             // Past the end of an array that can hold `undefined`, too.
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
                 let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
@@ -2218,6 +2236,7 @@ local.set $x
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
             if self.takes_this() && super::untyped::plain(&m.obj) {
+                func.receiver = super::opt::receiver(&m.obj);
                 let ty = self.expr(func, &m.obj)?;
                 self.keep_this(func, ty);
                 func.emit("drop");
@@ -2256,6 +2275,7 @@ local.set $x
             return Ok(ty);
         }
         let start = func.code.len();
+        func.receiver = super::opt::receiver(&m.obj);
         let obj = self.expr_hint(func, &m.obj, hint)?;
         let named;
         let mut p = p;
@@ -2307,7 +2327,7 @@ local.set $x
         if let ("has" | "get" | "delete", [a], false) = (&*p.sym, &c.args[..], self.in_javascript) {
             let of = if let Ty::Obj(o) = obj { self.classes[o].generic.as_ref().filter(|g| matches!(&*g.0, "Map" | "Set")).map(|g| (o, g.1[0])) } else { None };
             let key = of.filter(|(o, _)| (self.at)(self.classes[*o].decl.span).starts_with("library.ts:")).map(|(_, k)| k);
-            if a.spread.is_none() && key.is_some_and(|k| !self.takes_undefined(k)) && self.may_be_past_end(func, &a.expr, false) {
+            if a.spread.is_none() && key.is_some_and(|k| !self.takes_undefined(k)) && self.may_be_past_end(func, &a.expr, false) && !(key == Some(Ty::Str) && self.lost_strings()) {
                 return self.search_missing(func, obj, p, &a.expr);
             }
         }
@@ -2617,6 +2637,7 @@ local.set $x
         let ty = if matches!(&*m.obj, ast::Expr::This(_)) {
             self.this(func, m.span)?
         } else {
+            func.receiver = super::opt::receiver(&m.obj);
             let ty = self.expr(func, &m.obj)?;
             let ty = self.holder(func, &m.obj, ty, &m.prop, sets)?;
             // Of an object that may be undefined, such as an element that was

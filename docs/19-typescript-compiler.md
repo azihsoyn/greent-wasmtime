@@ -102,11 +102,14 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `{ [k: string]: V; a: A }` や `Record<string, V> & { a: A }`、それと同じ形の interface は、一部のプロパティの型を知っている `Record` になる（`__Named`、`records.rs`）。wasm では `Record<string, V>` と同じ struct なので、どちらがどちらの場所に来ても写さずに渡せる。型の分かっているプロパティは、読むときに変換する
 - 関数は、後ろで宣言する `const` を使える（`const f = () => g(); const g = () => 1;`）。その定数を値なしで先に宣言し（`desugar.rs` の `early`）、型は、型を書いていない変数と同じように推測する
 - 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
+- 無い文字列（`split` の足りない部分、当てはまらなかったグループ、範囲の外の `words[i]`）は、`string` 型のまま内部では `null` で持ち、プログラムには `undefined` に見える（`Spec::lost_strings`）。変数・フィールド・引数・戻り値・`Map` のキーのどこに置いてもよい。`.length` やメソッドの呼び出し、`<` での比較はトラップする。`null` を文字列に cast するプログラム（`Spec::null_casts`）では、`null` は `null` のまま
+- 範囲の外の数値は、計算と大小比較では `NaN` になる。`const x = xs[i]` のように変数へ置く所や、`[xs[i - 1], x]` のような配列の中では、今もトラップする
+- `for (let i = 1; i < xs.length - 1; i++)` の中の `xs[i - 1]`・`xs[i]`・`xs[i + 1]` は必ずあるので、無い場合のコードを作らない（`records.rs` の `Each`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
 - クラスは、型引数 `S extends string` がどの文字列かを知らない。そのため `{ [P in S]: V }` は、クラスの中では `Record`、外ではオブジェクトになる。それが理由でコンパイルできないときは、その型をどこでも `Record` にする（`Spec::wide_maps`）
 - `new Machine(table)` の型引数がフィールドから決まらないときは、`const table: Table<S, E>` の別名の引数から取る（`alias_args`）
-- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` は、まだ trap する
+- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` も false になる
 - `v` に型のない `(v = start()) => ...` は、既定値を返すだけの関数を作り、その戻り値の型を使う（`defaults.rs` の `computed`）。その関数は呼ばれない。既定値が名前で使えるのは、ファイルの一番外で 1 回だけ宣言したものに限る
 - `Record` や添字シグネチャのある型を継承する `interface` は、名前の付いた項目を持つ `Record` になる。`interface C<T> extends Iterable<T>` は `[Symbol.iterator]` を持つ（`heirs.rs`）
 - 上のクラスのフィールド（抽象も含む）を下のクラスが getter で実装するとき、またはその逆のとき、その一族は全部 getter で読む。下のクラスのフィールドは `size%stored` という名前で持ち、表示や JSON では `size` に戻る。以前は、上のクラスから読むと違う値が出ていた

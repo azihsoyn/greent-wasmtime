@@ -1,0 +1,48 @@
+1 none
+[ 'a', 'b' ] [ 'a', undefined ] [ undefined, undefined ]
+{ name: 'a', rest: 'b' } { name: 'a', rest: undefined } null
+x undefined
+{ k: 'a', v: '1' } { k: 'a', v: undefined }
+c undefined
+undefined true
+undefined
+empty
+6 111
+NaN
+<a> <undefined>
+3
+2 undefined undefined
+1
+2
+undefined
+NaN 7
+3
+[
+  8,    -2,    2,
+  0,    5,     false,
+  true, false
+] [
+  4,    0,     NaN,
+  0,    3,     false,
+  true, false
+] [
+  NaN,   NaN,   NaN,
+  NaN,   NaN,   false,
+  false, false
+] [
+  NaN,   NaN,   NaN,
+  NaN,   NaN,   false,
+  false, false
+] [
+  NaN,   NaN,   NaN,
+  NaN,   NaN,   false,
+  false, false
+]
+0 NaN
+1a
+a1 aundefined
+NaN NaN
+2
+1 2
+a!b b!undefined undefined!undefined
+abundefined 11

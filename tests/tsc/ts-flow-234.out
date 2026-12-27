@@ -1,0 +1,11 @@
+true 80 x true undefined undefined
+[{"name":"","values":{"debug":"true","port":"80"}},{"name":"db","values":{"host":"x","verbose":"true"}},{"name":"empty","values":{}}]
+{ scheme: 'http', host: 'a.b', port: '80', path: '/x' } {"scheme":"http","host":"a.b","port":"80","path":"/x"} false /x
+{ scheme: 'http', host: 'a.b', port: undefined, path: undefined } {"scheme":"http","host":"a.b"} true /
+{
+  scheme: undefined,
+  host: undefined,
+  port: undefined,
+  path: undefined
+} {} true /
+user 7 a/b a/undefined made 404

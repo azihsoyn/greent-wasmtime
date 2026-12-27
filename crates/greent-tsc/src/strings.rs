@@ -76,10 +76,45 @@ pub(super) fn with_nulls(module: String) -> String {
     const ONE: &str = "(func $str_is (param $s (ref null $S)) (param $c i32) (result i32)\n";
     let same = format!("{SAME}  (if (i32.or (ref.is_null (local.get $a)) (ref.is_null (local.get $b))) (then (return (i32.const 0))))\n");
     let one = format!("{ONE}  (if (ref.is_null (local.get $s)) (then (return (i32.const 0))))\n");
-    module.replacen(SAME, &same, 1).replacen(ONE, &one, 1)
+    // `null` can be the key of a map.
+    const HASH: &str = "(func $hash_str (param $s (ref null $S)) (result i32)\n";
+    let locals = module.split_once(HASH).map_or("", |(_, rest)| &rest[..rest.find("\n").map_or(0, |i| i + 1)]).to_string();
+    let locals = if locals.trim_start().starts_with("(local") { locals } else { String::new() };
+    let hash = format!("{HASH}{locals}");
+    let safe = format!("{hash}  (if (ref.is_null (local.get $s)) (then (return (i32.const 0))))\n");
+    module.replacen(SAME, &same, 1).replacen(ONE, &one, 1).replacen(&hash, &safe, 1)
+}
+
+/// Stands in the code where a string becomes a value of any type.
+pub(super) const TEXT_AS_ANY: &str = "(;text;)\n";
+
+/// Fills in what is done there: with `lost`, `null` becomes `undefined`.
+pub(super) fn texts_as_any(module: String, lost: bool) -> String {
+    let mark = TEXT_AS_ANY.trim_end();
+    if !lost {
+        return module.replace(TEXT_AS_ANY, "").replace(mark, "");
+    }
+    const FUNC: &str = "(func $text_any (param $s (ref null $S)) (result eqref) (if (result eqref) (ref.is_null (local.get $s)) (then (global.get $undef)) (else (local.get $s))))\n";
+    const BACK: &str = "(func $any_text (param $v eqref) (result (ref null $S)) (if (result (ref null $S)) (ref.test (ref $Und) (local.get $v)) (then (ref.null none)) (else (ref.cast (ref $S) (local.get $v)))))\n";
+    module.replace(mark, "call $text_any") + FUNC + BACK
 }
 
 impl Compiler<'_> {
+    /// Whether a string that is `null` is `undefined` to the program.
+    pub(super) fn lost_strings(&self) -> bool {
+        self.spec.lost_strings && !self.spec.null_casts
+    }
+
+    /// Notes that a string can be missing; false if `null` has another meaning.
+    pub(super) fn lose_strings(&mut self, func: &Func) -> bool {
+        if self.in_javascript || func.name.starts_with("__") || self.spec.null_casts {
+            return false;
+        }
+        self.spec.lost_strings = true;
+        self.spec.null_strings = true;
+        true
+    }
+
     /// The string types, inside the module's recursive group. A string has
     /// its length, its units, and before these are joined its two parts. A
     /// joined one has its hash in the place of the first part, once it is
@@ -199,7 +234,7 @@ impl Compiler<'_> {
                 self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
             }
             Ty::Str if self.spec.null_strings && !func.name.starts_with("__") => {
-                let (x, lit) = (func.temp(Ty::Str), self.lit_index("null".encode_utf16().collect()));
+                let (x, lit) = (func.temp(Ty::Str), self.lit_index(if self.lost_strings() { "undefined" } else { "null" }.encode_utf16().collect()));
                 func.emit(&format!("local.tee {x}\nref.is_null\nif (result (ref null $S))\ncall $lit{lit}\nelse\nlocal.get {x}\nend"));
             }
             Ty::Str => {}
