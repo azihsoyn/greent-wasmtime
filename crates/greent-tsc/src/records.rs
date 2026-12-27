@@ -13,6 +13,7 @@ use super::objects::{field_name, Member};
 use super::{strip, Compiler, Func, R, Ty};
 
 const RECORD: &str = "__Record";
+const NAMED: &str = "__Named";
 
 /// What a read of an element or key that may not be there gives.
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -91,6 +92,14 @@ pub(super) fn index_signature(members: &[ast::TsTypeElement]) -> Option<&ast::Ts
         [ast::TsTypeElement::TsIndexSignature(i)] => i.type_ann.as_ref().map(|t| &*t.type_ann),
         _ => None,
     }
+}
+
+/// The type of the values, if `members` have `[k: string]: V`, and the others.
+pub(super) fn index_and_others(members: &[ast::TsTypeElement]) -> Option<(&ast::TsType, Vec<ast::TsTypeElement>)> {
+    let is = |m: &ast::TsTypeElement| matches!(m, ast::TsTypeElement::TsIndexSignature(_));
+    let one = members.iter().find(|m| is(m))?;
+    let others = members.iter().filter(|m| !is(m)).cloned().collect();
+    index_signature(std::slice::from_ref(one)).map(|t| (t, others))
 }
 
 /// The variables that code compares with `undefined` (or `== null`), and those it
@@ -255,9 +264,78 @@ impl<'a> Compiler<'a> {
     pub(super) fn record_value(&self, ty: Ty) -> Option<Ty> {
         let Ty::Obj(c) = ty else { return None };
         match &self.classes[c].generic {
-            Some((g, args)) if g == RECORD => args.first().copied(),
+            Some((g, args)) if g == RECORD || g == NAMED => args.first().copied(),
             _ => None,
         }
+    }
+
+    /// `Record<string, V> & { a: A }`: a record that knows the types of some
+    /// properties.
+    pub(super) fn named_record(&self, span: Span, values: Vec<Ty>, members: Vec<super::objects::Member>) -> R<Ty> {
+        let mut value = self.union_of(values);
+        for m in &members {
+            let there = match m.ty {
+                Ty::Opt => Ty::Num,
+                Ty::Undef => continue,
+                t => self.non_nullish_undefined(t),
+            };
+            if !self.is_unknown(value) && !self.assignable(value, there) {
+                value = self.union_of(vec![value, there]);
+            }
+        }
+        let record = self.record(span, value)?;
+        if members.is_empty() {
+            return Ok(record);
+        }
+        let shape = self.shape(span, members)?;
+        self.wanted.borrow_mut().insert(NAMED.into());
+        self.instance_with(span, "`Record`", (NAMED.into(), vec![self.ty_key(value), self.ty_key(shape)])).map(Ty::Obj)
+    }
+
+    /// The object type with the properties that record `ty` knows.
+    pub(super) fn named_of(&self, ty: Ty) -> Option<usize> {
+        let Ty::Obj(c) = ty else { return None };
+        match &self.classes[c].generic {
+            Some((g, args)) if g == NAMED => args.get(1).and_then(|s| if let Ty::Obj(s) = s { Some(*s) } else { None }),
+            _ => None,
+        }
+    }
+
+    /// The type that property `key` of record `ty` has by its name.
+    fn named_field(&self, ty: Ty, key: &ast::Expr) -> Option<Ty> {
+        let ast::Expr::Lit(ast::Lit::Str(s)) = strip(key) else { return None };
+        self.field(self.named_of(ty)?, &s.value.to_string_lossy()).map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 })
+    }
+
+    /// The class whose wasm type the objects of class `c` have.
+    pub(super) fn wasm_class(&self, c: usize) -> usize {
+        match (&self.classes[c].generic, self.classes[c].parent) {
+            (Some((g, _)), Some(p)) if g == NAMED => p,
+            _ => c,
+        }
+    }
+
+    /// Whether objects can be of class `c` and of none that extends it.
+    pub(super) fn leaf(&self, c: usize) -> bool {
+        self.wasm_class(c) == c && !(0..self.classes.len()).any(|k| self.classes[k].parent == Some(c) && self.wasm_class(k) == k)
+    }
+
+    /// `value` for a property of type `ty`, in a local.
+    fn named_value(&mut self, func: &mut Func, value: &ast::Expr, ty: Ty) -> R<ast::Expr> {
+        let loose = std::mem::replace(&mut self.loose, false);
+        let got = self.init(func, value, Some(ty), Missing::Trap)?;
+        // One that is not `undefined` fits where the values cannot be.
+        let ty = match ty {
+            _ if self.takes_undefined(got) || self.is_unknown(got) => ty,
+            Ty::Opt => Ty::Num,
+            _ => self.non_nullish_undefined(ty),
+        };
+        self.pass(func, value.span(), ty, got)?;
+        self.loose = loose;
+        let name = format!("%rv{}", func.label_ids);
+        func.label_ids += 1;
+        self.bind_local(func, &name, ty);
+        Ok(ident(&name, value.span()))
     }
 
     /// Compiles `e`; if it reads a key or an element, `missing` says what it
@@ -349,7 +427,14 @@ impl<'a> Compiler<'a> {
     /// `r[key]` with `r`, a record of `value`s, on the stack.
     pub(super) fn record_read(&mut self, func: &mut Func, m: &ast::MemberExpr, obj: Ty, value: Ty, missing: Missing) -> R<Ty> {
         let Some(key) = key_of(&m.prop, m.span) else { return self.err(m.span, "this property is not supported yet") };
+        let named = self.named_field(obj, &key);
         let ty = self.accessor(func, m.span, obj, "__get", vec![arg(key)])?;
+        if let Some(field) = named {
+            if ty != Ty::Opt || !field.numeric() && field != Ty::Opt {
+                self.take(func, field);
+            }
+            return Ok(field);
+        }
         if missing != Missing::Trap {
             return Ok(ty);
         }
@@ -515,14 +600,21 @@ impl<'a> Compiler<'a> {
         let Some(value) = self.record_value(of) else { return Ok(None) };
         let any = self.is_unknown(value);
         let loose = std::mem::replace(&mut self.loose, any);
+        let at = key_of(&m.prop, m.span);
+        let named = at.as_ref().and_then(|k| self.named_field(of, k));
         let r = self.bound(func, m, |this, func, of, key| {
             let right = match op {
                 None => right.clone(),
                 Some(op) => {
-                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: m.span, expr: Box::new(key.clone()) });
+                    let key = at.filter(|_| named.is_some()).unwrap_or_else(|| key.clone());
+                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: m.span, expr: Box::new(key) });
                     let left = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: Box::new(of.clone()), prop }));
                     ast::Expr::Bin(ast::BinExpr { span: m.span, op, left, right: Box::new(right.clone()) })
                 }
+            };
+            let right = match named {
+                Some(field) => this.named_value(func, &right, field)?,
+                _ => right,
             };
             let ty = this.expr(func, of)?;
             let ty = this.holder(func, of, ty, &m.prop, true)?;
@@ -741,7 +833,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn record_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, ty: Ty) -> R<Ty> {
         let Ty::Obj(c) = ty else { unreachable!() };
         self.impure(func);
-        let name = self.classes[c].name.clone();
+        let name = self.classes[self.wasm_class(c)].name.clone();
         self.spec.made.insert(name.clone());
         func.emit(&format!("call $new_{name}"));
         func.scopes.push(HashMap::new());
@@ -765,7 +857,11 @@ impl<'a> Compiler<'a> {
                     let from = format!("%r{}", func.label_ids);
                     func.label_ids += 1;
                     self.bind_local(func, &from, got);
-                    if self.record_value(got).is_some() {
+                    if let (Some(of), Some(value)) = (self.record_value(got), self.record_value(ty)) {
+                        if of != value && self.assignable(value, of) {
+                            let wide = self.library_of(func, span, "__recordAs", vec![ident(&from, span)], &[value, of])?;
+                            self.bind_local(func, &from, wide);
+                        }
                         self.expr(func, &this(span))?;
                         self.accessor(func, span, ty, "__copy", vec![arg(ident(&from, span))])?;
                         continue;
@@ -811,6 +907,10 @@ impl<'a> Compiler<'a> {
                 },
             };
             let Some(key) = key else { return self.err(span, "this is not supported in a record yet") };
+            let value = match self.named_field(ty, &key) {
+                Some(field) => self.named_value(func, &value, field)?,
+                None => value,
+            };
             self.expr(func, &this(span))?;
             self.accessor(func, span, ty, "__put", vec![arg(key), arg(value)])?;
             func.emit("drop");
@@ -958,7 +1058,7 @@ impl<'a> Compiler<'a> {
         if k.methods.contains_key(name) || k.methods.contains_key(&format!("get.{name}")) {
             return Some(true);
         }
-        (!self.classes.iter().any(|k| k.parent == Some(c))).then_some(false)
+        (self.leaf(c)).then_some(false)
     }
 
     /// `delete r[key]`.
@@ -1266,7 +1366,7 @@ impl<'a> Compiler<'a> {
         let index = |n: &str| n.starts_with(|c: char| c.is_ascii_digit());
         !self.is_list(ty)
             && !self.open(c)
-            && !self.classes.iter().any(|k| k.parent == Some(c))
+            && self.leaf(c)
             && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0))
     }
 

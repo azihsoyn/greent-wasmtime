@@ -1,0 +1,11 @@
+[
+  'quiet',   'undo',
+  'BOB LEE', 'undo',
+  'CY OZ',   'undo',
+  'CY OZ',   'undo',
+  'quiet',   'undo'
+] 2 5 Zed Oz Zed
+open 0
+open 2
+open 1
+0

@@ -1,0 +1,7 @@
+<h1>HI</h1>
+<p>By <strong>Ann</strong> &amp; <em>co</em> with <code>a &lt; b</code> see <a href="http://x.y?a=1&amp;b=2">docs</a></p>
+<ul><li>x: 1</li><li>y: 2</li></ul>
+<ol><li>one</li><li>two</li></ol>
+<pre class="ts">let x = 1 &lt; 2;</pre>
+<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>
+[ { t: 'h', level: 2, kids: [ [Object], [Object] ] } ]

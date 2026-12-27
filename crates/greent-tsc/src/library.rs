@@ -519,7 +519,7 @@ impl<'a> Compiler<'a> {
                 // Whether a value is of a class that nothing extends compares
                 // two numbers; whether it is a `$O` is a call into the runtime.
                 const MOST: usize = 12;
-                let last = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c)));
+                let last = (0..self.classes.len()).filter(|&c| self.leaf(c));
                 for c in last.filter(|&c| !self.classes[c].name.starts_with("__") && Some(c) != self.bigint_class()).take(MOST) {
                     let c = self.cname(c);
                     let _ = writeln!(objects, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref ${c}) (local.get $v))))))");

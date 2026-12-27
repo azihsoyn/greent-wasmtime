@@ -2033,7 +2033,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=54 {
+    for i in 1..=55 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2051,7 +2051,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=143 {
+    for i in 1..=161 {
         run(&format!("ts-flow-{i}"));
     }
 }

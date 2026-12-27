@@ -862,7 +862,7 @@ impl<'a> Compiler<'a> {
             const MOST: usize = 8;
             let with = has.iter().map(|h| h.0).chain(fields.iter().map(|f| f.0)).chain(accessors.iter().map(|a| a.0));
             let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied());
-            let mut with: Vec<usize> = with.filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
+            let mut with: Vec<usize> = with.filter(|&c| self.leaf(c)).collect();
             self.likely_first(&mut with);
             func.emit("block $known (result i32)");
             for c in with.into_iter().take(MOST) {
@@ -1036,7 +1036,7 @@ impl<'a> Compiler<'a> {
     /// `Array` and that no other class extends.
     fn list_store(&mut self, func: &mut Func) {
         for c in 0..self.classes.len() {
-            if !self.is_list(Ty::Obj(c)) || self.classes.iter().any(|k| k.parent == Some(c)) {
+            if !self.is_list(Ty::Obj(c)) || !self.leaf(c) {
                 continue;
             }
             let class = self.cname(c);

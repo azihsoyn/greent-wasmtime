@@ -185,7 +185,7 @@ impl<'a> Compiler<'a> {
         }
         let mut grows = arrays.iter().filter(|a| a.1).map(|a| format!("$V{}", a.0));
         grows.by_ref().take(1).for_each(|t| none(out, &t));
-        let mut last: Vec<usize> = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c))).collect();
+        let mut last: Vec<usize> = (0..self.classes.len()).filter(|&c| self.leaf(c)).collect();
         self.likely_first(&mut last);
         for c in last.into_iter().take(MOST) {
             let _ = writeln!(out, "(if (ref.test (ref ${}) (local.get $v)) (then (return (i32.const {c}))))", self.cname(c));
@@ -417,7 +417,7 @@ impl<'a> Compiler<'a> {
         }
         // Those of the classes that extend `Array`; a class that no other
         // extends needs only one test.
-        for c in (0..count).filter(|&c| self.is_list(Ty::Obj(c)) && self.classes.iter().all(|k| k.parent != Some(c))) {
+        for c in (0..count).filter(|&c| self.is_list(Ty::Obj(c)) && self.leaf(c)) {
             let n = self.cname(c);
             let (i, _) = self.field(c, "__l").expect("every list has it");
             let _ = writeln!(out, "(if (ref.test (ref ${n}) (local.get $v)) (then (return (call $v_at (struct.get ${n} {i} (ref.cast (ref ${n}) (local.get $v))) (local.get $i)))))");

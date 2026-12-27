@@ -1,0 +1,4 @@
+{ type Props = Record<string, unknown> & { kids?: string[] }; const f = (p: { n: number } | null) => { const { n, ...rest } = (p ?? {}) as Props; return [n, rest]; }; console.log(f({ n: 1 }), f(null)); }
+{ type Props = Record<string, unknown> & { kids?: string[] }; const f = <P extends object>(p?: (P & { key?: number }) | null) => { const { key, ...rest } = (p ?? {}) as Props & { key?: number }; return [key, rest]; }; console.log(f({ n: 1, key: 2 }), f(null), f({ s: "a" }), f()); }
+{ type Props = Record<string, unknown>; const f = <P extends object>(p?: P | null) => { const all = (p ?? {}) as Props; return Object.keys(all); }; console.log(f({ n: 1, key: 2 }), f(null), f({ s: "a" }), f()); }
+{ type Props = Record<string, unknown>; const f = (p: object) => { const all = p as Props; return Object.keys(all).length + String(all.n); }; console.log(f({ n: 1, key: 2 }), f({})); }

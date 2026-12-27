@@ -1,0 +1,4 @@
+[ 'ok', 'ok', 'ok' ]
+[ 'u1: version 1, but there is 2' ]
+true Bob 3 2/5 3
+[ 'Anna', 'Bob' ] [ { id: 'd1', version: 1, title: 'T', owner: 'u1', tags: [ 'x' ] } ] [ 'new Ann@1', 'new Bob@1', 'old Anna@2', 'no u9' ]

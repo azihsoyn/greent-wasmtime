@@ -1,0 +1,3 @@
+{ type C<P> = (p: P) => string; const h = <P extends object>(t: string | C<P>, p?: P | null) => typeof t === "string" ? t : p ? t(p) : "-"; const B: C<{ n: number }> = (p) => "" + p.n; console.log(h(B, { n: 1 }), h(B), h(B, null)); }
+{ type C<P> = (p: P) => string; const h = <P extends object>(t: string | C<P>, p?: P | null) => typeof t === "string" ? t : p ? t(p) : "-"; console.log(h("a"), h("a", null), h("b", { x: 1 })); }
+{ type C<P> = (p: P) => string; const h = <P extends object>(t: string | C<P>, p?: (P & { key?: number }) | null) => typeof t === "string" ? t + Object.keys(p ?? {}) : p ? t(p) : "-"; const B: C<{ n: number }> = (p) => "" + p.n; console.log(h("a", null), h(B, { n: 1, key: 2 }), h("b", { x: 1 }), h("c", { x: 1, key: 3 })); }

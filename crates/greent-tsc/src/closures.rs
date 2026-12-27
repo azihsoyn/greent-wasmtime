@@ -287,6 +287,7 @@ impl<'a> Compiler<'a> {
             (Ty::Fn(w), Ty::Fn(g)) => w == g,
             (Ty::Union(u), Ty::Fn(_)) => self.members(u).contains(&got),
             (Ty::Obj(_), Ty::Union(_)) => false,
+            _ if self.promise_goes(want, got).is_some() => false,
             _ => true,
         }
     }

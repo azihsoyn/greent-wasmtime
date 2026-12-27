@@ -69,6 +69,15 @@ impl Compiler<'_> {
                     return None;
                 }
                 let is = match self.type_of_path(func, x)? {
+                    // `number | null` is never a string.
+                    Ty::Opt if !matches!(&*name, "number") => false,
+                    Ty::Union(u) if name == "string" => {
+                        let other = |t: &Ty| matches!(t, Ty::Int | Ty::Num | Ty::Opt | Ty::Bool | Ty::Null | Ty::Undef | Ty::Fn(_) | Ty::Arr(_));
+                        if self.is_unknown(Ty::Union(u)) || !self.members(u).iter().all(other) {
+                            return None;
+                        }
+                        false
+                    }
                     Ty::Int | Ty::Num => name == "number",
                     Ty::Str => name == "string",
                     Ty::Bool => name == "boolean",

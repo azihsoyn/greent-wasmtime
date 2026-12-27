@@ -41,7 +41,7 @@ impl<'a> Compiler<'a> {
             Ty::Null => "nullref".into(),
             Ty::Undef => "(ref null $Und)".into(),
             Ty::Obj(c) if self.open(c) => "(ref null $O)".into(),
-            Ty::Obj(c) => format!("(ref null $C_{})", self.classes[c].name),
+            Ty::Obj(c) => format!("(ref null ${})", self.cname(c)),
             Ty::Str => "(ref null $S)".into(),
             Ty::Arr(a) if self.grows(a) => format!("(ref null $V{a})"),
             Ty::Arr(a) => format!("(ref null {})", super::typed::array_name(a)),
@@ -111,7 +111,7 @@ impl<'a> Compiler<'a> {
             || (want.numeric() && got.numeric())
             || match (want, got) {
                 (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), Ty::Null) => true,
-                (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
+                (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.wasm_class(a) == self.wasm_class(b) || self.conforms(a, b) || self.promise_goes(want, got).is_some(),
                 (Ty::Union(u), g) => self.in_union(u, g),
                 // `Circle | Square` as a `Shape`.
                 (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript => self.members(u).iter().all(|m| matches!(m, Ty::Obj(_) | Ty::Null) && self.assignable(want, *m)),
@@ -251,6 +251,8 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     match self.ty(t)? {
+                        // That of a condition is `never`.
+                        Ty::Void if self.is_condition(t) => {}
                         Ty::Void => members.push(Ty::Undef),
                         ty => members.push(ty),
                     }
@@ -605,7 +607,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn cname(&self, c: usize) -> String {
-        format!("C_{}", self.classes[c].name)
+        format!("C_{}", self.classes[self.wasm_class(c)].name)
     }
 
     pub(super) fn method_decl(&self, c: usize, name: &str) -> Option<&'a ast::Function> {
@@ -978,6 +980,10 @@ impl<'a> Compiler<'a> {
             func.opt = super::opt::id(e);
         }
         let r = self.expr_hint_in(func, e, hint);
+        let r = match (r, hint) {
+            (Ok(got @ Ty::Arr(_)), Some(want)) => self.fresh_as(func, e, want, got),
+            (r, _) => r,
+        };
         self.in_javascript = before;
         r
     }
@@ -1088,6 +1094,7 @@ impl<'a> Compiler<'a> {
             Some(Ty::Union(u)) => {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
+                    ast::Expr::Member(b) if super::desugar::names_built_in(b) => matches!(m, Ty::Fn(_)),
                     ast::Expr::Array(a) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c) && self.fits_tuple(a, *c)),
                     ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)) || self.record_value(*m).is_some(),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
@@ -1640,6 +1647,12 @@ impl<'a> Compiler<'a> {
                 let unknown = self.unknown();
                 self.coerce(func, m.span, unknown, ty)?;
                 return Ok(unknown);
+            }
+            // What a type parameter stands for may lack an optional field of
+            // the type that the parameter extends.
+            if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) && !self.in_javascript && (!self.env().is_empty() || self.classes[c].fields.is_empty()) && !self.is_tuple(c) {
+                func.emit("drop\nglobal.get $undef");
+                return Ok(Ty::Undef);
             }
             return self.err(m.prop.span(), format!("`{}` has no field `{name}`", self.classes[c].shown));
         }

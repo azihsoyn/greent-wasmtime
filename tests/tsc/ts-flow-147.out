@@ -1,0 +1,8 @@
+ANN 31 2 undefined [ 2020, 1, 2 ]
+false [
+  { path: [ 'name' ], message: 'at least 2 characters' },
+  { path: [ 'age' ], message: 'expected integer' },
+  { path: [ 'tags', 1 ], message: 'expected string, got number' },
+  { path: [ 'joined' ], message: 'expected string, got null' }
+]
+(root): expected array

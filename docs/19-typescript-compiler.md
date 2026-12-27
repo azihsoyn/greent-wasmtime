@@ -99,6 +99,11 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `type Token<T> = symbol & { [brand]: T }` のような印付きの型は、値としては symbol や文字列のまま。`T` は変数ごとに覚えておき、`get<T>(t: Token<T>): T` を呼ぶときに使う（`phantom.rs`）
 - `k === "amount" ? f(e[k]) : ...` の `e[k]` は `e["amount"]` に置き換える（`known_keys.rs`）。`w[kind](v)` は、引数の合うメソッドごとの呼び出しに分け、実行時に名前で選ぶ
 - `{ ... } as const` の表を `Record` を取る関数に渡すと、その場で `Record` を作って渡す。表に書き込む関数を呼んでも、元の表は変わらない（TypeScript の型では、書き込みは普通できない）
+- `{ [k: string]: V; a: A }` や `Record<string, V> & { a: A }`、それと同じ形の interface は、一部のプロパティの型を知っている `Record` になる（`__Named`、`records.rs`）。wasm では `Record<string, V>` と同じ struct なので、どちらがどちらの場所に来ても写さずに渡せる。型の分かっているプロパティは、読むときに変換する
+- `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
+- `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
+- 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
+- `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない

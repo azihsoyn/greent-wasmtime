@@ -1,0 +1,4 @@
+{ type V = { t: string }; type C = string | V | C[]; const h = (t: string, ...c: C[]): V => ({ t: t + c.map((x) => (Array.isArray(x) ? x.length : "-")).join() }); const xs = [1, 2]; console.log(h("a", xs.map((x) => h("i" + x))), h("b", xs.length ? xs.map((x) => h("i" + x)) : h("c"))); }
+{ type V = { t: string }; type C = string | V | C[]; const f = (c: C) => (Array.isArray(c) ? c.length : -1); const xs = [1, 2]; console.log(f(xs.length ? xs.map((x): V => ({ t: "i" + x })) : "s")); }
+{ type V = { t: string }; type C = string | V | C[]; const xs = [1, 2]; const c: C = xs.length ? xs.map((x): V => ({ t: "i" + x })) : "s"; console.log(c); }
+{ type P = { n: number }; const f = (p?: P) => Object.keys(p ?? {}); console.log(f(), f({ n: 1 })); const g = (p?: P) => { const { n } = p ?? {}; return n; }; console.log(g(), g({ n: 2 })); }

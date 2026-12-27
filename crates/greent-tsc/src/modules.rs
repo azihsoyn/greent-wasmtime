@@ -441,6 +441,9 @@ impl Joiner<'_> {
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
             return Ok(module);
         }
+        if name != "library.ts" && !name.starts_with("node:") {
+            module.visit_mut_with(&mut super::own_name::OwnName);
+        }
         let mut simpler = desugar::File::default();
         module.visit_mut_with(&mut simpler);
         let mut generators = resume::Rewrite::default();

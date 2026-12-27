@@ -156,6 +156,16 @@ fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
     Some(keyword(kind, b.span))
 }
 
+/// `x` of `x as A as B`.
+pub(super) fn uncast(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => uncast(&p.expr),
+        ast::Expr::TsAs(a) => uncast(&a.expr),
+        ast::Expr::TsNonNull(n) => uncast(&n.expr),
+        e => e,
+    }
+}
+
 /// `(x) => f(x)`
 pub(super) fn passing(f: &ast::Expr) -> ast::Expr {
     let (span, x) = (f.span(), "%x");
@@ -163,6 +173,34 @@ pub(super) fn passing(f: &ast::Expr) -> ast::Expr {
     let body = call(f.clone(), vec![ident(x, span)], span);
     let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
+/// `(x0, x1) => f(x0, x1)`
+pub(super) fn passing_all(f: &ast::Expr, count: usize) -> ast::Expr {
+    let (span, names) = (f.span(), (0..count).map(|i| format!("%x{i}")).collect::<Vec<_>>());
+    let params = names.iter().map(|x| ast::Pat::Ident(name(x, span).into())).collect();
+    let body = call(f.clone(), names.iter().map(|x| ident(x, span)).collect(), span);
+    let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
+/// Whether `m` is one of the functions of `built_in`.
+pub(super) fn names_built_in(m: &ast::MemberExpr) -> bool {
+    matches!((&*m.obj, &m.prop), (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) if built_in(&of.sym, &p.sym).is_some())
+}
+
+/// How many arguments a function of the language takes that can be a value
+/// where the type of a function is expected.
+pub(super) fn built_in(of: &str, name: &str) -> Option<usize> {
+    Some(match (of, name) {
+        ("Math", "max" | "min" | "hypot") => usize::MAX,
+        ("Object", "is") | ("Math", "atan2" | "pow" | "imul") | ("Number", "parseInt") => 2,
+        ("Object", "keys" | "values" | "entries") | ("Array", "isArray") | ("JSON", "parse" | "stringify") => 1,
+        ("Number", "isInteger" | "isSafeInteger" | "isNaN" | "isFinite" | "parseFloat") => 1,
+        ("Date", "now") | ("Math", "random") => 0,
+        ("Math", "abs" | "acos" | "asin" | "atan" | "cbrt" | "ceil" | "cos" | "exp" | "floor" | "fround" | "log" | "log10" | "log2" | "round" | "sign" | "sin" | "sqrt" | "tan" | "tanh" | "trunc") => 1,
+        _ => return None,
+    })
 }
 
 /// The type of what a call of a function of the language gives, by its name.
@@ -460,7 +498,12 @@ impl File {
         };
         let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
         // A function as the default gets the types of its parameters from it.
-        if let (Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_)), ast::Pat::Ident(b)) = (&default, &mut pat) {
+        let function = |e: &ast::Expr| match e {
+            ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+            ast::Expr::Member(m) => names_built_in(m),
+            _ => false,
+        };
+        if let (true, ast::Pat::Ident(b)) = (default.as_ref().is_some_and(function), &mut pat) {
             b.type_ann = t.clone();
         }
         let temp = self.temp();
@@ -556,7 +599,13 @@ impl File {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
-            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_)) && uses(init, &b.id.sym)
+            let kind = match &**init {
+                ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_) => true,
+                // `const sub: Sub = { run() { ... sub ... } }`
+                ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Cond(_) => b.type_ann.is_some(),
+                _ => false,
+            };
+            kind && uses(init, &b.id.sym)
         };
         let mut i = 0;
         while i < stmts.len() {
@@ -829,9 +878,23 @@ impl VisitMut for File {
         }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
             // `interface D { [k: string]: V }` is a record, as with `type`.
-            if i.extends.is_empty() && super::records::index_signature(&i.body.body).is_some() {
+            let named = i.extends.iter().all(|e| matches!(&*e.expr, ast::Expr::Ident(_)));
+            if named && super::records::index_and_others(&i.body.body).is_some() {
                 let members = i.body.body.clone();
-                let type_ann = Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span: i.span, members }));
+                let own = Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span: i.span, members }));
+                let mut types: Vec<Box<ast::TsType>> = Vec::new();
+                for e in &i.extends {
+                    let ast::Expr::Ident(of) = &*e.expr else { unreachable!("as checked") };
+                    let of = ast::TsTypeRef { span: e.span, type_name: ast::TsEntityName::Ident(of.clone()), type_params: e.type_args.clone() };
+                    types.push(Box::new(ast::TsType::TsTypeRef(of)));
+                }
+                let type_ann = if types.is_empty() {
+                    own
+                } else {
+                    types.push(own);
+                    let all = ast::TsIntersectionType { span: i.span, types };
+                    Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(all)))
+                };
                 *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl {
                     span: i.span,
                     declare: false,

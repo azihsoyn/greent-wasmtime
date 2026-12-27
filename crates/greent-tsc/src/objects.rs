@@ -379,7 +379,7 @@ impl<'a> Compiler<'a> {
                     (&i.id, ObjectDecl { type_params: &i.type_params, extends: &i.extends, members: &i.body.body })
                 }
                 ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => match super::strip_ts(&t.type_ann) {
-                    ast::TsType::TsTypeLit(l) if super::records::index_signature(&l.members).is_none() => {
+                    ast::TsType::TsTypeLit(l) if super::records::index_and_others(&l.members).is_none() => {
                         (&t.id, ObjectDecl { type_params: &t.type_params, extends: &[], members: &l.members })
                     }
                     _ => {
@@ -412,6 +412,17 @@ impl<'a> Compiler<'a> {
         self.add_class(name, shown, self.no_class, generic);
         let c = self.classes.last_mut().expect("added above");
         (c.object, c.env) = (Some(object), env);
+    }
+
+    /// Whether `t` is a `A extends B ? X : Y`, or the name of one.
+    pub(super) fn is_condition(&self, t: &ast::TsType) -> bool {
+        match super::strip_ts(t) {
+            ast::TsType::TsConditionalType(_) => true,
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) => {
+                self.aliases.get(&*i.sym).is_some_and(|a| matches!(super::strip_ts(&a.type_ann), ast::TsType::TsConditionalType(_)))
+            }
+            _ => false,
+        }
     }
 
     /// Whether nothing can have type `t`: `{ ok: true; value: T }` with `never`
@@ -549,6 +560,11 @@ impl<'a> Compiler<'a> {
         if let Some(v) = super::records::index_signature(&l.members) {
             return self.record(l.span, self.ty(v)?);
         }
+        if let Some((v, others)) = super::records::index_and_others(&l.members) {
+            let mut members = Vec::new();
+            self.add_members(&others, &mut members)?;
+            return self.named_record(l.span, vec![self.ty(v)?], members);
+        }
         let mut members = Vec::new();
         self.add_members(&l.members, &mut members)?;
         self.shape(l.span, members)
@@ -561,8 +577,24 @@ impl<'a> Compiler<'a> {
             match self.ty(of)? {
                 ty @ (Ty::Str | Ty::Num | Ty::Bool) => return Ok(ty),
                 ty if self.is_bigint(ty) || self.is_symbol(ty) => return Ok(ty),
+                // `P & { children?: Child }` with `any` for `P` is `any`.
+                ty if self.is_unknown(ty) => return Ok(ty),
                 _ => {}
             }
+        }
+        let parts: Vec<Ty> = t.types.iter().map(|t| self.ty(t)).collect::<R<_>>()?;
+        if parts.iter().any(|p| self.record_value(*p).is_some()) && parts.iter().all(|p| matches!(p, Ty::Obj(_))) {
+            let mut members = Vec::new();
+            for p in &parts {
+                let Ty::Obj(c) = *p else { unreachable!("as checked") };
+                let own = match (self.named_of(*p), self.record_value(*p)) {
+                    (Some(s), _) => self.object_members(s, t.span)?,
+                    (None, Some(_)) => continue,
+                    _ => self.members_of(c, t.span)?,
+                };
+                members = self.with_members(members, &own).or_else(|(name, _)| self.err(t.span, format!("`{name}` has two types")))?;
+            }
+            return self.named_record(t.span, parts.iter().filter_map(|p| self.record_value(*p)).collect(), members);
         }
         // `(A | B) & C` is `A & C | B & C`.
         let mut all: Vec<Vec<Member>> = vec![Vec::new()];
@@ -982,11 +1014,12 @@ impl<'a> Compiler<'a> {
 
     /// Whether nothing extends class `c`.
     pub(super) fn last(&self, c: usize) -> bool {
-        self.classes.iter().all(|k| k.parent != Some(c))
+        self.leaf(c)
     }
 
     /// Whether the `eqref` on the stack is a value of class `c`.
     pub(super) fn is_class(&self, c: usize) -> String {
+        let c = self.wasm_class(c);
         if self.open(c) || !self.last(c) { self.call_access(Access::Is(c)) } else { format!("ref.test (ref ${})", self.cname(c)) }
     }
 
@@ -1031,6 +1064,7 @@ impl<'a> Compiler<'a> {
             (Ty::Int, Ty::Opt) => "f64.convert_i32_s\n".into(),
             (Ty::Undef, Ty::Opt) => format!("drop\n{}\n", super::opt::UNDEFINED),
             (Ty::Union(_), Ty::Union(_)) => String::new(),
+            (Ty::Obj(_), _) if self.promise_goes(to, from).is_some() => self.promise_as(self.promise_goes(to, from).expect("just checked")),
             (from, Ty::Union(_)) => unions::to_union_code(from).into(),
             (Ty::Union(_), to) => {
                 let mut f = Func::new("", Kind::Plain, Ty::Void);
@@ -2378,7 +2412,13 @@ impl<'a> Compiler<'a> {
             }
         }
         if fields.iter().all(|f| f.1.is_none()) {
-            return None;
+            // `c.nullable` where `c` is a `T[K]`: the type that `T` extends
+            // has it, but none of those that it stands for here.
+            if fields.is_empty() || self.env().is_empty() {
+                return None;
+            }
+            func.emit("drop\nglobal.get $undef");
+            return Some(Ty::Undef);
         }
         let all: Vec<Ty> = fields.iter().map(|f| f.2).collect();
         let ty = if all.iter().all(|t| *t == Ty::Int) { Ty::Int } else { self.union_of(all) };

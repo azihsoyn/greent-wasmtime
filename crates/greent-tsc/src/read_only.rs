@@ -15,9 +15,21 @@ const READS: [&str; 26] = [
     "lastIndexOf", "map", "reduce", "reduceRight", "slice", "some", "toReversed", "toSorted", "toSpliced", "toString", "with", "toLocaleString",
 ];
 
+/// The same for a `Map` or a `Set`.
+const LOOKS: [&str; 6] = ["entries", "forEach", "get", "has", "keys", "values"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Array,
+    Record,
+    Map,
+    Set,
+}
+
 /// Whether the variable `name` is used in another way.
 struct Uses<'n> {
     name: &'n str,
+    kind: Kind,
     /// The parameters that are arrays.
     arrays: Vec<String>,
     others: bool,
@@ -34,8 +46,60 @@ impl Visit for Uses<'_> {
         self.others |= i.sym == *self.name;
     }
 
+    fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        // `r === null`.
+        let none = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Lit(ast::Lit::Null(_))) || matches!(super::strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined");
+        let equal = matches!(b.op, ast::BinaryOp::EqEq | ast::BinaryOp::NotEq | ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq);
+        if equal && (self.is(&b.left) && none(&b.right) || none(&b.left) && self.is(&b.right)) {
+            return;
+        }
+        b.left.visit_with(self);
+        if !(self.kind == Kind::Record && b.op == ast::BinaryOp::In && self.is(&b.right)) {
+            b.right.visit_with(self);
+        }
+    }
+
+    fn visit_spread_element(&mut self, s: &ast::SpreadElement) {
+        if !(self.kind == Kind::Record && self.is(&s.expr)) {
+            s.visit_children_with(self);
+        }
+    }
+
+    fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
+        f.left.visit_with(self);
+        if !(self.kind == Kind::Record && self.is(&f.right)) {
+            f.right.visit_with(self);
+        }
+        f.body.visit_with(self);
+    }
+
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let ast::Callee::Expr(f) = &c.callee {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
+                let of = |name: &str| matches!(&**obj, ast::Expr::Ident(o) if *o.sym == *name);
+                let looks = match self.kind {
+                    Kind::Array => false,
+                    Kind::Record => {
+                        of("Object") && matches!(&*p.sym, "keys" | "values" | "entries" | "hasOwn") || of("JSON") && &*p.sym == "stringify" || of("console")
+                    }
+                    Kind::Map | Kind::Set => of("console"),
+                };
+                if looks {
+                    c.args.iter().filter(|a| !self.is(&a.expr)).cloned().collect::<Vec<_>>().visit_with(self);
+                    return;
+                }
+                if matches!(self.kind, Kind::Map | Kind::Set) && self.is(obj) && LOOKS.contains(&&*p.sym) {
+                    let gets = |a: &ast::ExprOrSpread| match super::strip(&a.expr) {
+                        ast::Expr::Arrow(f) => f.params.len() > 2 || f.params.iter().any(|p| matches!(p, ast::Pat::Rest(_))),
+                        ast::Expr::Fn(_) => true,
+                        _ => false,
+                    };
+                    if &*p.sym != "forEach" || !c.args.iter().any(gets) {
+                        c.args.visit_with(self);
+                        return;
+                    }
+                }
+            }
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
                 // A callback with three parameters gets the array.
                 let gets = |a: &ast::ExprOrSpread| match super::strip(&a.expr) {
@@ -44,7 +108,7 @@ impl Visit for Uses<'_> {
                     _ => false,
                 };
                 let array = matches!(super::strip(obj), ast::Expr::Ident(i) if self.arrays.iter().any(|a| *a == *i.sym));
-                if array && READS.contains(&&*p.sym) && !(self.is(obj) && c.args.iter().any(gets)) {
+                if self.kind == Kind::Array && array && READS.contains(&&*p.sym) && !(self.is(obj) && c.args.iter().any(gets)) {
                     // These call it before they return.
                     if !self.is(obj) {
                         obj.visit_with(self);
@@ -57,7 +121,7 @@ impl Visit for Uses<'_> {
                     }
                     return;
                 }
-                if self.is(obj) && READS.contains(&&*p.sym) && !c.args.iter().any(gets) {
+                if self.kind == Kind::Array && self.is(obj) && READS.contains(&&*p.sym) && !c.args.iter().any(gets) {
                     c.args.visit_with(self);
                     return;
                 }
@@ -68,7 +132,9 @@ impl Visit for Uses<'_> {
 
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         match &m.prop {
-            ast::MemberProp::Ident(p) if self.is(&m.obj) && &*p.sym == "length" => {}
+            ast::MemberProp::Ident(p) if self.is(&m.obj) && self.kind == Kind::Array && &*p.sym == "length" => {}
+            ast::MemberProp::Ident(p) if self.is(&m.obj) && matches!(self.kind, Kind::Map | Kind::Set) && &*p.sym == "size" => {}
+            ast::MemberProp::Ident(_) if self.is(&m.obj) && self.kind == Kind::Record => {}
             ast::MemberProp::Computed(k) if self.is(&m.obj) => k.visit_with(self),
             _ => m.visit_children_with(self),
         }
@@ -91,7 +157,7 @@ impl Visit for Uses<'_> {
     }
 
     fn visit_expr_or_spread(&mut self, a: &ast::ExprOrSpread) {
-        if a.spread.is_none() || !self.is(&a.expr) {
+        if a.spread.is_none() || !self.is(&a.expr) || self.kind == Kind::Record {
             a.visit_children_with(self);
         }
     }
@@ -134,6 +200,26 @@ impl Visit for Named<'_> {
 }
 
 impl Compiler<'_> {
+    /// Makes the array on the stack, the value of `e`, one with wider elements
+    /// if a `want` needs that, and `e` has just made it: nothing else has it.
+    pub(super) fn fresh_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty, got: Ty) -> R<Ty> {
+        const MAKES: [&str; 9] = ["concat", "filter", "flat", "flatMap", "map", "slice", "toReversed", "toSorted", "toSpliced"];
+        let ast::Expr::Call(c) = super::strip(e) else { return Ok(got) };
+        let ast::Callee::Expr(f) = &c.callee else { return Ok(got) };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return Ok(got) };
+        if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) {
+            return Ok(got);
+        }
+        let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
+        let lists: Vec<Ty> = all.into_iter().filter(|t| matches!(t, Ty::Arr(_))).collect();
+        let &[to @ Ty::Arr(k)] = &lists[..] else { return Ok(got) };
+        if !self.copies_items((to, got)) || !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+            return Ok(got);
+        }
+        self.library_call_as(func, c.span, "__array_filterAs", got, Vec::new(), self.elem(k))?;
+        Ok(to)
+    }
+
     /// Copies the array on the stack, a `got`, for parameter `i` of function
     /// `name` if that is an array of a wider type that is only read.
     pub(super) fn wide_copy_of(&mut self, func: &mut Func, span: Span, (name, i): (&str, usize), types: (Ty, Ty)) -> R<bool> {
@@ -156,12 +242,28 @@ impl Compiler<'_> {
         self.copy_items(func, span, &all, i, types)
     }
 
-    /// Whether these are arrays of which one can hold the items of the other.
+    /// Whether these are arrays, records, maps or sets of which one can hold
+    /// the items of the other, or a record and an object with such fields.
     fn copies_items(&self, (want, got): (Ty, Ty)) -> bool {
-        let (Ty::Arr(to), Ty::Arr(from)) = (want, got) else { return false };
-        if to == from || self.in_javascript {
+        if want == got || self.in_javascript {
             return false;
         }
+        if let Some(to) = self.record_value(want) {
+            let of = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+            return match (self.record_value(got), got) {
+                (Some(from), _) => self.assignable(to, from),
+                (None, Ty::Obj(c)) => {
+                    self.classes[c].object.is_some()
+                        && !self.is_tuple(c)
+                        && self.classes[c].fields.iter().all(|(n, t)| !n.contains(['.', '#', '%', '@']) && self.assignable(to, of(*t)))
+                }
+                _ => false,
+            };
+        }
+        if let Some((_, to, from)) = self.collections(want, got) {
+            return to.iter().zip(&from).all(|(t, f)| self.assignable(*t, *f));
+        }
+        let (Ty::Arr(to), Ty::Arr(from)) = (want, got) else { return false };
         let (to, from) = (self.elem(to), self.elem(from));
         self.is_unknown(to) || self.is_unknown(from) || matches!(to, Ty::Union(u) if match from {
             Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m)),
@@ -169,22 +271,59 @@ impl Compiler<'_> {
         })
     }
 
+    /// The type arguments of two that are both a `Map` or both a `Set`.
+    fn collections(&self, want: Ty, got: Ty) -> Option<(Kind, Vec<Ty>, Vec<Ty>)> {
+        let (Ty::Obj(w), Ty::Obj(g)) = (want, got) else { return None };
+        let (Some((a, to)), Some((b, from))) = (&self.classes[w].generic, &self.classes[g].generic) else { return None };
+        let kind = match a.as_str() {
+            "Map" => Kind::Map,
+            "Set" => Kind::Set,
+            _ => return None,
+        };
+        (a == b).then(|| (kind, to.clone(), from.clone()))
+    }
+
     fn copy_items(&mut self, func: &mut Func, span: Span, all: &[&ast::Function], i: usize, (want, got): (Ty, Ty)) -> R<bool> {
+        let collections = self.collections(want, got);
+        let kind = match (&collections, want) {
+            (Some((kind, ..)), _) => *kind,
+            (None, Ty::Obj(_)) => Kind::Record,
+            _ => Kind::Array,
+        };
         let reads = |f: &&ast::Function| {
             let (Some(ast::Pat::Ident(p)), Some(body), false, false) = (f.params.get(i).map(|p| &p.pat), &f.body, f.is_async, f.is_generator) else { return false };
             let array = |p: &ast::Param| match &p.pat {
                 ast::Pat::Ident(p) if matches!(super::strip_ts(&p.type_ann.as_ref()?.type_ann), ast::TsType::TsArrayType(_) | ast::TsType::TsTypeOperator(_)) => Some(p.id.sym.to_string()),
                 _ => None,
             };
-            let mut uses = Uses { name: &p.id.sym, arrays: f.params.iter().filter_map(array).collect(), others: false };
+            let mut uses = Uses { name: &p.id.sym, kind, arrays: f.params.iter().filter_map(array).collect(), others: false };
             body.visit_with(&mut uses);
             f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
             !uses.others
         };
-        let Ty::Arr(to) = want else { return Ok(false) };
         if all.is_empty() || !all.iter().all(reads) {
             return Ok(false);
         }
+        let Ty::Arr(to) = want else {
+            self.with_value(func, span, got, |this, func, x| {
+                if let Some((_, mut args, from)) = collections {
+                    args.extend(from);
+                    let name = if kind == Kind::Map { "__mapAs" } else { "__setAs" };
+                    return this.library_of(func, span, name, vec![x], &args);
+                }
+                if let (Some(to), Some(from)) = (this.record_value(want), this.record_value(got)) {
+                    return this.library_of(func, span, "__recordAs", vec![x], &[to, from]);
+                }
+                // `x === null ? null : { ...x }`
+                let null = || Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span })));
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(x.clone()), right: null() };
+                let spread = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: Box::new(x) });
+                let copy = ast::ObjectLit { span, props: vec![spread] };
+                let copy = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: null(), alt: Box::new(ast::Expr::Object(copy)) });
+                this.expr_hint(func, &copy, Some(want))
+            })?;
+            return Ok(true);
+        };
         self.library_call_as(func, span, "__array_filterAs", got, Vec::new(), self.elem(to))?;
         Ok(true)
     }

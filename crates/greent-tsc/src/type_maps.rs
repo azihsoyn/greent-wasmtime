@@ -147,7 +147,7 @@ fn is_name_of(e: &ast::TsEntityName, name: &str) -> bool {
 }
 
 impl<'a> Compiler<'a> {
-    fn env(&self) -> Env {
+    pub(super) fn env(&self) -> Env {
         self.type_env.borrow().last().cloned().unwrap_or_default()
     }
 
@@ -212,13 +212,13 @@ impl<'a> Compiler<'a> {
     /// The type of `{ port: { type: "number" } }` for a `T extends
     /// Record<string, { type: "number" | "string" }>` or a `const T`: its
     /// literals keep their types.
-    pub(super) fn bind_tables(&mut self, func: &mut super::Func, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
-        for p in f.type_params.iter().flat_map(|t| &t.params) {
-            let of = |q: &ast::Param| match &q.pat {
+    pub(super) fn bind_tables(&mut self, func: &mut super::Func, (types, params): (&Option<Box<ast::TsTypeParamDecl>>, &[&ast::Pat]), args: &[ast::ExprOrSpread], env: &mut Env) {
+        for p in types.iter().flat_map(|t| &t.params) {
+            let of = |q: &&ast::Pat| match q {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = f.params.iter().position(of) else { continue };
+            let Some(i) = params.iter().position(of) else { continue };
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
             let ast::Expr::Object(o) = super::strip(expr) else { continue };
             // `emit({ op: "char", test: (c) => ... })` for an `O extends Op`:
@@ -714,7 +714,9 @@ impl<'a> Compiler<'a> {
                 ("Function", []) => return Ok(matches!(ty, Ty::Fn(_))),
                 (_, args) if !args.is_empty() && infers(want) => {
                     let given = match ty {
-                        Ty::Obj(c) => self.classes[c].generic.clone().filter(|(g, given)| g == name && given.len() == args.len()),
+                        // Or one that a class extends.
+                        Ty::Obj(c) => std::iter::successors(Some(c), |c| self.classes[*c].parent)
+                            .find_map(|c| self.classes[c].generic.clone().filter(|(g, given)| g == name && given.len() == args.len())),
                         _ => None,
                     };
                     let Some((_, given)) = given else {

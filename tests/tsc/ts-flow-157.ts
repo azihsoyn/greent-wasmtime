@@ -1,0 +1,14 @@
+const f1 = (m: Map<string, unknown>) => m.size; const a1 = new Map([["a", 1]]); console.log(f1(a1));
+function f2(m: Map<string, unknown>) { return m.size; } const a2 = new Map([["a", 1]]); console.log(f2(a2));
+function f3(m: ReadonlyMap<string, number | string>, k: string) { let s3 = ""; for (const [a3, b] of m) s3 += a3 + b; m.forEach((v, q) => { s3 += `${q}=${v}`; }); return [s3, m.get(k), m.has("z")]; } const a3 = new Map([["a", 1], ["b", 2]]); console.log(f3(a3, "b"));
+function f4(m: Set<number | string>) { return [...m].map(String).join("-") + m.size; } const a4 = new Set([3, 1]); console.log(f4(a4));
+function f5(r: Record<string, string | number>) { return Object.values(r).join(); } const a5: Record<string, number> = { a5: 1 }; console.log(f5(a5));
+function f6(r: Record<string, unknown>) { let s6 = ""; for (const k6 in r) s6 += `${k6}:${r[k6]};`; return s6 + ("x" in r) + ("q" in r) + JSON.stringify({ ...r, z: 1 }); } const a6: Record<string, number> = { x: 1 }; const b6 = { x: 1, y: "s" }; console.log(f6(a6), f6(b6));
+function f7(r: Record<string, unknown>) { r.y = 1; } const a7: Record<string, unknown> = { x: 1 }; f7(a7); console.log(a7);
+class A8 { show(r: Record<string, unknown>) { return Object.entries(r); } } const a8: Record<string, number> = { x: 1 }; console.log(new A8().show(a8), new A8().show({ q: "w" }));
+function f9(r: Record<string, unknown> | null) { return r === null ? "none" : Object.keys(r).length; } const g9 = (a: Record<string, number> | null) => f9(a); console.log(g9({ x: 1 }), g9(null));
+const f10 = (r: { [k: string]: unknown }) => JSON.stringify(r); const a10 = { x: 1, y: "s" }; console.log(f10(a10));
+const a11: Record<string, number> = { x: 1 }; const b11: Record<string, unknown> = { ...a11, y: "s" }; console.log(b11);
+const a12: Record<string, number> = { x: 1 }; const b12: Record<string, string | number> = { ...a12, y: "s" }; b12.x = "t"; console.log(b12, a12);
+interface O13 { x: number; y?: string } function f13(r: Record<string, unknown>) { return Object.entries(r); } type P13 = { x: number; y?: string }; const p13: P13 = { x: 1 }; console.log(f13(p13), f13({ x: 1, y: "q" } as P13));
+function f14(r: Record<string, unknown> | null) { return r === null ? "none" : Object.keys(r).length; } type P14 = { x: number }; const g14 = (a: P14 | null) => f14(a); console.log(g14({ x: 1 }), g14(null));

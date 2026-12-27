@@ -373,6 +373,16 @@ impl<'a> Compiler<'a> {
                 return self.closure(func, &super::desugar::passing(e), hint).map(Some);
             }
         }
+        // `same: (a: T, b: T) => boolean = Object.is`
+        if let (ast::Expr::Member(m), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            if let (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                let ours = func.binding(&of.sym).is_some() || self.globals.contains_key(&*of.sym) || self.class_ids.contains_key(&*of.sym);
+                if let (Some(takes), false) = (super::desugar::built_in(&of.sym, &p.sym), ours) {
+                    let given = self.sig_of(f).params.len();
+                    return self.closure(func, &super::desugar::passing_all(e, takes.min(given)), hint).map(Some);
+                }
+            }
+        }
         if let (ast::Expr::Ident(i), Some(Ty::Fn(f))) = (e, hint) {
             if self.is_generic(func, &i.sym) {
                 return self.generic_instance(func, i, f).map(Some);

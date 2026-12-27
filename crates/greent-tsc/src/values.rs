@@ -111,6 +111,14 @@ impl<'a> Compiler<'a> {
             }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
             Ty::Undef if undef => func.emit("drop\ni32.const 1"),
+            Ty::Str if null && self.spec.null_strings && !func.name.starts_with("__") => {
+                if undef && self.spec.no_char {
+                    let t = func.temp(Ty::Str);
+                    func.emit(&format!("local.tee {t}\nref.is_null\nlocal.get {t}\nglobal.get $no_char\nref.eq\ni32.or"));
+                } else {
+                    func.emit("ref.is_null");
+                }
+            }
             Ty::Str if undef && !self.in_javascript => {
                 self.char_reads.set((self.char_reads.get().0, true));
                 func.emit(if self.spec.no_char { "global.get $no_char\nref.eq" } else { "drop\ni32.const 0" });
@@ -211,6 +219,15 @@ impl<'a> Compiler<'a> {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
         let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
+        // `p ?? {}`, where a `p` has properties that `{}` has not.
+        let beside = match (beside, left, strip(&b.right)) {
+            (None, Ty::Obj(c), ast::Expr::Object(o)) if o.props.is_empty() && !self.in_javascript && hint.is_none_or(|h| h == left) => {
+                let needs = self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(left).is_none() && self.classes[c].fields.iter().any(|f| !self.takes_undefined(f.1));
+                if needs { Some(self.shape(o.span, Vec::new())?) } else { None }
+            }
+            (beside, ..) => beside,
+        };
+        let hint = hint.filter(|h| beside.is_none() || *h != left);
         self.missing_in(func, &b.right, missing);
         let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
         func.narrow = state;
@@ -231,7 +248,9 @@ impl<'a> Compiler<'a> {
             }
             _ => None,
         };
-        let ty = one.unwrap_or_else(|| self.joined(left, r));
+        // `{}` is not taken as what `p` is too: its properties are read later.
+        let bare = beside.is_some_and(|b| b == r && b != left && matches!(b, Ty::Obj(c) if self.classes[c].fields.is_empty()));
+        let ty = one.unwrap_or_else(|| if bare { self.union_of(vec![left, r]) } else { self.joined(left, r) });
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");

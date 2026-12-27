@@ -1,0 +1,9 @@
+1 [ 'a', 'kids', 'b' ] { a: 1, kids: [ 'x' ], b: 2 }
+2 1 [ [ 'a', '1' ], [ 'n', 1 ] ]
+14
+1
+{ a: 1, kids: [ 'x' ], z: 1 } true
+[ 'a', { b: 1 } ] [ undefined, {} ] [ undefined, { c: 'x' } ]
+I 8 [ 1 ] true
+3 { a: 1, b: 2, total: 3 }
+[ 1, { y: 1 }, undefined ]

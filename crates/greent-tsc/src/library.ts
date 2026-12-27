@@ -4771,6 +4771,28 @@ function __promise_resolvers<T>(): PromiseWithResolvers<T> {
     reject: (e?: unknown) => { if (!promise.locked) promise.__reject(e); },
   };
 }
+// Copies whose items have wider types (`read_only.rs`).
+function __mapAs<K, V, A, B>(from: Map<A, B> | null): Map<K, V> | null {
+  if (from === null) return null;
+  const out = new Map<K, V>();
+  from.forEach((v, k) => { out.set(k as unknown as K, v as unknown as V); });
+  return out;
+}
+// A `Record<string, V>` of which some properties have the types that they have
+// in `S`. In the wasm it is a `__Record<V>`.
+class __Named<V, S> extends __Record<V> {}
+function __recordAs<V, A>(from: Record<string, A> | null): Record<string, V> | null {
+  if (from === null) return null;
+  const out: Record<string, V> = {};
+  for (const k of Object.keys(from)) out[k] = from[k] as unknown as V;
+  return out;
+}
+function __setAs<K, A>(from: Set<A> | null): Set<K> | null {
+  if (from === null) return null;
+  const out = new Set<K>();
+  from.forEach((v) => { out.add(v as unknown as K); });
+  return out;
+}
 // `p` with another type for its value.
 function __promise_as<T>(p: __Awaited): Promise<T> {
   const out = new Promise<T>();
