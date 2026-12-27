@@ -377,4 +377,7 @@ apply . cranelift-aarch64-addp.patch
 # `Module::functions` says which functions keep no frame record
 # (cranelift-leaf-frame.patch), for profilers that walk frame pointers.
 apply . wasmtime-leaf-samples.patch
+# aarch64: `ctz` and `popcnt` are one instruction where the CPU has FEAT_CSSC
+# (GREENT_CRANELIFT_CSSC=0 turns it off).
+apply . cranelift-aarch64-cssc.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

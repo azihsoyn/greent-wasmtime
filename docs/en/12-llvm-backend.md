@@ -1045,6 +1045,28 @@ Wasm has no pairwise addition of two vectors, so a program writes `i8x16.add(i8x
 
 JSON scanners use this to turn comparisons into bit masks: 64 bytes become one 64-bit mask with four pairwise additions, where `i8x16.bitmask` takes about a dozen instructions for each 16 bytes on aarch64. A loop that only makes five such masks per 64 bytes went from 0.272 s to 0.214 s (-21%) on an Apple M-series core (medians of 5 runs). In the Ayu language's JSON reader on the same kind of machine, the first stage takes 12 to 23% less time and reading and walking a document 3 to 18% less, over 11 files; none got slower. x86_64 has no such instruction for bytes, and its code does not change.
 
+## Trailing zeros and set bits in one instruction (2026-12-27)
+
+`patches/cranelift-aarch64-cssc.patch`, `GREENT_CRANELIFT_CSSC` (`=0` turns it off), aarch64 with FEAT_CSSC.
+
+Arm had no instruction for trailing zeros or for the set bits of a general register: Cranelift reverses the bits and counts leading zeros, and moves the register to a vector, counts each byte's bits, adds them up and moves the sum back. FEAT_CSSC has `ctz` and `cnt`. An Apple M5 has it. On a CPU without it the code is what it was.
+
+`is_aarch64_feature_detected!("cssc")` is not stable in Rust yet, so the CPU is asked with `sysctlbyname` (macOS) or `getauxval` (Linux).
+
+The first pass of Ayu's JSON parser alone, on an Apple M5 Pro: milliseconds for 20 MB, median of 11 runs.
+
+| File | Before | After | |
+| --- | ---: | ---: | ---: |
+| github_events | 2.11 | 1.97 | -7% |
+| twitter | 2.48 | 2.28 | -8% |
+| canada | 2.88 | 2.68 | -7% |
+| citm_catalog | 2.28 | 2.19 | -4% |
+| synthea_fhir | 2.77 | 2.59 | -6% |
+| golang_source | 4.50 | 4.07 | -10% |
+| string_unicode | 1.93 | 1.86 | -4% |
+| random | 3.50 | 3.14 | -10% |
+| gsoc-2018 | 2.83 | 2.71 | -4% |
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
