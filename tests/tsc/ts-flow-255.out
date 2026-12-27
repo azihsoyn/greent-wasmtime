@@ -1,0 +1,7 @@
+true false
+50 a ok after 1
+330 b ok after 3
+331 d failed after 1
+491 e ok after 2
+770 c failed after 4
+A B Error:c#4 Fatal:no d E 2 [ 'a', true, 1 ] 0

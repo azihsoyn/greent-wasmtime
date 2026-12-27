@@ -20,7 +20,25 @@ fn circular(e: &ast::Expr, name: &str) -> bool {
         ast::Expr::Fn(f) => (f.function.return_type.is_none(), f.function.body.as_ref().is_some_and(|b| super::desugar::returns_value(&b.stmts))),
         _ => return false,
     };
-    none && gives && super::desugar::uses(e, name)
+    none && gives && uses_outer(e, name)
+}
+
+/// Whether `n` uses `name`, and declares no variable of its own with it.
+fn uses_outer<N>(n: &N, name: &str) -> bool
+where
+    N: swc_ecma_visit::VisitWith<Declares> + swc_ecma_visit::VisitWith<super::desugar::Uses>,
+{
+    let mut d = Declares(name.to_string(), false);
+    n.visit_with(&mut d);
+    !d.1 && super::desugar::uses(n, name)
+}
+
+struct Declares(String, bool);
+
+impl swc_ecma_visit::Visit for Declares {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.1 |= *i.id.sym == *self.0;
+    }
 }
 
 fn any(span: Span, list: bool) -> Option<Box<ast::TsTypeAnn>> {
@@ -108,7 +126,42 @@ fn field(p: &mut ast::ClassProp) {
     p.type_ann = any(p.span, list);
 }
 
+/// `const off = on(() => off());`: the type of `off` is known one compile
+/// later, as that of a variable that gets its value after a function that uses
+/// it (`Compiler::evolving_type`).
+fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
+    let [d] = v.decls.as_mut_slice() else { return None };
+    let ast::Pat::Ident(b) = &d.name else { return None };
+    let init = d.init.as_deref()?;
+    let called = matches!(super::strip(init), ast::Expr::Call(_) | ast::Expr::New(_));
+    if b.type_ann.is_some() || !called || super::desugar::shown_type(init).is_some() || !super::calls_later(init, &b.id.sym) {
+        return None;
+    }
+    let (span, left) = (d.span, b.id.clone());
+    let right = d.init.take()?;
+    d.definite = true;
+    v.kind = ast::VarDeclKind::Let;
+    let set = ast::AssignExpr { span, op: ast::AssignOp::Assign, left: ast::BindingIdent::from(left).into(), right };
+    Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Assign(set)) }))
+}
+
 impl VisitMut for Untyped {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.visit_mut_children_with(self);
+        for mut s in std::mem::take(stmts) {
+            let set = if let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut s { split(v) } else { None };
+            stmts.push(s);
+            stmts.extend(set);
+        }
+    }
+    fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
+        items.visit_mut_children_with(self);
+        for mut i in std::mem::take(items) {
+            let set = if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = &mut i { split(v) } else { None };
+            items.push(i);
+            items.extend(set.map(ast::ModuleItem::Stmt));
+        }
+    }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         self.0 += 1;
         f.visit_mut_children_with(self);
@@ -131,7 +184,7 @@ impl VisitMut for Untyped {
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         function(&mut f.function);
         let body = f.function.body.as_ref().filter(|_| self.0 > 0 && f.function.return_type.is_none());
-        if body.is_some_and(|b| super::desugar::returns_value(&b.stmts) && super::desugar::uses(b, &f.ident.sym)) {
+        if body.is_some_and(|b| super::desugar::returns_value(&b.stmts) && uses_outer(b, &f.ident.sym)) {
             f.function.return_type = any(f.function.span, false);
         }
         f.visit_mut_children_with(self);

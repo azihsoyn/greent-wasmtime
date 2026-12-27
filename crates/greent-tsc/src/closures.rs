@@ -700,7 +700,7 @@ impl<'a> Compiler<'a> {
                     _ => unreachable!("as `own_params` says"),
                 }
                 self.type_env.borrow_mut().push(env);
-                let done = self.closure(func, &e, hint);
+                let done = self.found_result(func, &e, f).and_then(|()| self.closure(func, &e, hint));
                 self.type_env.borrow_mut().pop();
                 return done;
             }

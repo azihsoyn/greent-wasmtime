@@ -175,7 +175,7 @@ impl Compiler<'_> {
         // From a function in the one that declares it: the last one of this
         // name before that, in the same file.
         let file = |s: swc_common::Span| (self.at)(s).split(".ts:").next().map(String::from);
-        let named = self.filled.all.iter().enumerate().filter(|(_, f)| f.2 == *i.sym && f.4.lo < i.span.lo);
+        let named = self.filled.all.iter().enumerate().filter(|(_, f)| f.0 != of && f.2 == *i.sym && f.4.lo < i.span.lo);
         if let Some((_, f)) = named.max_by_key(|(n, f)| (f.4.lo, *n)).filter(|(_, f)| file(f.4) == file(i.span)) {
             out.push(At { guess: f.3.clone(), path, table: f.5 == Kind::Record });
         }

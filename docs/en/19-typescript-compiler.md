@@ -112,6 +112,10 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - `let best = null;` without a type is a union of `null` and what the program gives it later. `const counts = {};` without a type is a record of what `counts[k] = x` puts into it, learned in the same way as for `const out = []` (`filled.rs`)
 - A parameter without a type is `any`, and a rest is `any[]`. So is a field of a class without a type; `items = []` is an `any[]` and `table = {}` a record of `any` (`untyped_params.rs`). Functions whose parameters get their types from where they are used, such as `xs.map(x => ...)`, are as before
 - A function that calls itself without a return type sees its own result as `unknown`. If the result is still a number, a string or a boolean, that is its type; otherwise it is `any` (`returns.rs`)
+- `const xs = []; xs.push([k, v]);` holds pairs if `xs` goes to `new Map(xs)` or `Object.fromEntries(xs)`. Only the block that declares `xs` counts (`pairs.rs`)
+- A generic function in an object needs no result type (`array: <T>(of: Schema<T>) => new List(of)`). What it gives is learned for each list of type arguments and kept in `Spec::guesses` (`RESULT` in `generic_members.rs`). Nothing can call a version whose type arguments do not fit the constraints, so that is only a `throw`
+- `Task<T>["run"]` outside of the generic type `Task` becomes the alias `Task%run<T>`, so that an argument can say what `T` is (`Members` in `cycles.rs`)
+- The fields of a type are shown in one order that agrees with all literals of that type, if there is one (`Spec::literal_orders`, `objects.rs`)
 - `Omit<A | B, K>` and `Pick<A | B, K>` have all fields of `A` and `B`, and those that only one of them has can be left out. `Array.fromAsync(xs, f)` is compiled as a `for await` loop (`resume.rs`)
 - `P | false` is held as a union with a boolean. A test such as `p ? p.x : 0` or `p !== false` takes the boolean away if the program writes that union with `false`, and never makes or writes a union of these types in which the boolean can be `true` (`only_false`, `narrow.rs`)
 - `[T, ...T[]]` is a `T[]`. Other tuples with a rest of an array are not supported

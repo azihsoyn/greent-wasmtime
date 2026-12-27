@@ -578,6 +578,8 @@ struct Spec {
     /// The fields of object types in the order in which literals write them,
     /// which is the order that a program sees (`Compiler::written`).
     orders: BTreeMap<String, Vec<String>>,
+    /// The names in the literals of an object type, each list of names once.
+    literal_orders: BTreeMap<String, Vec<Vec<String>>>,
     /// Whether objects are keys of a Map or Set, so each needs a hash.
     identity: bool,
     /// Whether TypeScript code stores in arrays at any index: elements before
@@ -2017,8 +2019,11 @@ impl<'a> Compiler<'a> {
         let before = std::mem::take(&mut func.code);
         let (labels, finally, scopes) = (func.labels.len(), func.finally.len(), func.scopes.len());
         let (loops, bounds, each) = (func.loops.len(), func.bounds.len(), func.each_of.len());
+        let left_out = self.left_out.borrow().clone();
         let ty = self.expr_hint(func, e, hint);
         if ty.is_err() {
+            // What does not compile leaves no fields out.
+            *self.left_out.borrow_mut() = left_out;
             // It stopped inside of these.
             func.labels.truncate(labels);
             func.finally.truncate(finally);
@@ -4956,19 +4961,34 @@ fn assign_target(a: &ast::AssignExpr) -> ast::Expr {
 }
 
 /// Whether a function in `e` uses `name`.
-fn calls_later(e: &ast::Expr, name: &str) -> bool {
+pub(crate) fn calls_later(e: &ast::Expr, name: &str) -> bool {
     struct Later<'a> {
         name: &'a str,
         depth: usize,
         found: bool,
     }
+    impl Later<'_> {
+        /// Whether the name is one of a parameter in the function.
+        fn is_param<'p>(&self, mut params: impl Iterator<Item = &'p ast::Pat>) -> bool {
+            params.any(|p| {
+                let p = if let ast::Pat::Assign(a) = p { &*a.left } else { p };
+                matches!(p, ast::Pat::Ident(b) if *b.id.sym == *self.name)
+            })
+        }
+    }
     impl swc_ecma_visit::Visit for Later<'_> {
         fn visit_function(&mut self, f: &ast::Function) {
+            if self.is_param(f.params.iter().map(|p| &p.pat)) {
+                return;
+            }
             self.depth += 1;
             swc_ecma_visit::VisitWith::visit_children_with(f, self);
             self.depth -= 1;
         }
         fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+            if self.is_param(f.params.iter()) {
+                return;
+            }
             self.depth += 1;
             swc_ecma_visit::VisitWith::visit_children_with(f, self);
             self.depth -= 1;

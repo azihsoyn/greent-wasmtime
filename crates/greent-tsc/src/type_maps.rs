@@ -139,6 +139,19 @@ impl VisitMut for Keyed<'_> {
         }
         p.visit_mut_children_with(self);
     }
+    // `this.on(k, f)`: the method is for this key as well.
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.obj.is_this())) {
+            for a in c.args.iter_mut().filter(|a| a.spread.is_none()) {
+                if let ast::Expr::Ident(i) = super::strip(&a.expr) {
+                    if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
+                        *a.expr = super::records::text(text, i.span);
+                    }
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
     // `{ ...o, [k]: v }`
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {

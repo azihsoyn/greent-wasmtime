@@ -1014,12 +1014,22 @@ impl<'a> Compiler<'a> {
                         if (f.starts_with("__") || f == super::objects::CALL || self.marked(g, &f) || self.inner(g, &f)) && self.hidden(g, &f) {
                             continue;
                         }
-                        if self.takes_undefined(t) || self.begun(g, &f) {
-                            return self.err(span, "an object with optional fields cannot be spread into a record yet");
+                        let mut value = dot(ident(&from, span), &f, span);
+                        let optional = self.takes_undefined(t) || self.begun(g, &f);
+                        if optional {
+                            let (left, right) = (Box::new(value.clone()), Box::new(ident("undefined", span)));
+                            self.cond(func, &ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NotEqEq, left, right }))?;
+                            func.emit("if");
+                            func.labels.push(super::Label::Other);
+                            value = ast::Expr::TsNonNull(ast::TsNonNullExpr { span, expr: Box::new(value) });
                         }
                         self.expr(func, &this(span))?;
-                        self.accessor(func, span, ty, "__put", vec![arg(text(&f, span)), arg(dot(ident(&from, span), &f, span))])?;
+                        self.accessor(func, span, ty, "__put", vec![arg(text(&f, span)), arg(value)])?;
                         func.emit("drop");
+                        if optional {
+                            func.labels.pop();
+                            func.emit("end");
+                        }
                     }
                     continue;
                 }
@@ -1173,11 +1183,22 @@ impl<'a> Compiler<'a> {
     pub(super) fn always_has(&self, ty: Ty, name: &str) -> Option<bool> {
         let Ty::Obj(c) = ty else { return None };
         // The elements of a typed array have their indexes as names.
-        if self.record_value(ty).is_some() || self.open(c) || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
+        if self.record_value(ty).is_some() || (self.has_elements(ty) && name.starts_with(|x: char| x.is_ascii_digit())) {
             return None;
         }
+        if self.open(c) {
+            // If all that can be here agree.
+            let mut all = self.implementers(c).into_iter().filter(|&k| k != c).map(|k| if self.open(k) { None } else { self.always_has(Ty::Obj(k), name) });
+            let own = self.has_of_its_own(c, name)?;
+            return all.all(|has| has == Some(own)).then_some(own);
+        }
+        self.has_of_its_own(c, name)
+    }
+
+    fn has_of_its_own(&self, c: usize, name: &str) -> Option<bool> {
         if let Some((_, t)) = self.field(c, name) {
-            let always = self.classes[c].object.is_none() && !self.added(c, name);
+            // `value: unknown` can be `undefined` and is there all the same.
+            let always = self.classes[c].object.is_none() && !self.added(c, name) || !self.in_javascript && self.always_there(c, name) && !self.begun(c, name);
             return (always || !self.takes_undefined(t) && !self.begun(c, name)).then_some(true);
         }
         let k = &self.classes[c];

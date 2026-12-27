@@ -740,6 +740,14 @@ impl<'a> Compiler<'a> {
                     objects.push((*t, o));
                     continue;
                 }
+                // `table(rows, [{ key: "id", show: (v) => ... }])`
+                if let (ast::Expr::Array(a), ast::TsType::TsArrayType(of), false) = (super::strip(&a.expr), super::strip_ts(t), self.in_javascript) {
+                    let of_one: Vec<_> = a.elems.iter().flatten().filter_map(|e| if let ast::Expr::Object(o) = super::strip(&e.expr) { Some((&*of.elem_type, o)) } else { None }).collect();
+                    if !of_one.is_empty() && of_one.len() == a.elems.len() {
+                        objects.extend(of_one);
+                        continue;
+                    }
+                }
                 // It may need the types that the others give, as the function
                 // in `f(rows, [{ show: (v) => ... }])` does.
                 late.get_or_insert(e);
@@ -951,7 +959,9 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
                 ast::TsType::TsArrayType(t) if matches!(super::strip_ts(&t.elem_type), ast::TsType::TsTupleType(_)) && a.elems.iter().flatten().all(|e| e.spread.is_none()) => {
-                    for e in plain {
+                    // In `[["a", []], ["b", ["x"]]]` the second pair says more.
+                    let (last, first): (Vec<_>, Vec<_>) = plain.partition(|e| !self.in_javascript && super::filled::has_empty(&e.expr));
+                    for e in first.into_iter().chain(last) {
                         self.infer_from(func, &t.elem_type, &e.expr, tps, env)?;
                     }
                     return Ok(());

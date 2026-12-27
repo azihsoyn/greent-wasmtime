@@ -111,6 +111,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型を書かない `let best = null;` は、あとから入れる値の型と `null` の union になる。型を書かない `const counts = {};` は、`counts[k] = x` で入れる値の `Record` になる。学び方は `const out = []` と同じ（`filled.rs`）
 - 型を書かない引数は `any` になる（rest は `any[]`）。クラスの型のないフィールドも `any` で、`items = []` は `any[]`、`table = {}` は `any` の `Record` になる（`untyped_params.rs`）。引数の型が使う側で決まる `xs.map(x => …)` のような関数は変わらない
 - 戻り値の型を書かずに自分を呼ぶ関数は、中では自分の結果を `unknown` と見る。それで結果が数値・文字列・真偽値に決まればその型に、決まらなければ `any` になる（`returns.rs`）
+- `const xs = []; xs.push([k, v]);` が `new Map(xs)` か `Object.fromEntries(xs)` に渡るとき、`xs` の要素は組になる。見るのは `xs` を宣言したブロックの中だけ（`pairs.rs`）
+- オブジェクトの中のジェネリック関数は、結果の型を書かなくてもよい（`array: <T>(of: Schema<T>) => new List(of)`）。結果の型は型引数ごとに学んで `Spec::guesses` に貯める（`generic_members.rs` の `RESULT`）。制約に合わない型引数の版は呼ばれることがないので、中身は `throw` だけになる
+- ジェネリックな型の外で書いた `Task<T>["run"]` は `Task%run<T>` という別名になり、引数から `T` を推論できる（`cycles.rs` の `Members`）
+- 表示するフィールドの順番は、同じ型のリテラルの順番がどれも矛盾しなければ、全部に合う 1 つの順番にする（`Spec::literal_orders`、`objects.rs`）
 - `Omit<A | B, K>` と `Pick<A | B, K>` は `A` と `B` のフィールドを全部持ち、片方にしかないものは無くてもよい。`Array.fromAsync(xs, f)` は `for await` のループとしてコンパイルする（`resume.rs`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない

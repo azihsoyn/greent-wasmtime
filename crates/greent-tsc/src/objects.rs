@@ -947,13 +947,18 @@ impl<'a> Compiler<'a> {
         if self.loose_arrays(func) || self.classes[id].object.is_none() || func.name.starts_with("__") {
             return;
         }
-        let order = self.spec.orders.entry(self.classes[id].name.clone()).or_default();
-        let (mut at, mut seen) = (0, HashSet::new());
+        // One that is written again stays where it was.
+        let mut seen = HashSet::new();
+        let names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+        let class = &self.classes[id].name;
+        let all = self.spec.literal_orders.entry(class.clone()).or_default();
+        if all.contains(&names) {
+            return;
+        }
+        all.push(names.clone());
+        let order = self.spec.orders.entry(class.clone()).or_default();
+        let mut at = 0;
         for name in names {
-            // One that is written again stays where it was.
-            if !seen.insert(name.clone()) {
-                continue;
-            }
             match order.iter().position(|o| *o == name) {
                 Some(i) => at = i + 1,
                 None => {
@@ -961,6 +966,9 @@ impl<'a> Compiler<'a> {
                     at += 1;
                 }
             }
+        }
+        if all.len() > 1 {
+            *order = one_order(all, std::mem::take(order));
         }
     }
 
@@ -1026,7 +1034,8 @@ impl<'a> Compiler<'a> {
                 params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret))
             }
             (Some(_), None) => false,
-            (None, _) => self.takes_undefined(ty),
+            // `{ make }` is no `{ value: unknown }`.
+            (None, _) => self.takes_undefined(ty) && (self.in_javascript || !self.always_there(want, name)),
         }
     }
 
@@ -1118,7 +1127,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The classes whose instances can be where object type `c` is expected.
-    fn implementers(&self, c: usize) -> BTreeSet<usize> {
+    pub(super) fn implementers(&self, c: usize) -> BTreeSet<usize> {
         let (mut seen, mut todo, mut out) = (BTreeSet::new(), vec![c], BTreeSet::new());
         while let Some(c) = todo.pop() {
             if !seen.insert(c) {
@@ -1659,6 +1668,8 @@ impl<'a> Compiler<'a> {
     /// An object literal: an instance of the object type `hint`, or of a type
     /// made from its values.
     pub(super) fn object_lit(&mut self, func: &mut Func, o: &ast::ObjectLit, hint: Option<Ty>) -> R<Ty> {
+        let without = self.cast_without_over(func, o);
+        let o = without.as_ref().unwrap_or(o);
         if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
             env.extend(types);
@@ -1707,7 +1718,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         };
-        let versions = self.with_versions(o, id)?;
+        let versions = self.with_versions(func, o, id)?;
         let o = versions.as_ref().unwrap_or(o);
         self.impure(func);
         self.spec.made.insert(self.classes[id].name.clone());
@@ -1762,7 +1773,15 @@ impl<'a> Compiler<'a> {
                     ast::Prop::KeyValue(kv) => prop_name(&kv.key),
                     _ => None,
                 }),
-                ast::PropOrSpread::Spread(_) if !self.loose_arrays(func) => {}
+                // `{ ...defaults, ...all }`: what `all` always has.
+                ast::PropOrSpread::Spread(s) if !self.loose_arrays(func) => {
+                    if let (Ty::Obj(c), false) = (self.type_aside(func, &s.expr)?, func.name.starts_with("__")) {
+                        if self.record_value(Ty::Obj(c)).is_none() {
+                            let there = |(n, t): &&(String, Ty)| accessor_of(n).is_none() && !self.hidden(c, n) && !self.takes_undefined(*t) && !self.begun(c, n);
+                            names.extend(self.classes[c].fields.iter().filter(there).map(|f| f.0.clone()));
+                        }
+                    }
+                }
                 ast::PropOrSpread::Spread(s) => {
                     if let Ty::Obj(c) = self.type_aside(func, &s.expr)? {
                         if self.classes[c].name.starts_with(super::infer::SHAPE) {
@@ -2075,6 +2094,54 @@ impl<'a> Compiler<'a> {
         let visible = |n: &str| !(n.starts_with('#') || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
         let fields = self.classes[k].fields.iter().filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
         fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false }).collect()
+    }
+
+    /// `{ ...(raw as User), born: new Date(raw.born) }` with an `unknown` in
+    /// `raw`: `born` is stored over, and need not be what `User` says. The
+    /// cast is to `Omit<User, "born">` then.
+    fn cast_without_over(&mut self, func: &mut Func, o: &ast::ObjectLit) -> Option<ast::ObjectLit> {
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let mut new = None;
+        for (i, p) in o.props.iter().enumerate() {
+            let ast::PropOrSpread::Spread(s) = p else { continue };
+            let ast::Expr::TsAs(a) = strip(&s.expr) else { continue };
+            if !matches!(&*a.type_ann, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym != "Omit" && !i.sym.starts_with('%'))) {
+                continue;
+            }
+            let Ok(Ty::Obj(c)) = self.ty(&a.type_ann) else { continue };
+            let over: Vec<String> = o.props[i + 1..]
+                .iter()
+                .filter_map(|p| match p {
+                    ast::PropOrSpread::Prop(p) => match &**p {
+                        ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                        ast::Prop::KeyValue(kv) => prop_name(&kv.key),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .filter(|n| self.field(c, n).is_some())
+                .collect();
+            let plain = self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
+            if over.is_empty() || !plain || !matches!(self.type_aside(func, super::desugar::uncast(&a.expr)), Ok(t) if self.is_unknown(t)) {
+                continue;
+            }
+            let span = a.span;
+            let names = over.into_iter().map(|n| {
+                let lit = ast::TsLit::Str(ast::Str { span, value: n.into(), raw: None });
+                Box::new(ast::TsType::TsLitType(ast::TsLitType { span, lit }))
+            });
+            let names = ast::TsUnionType { span, types: names.collect() };
+            let names = ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(names));
+            let mut type_ann = Box::new(super::library::type_named("Omit", span));
+            if let ast::TsType::TsTypeRef(r) = &mut *type_ann {
+                r.type_params = Some(Box::new(ast::TsTypeParamInstantiation { span, params: vec![a.type_ann.clone(), Box::new(names)] }));
+            }
+            let expr = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span, expr: a.expr.clone(), type_ann }));
+            new.get_or_insert_with(|| o.clone()).props[i] = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: s.dot3_token, expr });
+        }
+        new
     }
 
     /// `{ ...o, x: 1 }` where the value of `o` can be of a type with more
@@ -2762,4 +2829,26 @@ pub(super) fn const_values(o: &ast::ObjectLit) -> ast::Expr {
         }
     }
     ast::Expr::Object(o)
+}
+
+/// `names` in an order that all of `literals` have, if there is one: `a`, `b`,
+/// `c` for `{ a, c }`, `{ b }` and `{ a, b, c }`. Where two of them do not
+/// agree, the first one counts.
+fn one_order(literals: &[Vec<String>], mut names: Vec<String>) -> Vec<String> {
+    let mut before: HashSet<(&str, &str)> = HashSet::new();
+    for l in literals {
+        for (i, a) in l.iter().enumerate() {
+            for b in &l[i + 1..] {
+                if !before.contains(&(b, a)) {
+                    before.insert((a, b));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    while !names.is_empty() {
+        let next = names.iter().position(|n| !names.iter().any(|m| before.contains(&(&**m, &**n)))).unwrap_or(0);
+        out.push(names.remove(next));
+    }
+    out
 }

@@ -1,0 +1,5 @@
+ANN 4 0 unset 2021
+$.name: shorter than 2; $.age: negative; $.tags[1]: expected string, got number; $.since: expected string, got null
+$: expected object
+$.age: expected number
+dist 8 false true [ 'build', 'src' ]
