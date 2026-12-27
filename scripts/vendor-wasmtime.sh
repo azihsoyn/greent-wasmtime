@@ -380,4 +380,8 @@ apply . wasmtime-leaf-samples.patch
 # aarch64: `ctz` and `popcnt` are one instruction where the CPU has FEAT_CSSC
 # (GREENT_CRANELIFT_CSSC=0 turns it off).
 apply . cranelift-aarch64-cssc.patch
+# The security fixes of Wasmtime 52.0.1 (f925950f7 on release-52.0.0), adapted
+# to greent's fiber handoffs and shared GC heaps. Goes away when the pinned
+# commit moves past 2026-12-17.
+apply . wasmtime-52.0.1-fixes.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
