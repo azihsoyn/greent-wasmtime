@@ -264,7 +264,7 @@ struct Io {
 const LATE_IO: Duration = Duration::from_micros(3);
 const LATE_TURNS: usize = 64;
 /// How many ticks after a long task the I/O thread helps out.
-const LONG_TICKS: usize = 10;
+const LONG_TICKS: usize = 50;
 /// A task preempted this often in a row is a long one.
 const LONG_PREEMPTIONS: u32 = 3;
 /// A busy worker looks for I/O before every this many tasks (as in tokio).
@@ -1434,6 +1434,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         tick = tick.wrapping_add(1);
         if tick % POLL_IO_EVERY == 0
             && let Some(io) = exec.io.get()
+            && io.long.load(Ordering::Relaxed) == 0
             && !io.held.swap(true, Ordering::SeqCst)
         {
             (io.poll)();
