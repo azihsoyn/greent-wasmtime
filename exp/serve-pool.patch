@@ -1,5 +1,5 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index 9f2f37d8..a5be2132 100644
+index 9f2f37d8..b2fc45e9 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
 @@ -105,6 +105,8 @@ struct Task {
@@ -37,7 +37,7 @@ index 9f2f37d8..a5be2132 100644
  const LATE_IO: Duration = Duration::from_micros(3);
  const LATE_TURNS: usize = 64;
 +/// How many ticks after a long task the I/O thread helps out.
-+const LONG_TICKS: usize = 10;
++const LONG_TICKS: usize = 50;
 +/// A task preempted this often in a row is a long one.
 +const LONG_PREEMPTIONS: u32 = 3;
 +/// A busy worker looks for I/O before every this many tasks (as in tokio).
@@ -141,12 +141,13 @@ index 9f2f37d8..a5be2132 100644
          ctx.exec.preempted.push(task);
          ctx.exec.wake_one();
      } else {
-@@ -1383,6 +1432,13 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1383,6 +1432,14 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
      exec.live_workers.fetch_add(1, Ordering::SeqCst);
      loop {
          tick = tick.wrapping_add(1);
 +        if tick % POLL_IO_EVERY == 0
 +            && let Some(io) = exec.io.get()
++            && io.long.load(Ordering::Relaxed) == 0
 +            && !io.held.swap(true, Ordering::SeqCst)
 +        {
 +            (io.poll)();
@@ -155,7 +156,7 @@ index 9f2f37d8..a5be2132 100644
          let Some(t) = exec.idle.next_task_or_closed(
              id,
              &mut spinning,
-@@ -1434,7 +1490,7 @@ impl idle::Events for Counters<'_> {
+@@ -1434,7 +1491,7 @@ impl idle::Events for Counters<'_> {
          if turns > 0 {
              io.late.store(turns - 1, Ordering::Relaxed);
          }
@@ -164,7 +165,7 @@ index 9f2f37d8..a5be2132 100644
              io.call_thread();
          }
          if ctx.got.get() { idle::Wait::Found } else { idle::Wait::Woken }
-@@ -1469,7 +1525,12 @@ mod tests {
+@@ -1469,7 +1526,12 @@ mod tests {
          let io = runtime.handle().clone();
          let ex = Executor::new(3, None);
          ex.defer_wakes_when_alone();
