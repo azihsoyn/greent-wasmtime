@@ -1005,6 +1005,31 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let Some(want) = hint {
+            self.wants_record(func, e, want);
+            // `const p: any = { id: "7" }; f(p)`: what the variable is known to
+            // hold is no `want`, but an `any` can become one.
+            if let (ast::Expr::Ident(i), false, false) = (super::strip(e), self.in_javascript, self.is_unknown(want) || func.name.starts_with("__")) {
+                let declared = func.binding(&i.sym).map(|b| b.1).or_else(|| self.globals.get(&*i.sym).copied());
+                if declared.is_some_and(|t| self.is_unknown(t)) {
+                    let now = self.path(func, e).and_then(|(k, _)| func.narrowed(&k));
+                    if now.is_some_and(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_)) && !self.assignable(want, t)) {
+                        return Ok(self.expr_raw(func, e)?.0);
+                    }
+                }
+            }
+        }
+        // `const [, a, b] = match;`: `{ b }` as a `{ b?: string }`.
+        if let (ast::Expr::Ident(i), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
+            if func.perhaps.contains(&*i.sym) && self.takes_undefined(want) {
+                return Ok(self.expr_raw(func, e)?.0);
+            }
+        }
+        if let (ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
+            if self.takes_undefined(want) && !func.name.starts_with("__") && func.missing == super::records::Missing::Trap && self.is_group(func, e)? {
+                return self.expr_missing(func, e, super::records::Missing::Undefined);
+            }
+        }
         let before = self.enter(e.span());
         if matches!(hint, Some(Ty::Opt | Ty::Num)) {
             func.opt = super::opt::id(e);
@@ -1181,7 +1206,7 @@ impl<'a> Compiler<'a> {
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
-            Some(t) if self.loose && self.is_unknown(t) => self.array(t),
+            Some(t) if self.loose && self.is_unknown(t) => self.array(if self.in_javascript { t } else { self.unknown() }),
             // `[[k, 1]]` for an `Iterable<[K, V]>`.
             Some(t) if !self.in_javascript && self.iterated(t).is_some_and(|item| !self.is_unknown(item)) => {
                 let item = self.iterated(t).expect("just seen");
@@ -1227,18 +1252,36 @@ impl<'a> Compiler<'a> {
             ast::Expr::Fn(f) => (f.function.params.iter().map(|p| p.pat.clone()).collect(), f.function.span),
             _ => return None,
         };
-        if params.len() <= first || params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
+        let ends = matches!(params.last(), Some(ast::Pat::Rest(r)) if matches!(&*r.arg, ast::Pat::Ident(_))) && !self.in_javascript;
+        if params.len() <= first + ends as usize || !ends && params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
             return None;
         }
         let id = |n: &str| ast::Ident::new_no_ctxt(n.into(), span);
         let all = || Box::new(ast::Expr::Ident(id("%rest")));
         let number = |i: usize| Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
         let mut decls = Vec::new();
-        for (i, name) in params[first..].iter().cloned().enumerate() {
+        for (i, mut name) in params[first..].iter().cloned().enumerate() {
+            // `(a, b = 0) => ...`: the type is that of the elements, and there
+            // may be no element.
+            let mut optional = false;
+            if let ast::Pat::Ident(b) = &mut name {
+                optional = std::mem::take(&mut b.id.optional) && !self.in_javascript;
+                if b.type_ann.as_ref().is_some_and(|t| t.span.is_dummy()) {
+                    b.type_ann = None;
+                }
+            }
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: number(i) });
             let mut given = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop }));
+            if let ast::Pat::Rest(r) = name {
+                // `(sep, ...a) => ...`
+                let slice = ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span));
+                let slice = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop: slice })));
+                let from = ast::Expr::Call(ast::CallExpr { span, callee: slice, args: vec![ast::ExprOrSpread { spread: None, expr: number(i) }], ..Default::default() });
+                decls.push(ast::VarDeclarator { span, name: *r.arg, init: Some(Box::new(from)), definite: false });
+                break;
+            }
             let Ty::Arr(k) = sig.params[first] else { return None };
-            if self.takes_undefined(self.elem(k)) {
+            if self.takes_undefined(self.elem(k)) || optional {
                 let length = ast::MemberProp::Ident(ast::IdentName::new("length".into(), span));
                 let length = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop: length }));
                 let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::Gt, left: length, right: number(i) }));

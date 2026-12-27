@@ -313,7 +313,7 @@ impl<'a> Compiler<'a> {
         for (from, to) in pairs {
             match (from, to) {
                 (Ty::Fn(g), Ty::Fn(w)) if g != w => self.adapt(w, g),
-                _ if self.is_unknown(from) && !self.is_unknown(to) && to != Ty::Void => _ = self.take_number(to),
+                _ if self.is_unknown(from) && !self.is_unknown(to) && to != Ty::Void || self.copied_instance(from, to) => _ = self.take_number(to),
                 _ => {}
             }
         }
@@ -322,7 +322,7 @@ impl<'a> Compiler<'a> {
     /// `convert` in an adapter, where an `unknown` can hold something of
     /// another form, such as a `number[]` that is taken as an `unknown[]`.
     fn given(&self, from: Ty, to: Ty) -> String {
-        if self.is_unknown(from) && self.takes.borrow().contains(&to) {
+        if (self.is_unknown(from) || self.copied_instance(from, to)) && self.takes.borrow().contains(&to) {
             let mut f = Func::new("", Kind::Plain, Ty::Void);
             self.take(&mut f, to);
             return f.code;
@@ -483,6 +483,10 @@ impl<'a> Compiler<'a> {
     /// Before compiling a body: records which of its variables closures in it
     /// capture, and moves those of the parameters into cells.
     pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + VisitWith<super::records::Tested> + VisitWith<Changed> + VisitWith<super::captures::Assigned> + ?Sized>(&self, func: &mut Func, body: &N) {
+        for name in &self.top_groups {
+            func.narrow_to(vec![(format!("$g_{name}"), Ty::Str)]);
+            func.perhaps.insert(name.clone());
+        }
         let mut nested = Nested::default();
         body.visit_with(&mut nested);
         func.captured = nested.names;
@@ -751,6 +755,16 @@ impl<'a> Compiler<'a> {
         let mut params = Vec::new();
         for (k, p) in pats.iter().enumerate() {
             let (name, ann) = self.binding(p)?;
+            // `(a, b = 0) => ...` for a `(a: V, b?: V) => ...`
+            let guessed = matches!(p, ast::Pat::Ident(b) if b.type_ann.as_ref().is_some_and(|t| t.span.is_dummy()));
+            let ann = match (ann, &hint) {
+                (Some(own), Some(h)) if guessed && !self.in_javascript && !func.name.starts_with("__") && k < h.params.len() => {
+                    let given = h.params[k];
+                    let wider = !self.is_unknown(given) && given != own && self.assignable(given, self.non_nullish_undefined(own));
+                    Some(if wider { self.optional(given) } else { own })
+                }
+                (ann, _) => ann,
+            };
             let ty = match (ann, &hint) {
                 (Some(t), _) => t,
                 (None, Some(h)) if k < h.params.len() => h.params[k],

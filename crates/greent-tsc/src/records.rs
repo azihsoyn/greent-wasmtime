@@ -346,9 +346,34 @@ impl<'a> Compiler<'a> {
 
     /// Compiles `e`; if it reads a key or an element, `missing` says what it
     /// gives where there is none.
+    /// The record that the object literal of a variable without a type is, as
+    /// it is used as one (`Spec::record_vars`).
+    pub(super) fn record_var(&self, name: &str, d: &ast::VarDeclarator) -> Option<Ty> {
+        let key = self.spec.record_vars.get(name)?;
+        matches!(strip(d.init.as_deref()?), ast::Expr::Object(_)).then(|| self.key_ty(key))
+    }
+
+    /// Notes that the variable `e` goes where a record is expected.
+    pub(super) fn wants_record(&self, func: &Func, e: &ast::Expr, want: Ty) {
+        let ast::Expr::Ident(i) = strip(e) else { return };
+        let one = self.non_nullish(want);
+        if self.in_javascript || func.name.starts_with("__") || self.record_value(one).is_none() {
+            return;
+        }
+        let Some(ty) = func.binding(&i.sym).map(|b| b.1).or_else(|| self.globals.get(&*i.sym).copied()) else { return };
+        if self.record_value(ty).is_none() && matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && !self.is_tuple(c)) {
+            let key = self.ty_key(one);
+            self.record_vars.borrow_mut().entry(i.sym.to_string()).or_insert(key);
+        }
+    }
+
     pub(super) fn expr_missing(&mut self, func: &mut Func, e: &ast::Expr, missing: Missing) -> R<Ty> {
         if matches!(strip(e), ast::Expr::Member(_)) {
             func.missing = missing;
+        }
+        // `const [, a, b] = match; console.log(b)`
+        if missing == Missing::Undefined && matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) {
+            return Ok(self.expr_raw(func, e)?.0);
         }
         let r = self.expr(func, e);
         func.missing = Missing::Trap;
@@ -837,7 +862,9 @@ impl<'a> Compiler<'a> {
                     let ty = self.maybe_record(ty).unwrap_or(ty);
                     match (self.record_value(ty), ty) {
                         (Some(v), _) => v,
-                        (_, t) if self.is_unknown(t) => t,
+                        (_, t) if self.is_unknown(t) && self.in_javascript => t,
+                        // An `object` holds anything.
+                        (_, t) if self.is_unknown(t) => self.unknown(),
                         (_, t) if self.has_elements(t) || self.several(t) => self.unknown(),
                         (None, Ty::Obj(c)) => {
                             types.extend(self.classes[c].fields.iter().map(|f| f.1));

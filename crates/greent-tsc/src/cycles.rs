@@ -47,6 +47,22 @@ struct Lift<'a> {
 }
 
 impl VisitMut for Lift<'_> {
+    fn visit_mut_ts_conditional_type(&mut self, c: &mut ast::TsConditionalType) {
+        c.check_type.visit_mut_with(self);
+        c.true_type.visit_mut_with(self);
+        c.false_type.visit_mut_with(self);
+    }
+
+    fn visit_mut_ts_type_ref(&mut self, r: &mut ast::TsTypeRef) {
+        // The second type of these is no type of a value: it says which
+        // members are meant.
+        let picks = matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Extract" | "Exclude"));
+        match &mut r.type_params {
+            Some(p) if picks => p.params.iter_mut().take(1).for_each(|t| t.visit_mut_with(self)),
+            p => p.visit_mut_with(self),
+        }
+    }
+
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         let ast::TsType::TsTypeLit(l) = t else { return t.visit_mut_children_with(self) };
         if super::records::index_and_others(&l.members).is_some() {

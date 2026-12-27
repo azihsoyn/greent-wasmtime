@@ -1,0 +1,24 @@
+401 {"error":"Log in"} 
+201 {"id":1,"text":"first","tags":["x","y z"],"by":"ann"} [ 'location', '/notes/1' ]
+422 {"error":"Invalid note","fields":{"text":"is required"}} 
+201 {"id":2,"text":"second","tags":[],"by":"ann"} [ 'location', '/notes/2' ]
+200 [{"id":1,"text":"first","tags":["x","y z"],"by":"ann"}] 
+200 {"id":2,"text":"second","tags":[],"by":"ann"} 
+404 {"error":"note 9 not found"} 
+204  
+401 {"error":"Log in"} 
+405 {"error":"Method Not Allowed","allow":["GET"]} 
+200 {"id":1,"text":"first","tags":["x"],"by":"ann"} 
+500 {"error":"TypeError: boom"} 
+POST /notes -> 401 (0)
+POST /notes -> 201 (0)
+POST /notes -> 422 (0)
+POST /notes -> 201 (0)
+GET /notes?tag=x&limit=5 -> 200 (0)
+GET /notes/2/ -> 200 (0)
+GET /notes/9 -> 404 (0)
+DELETE /notes/1/tags/y%20z -> 204 (0)
+DELETE /notes/1 -> 401 (0)
+DELETE /notes/1 -> 405 (0)
+GET /notes/1 -> 200 (0)
+GET /crash -> 500 (0)

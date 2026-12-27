@@ -87,12 +87,28 @@ impl VisitMut for Put<'_> {
 struct Indexed<'n> {
     name: &'n str,
     found: bool,
+    aliases: &'n HashMap<String, &'n ast::TsTypeAliasDecl>,
+    depth: usize,
 }
 
 impl Visit for Indexed<'_> {
     fn visit_ts_indexed_access_type(&mut self, a: &ast::TsIndexedAccessType) {
         self.found |= is_name(&a.index_type, self.name);
         a.visit_children_with(self);
+    }
+    /// `EventOf<K>` of `type EventOf<P> = { [Q in P]: ... }[P]`
+    fn visit_ts_type_ref(&mut self, r: &ast::TsTypeRef) {
+        let alias = r.type_name.as_ident().and_then(|i| self.aliases.get(&*i.sym));
+        if let (Some(a), Some(given), true) = (alias, &r.type_params, self.depth < 5) {
+            for (p, t) in a.type_params.iter().flat_map(|p| &p.params).zip(&given.params) {
+                if is_name(t, self.name) {
+                    let mut inside = Indexed { name: &p.name.sym, found: false, aliases: self.aliases, depth: self.depth + 1 };
+                    a.type_ann.visit_with(&mut inside);
+                    self.found |= inside.found;
+                }
+            }
+        }
+        r.visit_children_with(self);
     }
 }
 
@@ -179,7 +195,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn bind_literals(&self, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
         for p in f.type_params.iter().flat_map(|t| &t.params) {
             let Some(of) = &p.constraint else { continue };
-            let mut uses = Indexed { name: &p.name.sym, found: false };
+            let mut uses = Indexed { name: &p.name.sym, found: false, aliases: &self.aliases, depth: 0 };
             f.params.visit_with(&mut uses);
             f.return_type.visit_with(&mut uses);
             let is_k = |q: &ast::Param| match &q.pat {
@@ -582,9 +598,27 @@ impl<'a> Compiler<'a> {
         }
         let mut out = Vec::new();
         for (ty, literals) in parts {
+            // `P extends `${string}:${infer N}`` for a `P` whose text the
+            // compiler does not keep: `N` is any string, and an object with
+            // such names is a record. Inside of itself, it ends.
+            let any = match strip_ts(&t.extends_type) {
+                ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Tpl(p), .. }) if param.is_some() && ty == Ty::Str && literals.is_empty() && infers(&t.extends_type) => Some(p),
+                _ => None,
+            };
+            let any = any.filter(|_| self.any_templates.borrow_mut().insert(t.span.lo.0));
             let one = || -> R<Option<Ty>> {
                 let mut found = Found::default();
-                let yes = self.extends(ty, &literals, &t.extends_type, &mut found)?;
+                let yes = match any {
+                    Some(p) => {
+                        for part in &p.types {
+                            if let ast::TsType::TsInferType(i) = strip_ts(part) {
+                                found.types.insert(i.type_param.name.sym.to_string(), Ty::Str);
+                            }
+                        }
+                        true
+                    }
+                    None => self.extends(ty, &literals, &t.extends_type, &mut found)?,
+                };
                 let of = if yes { &t.true_type } else { &t.false_type };
                 if is_never(of) {
                     return Ok(None);
@@ -592,9 +626,13 @@ impl<'a> Compiler<'a> {
                 self.with_found(found, || self.ty(of)).map(Some)
             };
             let got = match param {
-                Some(p) => self.with_type(p, ty, literals.clone(), one)?,
-                None => one()?,
+                Some(p) => self.with_type(p, ty, literals.clone(), one),
+                None => one(),
             };
+            if any.is_some() {
+                self.any_templates.borrow_mut().remove(&t.span.lo.0);
+            }
+            let got = got?;
             out.extend(got.filter(|t| *t != Ty::Void));
         }
         Ok(if out.is_empty() { Ty::Void } else { self.union_of(out) })

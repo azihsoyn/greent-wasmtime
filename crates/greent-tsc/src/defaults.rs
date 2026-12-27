@@ -107,7 +107,7 @@ fn after<'p>(params: impl Iterator<Item = &'p mut ast::Pat>) {
                 let ast::Pat::Ident(b) = &mut *a.left else { continue };
                 if b.type_ann.is_none() {
                     let Some(t) = shown_type(&a.right).or_else(|| of_earlier(&a.right, &before)) else { continue };
-                    b.type_ann = Some(Box::new(ast::TsTypeAnn { span: a.span, type_ann: Box::new(t) }));
+                    b.type_ann = Some(super::desugar::guessed(t));
                 }
                 b
             }

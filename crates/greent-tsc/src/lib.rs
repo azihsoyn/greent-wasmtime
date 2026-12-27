@@ -124,6 +124,7 @@ mod unions;
 mod infer;
 mod json;
 mod set_protos;
+mod instances;
 mod intl;
 mod opt;
 mod phantom;
@@ -140,6 +141,9 @@ use generics::TyKey;
 pub use modules::Load;
 use strings::{Counter, LoopReads};
 
+/// Before the name of a constant in `Spec::guesses` that holds a group of a
+/// match.
+const GROUP: &str = "%group ";
 const RUNTIME: &str = include_str!("runtime.wat");
 /// Where string literals start in memory (after the runtime's own data).
 const STRING_BASE: u32 = 8224;
@@ -317,6 +321,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             promise_casts: RefCell::default(),
             alias_args: RefCell::default(),
             wide_maps: RefCell::default(),
+            record_vars: RefCell::default(),
+            any_templates: RefCell::default(),
             booleans: RefCell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
@@ -327,6 +333,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
+            top_groups: Vec::new(),
+            stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
             no_class: &no_class,
             generic_objects: HashMap::new(),
             members: &members,
@@ -439,6 +447,17 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             continue;
         }
         c.spec.wide_maps = spec.wide_maps.clone();
+        // Or that a variable with an object literal goes where a record is
+        // expected.
+        if out.is_err() {
+            let before = spec.record_vars.len();
+            for (name, t) in c.record_vars.take() {
+                spec.record_vars.entry(name).or_insert(t);
+            }
+            if spec.record_vars.len() != before {
+                continue;
+            }
+        }
         // Or that `false` was taken for a boolean.
         if out.is_err() && c.spec.booleans != spec.booleans {
             spec.booleans = c.spec.booleans;
@@ -547,6 +566,8 @@ struct Spec {
     /// class, which does not know the literals of its type parameters. It is a
     /// record everywhere then (`type_maps.rs`).
     wide_maps: HashSet<u32>,
+    /// The variables without a type whose object literals are records.
+    record_vars: HashMap<String, TyKey>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -611,6 +632,10 @@ struct Compiler<'a> {
     /// Top-level `const`s whose value is known when compiling.
     consts: HashMap<String, f64>,
     /// Names that functions assign, for top-level variables (`narrow.rs`).
+    /// The constants at the top that hold a group of a match (`patterns.rs`).
+    top_groups: Vec<String>,
+    /// The fields that the program stores into (`instances.rs`).
+    stored_fields: HashSet<String>,
     assigned_inside: HashSet<String>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
@@ -680,6 +705,11 @@ struct Compiler<'a> {
     alias_args: RefCell<HashMap<String, Vec<(Ty, Option<Vec<Ty>>)>>>,
     /// See `Spec::wide_maps`.
     wide_maps: RefCell<HashSet<u32>>,
+    /// The conditional types that are looked at for a string of any text
+    /// (`type_maps.rs`).
+    any_templates: RefCell<HashSet<u32>>,
+    /// See `Spec::record_vars`.
+    record_vars: RefCell<HashMap<String, TyKey>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -1131,6 +1161,8 @@ impl<'a> Compiler<'a> {
         let mut parts = top.split(worker);
         self.workers = top.iter().filter(|s| worker(s)).count();
         let mut starts = Vec::new();
+        self.top_groups = self.spec.guesses.keys().filter_map(|k| k.strip_prefix(GROUP)).map(String::from).collect();
+        self.top_groups.sort();
         let mut start = Func::new("_start", Kind::Plain, Ty::Void);
         self.begin_body(&mut start, parts.next().expect("the program's"));
         let mut globals = String::new();
@@ -1147,9 +1179,14 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
+                        let ann = ann.or_else(|| self.record_var(&name, d));
                         let ty = match &d.init {
                             Some(init) => {
-                                let missing = start.tested.missing(&name);
+                                let mut missing = start.tested.missing(&name);
+                                let group = missing == records::Missing::Trap && ann.is_none() && v.kind == ast::VarDeclKind::Const && self.is_group(&mut start, init)?;
+                                if group {
+                                    missing = records::Missing::Undefined;
+                                }
                                 // A function can call itself by its name.
                                 // So can one that is given to another function.
                                 let shown = match ann {
@@ -1167,6 +1204,13 @@ impl<'a> Compiler<'a> {
                                 let ty = ann.unwrap_or(got);
                                 if !self.assigned_inside.contains(&name) {
                                     self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
+                                }
+                                if group {
+                                    // Read as in a function, where it is
+                                    // missed only by what needs a string.
+                                    start.narrow_to(vec![(format!("$g_{name}"), Ty::Str)]);
+                                    start.perhaps.insert(name.clone());
+                                    self.top_groups.push(name.clone());
                                 }
                                 if v.kind == ast::VarDeclKind::Const {
                                     self.note_never_true(&mut start, format!("$g_{name}"), got, init);
@@ -1374,7 +1418,14 @@ impl<'a> Compiler<'a> {
                 (Ok(_), Some(init)) => {
                     let mut func = Func::new("_start", Kind::Plain, Ty::Void);
                     self.begin_body(&mut func, &**init);
-                    self.aside(&mut func, init)
+                    if self.is_group(&mut func, init).unwrap_or(false) {
+                        // Functions read it as a string (`begin_body`).
+                        let key = self.ty_key(Ty::Str);
+                        self.spec.guesses.insert(format!("{GROUP}{name}"), key);
+                        Ok((self.union_of(vec![Ty::Str, Ty::Undef]), String::new()))
+                    } else {
+                        self.aside(&mut func, init)
+                    }
                 }
                 (Ok(_), None) => self.err(d.span, format!("`{name}` needs a type")),
                 (Err(e), _) => Err(e),
@@ -1942,6 +1993,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
+                    let ann = ann.or_else(|| self.record_var(&name, d));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -1985,6 +2037,9 @@ impl<'a> Compiler<'a> {
                                 }
                                 if given && self.takes_undefined(got) {
                                     perhaps = Some(self.non_nullish_undefined(got)).filter(|t| *t != got);
+                                    func.perhaps.insert(name.clone());
+                                }
+                                if group && !self.in_javascript && !func.name.starts_with("__") {
                                     func.perhaps.insert(name.clone());
                                 }
                                 got
@@ -5027,7 +5082,8 @@ mod tests {
         fails("let s = 'x'.anchor();", "string has no method `anchor` yet");
         fails("missing();", "`missing` is not a function");
         fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");
-        fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
+        fails("type P = { x: number };\nconst p: P = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
+        ok("const p = { x: 1 };\nlet r: Record<string, number> = p;");
         fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         ok("function none<T>(): T[] { return []; }\nnone();");

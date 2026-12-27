@@ -82,6 +82,24 @@ pub(super) fn literal_text(e: &ast::Expr) -> Option<String> {
 }
 
 /// Whether the fields are those of a tuple: 0, 1 and so on.
+/// `[name: string, ...args: string[]]` as `[name: string, ...string[]]`: the
+/// parser keeps the dots with the label.
+pub(super) struct LabeledRests;
+
+impl swc_ecma_visit::VisitMut for LabeledRests {
+    fn visit_mut_ts_tuple_element(&mut self, e: &mut ast::TsTupleElement) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(e, self);
+        if matches!(e.label, Some(ast::Pat::Rest(_))) {
+            e.label = None;
+            let span = e.ty.span();
+            if !matches!(&*e.ty, ast::TsType::TsRestType(_)) {
+                let type_ann = std::mem::replace(&mut e.ty, Box::new(ast::TsType::TsThisType(ast::TsThisType { span })));
+                e.ty = Box::new(ast::TsType::TsRestType(ast::TsRestType { span, type_ann }));
+            }
+        }
+    }
+}
+
 fn tuple_members(members: &[Member]) -> bool {
     !members.is_empty() && members.iter().enumerate().all(|(i, m)| m.name == i.to_string())
 }
@@ -462,7 +480,7 @@ impl<'a> Compiler<'a> {
         let t = *self.aliases.get(&*i.sym)?;
         let names = Self::type_param_names(&t.type_params);
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
-        let literals = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
+        let mut literals: HashMap<String, Vec<String>> = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
         let args = self.with_defaults(i, &t.type_params, given);
         let env: HashMap<String, Ty> = match args {
             Ok(args) => names.into_iter().zip(args).collect(),
@@ -470,6 +488,24 @@ impl<'a> Compiler<'a> {
         };
         if self.type_env.borrow().len() > 100 {
             return Some(self.err(i.span, format!("`{}` stands for itself", i.sym)));
+        }
+        // Those that are left out: `K extends keyof Events = keyof Events`.
+        for p in t.type_params.iter().flat_map(|p| &p.params).skip(given.len()) {
+            let Some(default) = &p.default else { continue };
+            let all = self.with_types(env.clone(), literals.clone(), || self.literals(default, 0));
+            if !all.is_empty() {
+                literals.insert(p.name.sym.to_string(), all);
+            }
+        }
+        // A `K` whose text the compiler does not keep is one of those that
+        // `K extends keyof Events` allows.
+        for p in t.type_params.iter().flat_map(|p| &p.params).take(given.len()) {
+            let name = p.name.sym.to_string();
+            let Some(of) = p.constraint.as_ref().filter(|_| !self.in_javascript && env.get(&name) == Some(&Ty::Str) && !literals.contains_key(&name)) else { continue };
+            let all = self.with_types(env.clone(), literals.clone(), || self.literals(of, 0));
+            if !all.is_empty() {
+                literals.insert(name, all);
+            }
         }
         let args: Vec<Ty> = Self::type_param_names(&t.type_params).iter().filter_map(|n| env.get(n).copied()).collect();
         let got = self.with_types(env, literals, || self.ty(&t.type_ann));
@@ -1643,6 +1679,7 @@ impl<'a> Compiler<'a> {
             // With methods that use `this`, it has only the properties that
             // are written here.
             Some(t) if self.loose && self.is_unknown(t) && !super::closures::own_this(o) => {
+                let t = if self.in_javascript { t } else { self.unknown() };
                 let t = self.record(o.span, t)?;
                 return self.record_lit(func, o, t);
             }

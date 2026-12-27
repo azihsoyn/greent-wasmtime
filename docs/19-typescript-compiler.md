@@ -115,6 +115,14 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `catch (e)` の `e` は、`unknown` と同じ変換でオブジェクト型になる。クラスのインスタンスから `e as { code: string }` にすると写しができるので、そこへの書き込みは元に届かない
 - `unknown` の `Set`・`Map` は、`Set<string>` などとして使うと新しいものになる（配列や `Record` と同じ）。`Object.assign(new Game(), JSON.parse(s))` は、`Game` が持つフィールドだけを写す
 - `string[] | Set<string>` のように、どれも反復できる型の union は、`for...of` と `[...xs]` に使える
+- 正規表現のグループが一致に加わらなかったとき、TypeScript は `string` と言うが、値は `undefined`。`const [, a, b] = m` や `m[2]` は `string` として使え、`b === undefined`・`b ?? "x"`・`string | undefined` の引数・表示では `undefined` になる。型のないリテラル `{ a, b }` に入れると、そのフィールドは `string` なので、読んだ所でトラップする
+- `[name: string, ...args: string[]]` のような名前付きの残りは、`[name: string, ...string[]]` と同じ
+- `(a, b = 0) => …` を関数型が決まっている所に書くと、`b` の型は既定値からではなく、その関数型から決まる。`(...a: T[]) => R` が決まっている所には `(first, ...rest) => …` も書ける
+- `const c = { Cookie: "x" }` を `Record<string, string>` の引数に渡すと、`c` は最初から `Record` になる（ほかに方法がなくコンパイルが通らないときだけ）
+- `EventOf<K>` のような別名も、中で `K` を添字に使っていれば、`on("paid", …)` の `"paid"` から型が決まる。省略した型引数の既定値（`K extends keyof Events = keyof Events`）も、名前の一覧を持つ
+- `` S extends `${string}:${infer N}` `` の `S` の中身をコンパイラーが覚えていないとき、`N` はどんな文字列でもよいとみなす。`{ [K in N]: string }` は `Record<string, string>` になる
+- `Handler<any>[]` に入れた `(e: Event<User>) => …` を呼ぶと、`Event<any>` は `Event<User>` の写しになる（`instances.rs`）。書き込みが失われないように、プログラムがその型のフィールドのどれかに書き込むときは写さず、これまでどおりトラップする
+- `T[]` は `any[]` として使えない。写しになり、`push` や `sort` が元に届かないから。`(rows: Order[]) => …` を `(rows: any[]) => any[]` として使うこともできない。`any` なら使える
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

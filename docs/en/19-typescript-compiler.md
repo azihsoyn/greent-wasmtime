@@ -116,6 +116,14 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - The `e` of `catch (e)` becomes an object type in the same way as an `unknown`. `e as { code: string }` of a class instance is a copy, so a store into it does not reach the original
 - A `Set` or `Map` of `unknown`s that is used as a `Set<string>` and so on becomes a new one, as arrays and `Record`s do. `Object.assign(new Game(), JSON.parse(s))` copies only the fields that `Game` has
 - A union of types that can all be iterated, such as `string[] | Set<string>`, works in `for...of` and `[...xs]`
+- For a group of a regular expression that took no part in the match, TypeScript says `string`, but the value is `undefined`. `const [, a, b] = m` and `m[2]` can be used as a `string`, and they are `undefined` in `b === undefined`, in `b ?? "x"`, for a parameter of type `string | undefined`, and when printed. In a literal without a type, `{ a, b }`, the field is a `string`, so reading it traps
+- A rest with a name, as in `[name: string, ...args: string[]]`, is the same as `[name: string, ...string[]]`
+- Where a function type is expected, the type of `b` in `(a, b = 0) => …` comes from that type and not from the default value. Where a `(...a: T[]) => R` is expected, `(first, ...rest) => …` also works
+- If `const c = { Cookie: "x" }` is passed as a `Record<string, string>`, `c` is a `Record` from the start (only if the program does not compile otherwise)
+- An alias such as `EventOf<K>` that uses `K` as an index also takes its type from the `"paid"` of `on("paid", …)`. The default of a type argument that is left out (`K extends keyof Events = keyof Events`) has its list of names too
+- If the compiler does not keep the text of `S` in `` S extends `${string}:${infer N}` ``, `N` can be any string, and `{ [K in N]: string }` is a `Record<string, string>`
+- A call of an `(e: Event<User>) => …` that is stored in a `Handler<any>[]` gets a copy of the `Event<any>` as an `Event<User>` (`instances.rs`). So that no store is lost, there is no copy if the program stores into any of the fields of that type. The call traps then, as it did before
+- A `T[]` cannot be used as an `any[]`: it would be a copy, and `push` or `sort` would not reach the original. For the same reason, an `(rows: Order[]) => …` cannot be used as a `(rows: any[]) => any[]`. An `any` works
 - A `() => Promise<number>` can be a `() => Promise<unknown>`: the promise is converted when the function returns it (`promise_as`, `promises.rs`). `Spec` remembers which conversions a program needs. A `Promise<number>[]` cannot be a `Promise<unknown>[]` yet
 - `const api = { a() { api.b(); } }` without a type gets it from the literal, and what its functions say of `api` follows in the next compile (`own_name.rs`)
 - `(p ?? {}) as Record<string, unknown>` of an object that is no record is a copy, so a store into it does not change `p`
