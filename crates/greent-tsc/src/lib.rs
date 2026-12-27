@@ -2079,6 +2079,10 @@ impl<'a> Compiler<'a> {
             self.take(func, want);
             return Ok(());
         }
+        if !self.assignable(want, got) && self.flow_by_strings(want, got) {
+            // Both are an `eqref`, or `got` becomes one as it is.
+            return Ok(());
+        }
         self.check(span, want, got)?;
         self.flow(want, got);
         if self.other_function(want, got) {

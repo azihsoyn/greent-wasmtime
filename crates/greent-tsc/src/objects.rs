@@ -1083,6 +1083,53 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The members of the union `want` that an object of the literal type `got`
+    /// can be, if the strings in it tell which: what `k === "b" ? { k, n: 1 }
+    /// : { k }` gives has one type, `{ k: string, n?: number }`, and goes where
+    /// a `{ k: "a" } | { k: "b", n: number }` is expected.
+    fn told_by_strings(&self, want: Ty, got: Ty) -> Vec<Ty> {
+        let (Ty::Union(u), Ty::Obj(g), false) = (want, got, self.in_javascript) else { return Vec::new() };
+        if !matches!(self.classes[g].object, Some(Object::Shape(_))) || self.is_tuple(g) || self.record_value(got).is_some() {
+            return Vec::new();
+        }
+        let fits = |m: &Ty| {
+            let Ty::Obj(w) = *m else { return false };
+            let of = &self.classes[w];
+            let told = of.literals.keys().any(|n| self.field(g, n).is_some() && !self.classes[g].literals.contains_key(n));
+            told && of.object.is_some() && of.fields.iter().all(|(n, t)| self.field(g, n).is_some_and(|(_, x)| self.assignable(*t, x) || self.assignable(x, *t)))
+        };
+        let fit: Vec<Ty> = self.members(u).into_iter().filter(fits).collect();
+        // Each of its fields is one of them, or can be missing.
+        let known = |n: &str| fit.iter().any(|m| matches!(m, Ty::Obj(w) if self.field(*w, n).is_some()));
+        if self.classes[g].fields.iter().all(|(n, _)| known(n)) { fit } else { Vec::new() }
+    }
+
+    /// Whether each type that a `got` can be of is one of the union `want`, or
+    /// can be as far as the strings in it tell.
+    pub(super) fn fits_by_strings(&self, want: Ty, got: Ty) -> bool {
+        let fits = |g: Ty| self.assignable(want, g) || !self.told_by_strings(want, g).is_empty();
+        match got {
+            Ty::Union(v) => self.members(v).into_iter().all(fits),
+            _ => fits(got),
+        }
+    }
+
+    /// Takes a `got` as the union `want`, which it is only as far as the
+    /// strings in it tell. `false` if it cannot be one.
+    pub(super) fn flow_by_strings(&self, want: Ty, got: Ty) -> bool {
+        if !self.fits_by_strings(want, got) {
+            return false;
+        }
+        for g in if let Ty::Union(v) = got { self.members(v) } else { vec![got] } {
+            if self.assignable(want, g) {
+                self.flow(want, g);
+            } else {
+                self.told_by_strings(want, g).into_iter().for_each(|w| self.flow(w, g));
+            }
+        }
+        true
+    }
+
     /// Whether values of other classes go where object type `c` is expected.
     pub(super) fn open(&self, c: usize) -> bool {
         self.classes[c].object.is_some() && self.spec.flows.iter().any(|(_, to)| *to == self.classes[c].name)

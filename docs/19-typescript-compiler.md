@@ -172,6 +172,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `new (class extends A { … })()` のように値として書いたクラスは、その文の前で宣言したものとして扱う（`nested.rs`）
 - 関数の中のクラスは、その関数の変数と型引数を使える。変数は、コンストラクターが先頭の引数として受け取り、private フィールドに持つ（`captures.rs`）。その型は、`new` する場所で分かった型を `Spec` が覚えて、次のコンパイルで使う。途中で変わる変数は、共有のオブジェクトに入れる。型引数は、クラス自身の型引数として受け取る（`around_types.rs`）。変数を使うクラスを値として渡すこと（`return class { … }`）は、まだできない
 - `on<K extends Ev["type"]>(k: K, f: (e: Extract<Ev, { type: K }>) => void)` の `K` は、呼び出しが渡す文字列そのものを表す。その関数の中の `k === "x"` は、コンパイルするときに決まる（`type_maps.rs`、`decided.rs`）
+- `t === "end" ? { t, code: 0 } : { t }` は 1 つの型 `{ t: string, code?: number }` になる。`{ t: "start" } | { t: "end", code: number }` が要る所には、文字列だけが見分ける値として、そのまま渡せる（`objects.rs` の `told_by_strings`）。中身の文字列は確かめない
 - `if (!o[k]) o[k] = []; o[k].push(x)` のように、変数 `k` で選ぶ要素やフィールドの型も絞り込む。`k` が変わったとき、どれかの要素に代入したとき、ほかの関数を呼んだときは忘れる（`narrow.rs`）
 - `(o[k] ??= []).push(x)` の `??=` は、`k` が指すフィールドが空のときだけ右辺を計算する。結果の型は、右辺が `undefined` にならなければ `undefined` を含まない（`records.rs`）
 - `x: number[] | string[]` の `x[i]` は、どちらの配列かを調べてから読む。型は `number | string` になる
