@@ -71,6 +71,11 @@ impl Idle {
         self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether no worker is asleep or looking for work.
+    pub fn all_busy(&self) -> bool {
+        self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) == 0
+    }
+
     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
     /// Call after making work visible. True if a sleeper was woken.
     pub fn wake_one(&self) -> bool {

@@ -46,6 +46,9 @@ const LISTEN_BACKLOG: u32 = 4096;
 /// Every instance yields to the other requests on its thread this often
 /// (greent's preemption tick).
 const YIELD_EVERY: Duration = greent_wasmtime::embed::DEFAULT_TICK;
+/// A guest that used up a time slice before runs at least this long before a
+/// request that finds no free worker stops it.
+const PREEMPT_AFTER: Duration = Duration::from_micros(50);
 /// With timeouts, a guest running alone yields this often (or at its
 /// smallest timeout) so they are checked (Wasmtime serve's epoch period).
 const TIMEOUT_CHECK_EVERY: Duration = Duration::from_millis(50);
@@ -567,6 +570,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
         if async_preemption {
+            exec.preempt_for_wakes(PREEMPT_AFTER);
             // Signals only workers running a task while others wait, and with
             // timeouts every worker running one now and then: the timeouts
             // are checked when the guest yields.
