@@ -2816,12 +2816,15 @@ impl<'a> Compiler<'a> {
         }
         if let ast::Expr::Member(m) = assign_target(a) {
             if let Some(ty) = self.record_assign(func, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.set_accessor(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.any_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
+                self.stored_by_key(func, &m, a.op.to_update(), &a.right);
                 return Ok(ty);
             }
             if let Some(ty) = self.big_assign(func, a.span, &m, a.op.to_update(), &a.right, keep)? {
@@ -2838,6 +2841,7 @@ impl<'a> Compiler<'a> {
                 if let Ty::Arr(k) = self.aside(func, &m.obj)?.0 {
                     if k >= typed::STORES.len() && (self.grows(k) || self.spec.empty.contains(&self.tn(Ty::Arr(k)))) {
                         if let Some(ty) = self.element_store(func, k, m, None, &a.right, keep)? {
+                            self.stored_by_key(func, m, None, &a.right);
                             return Ok(ty);
                         }
                     }
@@ -2966,6 +2970,10 @@ impl<'a> Compiler<'a> {
             _ => {}
         };
         func.old = None;
+        if let ast::Expr::Ident(i) = strip(&u.arg) {
+            // `xs[i]` is another one.
+            self.forget_by(func, &i.sym);
+        }
         if let Some((key, Ty::Union(_))) = self.path(func, &u.arg) {
             if func.narrowed(&key) == Some(Ty::Num) {
                 let op = if u.op == ast::UpdateOp::PlusPlus { ast::BinaryOp::Add } else { ast::BinaryOp::Sub };

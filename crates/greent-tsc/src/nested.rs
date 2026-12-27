@@ -1237,6 +1237,7 @@ fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<S
 /// Takes the classes of a file out of its functions. Gives their new names,
 /// each with the old one.
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    m.visit_mut_with(&mut super::private::Outer(Vec::new(), javascript));
     let mut bare = super::prototypes::Bare::default();
     let mut inside = Inside::default();
     if javascript {

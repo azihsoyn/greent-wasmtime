@@ -781,6 +781,22 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// After `o[k] = right` or `o[k] ??= right`: if `right` is there, `o[k]` is.
+    pub(super) fn stored_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr) {
+        if self.in_javascript || func.name.starts_with("__") {
+            return;
+        }
+        super::narrow::forget_elements(func);
+        if !matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr)) {
+            return;
+        }
+        let Some((key, ty)) = self.member_path(func, m).filter(|(k, _)| k.ends_with(']')) else { return };
+        let there = self.non_nullish(ty);
+        if there != ty && self.sure_value(func, right) {
+            func.narrow_to(vec![(key, there)]);
+        }
+    }
+
     /// Whether `e` is never `null` or `undefined` by its type.
     fn sure_value(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
         match strip(e) {

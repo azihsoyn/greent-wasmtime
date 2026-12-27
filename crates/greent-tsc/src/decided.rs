@@ -46,6 +46,11 @@ impl Compiler<'_> {
                 let ast::Expr::Member(m) = strip(&b.left) else { unreachable!("looked at above") };
                 self.lacks(func, m).then_some(b.op == B::EqEqEq)
             }
+            // `k === "a"` where `k` is known to be one string (`keyed_body`).
+            ast::Expr::Bin(b) if matches!(b.op, B::EqEqEq | B::NotEqEq) && matches!((&*b.left, &*b.right), (ast::Expr::Lit(ast::Lit::Str(_)), ast::Expr::Lit(ast::Lit::Str(_)))) => {
+                let (ast::Expr::Lit(ast::Lit::Str(l)), ast::Expr::Lit(ast::Lit::Str(r))) = (&*b.left, &*b.right) else { unreachable!("just checked") };
+                Some((l.value == r.value) == (b.op == B::EqEqEq))
+            }
             ast::Expr::Bin(b) if b.op == B::InstanceOf => {
                 let ast::Expr::Ident(name) = &*b.right else { return None };
                 let never = match self.type_of_path(func, &b.left)? {

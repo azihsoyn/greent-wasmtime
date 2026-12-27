@@ -1689,7 +1689,12 @@ impl<'a> Compiler<'a> {
             ast::MemberProp::Computed(_) if !func.raw && !func.narrow.is_empty() => self.member_path(func, m).filter(|(k, _)| k.ends_with(']')),
             _ => None,
         };
+        // The library's functions that read it change nothing.
+        let before = element.is_some().then(|| func.narrow.clone());
         let got = self.member_as_it_is(func, m)?;
+        if let Some(before) = before {
+            func.narrow = before;
+        }
         match element.map(|(k, ty)| (func.narrowed(&k), ty)) {
             Some((Some(t), ty)) if ty == got => {
                 self.from_union(func, t);

@@ -83,7 +83,7 @@ impl VisitMut for Put<'_> {
     }
 }
 
-/// Looks for `E[name]`.
+/// Looks for `E[name]`, and for `{ kind: name }` in what `Extract` takes.
 struct Indexed<'n> {
     name: &'n str,
     found: bool,
@@ -99,6 +99,13 @@ impl Visit for Indexed<'_> {
     /// `EventOf<K>` of `type EventOf<P> = { [Q in P]: ... }[P]`
     fn visit_ts_type_ref(&mut self, r: &ast::TsTypeRef) {
         let alias = r.type_name.as_ident().and_then(|i| self.aliases.get(&*i.sym));
+        // `Extract<Event, { type: K }>`
+        if let (true, Some(given)) = (is_name_of(&r.type_name, "Extract") || is_name_of(&r.type_name, "Exclude"), &r.type_params) {
+            if let Some(ast::TsType::TsTypeLit(l)) = given.params.get(1).map(|t| strip_ts(t)) {
+                let by = |m: &ast::TsTypeElement| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, self.name)));
+                self.found |= l.members.iter().any(by);
+            }
+        }
         if let (Some(a), Some(given), true) = (alias, &r.type_params, self.depth < 5) {
             for (p, t) in a.type_params.iter().flat_map(|p| &p.params).zip(&given.params) {
                 if is_name(t, self.name) {
@@ -166,6 +173,17 @@ impl VisitMut for Keyed<'_> {
             }
         }
         c.visit_mut_children_with(self);
+    }
+    // `k === "a"`: only one of the arms is compiled (`decided.rs`).
+    fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+        if matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq) && matches!(&*b.right, ast::Expr::Lit(ast::Lit::Str(_))) {
+            if let ast::Expr::Ident(i) = &*b.left {
+                if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
+                    *b.left = super::records::text(text, i.span);
+                }
+            }
+        }
+        b.visit_mut_children_with(self);
     }
     // `{ ...o, [k]: v }`
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
