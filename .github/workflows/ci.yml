@@ -156,7 +156,12 @@ jobs:
         run: scripts/wasi-testsuite.sh
 
       - name: WASI 0.2 and 0.3 tests (components)
-        run: scripts/wasi-component-tests.sh
+        env:
+          # The first pinned Rust with a std for wasm32-wasip3; only the test programs use it.
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2 --target wasm32-wasip3
+          scripts/wasi-component-tests.sh
 
       - name: wasi-threads tests
         run: scripts/wasi-threads-testsuite.sh
