@@ -744,6 +744,9 @@ impl<'a> Compiler<'a> {
             self.piece_list(&mut func, 0)?;
             self.proxy_method(&mut func, name)?;
         }
+        if name == "__put" && n == 2 {
+            self.list_store(&mut func);
+        }
         let in_table = (self.takes_this() || matches!(name, "toString" | "valueOf")) && n != LIST && !name.contains('.') && !name.starts_with("__") && !name.starts_with('@');
         let mut has = Vec::new();
         // The field that is read or stored, of the classes that have it.
@@ -933,6 +936,23 @@ impl<'a> Compiler<'a> {
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
         Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// Stores in an element that `x` has, if it is of a class that extends
+    /// `Array` and that no other class extends.
+    fn list_store(&mut self, func: &mut Func) {
+        for c in 0..self.classes.len() {
+            if !self.is_list(Ty::Obj(c)) || self.classes.iter().any(|k| k.parent == Some(c)) {
+                continue;
+            }
+            let class = self.cname(c);
+            let Some((i, Ty::Arr(a))) = self.field(c, "__l") else { unreachable!("every list has it") };
+            let (key, at, list) = (func.temp(Ty::Num), func.temp(Ty::Int), func.temp(Ty::Arr(a)));
+            func.emit(&format!("local.get $p_a0\nref.test (ref $Num)\nif\nlocal.get $p_x\nref.test (ref ${class})\nif"));
+            func.emit(&format!("local.get $p_a0\nref.cast (ref $Num)\nstruct.get $Num 0\nlocal.tee {key}\ni32.trunc_sat_f64_s\nlocal.tee {at}\nf64.convert_i32_s\nlocal.get {key}\nf64.eq\nif"));
+            func.emit(&format!("local.get {at}\nlocal.get $p_x\nref.cast (ref ${class})\n{}\nlocal.tee {list}\nstruct.get $V{a} 1\ni32.lt_u\nif", self.get_field(c, i)));
+            func.emit(&format!("local.get {list}\nstruct.get $V{a} 0\nlocal.get {at}\nlocal.get $p_a1\narray.set $A{a}\nglobal.get $undef\nreturn\nend\nend\nend\nend"));
+        }
     }
 
     /// Calls the function that `x`, if it is a table, has as `name`.

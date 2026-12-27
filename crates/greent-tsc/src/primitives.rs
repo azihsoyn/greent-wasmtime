@@ -25,6 +25,18 @@ impl Visit for Defined {
         }
         m.visit_children_with(self);
     }
+    /// `o.valueOf = ...`
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            let key = match &m.prop {
+                ast::MemberProp::Ident(p) => Some(p.sym.to_string()),
+                ast::MemberProp::Computed(c) => prop_name(&ast::PropName::Computed(c.clone())),
+                _ => None,
+            };
+            self.0.extend(key.filter(|n| ["valueOf", "toString", TO_PRIMITIVE].contains(&n.as_str())));
+        }
+        a.visit_children_with(self);
+    }
     fn visit_prop(&mut self, p: &ast::Prop) {
         let key = match p {
             ast::Prop::KeyValue(p) => prop_name(&p.key),
