@@ -253,13 +253,14 @@ pub(super) fn if_so(s: &ast::SpreadElement, test: &ast::Expr, of: &ast::Expr) ->
     ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr })
 }
 
-/// `Float64Array.from({ length: n }, f)` as one of an array.
+/// `Float64Array.from({ length: n }, f)` as one of an array. What `f` takes
+/// need not be a number, as in `Uint8Array.from(text, (c) => c.charCodeAt(0))`.
 fn typed_from(c: &mut ast::CallExpr) {
     let ast::Callee::Expr(callee) = &c.callee else { return };
     let ast::Expr::Member(m) = &**callee else { return };
     let (ast::Expr::Ident(class), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return };
     let typed = class.sym.ends_with("Array") && &*class.sym != "Array" && super::known::kind(&class.sym).is_some();
-    if !typed || &*p.sym != "from" || c.args.len() != 2 || !matches!(super::strip(&c.args[0].expr), ast::Expr::Object(_)) {
+    if !typed || &*p.sym != "from" || c.args.len() != 2 || c.args.iter().any(|a| a.spread.is_some()) {
         return;
     }
     let from = ast::MemberExpr { span: m.span, obj: Box::new(ident("Array", class.span)), prop: m.prop.clone() };

@@ -1,0 +1,7 @@
+2
+3 1 undefined
+[ 'a', 'b' ]
+true false false
+[ Map(2) { 'a' => 2, 'b' => 1 }, Map(1) { 'b' => 1 } ]
+1 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad900150983cd24fb0d6963f7d28e17f72
+{"a":{"b":[2],"c":null}}

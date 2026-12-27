@@ -2110,7 +2110,10 @@ impl<'a> Compiler<'a> {
             let r = self.expr(func, &value).and_then(|_| {
                 self.from_union(func, *t);
                 self.bind_local(func, &one, *t);
-                make(self, func, super::records::ident(&one, span), *t)
+                self.one_of += 1;
+                let r = make(self, func, super::records::ident(&one, span), *t);
+                self.one_of -= 1;
+                r
             });
             func.scopes.pop();
             arms.push((*t, std::mem::replace(&mut func.code, before), r?));
@@ -2472,6 +2475,13 @@ local.set $x
             let arrays = all.iter().filter(|t| matches!(t, Ty::Arr(_))).count();
             if !self.in_javascript && arrays > 0 && lists.len() == arrays && all.iter().all(|t| matches!(t, Ty::Arr(_)) || has(t)) {
                 return self.each_method(func, c, m, obj, all);
+            }
+            // `((v: string) => R)[] | ((v: number) => R)[]`, which nothing tells
+            // apart as the program runs.
+            if !self.in_javascript && all.iter().all(|t| matches!(t, Ty::Arr(k) if matches!(self.elem(*k), Ty::Fn(_)))) {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                return self.any_method(func, c.span, &p.sym, &c.args);
             }
             if let Some(rest) = self.with_member(u, &p.sym) {
                 self.from_union(func, rest);

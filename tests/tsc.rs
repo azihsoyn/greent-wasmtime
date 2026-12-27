@@ -672,6 +672,12 @@ fn more_node_modules_match_node() {
     run("node/modules");
 }
 
+/// `process.on`, `EventEmitter` with types, `styleText` and `console.table`.
+#[test]
+fn exits_match_node() {
+    run("node/exits");
+}
+
 /// Streams of files, `node:readline` and `process.stdin`.
 #[test]
 fn input_matches_node() {
@@ -2076,7 +2082,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=302 {
+    for i in 1..=304 {
         run(&format!("ts-flow-{i}"));
     }
 }

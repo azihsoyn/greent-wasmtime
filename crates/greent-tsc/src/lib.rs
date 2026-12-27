@@ -342,6 +342,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             filled: filled::Filled::default(),
             split: HashSet::new(),
             unsure: Vec::new(),
+            one_of: 0,
             postponed: None,
             unlearned: Cell::new(false),
             new_methods: RefCell::new(Vec::new()),
@@ -798,6 +799,8 @@ struct Compiler<'a> {
     split: HashSet<String>,
     /// The guesses of them that were asked for and that nothing is known of.
     unsure: Vec<String>,
+    /// How many `each_member`s are being compiled now.
+    one_of: usize,
     /// The first error after one of them was met: the next compile, which
     /// knows more, may not have it.
     postponed: Option<String>,
@@ -3615,7 +3618,8 @@ impl<'a> Compiler<'a> {
         Ok(ty)
     }
 
-    /// `x === 1` in a function with `x: T`, where `T` is `string` now.
+    /// `x === 1` in a function with `x: T`, where `T` is `string` now, or in
+    /// `xs.some((x) => x === 1)` for the `string[]` of a `string[] | number[]`.
     fn never_equal(&self, b: &ast::BinExpr, l: Ty, r: Ty) -> bool {
         use ast::BinaryOp as B;
         let kind = |t: Ty| match t {
@@ -3625,7 +3629,7 @@ impl<'a> Compiler<'a> {
             _ => 0,
         };
         let differ = kind(l) != kind(r) && kind(l) != 0 && kind(r) != 0;
-        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && self.type_env.borrow().last().is_some_and(|e| !e.is_empty())
+        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && (self.one_of > 0 || self.type_env.borrow().last().is_some_and(|e| !e.is_empty()))
     }
 
     /// Whether `want` is a record of functions, and object type `got` has
@@ -3709,8 +3713,40 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `(a as Record<string, Json>)[k]` of such a type: the record, or one
+            // of the elements of an array.
+            (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.record_value(want).is_some()
+                && self.members(u).iter().any(|m| matches!(m, Ty::Arr(_)))
+                && self.members(u).iter().any(|m| self.record_value(*m).is_some() && self.assignable(want, *m)) =>
+            {
+                let (unknown, t) = (self.unknown(), func.temp(got));
+                let fit = self.members(u).into_iter().filter(|m| self.record_value(*m).is_some() && self.assignable(want, *m)).collect();
+                let fit = self.union_of(fit);
+                let lists: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
+                func.emit(&format!("local.tee {t}"));
+                self.test_any(func, &lists);
+                func.emit(&format!("if (result {})\nlocal.get {t}", self.wt(want)));
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                func.emit(&format!("else\nlocal.get {t}"));
+                self.from_union(func, fit);
+                self.coerce(func, span, want, fit)?;
+                func.emit("end");
+                Ok(want)
+            }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
                 self.from_union(func, want);
+                Ok(want)
+            }
+            // `v as { a: Json[] }` of a `type Json = string | Json[] |
+            // { [k: string]: Json }`, which says as little as `unknown`.
+            (want, Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && !self.is_unknown(want)
+                && self.members(u).iter().any(|m| self.record_value(*m).is_some())
+                && (if let Ty::Union(w) = want { self.members(w) } else { vec![want] }).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_)) && self.record_value(*m).is_none() && !self.members(u).contains(m)) =>
+            {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
                 Ok(want)
             }
             // `v as string | null` of a `string | boolean`: one that both have.

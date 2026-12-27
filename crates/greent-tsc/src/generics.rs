@@ -463,6 +463,13 @@ impl<'a> Compiler<'a> {
                     if matches!((env.get(p), wide.get(p)), (Some(Ty::Num | Ty::Str | Ty::Bool), Some(Ty::Union(_) | Ty::Opt))) {
                         wide.remove(p);
                     }
+                    // The same for a `Map` where a `Map | Promise<Map>` is.
+                    if let (Some(got), Some(Ty::Union(u))) = (env.get(p), wide.get(p)) {
+                        let all = self.members(*u);
+                        if all.len() == 2 && all.contains(got) && all.iter().any(|t| t != got && self.awaited(*t) == *got) {
+                            wide.remove(p);
+                        }
+                    }
                 }
                 // `xs.map((x) => ({ id: x }))` where a `Record<string, V>[]`
                 // is expected: the literal makes a record.
@@ -514,7 +521,10 @@ impl<'a> Compiler<'a> {
                         args.push(self.unknown());
                         continue;
                     }
-                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|_| nowhere))) else {
+                    // `K` of `f<K extends Kind>(s: Extract<Shape, { kind: K }>)`
+                    // is any `Kind`: a type that is chosen tells nothing.
+                    let chosen = env.get(p).is_none() && !self.in_javascript && !name.starts_with("__");
+                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && !self.literals(c, 0).is_empty()))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
                     self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
