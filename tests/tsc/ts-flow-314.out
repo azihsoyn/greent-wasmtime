@@ -1,0 +1,49 @@
+[ [ 'a', Set(1) { 2 } ] ]
+Map(2) { 'a' => Set(1) { 1 }, 'b' => Set(0) {} }
+Map(2) { 'a' => Set(1) { 1 }, 'b' => Set(0) {} }
+Map(2) { 'a' => [ 1 ], 'b' => [] }
+Map(2) { 'a' => Set(1) { 1 }, 'b' => Set(0) {} }
+Map(2) {
+  'a' => { id: 'a', out: Set(1) { 'b' } },
+  'b' => { id: 'b', out: Set(0) {} }
+}
+17 1
+17 1
+17 1
+17 1
+17 1
+17 1
+17 1
+1 1
+5 x
+1
+undefined
+1
+5 x
+2
+1
+a [ 'b2', 'c2' ]
+3
+1
+1
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: [ 1 ] }
+{ status: 2, headers: { a: '/2' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 }, headers: { a: 'b' } }
+{ status: 1, body: { id: 1 } }
+{ status: 1, tag: 'a' }
+[ { b: 'x' } ]
+{ status: 1, tags: [], more: { at: null, kind: 'a' } } { status: 0, tags: [ 'z' ] }
+[ 1, 2 ] [ 1, 2 ] [ 2, 1 ]
+true false
+{ a: 1, c: true }
+{ b: 'x', c: true } 1
+{ b: 'x', c: true } 1
+{ a: 1, b: 'x' } 2 { c: true }
+{ a: 1, b: 'x' } 2 { c: true }
+{ a: 1, c: true }

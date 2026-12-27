@@ -43,10 +43,23 @@ pub(super) struct Snapshot {
     fn_table: usize,
 }
 
-/// Whether `e` is `(x) => ({ .. })`.
+/// Whether `e` is `(x) => ({ .. })`, or a function whose last statement returns
+/// such a literal.
 fn gives_literal(e: &ast::Expr) -> bool {
-    matches!(super::strip(e), ast::Expr::Arrow(a) if !a.is_async && a.return_type.is_none()
-        && matches!(&*a.body, ast::ArrowFunctionBody::Expr(b) if matches!(super::strip(b), ast::Expr::Object(_))))
+    let ast::Expr::Arrow(a) = super::strip(e) else { return false };
+    a.return_type.is_none()
+        && match &*a.body {
+            ast::ArrowFunctionBody::Expr(b) => is_literal(b),
+            ast::ArrowFunctionBody::FunctionBody(b) => matches!(b.stmts.last(), Some(ast::Stmt::Return(r)) if r.arg.as_ref().is_some_and(|e| is_literal(e))),
+        }
+}
+
+fn is_literal(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Object(_) => true,
+        ast::Expr::Cond(c) => is_literal(&c.cons) || is_literal(&c.alt),
+        _ => false,
+    }
 }
 
 /// `T`.
@@ -291,18 +304,8 @@ impl<'a> Compiler<'a> {
         if let Some((name, given)) = hint.and_then(|h| if let Ty::Obj(h) = h { self.classes[h].generic.clone() } else { None }) {
             let decl: &'a ast::Class = self.generic_classes[&*c.sym];
             let tps = Self::type_param_names(&decl.type_params);
-            let mut env = HashMap::new();
-            for i in decl.implements.iter().filter(|i| matches!(&*i.expr, ast::Expr::Ident(n) if *n.sym == *name)) {
-                for (t, got) in i.type_args.iter().flat_map(|a| &a.params).zip(&given) {
-                    self.unify(t, *got, &tps, &mut env);
-                }
-            }
-            // `const r: Result<User> = new Bad()`, where `Bad<T> extends Result<T>`.
-            if !self.in_javascript && matches!(decl.super_class.as_deref(), Some(ast::Expr::Ident(n)) if *n.sym == *name) {
-                for (t, got) in decl.super_type_params.iter().flat_map(|a| &a.params).zip(&given) {
-                    self.unify(t, *got, &tps, &mut env);
-                }
-            }
+            let Some(Ty::Obj(h)) = hint else { unreachable!() };
+            let env = self.heir_env(decl, (&name, &given), h);
             if let Some(args) = tps.iter().map(|p| env.get(p).copied()).collect::<Option<Vec<Ty>>>().filter(|a| !a.is_empty()) {
                 return self.class_instance(c, args);
             }
@@ -331,6 +334,61 @@ impl<'a> Compiler<'a> {
         self.class_instance(c, args)
     }
 
+    /// What the type parameters of class `decl` are where a `name<given>`, the
+    /// class or interface `h`, is expected, as far as that can be told.
+    fn heir_env(&self, decl: &'a ast::Class, (name, given): (&str, &[Ty]), h: usize) -> HashMap<String, Ty> {
+        let tps = Self::type_param_names(&decl.type_params);
+        let mut env = HashMap::new();
+        for i in decl.implements.iter().filter(|i| matches!(&*i.expr, ast::Expr::Ident(n) if &*n.sym == name)) {
+            for (t, got) in i.type_args.iter().flat_map(|a| &a.params).zip(given) {
+                self.unify(t, *got, &tps, &mut env);
+            }
+        }
+        if self.in_javascript {
+            return env;
+        }
+        if let Some(ast::Expr::Ident(n)) = decl.super_class.as_deref() {
+            let types = decl.super_type_params.iter().flat_map(|a| &a.params);
+            if &*n.sym == name {
+                // `const r: Result<User> = new Bad()`, where `Bad<T> extends Result<T>`.
+                for (t, got) in types.zip(given) {
+                    self.unify(t, *got, &tps, &mut env);
+                }
+            } else if let Some(&parent) = self.generic_classes.get(&*n.sym) {
+                // `Lru<K, V> extends Bounded<K, V>`, which implements `Cache<K, V>`.
+                let of = self.heir_env(parent, (name, given), h);
+                for (t, p) in types.zip(Self::type_param_names(&parent.type_params)) {
+                    if let Some(got) = of.get(&p) {
+                        self.unify(t, *got, &tps, &mut env);
+                    }
+                }
+            }
+        }
+        if tps.iter().all(|p| env.contains_key(p)) || self.classes[h].object.is_none() {
+            return env;
+        }
+        // It does not say that it implements this, but has the same methods.
+        for m in &decl.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let (ast::PropName::Ident(k), ast::MethodKind::Method, false) = (&m.key, m.kind, m.is_static) else { continue };
+            let sig = match (self.classes[h].methods.get(&*k.sym), self.field(h, &k.sym)) {
+                (Some((sig, _)), _) => sig.clone(),
+                (_, Some((_, Ty::Fn(f)))) => self.sig_of(f),
+                _ => continue,
+            };
+            for (p, got) in m.function.params.iter().zip(&sig.params) {
+                let ast::Pat::Ident(ast::BindingIdent { type_ann: Some(t), .. }) = &p.pat else { continue };
+                if !self.is_unknown(*got) {
+                    self.unify(&t.type_ann, *got, &tps, &mut env);
+                }
+            }
+            if let (Some(t), false) = (&m.function.return_type, sig.ret == Ty::Void || self.is_unknown(sig.ret)) {
+                self.unify(&t.type_ann, sig.ret, &tps, &mut env);
+            }
+        }
+        env
+    }
+
     /// Whether an argument of `new` could say what type parameter `p` is.
     fn told_by_ctor(&self, decl: &'a ast::Class, p: &str) -> bool {
         struct Names<'p>(&'p str, bool);
@@ -343,7 +401,20 @@ impl<'a> Compiler<'a> {
         let mut names = Names(p, false);
         match own {
             Some(k) => k.params.visit_with(&mut names),
-            None => names.1 = decl.super_class.is_some(),
+            None => {
+                // The one that it inherits.
+                let parent = match decl.super_class.as_deref() {
+                    Some(ast::Expr::Ident(n)) if !self.in_javascript => self.generic_classes.get(&*n.sym).copied(),
+                    _ => None,
+                };
+                let Some(parent) = parent else { return decl.super_class.is_some() };
+                let types = decl.super_type_params.iter().flat_map(|a| &a.params);
+                return types.zip(Self::type_param_names(&parent.type_params)).any(|(t, q)| {
+                    let mut names = Names(p, false);
+                    t.visit_with(&mut names);
+                    names.1 && self.told_by_ctor(parent, &q)
+                });
+            }
         }
         names.1
     }
@@ -787,6 +858,23 @@ impl<'a> Compiler<'a> {
         // Calls that give a function, as `by((x) => x.v)` in `xs.map(by(...))`.
         let mut calls = Vec::new();
         let mut objects = Vec::new();
+        for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
+            self.infer_told(func, t, &a.expr, tps, env);
+        }
+        // `reduce((o: any, k) => o?.[k], start)`: the type of `start` is not
+        // that of what the function gives.
+        for (t, a) in pairs.iter().filter(|_| typed) {
+            let (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)), ast::Expr::Arrow(a)) = (super::strip_ts(t), super::strip(&a.expr)) else { continue };
+            for (p, own) in f.params.iter().zip(&a.params) {
+                let (ast::TsFnParam::Ident(p), ast::Pat::Ident(own)) = (p, own) else { continue };
+                let any = own.type_ann.as_ref().is_some_and(|t| !t.span.is_dummy() && matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword));
+                let Some(name) = p.type_ann.as_ref().and_then(|t| bare_name(&t.type_ann)).filter(|n| any && tps.iter().any(|p| p == n)) else { continue };
+                let mut others = pairs.iter().filter(|(_, a)| !is_closure(a));
+                if others.clone().any(|(t, _)| bare_name(t) == Some(name)) && others.all(|(t, _)| bare_name(t) == Some(name) || !names_type(*t, name)) {
+                    env.entry(name.to_string()).or_insert(self.unknown());
+                }
+            }
+        }
         for (t, a) in pairs.iter().filter(|(_, a)| !is_closure(a)) {
             // `match(x, { a: (x) => ..., b: ... })` with an
             // `arms: { [K in T["type"]]: (x: ...) => R }`.
@@ -1069,7 +1157,7 @@ impl<'a> Compiler<'a> {
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument `e`. An array literal where tuples are
     /// expected is one.
-    fn infer_from(&mut self, func: &mut Func, ts: &ast::TsType, e: &ast::Expr, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
+    pub(super) fn infer_from(&mut self, func: &mut Func, ts: &ast::TsType, e: &ast::Expr, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let mut ts = super::strip_ts(ts);
         let whole = ts;
         if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = ts {
@@ -1099,6 +1187,7 @@ impl<'a> Compiler<'a> {
             }
         }
         self.infer_phantom(func, ts, e, tps, env);
+        self.infer_told(func, ts, e, tps, env);
         let (got, _) = self.aside(func, e)?;
         // `list(x)` for a `T | T[]`, where `x` is one or an array of them.
         let several = !self.in_javascript && matches!(got, Ty::Union(_)) && !self.is_unknown(got);
@@ -1573,15 +1662,19 @@ fn returned_function(f: &ast::Function) -> Option<ast::TsType> {
     }
 }
 
-/// Whether the type of parameter `p` names `t`.
-fn names_type(p: &ast::Pat, t: &str) -> bool {
-    use swc_ecma_visit::{Visit, VisitWith};
-    struct Names<'n>(&'n str, bool);
-    impl Visit for Names<'_> {
-        fn visit_ident(&mut self, i: &ast::Ident) {
-            self.1 |= *i.sym == *self.0;
-        }
+struct Names<'n>(&'n str, bool);
+
+impl swc_ecma_visit::Visit for Names<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.1 |= *i.sym == *self.0;
     }
+}
+
+/// Whether the type of parameter `p` names `t`.
+fn names_type<N>(p: &N, t: &str) -> bool
+where
+    N: for<'n> swc_ecma_visit::VisitWith<Names<'n>>,
+{
     let mut n = Names(t, false);
     p.visit_with(&mut n);
     n.1

@@ -321,6 +321,81 @@ impl<'a> Compiler<'a> {
         self.guard_from(any.as_ref()?)
     }
 
+    /// What the function `e`, a guard, tells of its argument.
+    fn tells(&mut self, func: &mut Func, e: &ast::Expr) -> Option<Ty> {
+        let guard = match strip(e) {
+            ast::Expr::Arrow(_) | ast::Expr::Fn(_) => self.guard_from(&Source::value(e)?)?,
+            ast::Expr::Ident(i) => {
+                let f = if func.binding(&i.sym).is_none() { self.decls.get(&*i.sym).copied() } else { None };
+                match f {
+                    Some(f) => self.guard_from(&Source::function(f)?)?,
+                    None => self.guard_from(&self.guards.named(&i.sym, i.span)?.clone())?,
+                }
+            }
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => self.member_guard(func, obj, &p.sym)?,
+            // `listOf(isText)`, where `listOf` gives a `Guard<T[]>`.
+            ast::Expr::Call(c) => {
+                let ast::Callee::Expr(f) = &c.callee else { return None };
+                let ast::Expr::Ident(name) = strip(f) else { return None };
+                if func.binding(&name.sym).is_some() {
+                    return None;
+                }
+                let f = self.generics.get(&*name.sym).or_else(|| self.decls.get(&*name.sym)).copied()?;
+                let of = Source::ty(&f.return_type.as_ref()?.type_ann)?;
+                let tps = Self::type_params(f);
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                for (i, p) in tps.iter().enumerate() {
+                    match c.type_args.as_ref().and_then(|a| a.params.get(i)) {
+                        Some(t) => _ = env.insert(p.clone(), self.ty(t).ok()?),
+                        None => _ = env.remove(p),
+                    }
+                }
+                for (p, a) in f.params.iter().zip(&c.args) {
+                    if let Some(t) = super::ctors::annotation(&p.pat) {
+                        self.infer_from(func, t, &a.expr, &tps, &mut env).ok()?;
+                    }
+                }
+                self.with_types(env, HashMap::new(), || self.guard_from(&of))?
+            }
+            _ => return None,
+        };
+        if guard.of.type_params.is_some() || guard.of.says.asserts {
+            return None;
+        }
+        let t = guard.of.says.type_ann.as_ref()?;
+        match guard.env {
+            Some(env) => self.with_types(env, HashMap::new(), || self.ty(&t.type_ann)),
+            None => self.ty(&t.type_ann),
+        }
+        .ok()
+    }
+
+    /// What argument `e` says of `T`, where the parameter is a `(x: unknown)
+    /// => x is T` or has a name for that type.
+    pub(super) fn infer_told(&mut self, func: &mut Func, ts: &ast::TsType, e: &ast::Expr, tps: &[String], env: &mut HashMap<String, Ty>) {
+        if self.in_javascript {
+            return;
+        }
+        let Some(of) = Source::ty(ts).filter(|s| self.guards.is_guard(s)) else { return };
+        let Some(ty) = self.tells(func, e) else { return };
+        let says = |w: &Written| w.says.type_ann.as_ref().map(|t| (*t.type_ann).clone());
+        let r = match of {
+            Source::Written(w) => return says(&w).into_iter().for_each(|t| self.unify(&t, ty, tps, env)),
+            Source::Named(r) => r,
+        };
+        // Of a `Guard<T[]>`, first what the `T` of `Guard` is.
+        let Some(alias) = r.type_name.as_ident().and_then(|n| self.aliases.get(&*n.sym)).copied() else { return };
+        let own = Self::type_param_names(&alias.type_params);
+        let Some(Source::Written(w)) = Source::ty(&alias.type_ann) else { return };
+        let mut found = HashMap::new();
+        says(&w).into_iter().for_each(|t| self.unify(&t, ty, &own, &mut found));
+        for (p, t) in own.iter().zip(r.type_params.iter().flat_map(|a| &a.params)) {
+            if let Some(ty) = found.get(p) {
+                self.unify(t, *ty, tps, env);
+            }
+        }
+    }
+
     /// The type parameters of `f`, if the call `c` says all of them with
     /// parameters that are literals: `is(t, "word")`.
     fn by_literals(&self, f: &Guard, c: &ast::CallExpr) -> Option<(HashMap<String, Ty>, HashMap<String, Vec<String>>)> {

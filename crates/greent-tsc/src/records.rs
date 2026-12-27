@@ -632,12 +632,45 @@ impl<'a> Compiler<'a> {
             return self.err(m.span, format!("`{}` has no fields", self.classes[c].shown));
         }
         let value = self.union_of(types);
+        if missing == Missing::Trap && !self.in_javascript && !func.name.starts_with("__") && self.is_tuple(c) {
+            if let ast::MemberProp::Computed(k) = &m.prop {
+                if matches!(self.type_aside(func, &k.expr)?, Ty::Num | Ty::Int) {
+                    return self.tuple_at(func, m.span, &k.expr, c, value);
+                }
+            }
+        }
         self.library_call(func, m.span, "__fieldOf", Ty::Obj(c), vec![arg(key)], None)?;
         if missing != Missing::Trap {
             return Ok(self.optional(value));
         }
         self.from_union(func, value);
         Ok(value)
+    }
+
+    /// `pair[i]`, where `i` is a number, for the pair on the stack: one that
+    /// names no element traps.
+    fn tuple_at(&mut self, func: &mut Func, span: Span, i: &ast::Expr, c: usize, value: Ty) -> R<Ty> {
+        let n = self.classes[c].fields.len();
+        self.with_value(func, span, Ty::Obj(c), |this, func, of| {
+            let ty = this.expr(func, i)?;
+            let key = format!("%k{}", func.label_ids);
+            func.label_ids += 1;
+            this.bind_local(func, &key, ty);
+            let key = ident(&key, span);
+            for i in 0..n {
+                let at = || Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: at() };
+                this.cond(func, &ast::Expr::Bin(test))?;
+                func.emit(&format!("if (result {})", this.wt(value)));
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: at() });
+                let got = this.expr(func, &ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of.clone()), prop }))?;
+                this.coerce(func, span, value, got)?;
+                func.emit("else");
+            }
+            func.emit("unreachable");
+            (0..n).for_each(|_| func.emit("end"));
+            Ok(value)
+        })
     }
 
     /// `w[kind](v)`, where `w` is of a class and `kind` a string that is not
@@ -798,11 +831,15 @@ impl<'a> Compiler<'a> {
     /// not known here, and `o` no record.
     fn by_key(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<usize>> {
         let ast::MemberProp::Computed(k) = &m.prop else { return Ok(None) };
-        if self.in_javascript || func.name.starts_with("__") || matches!(strip(&k.expr), ast::Expr::Lit(_)) || !self.has_strings(func, &k.expr)? {
+        if self.in_javascript || func.name.starts_with("__") || matches!(strip(&k.expr), ast::Expr::Lit(_)) {
             return Ok(None);
         }
+        let strings = self.has_strings(func, &k.expr)?;
         let of = self.type_aside(func, &m.obj)?;
         Ok(match of {
+            // `pair[i] = v`
+            Ty::Obj(c) if self.is_tuple(c) && !strings && !self.classes[c].fields.is_empty() => matches!(self.type_aside(func, &k.expr)?, Ty::Num | Ty::Int).then_some(c),
+            _ if !strings => None,
             Ty::Obj(c) if self.record_value(of).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() => Some(c),
             _ => None,
         })
@@ -840,6 +877,12 @@ impl<'a> Compiler<'a> {
     /// the field that has the name, compiled for each one.
     fn store_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, c: usize, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Ty> {
         let span = m.span;
+        // The fields of a tuple are numbers.
+        let tuple = self.is_tuple(c);
+        let named = |f: &str| match f.parse::<f64>() {
+            Ok(value) if tuple => ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None })),
+            _ => text(f, span),
+        };
         let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
         let fields: Vec<(String, Ty)> = self.classes[c].fields.iter().map(|f| (f.0.clone(), wide(f.1))).collect();
         let all = self.union_of(fields.iter().map(|f| f.1).collect());
@@ -850,7 +893,7 @@ impl<'a> Compiler<'a> {
         if op.is_none() && !keep && functions.len() > 1 && matches!(made, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
             return self.bound(func, m, |this, func, of, key| {
                 for (field, _) in &fields {
-                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(named(field)) };
                     this.cond(func, &ast::Expr::Bin(test))?;
                     func.emit("if");
                     let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
@@ -880,7 +923,7 @@ impl<'a> Compiler<'a> {
                 let kept = keep.then(|| func.temp(result));
                 let mut failed = Vec::new();
                 for (field, _) in &fields {
-                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(named(field)) };
                     this.cond(func, &ast::Expr::Bin(test))?;
                     func.emit("if");
                     let place = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) });
@@ -929,7 +972,7 @@ impl<'a> Compiler<'a> {
             this.bind_local(func, &name, got);
             let result = keep.then(|| func.temp(all));
             for (field, ty) in &fields {
-                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(named(field)) };
                 this.cond(func, &ast::Expr::Bin(test))?;
                 func.emit("if");
                 let place = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) };
@@ -1078,7 +1121,11 @@ impl<'a> Compiler<'a> {
         func.scopes.push(HashMap::new());
         let ty = self.expr(func, &m.obj)?;
         self.bind_local(func, &of, ty);
-        let k = key_of(&m.prop, m.span).expect("not a private name");
+        let k = match &m.prop {
+            // The fields of a tuple are numbers.
+            ast::MemberProp::Computed(k) if matches!(ty, Ty::Obj(c) if self.is_tuple(c)) && !self.in_javascript => (*k.expr).clone(),
+            p => key_of(p, m.span).expect("not a private name"),
+        };
         let ty = self.expr(func, &k)?;
         self.bind_local(func, &key, ty);
         let r = f(self, func, &ident(&of, m.span), &ident(&key, m.span));
@@ -1485,7 +1532,7 @@ impl<'a> Compiler<'a> {
             let ast::Expr::Call(c) = super::this::call("__setProto", args, c.span) else { unreachable!() };
             return self.call(func, &c).map(Some);
         }
-        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && c.args.iter().all(|a| a.spread.is_none()) {
+        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && (c.args.iter().all(|a| a.spread.is_none()) || self.takes_any_field(func, c)?) {
             if let Some(ty) = self.assign_fields(func, c)? {
                 return Ok(Some(ty));
             }
@@ -1662,6 +1709,13 @@ impl<'a> Compiler<'a> {
         r.map(Some)
     }
 
+    /// Whether `Object.assign(o, ...)` stores in an `any` or a record of them.
+    fn takes_any_field(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<bool> {
+        let Some(to) = c.args.first().filter(|a| a.spread.is_none() && !self.in_javascript && !matches!(strip(&a.expr), ast::Expr::Object(_))) else { return Ok(false) };
+        let ty = self.type_aside(func, &to.expr)?;
+        Ok(self.is_unknown(ty) || self.record_value(ty).is_some_and(|v| self.is_unknown(v)))
+    }
+
     /// `Object.assign(to, ...)` where `to` is no record; `None` if it is one.
     fn assign_fields(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
         let Some((to, from)) = c.args.split_first() else { return Ok(None) };
@@ -1704,6 +1758,23 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, c.span, unknown, got)?;
                 let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: from.iter().cloned().map(Some).collect() });
                 return self.library_call(func, c.span, "__assignAny", unknown, vec![arg(all)], None).map(Some);
+            }
+        }
+        // Anything can be copied to an `any`, and to a record of them.
+        let any = self.is_unknown(ty) || self.record_value(ty).is_some_and(|v| self.is_unknown(v));
+        if any && !javascript && !func.name.starts_with("__") {
+            let mut given = self.is_unknown(ty);
+            for f in from {
+                given |= f.spread.is_some() || self.type_aside(func, &f.expr)? != ty;
+            }
+            if given {
+                let got = self.expr(func, &to.expr)?;
+                let unknown = self.unknown();
+                self.coerce(func, c.span, unknown, got)?;
+                let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: from.iter().cloned().map(Some).collect() });
+                self.library_call(func, c.span, "__assignAny", unknown, vec![arg(all)], None)?;
+                self.take(func, ty);
+                return Ok(Some(ty));
             }
         }
         let Ty::Obj(id) = ty else { return Ok(None) };
@@ -2068,10 +2139,9 @@ impl<'a> Compiler<'a> {
                 }
                 let names = self.literals(k, 0);
                 let mut all = fields(t)?;
-                // `K` is a type parameter: which fields there are is only
-                // known when it runs.
-                let parameter = matches!(&**k, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if self.type_env.borrow().last().is_some_and(|e| e.contains_key(&*i.sym))));
-                if names.is_empty() && parameter && self.ty(k)? == Ty::Str {
+                // `K` is a type parameter, or it is `K[number]` for one that is
+                // a list: which fields there are is only known when it runs.
+                if names.is_empty() && !super::type_maps::is_never(k) && self.ty(k)? == Ty::Str {
                     for m in &mut all {
                         (m.ty, m.literals, m.given) = (self.optional(m.ty), Vec::new(), false);
                     }

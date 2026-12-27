@@ -214,10 +214,11 @@ impl<'a> Compiler<'a> {
             None => func.emit("drop"),
         }
         self.block(func, &h.body.stmts)?;
-        let leaves = |b: &ast::BlockStmt| b.stmts.last().is_some_and(super::leaves);
-        if leaves(&h.body) {
+        let leaves = |b: &ast::BlockStmt| b.stmts.last().is_some_and(|s| func.leaves(s));
+        let (body, block) = (leaves(&h.body), leaves(&t.block));
+        if body {
             func.narrow = after;
-        } else if !leaves(&t.block) {
+        } else if !block {
             func.narrow = self.merged(after, std::mem::take(&mut func.narrow));
         }
         func.scopes.pop();

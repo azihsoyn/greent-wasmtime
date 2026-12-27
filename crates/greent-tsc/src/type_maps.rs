@@ -442,13 +442,38 @@ impl<'a> Compiler<'a> {
     /// the fields that are left are known here, and so are their types.
     pub(super) fn picked(&mut self, func: &mut super::Func, c: &ast::CallExpr, got: Ty) -> R<Ty> {
         let (ast::Callee::Expr(callee), Ty::Obj(_), false) = (&c.callee, got, self.in_javascript) else { return Ok(got) };
-        let Some(name) = callee.as_ident().filter(|i| self.is_generic(func, &i.sym)) else { return Ok(got) };
-        let f: &ast::Function = self.generics[&*name.sym];
+        let (f, env): (&ast::Function, _) = match &**callee {
+            ast::Expr::Ident(i) if self.is_generic(func, &i.sym) => (self.generics[&*i.sym], HashMap::new()),
+            // `rows.pick("a", "b")`
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if !func.name.starts_with("__") && !super::strip(obj).is_super_prop() => {
+                let name = p.sym.to_string();
+                if !self.classes.iter().any(|c| c.generic_methods.contains_key(&name)) {
+                    return Ok(got);
+                }
+                let Ok(Ty::Obj(id)) = self.type_aside(func, obj) else { return Ok(got) };
+                let Some(&(_, def)) = self.classes[id].generic_methods.get(&name) else { return Ok(got) };
+                let Some(f) = self.method_decl(def, &name) else { return Ok(got) };
+                (f, self.classes[def].env.clone())
+            }
+            _ => return Ok(got),
+        };
         let Some(ast::TsType::TsTypeRef(r)) = f.return_type.as_ref().map(|r| super::strip_ts(&r.type_ann)) else { return Ok(got) };
         let picks = is_name_of(&r.type_name, "Pick");
         let (true, Some([t, k])) = (picks || is_name_of(&r.type_name, "Omit"), r.type_params.as_ref().map(|p| &p.params[..])) else { return Ok(got) };
         let parameter = |t: &ast::TsType| f.type_params.iter().flat_map(|p| &p.params).find(|p| is_name(t, &p.name.sym)).map(|p| p.name.sym.clone());
-        let (Some(t), Some(k)) = (parameter(t), parameter(k)) else { return Ok(got) };
+        // `K[number]`, where `K` is a list of keys.
+        let (k, list) = match super::strip_ts(k) {
+            ast::TsType::TsIndexedAccessType(a) if matches!(super::strip_ts(&a.index_type), ast::TsType::TsKeywordType(n) if n.kind == ast::TsKeywordTypeKind::TsNumberKeyword) => (&*a.obj_type, true),
+            k => (k, false),
+        };
+        let Some(k) = parameter(k) else { return Ok(got) };
+        // A type that is not one of the function's own is one of the class's.
+        let known = if parameter(t).is_none() { self.with_types(env, HashMap::new(), || self.ty(t).ok()) } else { None };
+        let t = match (parameter(t), known) {
+            (Some(t), _) => t,
+            (None, Some(_)) => Default::default(),
+            _ => return Ok(got),
+        };
         let (mut of, mut keys) = (None, Vec::new());
         for (i, p) in f.params.iter().enumerate() {
             let (ann, rest) = match &p.pat {
@@ -462,16 +487,26 @@ impl<'a> Compiler<'a> {
                 ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => super::strip_ts(&o.type_ann),
                 ann => ann,
             };
-            let several = matches!(ann, ast::TsType::TsArrayType(a) if is_name(&a.elem_type, &k));
+            let several = list || matches!(ann, ast::TsType::TsArrayType(a) if is_name(&a.elem_type, &k));
+            let takes = if list { is_name(ann, &k) } else { several || is_name(ann, &k) };
             let given = c.args.get(i..if rest { c.args.len().max(i) } else { (i + 1).min(c.args.len().max(i)) }).unwrap_or(&[]);
             if given.iter().any(|a| a.spread.is_some()) {
                 return Ok(got);
             }
             if is_name(ann, &t) {
                 of = given.first().map(|a| &a.expr);
-            } else if several || is_name(ann, &k) {
+            } else if takes {
                 for a in given {
-                    let elems: Vec<&ast::Expr> = match super::strip(&a.expr) {
+                    // `["a", "b"] as const`, also as the value of a constant.
+                    let as_const = |e: &'a ast::Expr| if let ast::Expr::TsConstAssertion(c) = super::strip(e) { Some(super::strip(&c.expr)) } else { None };
+                    let e = match super::strip(&a.expr) {
+                        ast::Expr::Ident(i) if several && !rest && func.binding(&i.sym).is_none() && self.constants.contains(&*i.sym) => {
+                            self.top_vars.get(&*i.sym).and_then(|d| as_const(d.init.as_deref()?)).unwrap_or(super::strip(&a.expr))
+                        }
+                        ast::Expr::TsConstAssertion(c) => super::strip(&c.expr),
+                        e => e,
+                    };
+                    let elems: Vec<&ast::Expr> = match e {
                         ast::Expr::Array(l) if several && !rest && l.elems.iter().flatten().all(|e| e.spread.is_none()) => l.elems.iter().flatten().map(|e| &*e.expr).collect(),
                         e if rest || !several => vec![e],
                         _ => return Ok(got),
@@ -483,8 +518,12 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        let Some(of) = of.filter(|_| !keys.is_empty()) else { return Ok(got) };
-        let of = self.type_aside(func, of)?;
+        let of = match (known, of) {
+            _ if keys.is_empty() => return Ok(got),
+            (Some(t), _) => t,
+            (None, Some(of)) => self.type_aside(func, of)?,
+            _ => return Ok(got),
+        };
         let Ty::Obj(class) = of else { return Ok(got) };
         if self.record_value(of).is_some() {
             return Ok(got);

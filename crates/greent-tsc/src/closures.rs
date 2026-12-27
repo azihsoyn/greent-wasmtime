@@ -1119,6 +1119,25 @@ impl<'a> Compiler<'a> {
     /// Calls the closure of type `Ty::Fn(f)` whose code (pushing it) is `callee`.
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
+        // `(...a: any[]) => f(...a)` for an `f` with parameters of its own.
+        if let (false, false, Some((last, before))) = (self.in_javascript, sig.rest, args.split_last()) {
+            let ident = matches!(super::strip(&last.expr), ast::Expr::Ident(_));
+            if last.spread.is_some() && ident && before.len() <= sig.params.len() && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(k) if self.is_unknown(self.elem(k))) {
+                let mut env = self.env();
+                let mut all = before.to_vec();
+                for (i, ty) in sig.params.iter().enumerate().skip(before.len()) {
+                    let name = format!("%any{i}");
+                    env.insert(name.clone(), *ty);
+                    let at = ast::MemberExpr { span, obj: last.expr.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new("at".into(), span)) };
+                    let at = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(at))), args: vec![super::records::arg(super::library::number(i as f64 - before.len() as f64, span))], ..Default::default() };
+                    all.push(super::records::arg(ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Call(at)), type_ann: Box::new(super::library::type_named(&name, span)) })));
+                }
+                self.type_env.borrow_mut().push(env);
+                let got = self.call_closure(func, span, f, callee, &all);
+                self.type_env.borrow_mut().pop();
+                return got;
+            }
+        }
         let this = func.this_given.take();
         let name = func.callee.take();
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];

@@ -399,8 +399,62 @@ impl<'a> Compiler<'a> {
         shape(a) && shape(b) && x.len() == y.len() && x.iter().all(|x| y.iter().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
     }
 
+    /// `{ name, age } as User`, where `name` and `age` are each a `string |
+    /// number`: the literal with a cast for each such field, and the types
+    /// that these have.
+    pub(super) fn fields_cast(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> Option<(ast::Expr, HashMap<String, Ty>)> {
+        let (ast::Expr::Object(o), Ty::Obj(c), false) = (super::strip(e), want, self.in_javascript) else { return None };
+        if self.classes[c].object.is_none() || self.record_value(want).is_some() || self.is_tuple(c) {
+            return None;
+        }
+        let (mut o, mut env, mut any) = (o.clone(), self.type_env.borrow().last().cloned().unwrap_or_default(), false);
+        for (i, p) in o.props.iter_mut().enumerate() {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let (key, value) = match &**p {
+                ast::Prop::Shorthand(k) => (ast::PropName::Ident(k.clone().into()), ast::Expr::Ident(k.clone())),
+                ast::Prop::KeyValue(kv) => (kv.key.clone(), (*kv.value).clone()),
+                _ => continue,
+            };
+            let Some((_, field)) = prop_name(&key).and_then(|k| self.field(c, &k)) else { continue };
+            if !matches!(super::strip(&value), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                continue;
+            }
+            let Ok(got @ Ty::Union(u)) = self.type_aside(func, &value) else { continue };
+            let field = if field == Ty::Int { Ty::Num } else { field };
+            if self.is_unknown(got) || self.assignable(field, got) || !self.members(u).iter().any(|m| self.assignable(field, *m)) {
+                continue;
+            }
+            let (name, span) = (format!("%field{i}"), value.span());
+            env.insert(name.clone(), field);
+            let value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(value), type_ann: Box::new(super::library::type_named(&name, span)) });
+            **p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) });
+            any = true;
+        }
+        any.then_some((ast::Expr::Object(o), env))
+    }
+
     /// `[a, b]` as an instance of tuple type `c`.
     pub(super) fn tuple_lit(&mut self, func: &mut Func, a: &ast::ArrayLit, c: usize) -> R<Ty> {
+        // `[...pair, c]`: the elements of the tuple `pair`.
+        for (i, e) in a.elems.iter().enumerate() {
+            let Some(ast::ExprOrSpread { spread: Some(span), expr }) = e else { continue };
+            let Ok(Ty::Obj(t)) = self.type_aside(func, expr) else { continue };
+            if self.in_javascript || !self.is_tuple(t) {
+                continue;
+            }
+            let (n, a, span) = (self.classes[t].fields.len(), a.clone(), *span);
+            let ty = self.expr(func, expr)?;
+            return self.with_value(func, span, ty, |this, func, x| {
+                let at = |k: usize| {
+                    let expr = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: k as f64, raw: None })));
+                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr });
+                    Some(super::records::arg(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x.clone()), prop })))
+                };
+                let mut a = a;
+                a.elems.splice(i..=i, (0..n).map(at));
+                this.tuple_lit(func, &a, c)
+            });
+        }
         let mut props = Vec::new();
         for (i, e) in a.elems.iter().enumerate() {
             let Some(e) = e.as_ref().filter(|e| e.spread.is_none()) else {
@@ -1011,9 +1065,24 @@ impl<'a> Compiler<'a> {
             && self.classes[got].object.is_some()
             && self.classes[got].fields.iter().all(|(n, _)| self.field(want, n).is_some())
             && self.classes[want].fields.iter().all(|(n, t)| match self.field(got, n) {
-                Some((_, g)) => self.assignable(*t, g),
+                Some((_, g)) => self.assignable(*t, g) || self.fits_within(*t, g),
                 None => self.takes_undefined(*t),
             })
+    }
+
+    /// The same for a literal in a field of that literal, where a `want` is
+    /// expected: also one for a record, and an empty array.
+    fn fits_within(&self, want: Ty, got: Ty) -> bool {
+        let want = self.non_nullish(want);
+        match (want, got) {
+            (_, Ty::Obj(g)) if self.record_value(want).is_some() => {
+                let value = self.record_value(want).expect("just seen");
+                matches!(self.classes[g].object, Some(Object::Shape(_))) && self.classes[g].fields.iter().all(|(_, t)| self.assignable(value, *t) || self.fits_within(value, *t))
+            }
+            (Ty::Obj(w), Ty::Obj(g)) => matches!(self.classes[g].object, Some(Object::Shape(_))) && self.fits_literal(w, g),
+            (Ty::Arr(w), Ty::Arr(g)) => self.is_unknown(self.elem(g)) || self.fits_within(self.elem(w), self.elem(g)),
+            _ => false,
+        }
     }
 
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
@@ -1868,7 +1937,8 @@ impl<'a> Compiler<'a> {
             Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
             // With methods that use `this`, it has only the properties that
             // are written here.
-            Some(t) if self.loose && self.is_unknown(t) && !super::closures::own_this(o) => {
+            // Nor is anything known of what `{}` gets as an `any`.
+            Some(t) if (self.loose || o.props.is_empty() && !self.in_javascript && !func.name.starts_with("__")) && self.is_unknown(t) && !super::closures::own_this(o) => {
                 let t = if self.in_javascript { t } else { self.unknown() };
                 let t = self.record(o.span, t)?;
                 return self.record_lit(func, o, t);

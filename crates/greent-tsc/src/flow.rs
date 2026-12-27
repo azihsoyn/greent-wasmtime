@@ -7,7 +7,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::records::Missing;
-use super::{leaves, strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
+use super::{strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
 
 /// The variable that holds what a `switch` compares; no program can name it.
 const SWITCH: &str = "%switch";
@@ -171,13 +171,30 @@ impl<'a> Compiler<'a> {
             self.stmts(func, &c.cons)?;
             func.bounds.truncate(bounds);
             func.narrow = before.clone();
-            falls = !c.cons.last().is_some_and(leaves);
+            falls = !c.cons.last().is_some_and(|s| func.leaves(s));
             tests.clear();
+        }
+        // With a case for every value, it ends where the last case does.
+        let ends = !falls && s.cases.last().is_some_and(|c| !c.cons.is_empty()) && !s.cases.iter().flat_map(|c| &c.cons).any(super::returns::breaks);
+        if ends && (default.is_some() || self.all_cases(func, s)) {
+            func.ended.insert(s.span.lo);
         }
         func.scopes.pop();
         func.labels.pop();
         func.emit("end");
         Ok(())
+    }
+
+    /// Whether `switch (x.f)` has a case for each literal that `f` can be.
+    fn all_cases(&self, func: &Func, s: &ast::SwitchStmt) -> bool {
+        let ast::Expr::Member(m) = strip(&s.discriminant) else { return false };
+        let (Some(name), Some((key, declared))) = (super::objects::field_name(&m.prop), self.path_after(func, &[], &m.obj)) else { return false };
+        let of = match super::narrow::known(func, &[], &key).unwrap_or(declared) {
+            Ty::Union(u) => self.members(u),
+            t => vec![t],
+        };
+        let cases: Vec<String> = s.cases.iter().filter_map(|c| super::objects::literal_text(c.test.as_deref()?)).collect();
+        of.iter().all(|t| matches!(t, Ty::Obj(c) if self.classes[*c].literals.get(&name).is_some_and(|l| !l.is_empty() && l.iter().all(|l| cases.contains(l)))))
     }
 
     /// Picks the case with one jump when every case is an integer and they

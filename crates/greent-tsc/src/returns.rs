@@ -46,7 +46,7 @@ fn always(e: &ast::Expr) -> bool {
 
 /// Whether a `break` in `s` may leave the statement around it. One with a
 /// label counts, wherever it goes.
-fn breaks(s: &ast::Stmt) -> bool {
+pub(super) fn breaks(s: &ast::Stmt) -> bool {
     let list = |l: &[ast::Stmt]| l.iter().any(breaks);
     match s {
         ast::Stmt::Break(_) => true,
@@ -120,10 +120,15 @@ impl<'a> Compiler<'a> {
         }
         self.inferring.push(key.clone());
         let before = self.snapshot();
+        let skipped = self.skipped;
         let ty = self.body_type(func, stmts);
         self.restore(before);
         self.inferring.pop();
         let mut ty = ty?;
+        // The statement that returns something may be one of them.
+        if ty == Ty::Void && self.skipped > skipped {
+            return self.err(span, "the function needs a return type");
+        }
         if self.circular.remove(&key) && !matches!(ty, Ty::Num | Ty::Int | Ty::Str | Ty::Bool | Ty::Void) {
             ty = self.unknown();
         }

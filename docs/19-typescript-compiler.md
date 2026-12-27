@@ -187,6 +187,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
 - `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない
+- タプルは、`pair[i] += v` のように実行時にしか分からない数でも読み書きできる。数を各添字と比べる。`[...pair, c]` もタプルになる
+- `const c: Cache<string, number> = new Lru(3)` では、`Lru` が `Cache<string, number>` になるような型引数を選ぶ。親をたどり、`implements` を書いていなければメンバーで合わせる（`generics.rs` の `heir_env`）。`xs.map(() => new Map())` と `Array.from(n, () => new Set())` は、期待される配列の型から決める
+- `Pick` と `Omit` のキーが決まらないときは、どのフィールドも省略できるものとして扱う。キーのリスト（`const K extends readonly (keyof T)[]` の `K[number]`）は決められる
+- `e instanceof Error && "status" in e` のあとの `e.status` は `unknown` になり、読むときに名前で探す
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない

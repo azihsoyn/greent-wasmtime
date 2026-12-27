@@ -287,8 +287,11 @@ impl<'a> Compiler<'a> {
             }
             _ => return None,
         };
-        let (_, ty) = self.field(c, &name)?;
-        Some((format!("{key}.{name}"), ty))
+        match self.record_value(Ty::Obj(c)) {
+            // `r.a` of a `Record<string, string | undefined>`.
+            Some(v) if self.field(c, &name).is_none() && !self.in_javascript && !func.name.starts_with("__") => (matches!(v, Ty::Union(_)) && !self.is_unknown(v)).then(|| (format!("{key}.@{name}"), v)),
+            _ => Some((format!("{key}.{name}"), self.field(c, &name)?.1)),
+        }
     }
 
     /// The key of variable `k` in `o[k]`, if no other function assigns it.
@@ -567,8 +570,16 @@ impl<'a> Compiler<'a> {
                 } else {
                     return self.one_string_less(func, b, negate, so_far).into_iter().collect();
                 };
-                let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
-                vec![(key, self.union_of(kept))]
+                let mut all: Vec<(String, Ty)> = self.kept(func, x, so_far, &*keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect();
+                // `e instanceof Error && "status" in e`: `e.status` is an `unknown`.
+                if let (B::In, false, false, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, negate, self.in_javascript, strip(&b.left)) {
+                    let name = s.value.to_string_lossy();
+                    let class = |t: Ty| matches!(self.non_nullish(t), Ty::Obj(c) if self.classes[c].object.is_none() && self.record_value(Ty::Obj(c)).is_none() && self.field(c, &name).is_none());
+                    if let Some((key, _)) = self.known_path(func, so_far, x).filter(|(_, t)| class(*t)) {
+                        all.push((format!("{key}.{name}"), self.unknown()));
+                    }
+                }
+                all
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") && c.args.len() == 1 && func.binding("Array").is_none() => {
                 let keep = |m: Ty| self.like_array(m) != negate;
@@ -864,5 +875,5 @@ pub(super) fn keeps_elements(c: &ast::CallExpr) -> bool {
 }
 
 fn forget_field(all: &mut State, name: &str) {
-    all.retain(|(k, _)| !k.split('.').skip(1).any(|f| f == name));
+    all.retain(|(k, _)| !k.split('.').skip(1).any(|f| f.strip_prefix('@').unwrap_or(f) == name));
 }

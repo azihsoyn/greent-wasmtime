@@ -11,7 +11,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::nested::{Free, Rename};
 
-/// Whether `name` is only called, and without type arguments.
+/// Whether `name` is only called.
 struct Called<'n> {
     name: &'n str,
     other: bool,
@@ -20,7 +20,7 @@ struct Called<'n> {
 impl Visit for Called<'_> {
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         match &c.callee {
-            ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if *i.sym == *self.name) => self.other |= c.type_args.is_some(),
+            ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if *i.sym == *self.name) => {}
             f => f.visit_with(self),
         }
         c.args.visit_with(self);
@@ -43,6 +43,14 @@ impl VisitMut for Give<'_> {
         if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if *i.sym == *self.0)) {
             let given = self.1.iter().map(|n| super::records::arg(super::records::ident(n, c.span)));
             c.args.splice(0..0, given);
+            // `on<A>(x)` is `on<typeof hs, A>(hs, x)`.
+            if let Some(t) = &mut c.type_args {
+                let of = |n: &String| {
+                    let expr_name = ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), c.span)));
+                    Box::new(ast::TsType::TsTypeQuery(ast::TsTypeQuery { span: c.span, expr_name, type_args: None }))
+                };
+                t.params.splice(0..0, self.1.iter().map(of));
+            }
         }
     }
 }
@@ -51,13 +59,20 @@ impl VisitMut for Give<'_> {
 /// `around` them. `changed` holds the names that are assigned to anywhere.
 pub(super) fn close(stmts: &mut Vec<ast::Stmt>, around: &[HashSet<String>], changed: &HashSet<String>) {
     let functions: HashSet<String> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some(f) } else { None }).filter(|f| f.function.type_params.is_some()).map(|f| f.ident.sym.to_string()).collect();
+    // The types and classes that are declared here move out too.
+    let beside: HashSet<String> = stmts.iter().filter_map(|s| match s {
+        ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) => Some(t.id.sym.to_string()),
+        ast::Stmt::Decl(ast::Decl::TsInterface(t)) => Some(t.id.sym.to_string()),
+        ast::Stmt::Decl(ast::Decl::Class(c)) => Some(c.ident.sym.to_string()),
+        _ => None,
+    }).collect();
     for at in 0..stmts.len() {
         let ast::Stmt::Decl(d @ ast::Decl::Fn(f)) = &stmts[at] else { continue };
         let Some(params) = &f.function.type_params else { continue };
         let (name, span) = (f.ident.sym.to_string(), f.function.span);
         let mut free = Free::default();
         d.visit_with(&mut free);
-        let mut uses: Vec<String> = free.names.into_iter().filter(|n| *n != name && around.iter().any(|a| a.contains(n))).collect();
+        let mut uses: Vec<String> = free.names.into_iter().filter(|n| *n != name && !beside.contains(n) && around.iter().any(|a| a.contains(n))).collect();
         uses.sort();
         let own: HashSet<&str> = params.params.iter().map(|p| &*p.name.sym).collect();
         let types = types_in(&f.function);

@@ -309,8 +309,19 @@ pub(super) fn guessed(t: ast::TsType) -> Box<ast::TsTypeAnn> {
 
 /// `(a: A) => R`, if every parameter has a type.
 pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
+    // `{ v, kids }: Tree` is one parameter, whose name says nothing.
+    let whole = |p: &ast::Pat, i: usize| {
+        let type_ann = match p {
+            ast::Pat::Object(o) => o.type_ann.clone(),
+            ast::Pat::Array(a) => a.type_ann.clone(),
+            _ => None,
+        };
+        type_ann.map(|t| ast::BindingIdent { id: name(&format!("%p{i}"), span), type_ann: Some(t) })
+    };
     let params: Option<Vec<ast::TsFnParam>> = params
-        .map(|p| match p {
+        .enumerate()
+        .map(|(i, p)| match p {
+            ast::Pat::Object(_) | ast::Pat::Array(_) => whole(p, i).map(ast::TsFnParam::Ident),
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
             ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
             // One with a default can be left out.
@@ -321,7 +332,10 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
                     b.id.optional = true;
                     b.type_ann.is_some().then_some(ast::TsFnParam::Ident(b))
                 }
-                _ => None,
+                p => whole(p, i).map(|mut b| {
+                    b.id.optional = true;
+                    ast::TsFnParam::Ident(b)
+                }),
             },
             _ => None,
         })
@@ -750,6 +764,10 @@ impl Never {
         matches!(t, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
     }
 
+    fn unreached(e: &ast::Expr) -> bool {
+        matches!(super::strip(e), ast::Expr::TsSatisfies(s) if matches!(&*s.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+    }
+
     fn declares(f: &ast::Function) -> bool {
         Self::is(&f.return_type)
     }
@@ -782,8 +800,12 @@ impl Never {
         !returns.0 && super::returns::ends(&body.stmts)
     }
 
-    /// Whether `e` is a call that never returns.
+    /// Whether `e` is a call that never returns, or `x satisfies never`, which
+    /// the program does not reach.
     fn called(&self, e: &ast::Expr) -> bool {
+        if Self::unreached(e) {
+            return true;
+        }
         let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return false };
         match super::strip(f) {
             ast::Expr::Ident(i) => self.0.contains(&*i.sym),
@@ -934,6 +956,18 @@ impl VisitMut for File {
         a.visit_mut_children_with(self);
     }
 
+    // `(...a: never[]) => f(...a)` can be given anything by a cast.
+    fn visit_mut_rest_pat(&mut self, r: &mut ast::RestPat) {
+        if let Some(ast::TsType::TsArrayType(a)) = r.type_ann.as_deref_mut().map(|t| &mut *t.type_ann) {
+            if let ast::TsType::TsKeywordType(k) = &mut *a.elem_type {
+                if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword {
+                    k.kind = ast::TsKeywordTypeKind::TsUnknownKeyword;
+                }
+            }
+        }
+        r.visit_mut_children_with(self);
+    }
+
     // `const rest: never = x` holds what no type is left for, if anything.
     fn visit_mut_binding_ident(&mut self, b: &mut ast::BindingIdent) {
         if let Some(ast::TsType::TsKeywordType(k)) = b.type_ann.as_deref_mut().map(|t| &mut *t.type_ann) {
@@ -954,7 +988,7 @@ impl VisitMut for File {
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         // Nothing runs after `process.exit(1)`: a `throw` says so.
         let last = match s {
-            ast::Stmt::Expr(ast::ExprStmt { expr, .. }) => Some(expr),
+            ast::Stmt::Expr(ast::ExprStmt { expr, .. }) => Some(expr).filter(|e| !Never::unreached(e)),
             ast::Stmt::Return(ast::ReturnStmt { arg, .. }) => arg.as_mut(),
             _ => None,
         };

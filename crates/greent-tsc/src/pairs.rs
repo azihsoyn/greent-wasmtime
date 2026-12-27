@@ -32,6 +32,17 @@ fn pair(e: &mut ast::Expr) {
     }
 }
 
+/// `[a, b]` again, where its type is known.
+pub(super) fn unpair(e: &mut ast::Expr) {
+    match e {
+        ast::Expr::Paren(p) => unpair(&mut p.expr),
+        ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "__pair")) => {
+            *e = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: c.args.drain(..).map(Some).collect() });
+        }
+        _ => {}
+    }
+}
+
 /// What a function itself returns.
 struct Returns;
 

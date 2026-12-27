@@ -348,6 +348,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             unsure: Vec::new(),
             one_of: 0,
             postponed: None,
+            skipped: 0,
             unlearned: Cell::new(false),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
@@ -829,6 +830,8 @@ struct Compiler<'a> {
     /// The first error after one of them was met: the next compile, which
     /// knows more, may not have it.
     postponed: Option<String>,
+    /// How many statements had errors that were postponed.
+    skipped: usize,
     /// Whether a type that is learned elsewhere (`captures.rs`) was asked for
     /// before it was known. Errors are put off then, too.
     unlearned: Cell<bool>,
@@ -1060,6 +1063,8 @@ struct Func {
     /// The only strings that parameters and what is captured (by name), and
     /// constants (by key), can have, as `Class::strings`.
     param_strings: HashMap<String, Vec<String>>,
+    /// Where each `switch` starts that never reaches its end.
+    ended: HashSet<swc_common::BytePos>,
     /// See `linked.rs`.
     links: Vec<linked::Link>,
     /// The constants that hold tests of variables.
@@ -1126,6 +1131,7 @@ impl Func {
             callee: None,
             each_of: Vec::new(),
             param_strings: HashMap::new(),
+            ended: HashSet::new(),
             phantoms: HashMap::new(),
             links: Vec::new(),
             held: Vec::new(),
@@ -1375,6 +1381,11 @@ impl<'a> Compiler<'a> {
                             }
                         };
                         if ty.nullish() || ty == Ty::Void {
+                            if d.definite && !self.in_javascript && self.split_values.contains_key(&name) {
+                                // `const f = memo((n: number): number => f(n - 1))`:
+                                // `find_types` looks at what is stored.
+                                self.used_early.borrow_mut().insert(name.clone());
+                            }
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
                         if self.named_guess(&name).is_some_and(|t| t != ty) {
@@ -2242,6 +2253,7 @@ impl<'a> Compiler<'a> {
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled() && !self.unlearned.get(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
+            self.skipped += 1;
             func.scopes.truncate(scopes);
             if self.may_be_filled() {
                 self.fill_inside(func, s);
@@ -2435,7 +2447,7 @@ impl<'a> Compiler<'a> {
                 let arm = if self.decided(func, &i.test) == Some(true) { Some(&i.cons) } else { i.alt.as_ref() };
                 if let Some(arm) = arm {
                     self.stmt(func, arm)?;
-                    func.dead |= leaves(arm);
+                    func.dead |= func.leaves(arm);
                 }
             }
             S::If(i) => {
@@ -2468,16 +2480,16 @@ impl<'a> Compiler<'a> {
                     self.stmt(func, alt)?;
                     func.bounds.truncate(bounds);
                 }
-                if !leaves(&i.cons) {
+                if !func.leaves(&i.cons) {
                     func.narrow = match &i.alt {
-                        Some(alt) if leaves(alt) => after_cons,
+                        Some(alt) if func.leaves(alt) => after_cons,
                         _ => self.merged(after_cons, std::mem::take(&mut func.narrow)),
                     };
                 }
                 func.labels.pop();
                 func.emit("end");
                 func.dead = false;
-                if i.alt.is_none() && leaves(&i.cons) {
+                if i.alt.is_none() && func.leaves(&i.cons) {
                     // The rest of the block runs only when the test failed.
                     func.bounds.extend(no);
                 }
@@ -3475,6 +3487,12 @@ impl<'a> Compiler<'a> {
                     func.emit("ref.null none");
                     return Ok(Ty::Str);
                 }
+                if let Some((o, env)) = self.fields_cast(func, &a.expr, want) {
+                    self.type_env.borrow_mut().push(env);
+                    let ty = self.expr_hint(func, &o, Some(want));
+                    self.type_env.borrow_mut().pop();
+                    return self.cast(func, a.span, want, ty?);
+                }
                 let begins = self.begins(func, &a.expr, want);
                 let before = std::mem::replace(&mut self.beginning, begins);
                 let got = self.expr_hint(func, if begins { desugar::uncast(&a.expr) } else { &a.expr }, Some(want));
@@ -3520,6 +3538,10 @@ impl<'a> Compiler<'a> {
             }
             E::TsSatisfies(a) => {
                 let mut want = self.ty(&a.type_ann)?;
+                if want == Ty::Void {
+                    // `x satisfies never`: a test of the types only.
+                    return self.expr(func, &a.expr);
+                }
                 if matches!(strip(&a.expr), ast::Expr::Arrow(_)) {
                     want = self.non_nullish(want);
                 }
@@ -4708,6 +4730,11 @@ impl<'a> Compiler<'a> {
         let op = match b.op {
             B::EqEqEq | B::EqEq => "i32.eq",
             B::NotEqEq | B::NotEq => "i32.ne",
+            // `false < true`, as numbers.
+            B::Lt if l == Ty::Bool => "i32.lt_s",
+            B::LtEq if l == Ty::Bool => "i32.le_s",
+            B::Gt if l == Ty::Bool => "i32.gt_s",
+            B::GtEq if l == Ty::Bool => "i32.ge_s",
             _ => {
                 return self.err(
                     b.span,
@@ -5213,13 +5240,16 @@ fn strip_ts(t: &ast::TsType) -> &ast::TsType {
     }
 }
 
-/// Whether control never reaches the end of `s`.
-fn leaves(s: &ast::Stmt) -> bool {
-    match s {
-        ast::Stmt::Return(_) | ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Throw(_) => true,
-        ast::Stmt::Block(b) => b.stmts.last().is_some_and(leaves),
-        ast::Stmt::If(i) => i.alt.as_ref().is_some_and(|a| leaves(&i.cons) && leaves(a)),
-        _ => false,
+impl Func {
+    /// Whether control never reaches the end of `s`, which is compiled.
+    fn leaves(&self, s: &ast::Stmt) -> bool {
+        match s {
+            ast::Stmt::Return(_) | ast::Stmt::Break(_) | ast::Stmt::Continue(_) | ast::Stmt::Throw(_) => true,
+            ast::Stmt::Block(b) => b.stmts.last().is_some_and(|s| self.leaves(s)),
+            ast::Stmt::If(i) => i.alt.as_ref().is_some_and(|a| self.leaves(&i.cons) && self.leaves(a)),
+            ast::Stmt::Switch(s) => self.ended.contains(&s.span.lo),
+            _ => false,
+        }
     }
 }
 

@@ -1,0 +1,176 @@
+A
+V
+n1
+ab
+Z
+Map(2) { 'a!' => Set(1) { 'z' }, 'b!' => Set(0) {} }
+Map(2) {
+  'k1' => { n: 1, s: Set(1) { 4 } },
+  'k2' => { n: 2, s: Set(0) {} }
+}
+Map(2) { 'x' => [ '1' ], 'y' => [] }
+Map(2) { 'a' => Set(1) { 'b' }, 'b' => Set(0) {} }
+[
+  { row: 0, cells: Map(0) {} },
+  { row: 1, cells: Map(1) { 3 => 'x' } }
+]
+{ a: Set(1) { 1 }, b: Set(0) {} }
+open 1
+3
+1 1 1
+[ 'a', 'b' ]
+[ 1, 3, 4, 5, 8 ] 8
+{ a: [ '1', '3', '4' ], b: '2' }
+id|name [ '1|ann', '2|bob' ]
+3 1 0
+$ object
+$.a object
+$.a[0] number
+$.a[1] object
+$.a[1].b object
+(3, 4) 5 Vec8 { x: 3, y: 4 }
+3 [Object: null prototype] { odd: [ 1, 3, 5 ], even: [ 2, 4 ] }
+[ 'aa', 'cc' ] Map(2) { 2 => [ 'aa', 'cc' ], 1 => [ 'b' ] }
+11
+true
+down [ 'up', 'down' ]
+Map(2) { 'x' => Map(1) { 'y' => 2 }, 'z' => Map(1) { 'q' => 1 } } [ 'xy2', 'zq1' ]
+{ count: 0, items: [ 'a' ] }
+{ count: 2, items: [ 'a' ] }
+{ count: 2, items: [] }
+[a] n=1
+[b] y
+2 2 true
+[ 3, 1, 2 ] [ 1, 2, 3 ] [ 9, 1, 2 ] [ 2, 1, 3 ] [ 3, 2 ] 2 2 -1
+5 x
+0 2
+2 4
+3
+gave up no true
+$1,234.50 1,234,567.891 26% 1/1/1970
+300 7200
+{ value: 1, done: false } { value: 3, done: false } { value: 'abcd', done: true } { value: undefined, done: true }
+[ 1, 2 ]
+Set(4) { 1, 2, 3, 4 } Set(2) { 2, 3 } Set(1) { 1 } Set(2) { 1, 4 } false true
+S
+1 1
+2 1
+5 x undefined
+{ '1': 2, '2': 4 }
+ab
+{ a: 2 }
+{ a: 2 }
+{ a: 2 }
+{ p: 1, q: 1 }
+{ p: 1, q: 1 }
+{ p: 1, q: 1 }
+{ z: 0, p: 1, q: 1 }
+{ p: 1 }
+{ p: 1, q: 1 }
+{ kp: 1, kq: 1 }
+{ a: 1 }
+{ x: 1, y: { z: [ 1, 2 ] } } 2 [ 'x', 'y' ]
+[ { a: 1 }, {} ]
+Map(1) { 'k' => { v: 2 } }
+{ a: [ 1, 3 ], b: [ 2 ] }
+{ a: 1 }
+{ a: 1, c: 2 } true 2
+{ q: 1, a: 1, b: 'x', c: undefined, d: 1 } true 5
+{ a: 1 }
+Map(2) {
+  'a' => { kind: 'n' },
+  'b' => { kind: 'f', args: [ [Object] ] }
+}
+Map(2) {
+  'a' => { kind: 'n' },
+  'b' => { kind: 'f', args: [ [Object] ] }
+} Map(0) {}
+Map(2) {
+  'a' => { kind: 'n' },
+  'b' => { kind: 'f', args: [ [Object] ] }
+} Map(0) {}
+a { kind: 'n' }
+b { kind: 'f', args: [ { kind: 'n' } ] }
+q { kind: 'n' }
+a 1 1
+b 2 1
+q 3 4
+1 2 2
+{ z: 0, p1: 2 }
+Map(2) { 'a' => { kind: 'n' }, 'b' => { kind: 'n' } }
+Map(2) { 'a' => 1, 'b' => 2 } Map(1) { 'a' => 1 }
+1 2
+10 4
+f
+a
+x1
+x2
+2
+add 1 2
+6
+[ 'Sq 1.0', 'Ci 3.1', 'Sq 9.0' ]
+{ db: { host: 'h', port: 2 }, tags: [ 'a' ] }
+https://a.b:81/q?x=1&y=2&w=3+4#z a.b:81 81 #z [ 'x', 'y', 'w' ]
+b😀a 2 3 128512 😀 c [ 'a', 'b' ] abx SS 2
+2025-03-01T12:00:00.000Z 6 {"d":"2025-03-01T12:00:00.000Z"} 1709251200000 0
+a (404) ? ?
+6 6 0
+418 none
+no
+2 10 11
+[ 3, 1 ]
+[ 12, '+', 3, '*', 4 ]
+82 1 true
+[ 'a', 'c' ] undefined
+123 132 213 231 312 321
+6
+10
+{"v":2,"kids":[{"v":4},{"v":6,"kids":[{"v":8}]}]}
+init
+4 4
+Map(2) { 'x' => [ 'a' ], 'y' => [ 'a', 'b' ] }
+p none
+["6 USD"]
+RangeError: no X
+[ 'n0', 'n1', 'n2' ]
+8
+big 2
+3 4 d 2
+v { a: [ 1, 1970-01-01T00:00:00.000Z ], m: Map(1) { 'x' => 1 } } 1500 p 0.30000000000000004 1e+21 -0 [ -0 ] 2 -2 0.5
+init
+4 4
+0
+3
+4
+4
+{ op: 'neg', e: { op: 'lit', v: 1 } }
+1
+2
+x1
+p3
+q- q0
+-4
+-4
+s44 m s1
+{ z: 0, p1: 2 }
+a
+b
+xb
+[ '{"id":"x"}' ]
+[ '{"id":"x"}' ]
+[ 'x' ]
+[ 'x' ]
+[ 'x' ]
+b
+[ 2, 1 ]
+3
+3
+3
+3
+6
+6
+6
+[ 3, 2, 1 ]
+6 1
+4
+2 y
