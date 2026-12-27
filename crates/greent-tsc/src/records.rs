@@ -733,11 +733,7 @@ impl<'a> Compiler<'a> {
         let named = at.as_ref().and_then(|k| self.named_field(of, k));
         // `(r[k] ??= []).push(x)`: what is stored is there, though the type of
         // the values has `undefined`.
-        let there = keep && !any && !self.in_javascript && self.non_nullish(value) != value && matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr))
-            && match strip(right) {
-                ast::Expr::Array(_) | ast::Expr::Object(_) => true,
-                e => matches!(self.type_aside(func, e), Ok(t) if t != Ty::Void && t != Ty::Opt && !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t),
-            };
+        let there = keep && !any && !self.in_javascript && self.non_nullish(value) != value && matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr)) && self.sure_value(func, right);
         let r = self.bound(func, m, |this, func, of, key| {
             let right = match op {
                 None => right.clone(),
@@ -785,6 +781,14 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Whether `e` is never `null` or `undefined` by its type.
+    fn sure_value(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Array(_) | ast::Expr::Object(_) => true,
+            e => matches!(self.type_aside(func, e), Ok(t) if t != Ty::Void && t != Ty::Opt && !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t),
+        }
+    }
+
     fn has_strings(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
         Ok(self.type_aside(func, e)? == Ty::Str)
     }
@@ -821,6 +825,50 @@ impl<'a> Compiler<'a> {
                 func.emit("unreachable");
                 fields.iter().for_each(|_| func.emit("end"));
                 Ok(Ty::Void)
+            });
+        }
+        if let Some(op @ (ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd)) = op {
+            // The value is only computed where it is stored: once for each
+            // field. `(o[k] ??= []).push(x)`: it is there then, though the
+            // types of the fields have `undefined`.
+            let there = op != ast::BinaryOp::LogicalAnd && self.sure_value(func, right);
+            let result = if there { self.non_nullish(all) } else { all };
+            return self.bound(func, m, |this, func, of, key| {
+                let kept = keep.then(|| func.temp(result));
+                let mut failed = Vec::new();
+                for (field, _) in &fields {
+                    let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(field, span)) };
+                    this.cond(func, &ast::Expr::Bin(test))?;
+                    func.emit("if");
+                    let place = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(field.as_str().into(), span)) });
+                    let (before, scopes, narrow) = (func.code.len(), func.scopes.len(), func.narrow.clone());
+                    let done = this.assign_op(func, span, &place, op, right, false).and_then(|_| {
+                        if let Some(kept) = &kept {
+                            let now = if there { ast::Expr::TsNonNull(ast::TsNonNullExpr { span, expr: Box::new(place) }) } else { place };
+                            let now = this.expr(func, &now)?;
+                            this.coerce(func, span, result, now)?;
+                            func.emit(&format!("local.set {kept}"));
+                        }
+                        Ok(())
+                    });
+                    func.narrow = narrow;
+                    if let Err(e) = done {
+                        // So `k` is not the name of this one.
+                        func.code.truncate(before);
+                        func.scopes.truncate(scopes);
+                        func.emit("unreachable");
+                        failed.push(e);
+                    }
+                    func.emit("else");
+                }
+                if failed.len() == fields.len() {
+                    return Err(failed.swap_remove(0));
+                }
+                func.emit("unreachable");
+                fields.iter().for_each(|_| func.emit("end"));
+                let Some(kept) = kept else { return Ok(Ty::Void) };
+                func.emit(&format!("local.get {kept}"));
+                Ok(result)
             });
         }
         self.bound(func, m, |this, func, of, key| {

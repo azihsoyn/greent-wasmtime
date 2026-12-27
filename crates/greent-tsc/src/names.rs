@@ -61,6 +61,15 @@ impl Visit for Functions {
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
             self.stored(&i.id.sym, init);
+            // TypeScript makes some of these declarations.
+            let known = match &**init {
+                ast::Expr::Arrow(a) => self.0.get(&a.span.lo.0),
+                ast::Expr::Fn(f) => self.0.get(&f.function.span.lo.0),
+                _ => None,
+            };
+            if let Some(length) = known.map(|k| k.1) {
+                self.1.entry(i.id.sym.to_string()).or_insert(length);
+            }
         }
         d.visit_children_with(self);
     }

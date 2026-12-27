@@ -182,7 +182,13 @@ impl<'a> Compiler<'a> {
             },
             ast::TsType::TsTypeRef(r) => match &r.type_name {
                 ast::TsEntityName::Ident(i) if i.sym.starts_with(super::generic_members::RESULT) => Ok(self.result_type(r)?.unwrap_or(Ty::Undef)),
-                ast::TsEntityName::Ident(i) if i.sym.starts_with(super::resume::GUESS) => Ok(self.guess(&i.sym).unwrap_or(Ty::Undef)),
+                ast::TsEntityName::Ident(i) if i.sym.starts_with(super::resume::GUESS) => {
+                    let known = self.guess(&i.sym);
+                    if known.is_none() && i.sym.starts_with(super::captures::OUTER) {
+                        self.unlearned.set(true);
+                    }
+                    Ok(known.unwrap_or(Ty::Undef))
+                }
                 ast::TsEntityName::Ident(i) if r.type_params.is_none() => {
                     if let Some(t) = self.type_env.borrow().last().and_then(|env| env.get(&*i.sym).copied()) {
                         return Ok(if let Ty::Lit(_) = t { Ty::Str } else { t });

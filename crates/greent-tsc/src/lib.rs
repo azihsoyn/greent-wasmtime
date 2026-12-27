@@ -40,6 +40,7 @@ mod bigint;
 mod bits;
 mod bundles;
 mod by_name;
+mod around_types;
 mod captures;
 mod reflect;
 mod class_values;
@@ -342,6 +343,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             split: HashSet::new(),
             unsure: Vec::new(),
             postponed: None,
+            unlearned: Cell::new(false),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
@@ -799,6 +801,9 @@ struct Compiler<'a> {
     /// The first error after one of them was met: the next compile, which
     /// knows more, may not have it.
     postponed: Option<String>,
+    /// Whether a type that is learned elsewhere (`captures.rs`) was asked for
+    /// before it was known. Errors are put off then, too.
+    unlearned: Cell<bool>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
@@ -2169,7 +2174,7 @@ impl<'a> Compiler<'a> {
         func.missing = records::Missing::Trap;
         let mut r = self.stmt_in(func, s);
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
-        if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled(), self.in_javascript) {
+        if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled() && !self.unlearned.get(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             func.scopes.truncate(scopes);
             if self.may_be_filled() {

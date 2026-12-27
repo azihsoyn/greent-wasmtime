@@ -1159,6 +1159,7 @@ impl<'a> Compiler<'a> {
         let ast::Expr::Lit(ast::Lit::Str(name)) = &*c.args[0].expr else { unreachable!("made by `Body::learned`") };
         let name = name.value.to_string_lossy().into_owned();
         let known = self.guess(&name);
+        let outer = name.starts_with(super::captures::OUTER);
         // One with other fields than those before is a type of its own.
         let hint = known.filter(|k| self.in_javascript || self.same_names(&c.args[1].expr, *k));
         let ty = match self.expr_hint(func, &c.args[1].expr, hint)? {
@@ -1173,7 +1174,11 @@ impl<'a> Compiler<'a> {
             t => t,
         };
         // An async function that returns a promise gives what is in it.
-        let given = self.awaited(ty);
+        let given = if outer { ty } else { self.awaited(ty) };
+        // The variable has no type yet itself.
+        if outer && given == Ty::Undef {
+            return Ok(ty);
+        }
         let all = match known {
             Some(k) => self.joined(k, given),
             None => given,
@@ -1222,6 +1227,13 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn guess_key(&self, name: &str) -> String {
+        if name.starts_with(super::captures::OUTER) {
+            // Learned outside the class that has it, which has the same type
+            // parameters.
+            let env = self.type_env.borrow();
+            let of = |p: &str| env.last().and_then(|e| e.get(p)).map_or(String::new(), |t| self.tn(*t));
+            return super::captures::types_of(name).fold(name.to_string(), |k, p| format!("{k} {p}={}", of(p)));
+        }
         let env = self.type_env.borrow();
         let mut of: Vec<String> = env.last().map_or(Vec::new(), |e| e.iter().filter(|(k, _)| !k.starts_with('%')).map(|(k, t)| format!("{k}={}", self.tn(*t))).collect());
         of.sort();

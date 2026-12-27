@@ -169,7 +169,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `function (this: unknown, ...a: A) { return f.apply(this, a); }` の `this` は、`f` に渡すだけなら使える。関数の値は `this` を持たないので、渡しても結果は変わらない（`applied.rs` の `hands_on`）。`this` をほかのことに使うと、まだエラーになる
 - `typeof xs[i] === "function"` は、`i` が配列の終わりより先なら `undefined` を調べたことになる。以前は、ユニオン型の要素で止まっていた
 - `const ts: Token[] = words.map(w => c ? { t: "num", v: 1 } : { t: "op", v: w })` のように、結果に求められる型が、文字列リテラルで見分けるオブジェクトのユニオンなら、関数が返すオブジェクトをその中の 1 つとして作る（`generics.rs`）
-- `new (class extends A { … })()` のように値として書いたクラスは、その文の前で宣言したものとして扱う（`nested.rs`）。関数の中のクラスが、その関数の変数を使うことはまだできない
+- `new (class extends A { … })()` のように値として書いたクラスは、その文の前で宣言したものとして扱う（`nested.rs`）
+- 関数の中のクラスは、その関数の変数と型引数を使える。変数は、コンストラクターが先頭の引数として受け取り、private フィールドに持つ（`captures.rs`）。その型は、`new` する場所で分かった型を `Spec` が覚えて、次のコンパイルで使う。途中で変わる変数は、共有のオブジェクトに入れる。型引数は、クラス自身の型引数として受け取る（`around_types.rs`）。変数を使うクラスを値として渡すこと（`return class { … }`）と、外のクラスの `#x` を読むことは、まだできない
+- `(o[k] ??= []).push(x)` の `??=` は、`k` が指すフィールドが空のときだけ右辺を計算する。結果の型は、右辺が `undefined` にならなければ `undefined` を含まない（`records.rs`）
 - `x: number[] | string[]` の `x[i]` は、どちらの配列かを調べてから読む。型は `number | string` になる
 - `{}` から始まる変数の型を調べている間は、`yield` や `await` の型の推測を取り消すことがある。必要なクラスがまだ無いだけの回で取り消すと、コンパイルが終わらなくなる（`Filled::missing`）
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
