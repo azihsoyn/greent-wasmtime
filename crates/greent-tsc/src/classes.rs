@@ -198,7 +198,7 @@ impl<'a> Compiler<'a> {
                 ast::TsEntityName::Ident(i) => {
                     let known = self.class_ids.contains_key(&*i.sym) || self.generic_classes.contains_key(&*i.sym) || self.generic_objects.contains_key(&*i.sym);
                     match (&*i.sym, r.type_params.as_deref().map(|ta| &ta.params[..])) {
-                        ("Array" | "ReadonlyArray", Some([t])) if !known => Ok(self.array(self.ty(t)?)),
+                        ("Array" | "ReadonlyArray" | "ArrayLike", Some([t])) if !known => Ok(self.array(self.ty(t)?)),
                         ("Readonly", Some([t])) if !known => self.ty(t),
                         ("Awaited", Some([t])) if !known => Ok(self.awaited(self.ty(t)?)),
                         // `ReturnType<typeof f>`.
@@ -515,6 +515,19 @@ impl<'a> Compiler<'a> {
                             }
                             if sig.infer {
                                 (sig.ret, sig.infer) = (old.ret, old.infer);
+                            }
+                            // What is overridden does not say what it gives,
+                            // and this does: it is the type of them all.
+                            let own = matches!(sig.ret, Ty::Obj(c) if self.classes[c].object.is_none() && self.classes[c].generic.is_none());
+                            if old.infer && !sig.infer && old.params == sig.params && sig.ret != Ty::Void && !own && !self.in_javascript {
+                                for k in 0..self.classes.len() {
+                                    if self.classes[k].methods.get(&name).is_some_and(|(s, _)| s.infer) && self.method_root(k, &name) == root {
+                                        let (s, _) = self.classes[k].methods.get_mut(&name).expect("just seen");
+                                        (s.ret, s.infer) = (sig.ret, false);
+                                    }
+                                }
+                                methods.insert(name, (sig, id));
+                                continue;
                             }
                             if (old.params != sig.params || old.ret != sig.ret) && !self.stands_for(&sig, old) {
                                 return self.err(
@@ -998,7 +1011,7 @@ impl<'a> Compiler<'a> {
         }
         let r = self.expr_hint_in(func, e, hint);
         let r = match (r, hint) {
-            (Ok(got @ Ty::Arr(_)), Some(want)) => self.fresh_as(func, e, want, got),
+            (Ok(got @ Ty::Arr(_)), Some(want)) => self.fresh_as(func, e, false, want, got),
             (r, _) => r,
         };
         self.in_javascript = before;
@@ -1406,6 +1419,7 @@ impl<'a> Compiler<'a> {
                     Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),
                     t if self.iterated(t).is_some() => self.iterated(t).expect("just checked"),
                     t if self.is_unknown(t) => t,
+                    t if self.any_item(t).is_some() => self.any_item(t).expect("just checked"),
                     t => return self.err(el.span(), format!("{} cannot be spread into an array yet", self.tn(t))),
                 },
             };
@@ -1472,7 +1486,13 @@ impl<'a> Compiler<'a> {
                         from = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: from, right }));
                     }
                 }
-                if all_of {
+                if !all_of && !self.in_javascript && &*c.sym == "Map" && matches!(self.type_aside(func, &a.expr)?, Ty::Arr(k) if self.is_unknown(self.elem(k))) {
+                    // The elements are pairs, or it traps.
+                    let any = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: a.span(), kind: ast::TsKeywordTypeKind::TsUnknownKeyword }));
+                    let taken = ast::Expr::TsAs(ast::TsAsExpr { span: a.span(), expr: from.clone(), type_ann: any });
+                    spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(taken) }]), ..n.clone() };
+                    n = &spread;
+                } else if all_of {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };
                     let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });
                     spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(all) }]), ..n.clone() };

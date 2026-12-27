@@ -108,6 +108,13 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `new Machine(table)` の型引数がフィールドから決まらないときは、`const table: Table<S, E>` の別名の引数から取る（`alias_args`）
 - `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` は、まだ trap する
 - `v` に型のない `(v = start()) => ...` は、既定値を返すだけの関数を作り、その戻り値の型を使う（`defaults.rs` の `computed`）。その関数は呼ばれない。既定値が名前で使えるのは、ファイルの一番外で 1 回だけ宣言したものに限る
+- `Record` や添字シグネチャのある型を継承する `interface` は、名前の付いた項目を持つ `Record` になる。`interface C<T> extends Iterable<T>` は `[Symbol.iterator]` を持つ（`heirs.rs`）
+- 上のクラスのフィールド（抽象も含む）を下のクラスが getter で実装するとき、またはその逆のとき、その一族は全部 getter で読む。下のクラスのフィールドは `size%stored` という名前で持ち、表示や JSON では `size` に戻る。以前は、上のクラスから読むと違う値が出ていた
+- `Object.values(o)`・`Object.entries(o)` は、省略できるフィールドがある型や、もっと多くのフィールドを持つかもしれない型では、そのオブジェクトが実際に持つものだけを返す
+- `Object.assign(new Error(m), { code, path })` は、そのフィールドを持つ `Error` の子クラスのインスタンスを作る（`error_fields.rs`）。`Error & { code?: string }` と `NodeJS.ErrnoException` は、`name`・`message`・`stack`・`cause` とそのフィールドを持つオブジェクト型になる
+- `catch (e)` の `e` は、`unknown` と同じ変換でオブジェクト型になる。クラスのインスタンスから `e as { code: string }` にすると写しができるので、そこへの書き込みは元に届かない
+- `unknown` の `Set`・`Map` は、`Set<string>` などとして使うと新しいものになる（配列や `Record` と同じ）。`Object.assign(new Game(), JSON.parse(s))` は、`Game` が持つフィールドだけを写す
+- `string[] | Set<string>` のように、どれも反復できる型の union は、`for...of` と `[...xs]` に使える
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

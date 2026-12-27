@@ -613,6 +613,13 @@ impl<'a> Compiler<'a> {
         let loose = std::mem::replace(&mut self.loose, any);
         let at = key_of(&m.prop, m.span);
         let named = at.as_ref().and_then(|k| self.named_field(of, k));
+        // `(r[k] ??= []).push(x)`: what is stored is there, though the type of
+        // the values has `undefined`.
+        let there = keep && !any && !self.in_javascript && self.non_nullish(value) != value && matches!(op, None | Some(ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr))
+            && match strip(right) {
+                ast::Expr::Array(_) | ast::Expr::Object(_) => true,
+                e => matches!(self.type_aside(func, e), Ok(t) if t != Ty::Void && t != Ty::Opt && !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t),
+            };
         let r = self.bound(func, m, |this, func, of, key| {
             let right = match op {
                 None => right.clone(),
@@ -635,6 +642,11 @@ impl<'a> Compiler<'a> {
                 return Ok(Some(Ty::Void));
             }
             debug_assert!(ty == value);
+            if there {
+                let ty = this.non_nullish(value);
+                this.from_union(func, ty);
+                return Ok(Some(ty));
+            }
             Ok(Some(ty))
         });
         self.loose = loose;
@@ -1241,6 +1253,31 @@ impl<'a> Compiler<'a> {
             self.coerce(func, x.span(), unknown, ty)?;
             return self.library_call(func, c.span, &format!("__{what}Of"), unknown, Vec::new(), None).map(Some);
         }
+        if !self.plain_keys(ty) && !self.is_list(ty) && !func.name.starts_with("__") {
+            // The fields that the object has when this runs, which can be of
+            // a class or type that has more of them.
+            let mut all = vec![id];
+            let mut i = 0;
+            while let Some(&c) = all.get(i) {
+                let name = &self.classes[c].name;
+                let into = |k: &usize| self.classes[*k].parent == Some(c) || self.classes[c].object.is_some() && self.spec.flows.contains(&(self.classes[*k].name.clone(), name.clone()));
+                let more: Vec<usize> = (0..self.classes.len()).filter(into).filter(|k| !all.contains(k)).collect();
+                all.extend(more);
+                i += 1;
+            }
+            let mut types = Vec::new();
+            for &c in &all {
+                let shown = self.classes[c].fields.iter().filter(|f| shown(f).is_some());
+                types.extend(shown.map(|(name, t)| if self.always_there(c, name) { *t } else { self.non_nullish_undefined(if *t == Ty::Opt { Ty::Num } else { *t }) }));
+            }
+            let unknown = self.unknown();
+            self.coerce(func, x.span(), unknown, ty)?;
+            if types.is_empty() || types.iter().any(|t| self.is_unknown(*t)) {
+                return self.library_call(func, c.span, &format!("__{what}Of"), unknown, Vec::new(), None).map(Some);
+            }
+            let elem = self.union_of(types);
+            return self.library_call_as(func, c.span, &format!("__{what}As"), unknown, Vec::new(), elem).map(Some);
+        }
         if !self.plain_keys(ty) {
             return self.err(x.span(), format!("`Object.{what}` needs an object whose fields are all known here yet"));
         }
@@ -1342,6 +1379,41 @@ impl<'a> Compiler<'a> {
                     let mut ty = self.expr(func, e)?;
                     if ty.nullish() {
                         func.emit("drop");
+                        continue;
+                    }
+                    if (self.is_unknown(ty) || self.record_value(ty).is_some()) && !self.in_javascript {
+                        let unknown = self.unknown();
+                        self.coerce(func, f.span(), unknown, ty)?;
+                        ty = unknown;
+                        // `Object.assign(new Game(), JSON.parse(s))`: the
+                        // fields that the object has, as their types.
+                        self.bind_local(func, "%from", ty);
+                        func.emit("block");
+                        self.expr(func, &ident("%from", c.span))?;
+                        self.test_any(func, &[Ty::Null, Ty::Undef]);
+                        func.emit("br_if 0");
+                        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                        let mut own = Vec::new();
+                        for (i, (name, t)) in self.classes[id].fields.clone().into_iter().enumerate() {
+                            if name.starts_with('#') {
+                                continue;
+                            }
+                            let of = format!("%field{i}");
+                            env.insert(of.clone(), if t == Ty::Int { Ty::Num } else { t });
+                            let read = dot(ident("%from", c.span), &name, c.span);
+                            let value = ast::TsAsExpr { span: c.span, expr: Box::new(read.clone()), type_ann: Box::new(super::library::type_named(&of, c.span)) };
+                            let left = ast::MemberProp::Ident(ast::IdentName::new(name.as_str().into(), c.span));
+                            let left = ast::MemberExpr { span: c.span, obj: Box::new(ident("%to", c.span)), prop: left };
+                            let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left));
+                            let set = ast::AssignExpr { span: c.span, op: ast::AssignOp::Assign, left, right: Box::new(ast::Expr::TsAs(value)) };
+                            let there = ast::BinExpr { span: c.span, op: ast::BinaryOp::NotEqEq, left: Box::new(read), right: Box::new(ident("undefined", c.span)) };
+                            own.push(ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::LogicalAnd, left: Box::new(ast::Expr::Bin(there)), right: Box::new(ast::Expr::Assign(set)) }));
+                        }
+                        self.type_env.borrow_mut().push(env);
+                        let r = own.iter().try_for_each(|e| self.effect(func, e));
+                        self.type_env.borrow_mut().pop();
+                        r?;
+                        func.emit("end");
                         continue;
                     }
                     if let Ty::Union(u) = ty {

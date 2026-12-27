@@ -390,6 +390,10 @@ impl Joiner<'_> {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
+                if !javascript {
+                    let own = super::undeclared::declared_in(&module);
+                    self.lifted.borrow_mut().extend(super::error_fields::rewrite(&mut module, &own));
+                }
                 module.visit_mut_with(&mut super::pairs::Pairs::new(&module));
                 super::known_keys::rewrite(&mut module);
                 super::class_values::targets(&mut module);
@@ -401,6 +405,7 @@ impl Joiner<'_> {
                 module.visit_mut_with(&mut super::defaults::Defaults);
                 super::defaults::computed(&mut module);
                 super::defaults::iterators(&mut module);
+                super::heirs::iterables(&mut module);
                 super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);
             }
@@ -1447,6 +1452,8 @@ impl Joiner<'_> {
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }
+        super::heirs::records(&mut body);
+        super::heirs::getters(&mut body);
         let mut own = HashSet::new();
         for item in &body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item {

@@ -340,7 +340,7 @@ impl Compiler<'_> {
     /// Whether the fields of class `c` are all that JSON shows of it.
     fn json_fields(&self, c: usize) -> bool {
         let k = &self.classes[c];
-        let special = |n: &str| n == "toJSON" || self.method_base(n) == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.");
+        let special = |n: &str| n == "toJSON" || self.method_base(n) == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.") || n.ends_with(super::heirs::STORED);
         if self.is_tuple(c) || k.methods.contains_key("toJSON") || k.fields.iter().any(|f| special(&f.0)) {
             return false;
         }

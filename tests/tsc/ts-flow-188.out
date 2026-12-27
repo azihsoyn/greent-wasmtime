@@ -1,0 +1,32 @@
+> look
+A hall. Here: lamp, rusty key. Exits: east, north.
+> e
+It is locked.
+> take the rusty key
+Taken: rusty key.
+> use rusty key
+Click!
+> take lamp
+Taken: lamp.
+> go east
+A vault. Here: gold. Exits: west.
+> get gold
+Too heavy.
+> drop lamp
+Dropped.
+> take gold
+Taken: gold.
+> i
+1. rusty key 2. gold
+> west
+A hall. Exits: east, north.
+> dance
+I do not know "dance".
+> go up
+I do not know "go up".
+> n
+A yard. Exits: south.
+> use lamp
+You do not have it.
+{"at":"yard","bag":["rusty key","gold"],"moves":14,"rooms":{"hall":{"title":"A hall.","items":{"set":[]},"exits":{"east":{"to":"vault","locked":false},"north":{"to":"yard"}}},"vault":{"title":"A vault.","items":{"set":["lamp"]},"exits":{"west":{"to":"hall"}}},"yard":{"title":"A yard.","items":{"set":[]},"exits":{"south":{"to":"hall"}}}}}
+yard 14 10 A hall. Exits: east, north.

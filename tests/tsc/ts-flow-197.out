@@ -1,0 +1,14 @@
+Set(2) { 1, 2 } 2
+Map(1) { 'a' => 1 } 1
+true
+Set(1) { 'a' }
+5
+x 1
+{"a":{"set":["q"]}}
+true 1
+true Set(2) { 'q', 'z' }
+2 Map(2) { 'a' => [ 1, 2 ], 'b' => [] }
+3
+7 P { x: 4, tags: [ 'a', 'b' ], name: undefined } true
+2 0 0
+3 2

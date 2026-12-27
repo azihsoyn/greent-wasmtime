@@ -3796,6 +3796,23 @@ function __entriesOf(x: unknown): [string, unknown][] {
   for (const k of __namesOf(x)) out.push([k, __property(x, k)]);
   return out;
 }
+function __valuesAs<X, T>(x: X): T[] { return __namesOf(x).map((k) => __property(x, k) as T); }
+function __takeSet<T>(x: unknown): Set<T> {
+  const out = new Set<T>();
+  for (const v of __itemsOf(x)) out.add(v as T);
+  return out;
+}
+function __takeMap<K, V>(x: unknown): Map<K, V> {
+  const out = new Map<K, V>();
+  for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);
+  return out;
+}
+function __itemsAs<X, T>(x: X): T[] { return __itemsOf(x).map((v) => v as T); }
+function __entriesAs<X, T>(x: X): [string, T][] {
+  const out: [string, T][] = [];
+  for (const k of __namesOf(x)) out.push([k, __property(x, k) as T]);
+  return out;
+}
 // (A `Record` as the type of `to` would put that class in every program.)
 function __fromAny(entries: unknown): unknown {
   const out: any = {};

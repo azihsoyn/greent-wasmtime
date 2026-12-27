@@ -109,6 +109,13 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - `new Machine(table)` takes type arguments from the alias in `const table: Table<S, E>` where the fields do not tell them (`alias_args`)
 - `table[xs[i]]`, `xs[i] in table`, `map.get(xs[i])`, `set.has(xs[i])` and `list.includes(xs[i])` look for `undefined` if `i` is past the end. `table[x] > 0` is false if the record has no `x`. For arrays, `xs[i] > 0` still traps there
 - `(v = start()) => ...` without a type for `v`: a function that returns the default value, and that nothing calls, tells the type (`defaults.rs`, `computed`). The value may only name what is declared once, at the top of the file
+- An `interface` that extends a `Record` or a type with an index signature is a `Record` with named entries. `interface C<T> extends Iterable<T>` has a `[Symbol.iterator]` (`heirs.rs`)
+- If a class implements a field of a class above it (also an abstract one) with a getter, or the other way round, the whole family reads it through getters. A field of a class below is stored under a name such as `size%stored`, and printing and JSON show it as `size`. Before, reading it through the class above gave a wrong value
+- `Object.values(o)` and `Object.entries(o)` give only what the object really has, if its type has optional fields or the object may have more fields than the type
+- `Object.assign(new Error(m), { code, path })` makes an instance of a subclass of `Error` with these fields (`error_fields.rs`). `Error & { code?: string }` and `NodeJS.ErrnoException` are object types with `name`, `message`, `stack`, `cause` and these fields
+- The `e` of `catch (e)` becomes an object type in the same way as an `unknown`. `e as { code: string }` of a class instance is a copy, so a store into it does not reach the original
+- A `Set` or `Map` of `unknown`s that is used as a `Set<string>` and so on becomes a new one, as arrays and `Record`s do. `Object.assign(new Game(), JSON.parse(s))` copies only the fields that `Game` has
+- A union of types that can all be iterated, such as `string[] | Set<string>`, works in `for...of` and `[...xs]`
 - A `() => Promise<number>` can be a `() => Promise<unknown>`: the promise is converted when the function returns it (`promise_as`, `promises.rs`). `Spec` remembers which conversions a program needs. A `Promise<number>[]` cannot be a `Promise<unknown>[]` yet
 - `const api = { a() { api.b(); } }` without a type gets it from the literal, and what its functions say of `api` follows in the next compile (`own_name.rs`)
 - `(p ?? {}) as Record<string, unknown>` of an object that is no record is a copy, so a store into it does not change `p`

@@ -84,6 +84,43 @@ impl Visit for Free {
         c.type_params.visit_with(&mut own);
         self.within(own.0, c);
     }
+    // The names of members and of parameters in types name nothing.
+    fn visit_ts_property_signature(&mut self, p: &ast::TsPropertySignature) {
+        if p.computed {
+            p.key.visit_with(self);
+        }
+        p.type_ann.visit_with(self);
+    }
+    fn visit_ts_getter_signature(&mut self, g: &ast::TsGetterSignature) {
+        if g.computed {
+            g.key.visit_with(self);
+        }
+        g.type_ann.visit_with(self);
+    }
+    fn visit_ts_method_signature(&mut self, m: &ast::TsMethodSignature) {
+        let mut own = Bound::default();
+        m.type_params.visit_with(&mut own);
+        m.params.visit_with(&mut own);
+        self.bound.push(own.0);
+        if m.computed {
+            m.key.visit_with(self);
+        }
+        m.params.visit_with(self);
+        m.type_params.visit_with(self);
+        m.type_ann.visit_with(self);
+        self.bound.pop();
+    }
+    fn visit_ts_index_signature(&mut self, i: &ast::TsIndexSignature) {
+        let mut own = Bound::default();
+        i.params.visit_with(&mut own);
+        self.within(own.0, i);
+    }
+    fn visit_ts_fn_type(&mut self, f: &ast::TsFnType) {
+        let mut own = Bound::default();
+        f.type_params.visit_with(&mut own);
+        f.params.visit_with(&mut own);
+        self.within(own.0, f);
+    }
 }
 
 /// Gives a name another everywhere. A local that hides it is renamed along
@@ -95,6 +132,12 @@ impl VisitMut for Rename<'_> {
         if &*i.sym == self.0 {
             i.sym = self.1.into();
         }
+    }
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if p.computed {
+            p.key.visit_mut_with(self);
+        }
+        p.type_ann.visit_mut_with(self);
     }
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
         if let ast::Prop::Shorthand(i) = p {

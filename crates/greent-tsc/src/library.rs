@@ -44,8 +44,10 @@ impl<'a> Compiler<'a> {
         all.extend(args);
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         let type_args = given.map(|g| {
-            if let Ty::Arr(k) = ty {
-                env.insert(ELEMENT.into(), self.elem(k));
+            match ty {
+                Ty::Arr(k) => _ = env.insert(ELEMENT.into(), self.elem(k)),
+                ty if self.is_unknown(ty) => _ = env.insert(ELEMENT.into(), ty),
+                _ => {}
             }
             let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(ELEMENT.into(), span));
             let elem = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: name, type_params: None });
@@ -437,6 +439,16 @@ impl<'a> Compiler<'a> {
                 let r = self.push_all(func, span, to, &ident(&there, span));
                 func.scopes.pop();
                 return r;
+            }
+        }
+        if !self.in_javascript && !func.name.starts_with("__") {
+            let ty = self.type_aside(func, from)?;
+            if let Some(item) = self.any_item(ty) {
+                let (got, unknown) = (self.expr(func, from)?, self.unknown());
+                self.coerce(func, span, unknown, got)?;
+                let list = self.library_call_as(func, span, "__itemsAs", unknown, Vec::new(), item)?;
+                self.with_value(func, span, list, |this, func, x| this.push_all(func, span, to, &x).map(|()| Ty::Void))?;
+                return Ok(());
             }
         }
         let unknown = self.unknown();

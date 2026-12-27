@@ -1,0 +1,10 @@
+id       'a -> 'a
+k        'a -> 'b -> 'a
+s        ('a -> 'b -> 'c) -> ('a -> 'b) -> 'a -> 'c
+poly     int
+inc      int -> int
+lists    list<list<string>>
+omega    Error: infinite type
+bad      TypeError_: cannot unify int with string
+unbound  ReferenceError: unbound zz
+apply    ('a -> 'b) -> 'a -> 'b

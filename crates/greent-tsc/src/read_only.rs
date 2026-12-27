@@ -202,18 +202,21 @@ impl Visit for Named<'_> {
 impl Compiler<'_> {
     /// Makes the array on the stack, the value of `e`, one with wider elements
     /// if a `want` needs that, and `e` has just made it: nothing else has it.
-    pub(super) fn fresh_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty, got: Ty) -> R<Ty> {
+    /// With `cast`, those of `Object.entries` can be any others.
+    pub(super) fn fresh_as(&mut self, func: &mut Func, e: &ast::Expr, cast: bool, want: Ty, got: Ty) -> R<Ty> {
         const MAKES: [&str; 9] = ["concat", "filter", "flat", "flatMap", "map", "slice", "toReversed", "toSorted", "toSpliced"];
         let ast::Expr::Call(c) = super::strip(e) else { return Ok(got) };
         let ast::Callee::Expr(f) = &c.callee else { return Ok(got) };
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return Ok(got) };
-        if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) {
+        // `Object.entries(o)`
+        let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values");
+        if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) && !listed {
             return Ok(got);
         }
         let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
         let lists: Vec<Ty> = all.into_iter().filter(|t| matches!(t, Ty::Arr(_))).collect();
         let &[to @ Ty::Arr(k)] = &lists[..] else { return Ok(got) };
-        if !self.copies_items((to, got)) || !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+        if !(self.copies_items((to, got)) || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
         self.library_call_as(func, c.span, "__array_filterAs", got, Vec::new(), self.elem(k))?;

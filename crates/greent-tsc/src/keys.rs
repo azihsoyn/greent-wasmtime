@@ -94,6 +94,19 @@ impl Find {
     }
 }
 
+/// The strings that `row ? "w" : "h"` can be.
+fn either(e: &ast::Expr) -> Option<Vec<String>> {
+    match strip(e) {
+        ast::Expr::Cond(c) => {
+            let mut all = either(&c.cons)?;
+            all.extend(either(&c.alt)?);
+            Some(all)
+        }
+        e @ ast::Expr::Lit(ast::Lit::Str(_)) => literal_text(e).map(|t| vec![t]),
+        _ => None,
+    }
+}
+
 impl Visit for Find {
     fn visit_function(&mut self, f: &ast::Function) {
         self.inside(|this| {
@@ -160,8 +173,13 @@ impl Visit for Find {
     fn visit_var_decl(&mut self, v: &ast::VarDecl) {
         v.visit_children_with(self);
         for d in &v.decls {
-            let list = d.init.as_deref().filter(|_| v.kind == ast::VarDeclKind::Const).and_then(|e| self.list(e));
-            self.declare(&d.name, list.map_or(Key::Unknown, Key::List));
+            let init = d.init.as_deref().filter(|_| v.kind == ast::VarDeclKind::Const);
+            let is = match (init.and_then(|e| self.list(e)), init.map(strip)) {
+                (Some(l), _) => Key::List(l),
+                (None, Some(e @ ast::Expr::Cond(_))) => either(e).map_or(Key::Unknown, Key::Texts),
+                _ => Key::Unknown,
+            };
+            self.declare(&d.name, is);
         }
     }
 

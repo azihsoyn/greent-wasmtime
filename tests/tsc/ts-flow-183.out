@@ -1,0 +1,8 @@
+[
+  { id: 1, name: 'Ann', age: 31, city: 'Oslo' },
+  { id: 3, name: 'Cid', age: 25, city: 'Oslo' }
+]
+[ { name: 'Anders', age: 47 }, { name: 'Ann', age: 31 } ]
+[ { id: 1 }, { id: 4 } ] [ 'Cid', 'Ann', 'Anders', 'Bob' ]
+Map(2) { 'Oslo' => 28, 'Rome' => 47 } Map(2) { 'Oslo' => 2, 'Rome' => 2 } 47
+[ { id: 3, name: 'Cid', age: 25, city: 'Oslo' } ]

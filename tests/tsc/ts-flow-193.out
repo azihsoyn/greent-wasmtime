@@ -1,0 +1,20 @@
+5 5
+5
+[ 5, 3 ] [ 5, 3 ]
+[ 5, 3 ] [ 5, 3 ]
+z! z!
+2 1 [ 1, 2 ]
+1 [ 1 ]
+h k
+5 5 H { size: 5 } {"size":5} [ 'size' ] { size: 5 }
+6 6 true true
+3 7 F { size: 1 } [ 1, 5 ]
+f [ 'f', 'g' ] F { tag: 'f' } 1
+{"h":{"size":5},"list":[{"size":5}]} {
+ "a": {
+  "size": 5
+ }
+} { size: 5 }
+5 2 5 1 [ [ 'size', 5 ], [ 'other', 1 ] ] { size: 5, other: 1 }
+circle 3 C { kind: 'c', r: 1 }
+square 4 Q {}

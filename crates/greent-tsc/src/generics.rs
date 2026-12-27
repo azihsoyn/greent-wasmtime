@@ -296,6 +296,8 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // Nothing can say what it is.
                 None if n.args.as_ref().is_none_or(|a| a.is_empty()) || !self.told_by_ctor(decl, p) => args.push(self.unknown()),
+                // `new Set(x)` of an `any`
+                None if matches!(&*c.sym, "Map" | "Set") && matches!(n.args.as_deref(), Some([a]) if self.type_aside(func, &a.expr).is_ok_and(|t| self.is_unknown(t) || matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(k))))) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
                 }
@@ -1050,7 +1052,7 @@ impl<'a> Compiler<'a> {
                         }
                         return;
                     }
-                    let (1, "Array" | "ReadonlyArray" | "Readonly") = (ta.params.len(), &*i.sym) else {
+                    let (1, "Array" | "ReadonlyArray" | "ArrayLike" | "Readonly") = (ta.params.len(), &*i.sym) else {
                         return self.unify_class(&i.sym, &ta.params, got, tps, env);
                     };
                     match (&*i.sym, got) {

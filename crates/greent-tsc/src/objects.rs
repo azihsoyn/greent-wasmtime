@@ -610,6 +610,13 @@ impl<'a> Compiler<'a> {
             }
         }
         let parts: Vec<Ty> = t.types.iter().map(|t| self.ty(t)).collect::<R<_>>()?;
+        // `number[] & { length: N }`: the rest only says more of the array.
+        let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
+        if let Some(list) = parts.iter().find(|p| matches!(p, Ty::Arr(_))) {
+            if t.types.iter().zip(&parts).all(|(t, p)| p == list || says(t)) {
+                return Ok(*list);
+            }
+        }
         if parts.iter().any(|p| self.record_value(*p).is_some()) && parts.iter().all(|p| matches!(p, Ty::Obj(_))) {
             let mut members = Vec::new();
             for p in &parts {
@@ -767,6 +774,11 @@ impl<'a> Compiler<'a> {
                     return self.err(span, format!("`{}` extends itself", self.classes[c].shown));
                 }
                 self.type_env.borrow_mut().push(self.classes[c].env.clone());
+                // `add(x: T): this`
+                let this = self.heir.take().unwrap_or(Ty::Obj(c));
+                if let (Some(env), false) = (self.type_env.borrow_mut().last_mut(), self.in_javascript) {
+                    env.entry("this".into()).or_insert(this);
+                }
                 let members = self.decl_members(d);
                 self.type_env.borrow_mut().pop();
                 members
@@ -787,7 +799,10 @@ impl<'a> Compiler<'a> {
                 },
                 None => self.class_named(i, e.type_args.as_deref())?,
             };
-            for m in self.object_members(c, e.span)? {
+            self.heir.set(self.type_env.borrow().last().and_then(|env| env.get("this").copied()));
+            let inherited = self.object_members(c, e.span);
+            self.heir.set(None);
+            for m in inherited? {
                 if !out.iter().any(|o| o.name == m.name) {
                     out.push(m);
                 }
@@ -1448,12 +1463,24 @@ impl<'a> Compiler<'a> {
             let ast::PropOrSpread::Prop(p) = p else { return left };
             let (name, value) = match &**p {
                 ast::Prop::Shorthand(i) => (Some(i.sym.to_string()), ast::Expr::Ident(i.clone())),
-                ast::Prop::KeyValue(kv) if matches!(super::strip(&kv.value), ast::Expr::Ident(_) | ast::Expr::Member(_) | ast::Expr::Call(_)) => (prop_name(&kv.key), (*kv.value).clone()),
+                ast::Prop::KeyValue(kv) if matches!(super::strip(&kv.value), ast::Expr::Ident(_) | ast::Expr::Member(_) | ast::Expr::Call(_) | ast::Expr::Lit(_) | ast::Expr::Tpl(_) | ast::Expr::Array(_) | ast::Expr::Object(_)) => (prop_name(&kv.key), (*kv.value).clone()),
                 _ => continue,
             };
             let Some(name) = name else { continue };
             let types: Vec<Option<Ty>> = left.iter().map(|c| self.field(*c, &name).map(|f| f.1)).collect();
             if left.len() < 2 || types.iter().all(|t| *t == types[0]) {
+                continue;
+            }
+            if matches!(super::strip(&value), ast::Expr::Array(_) | ast::Expr::Object(_)) {
+                // What these are depends on what is expected.
+                let s = self.snapshot();
+                let mut can = |t: &Option<Ty>| t.is_some_and(|t| self.aside_hint(func, &value, Some(t)).is_ok_and(|(got, _)| self.assignable(t, got)));
+                let can: Vec<bool> = types.iter().map(&mut can).collect();
+                self.restore(s);
+                if can.contains(&true) {
+                    let mut can = can.into_iter();
+                    left.retain(|_| can.next() == Some(true));
+                }
                 continue;
             }
             let Ok(got) = self.type_aside(func, &value) else { continue };
@@ -1469,6 +1496,7 @@ impl<'a> Compiler<'a> {
     /// `x` says which one; `None` if that is known already.
     pub(super) fn chosen_literal(&mut self, func: &mut Func, o: &ast::ObjectLit, u: usize) -> R<Option<Ty>> {
         let fits: Vec<usize> = self.members(u).into_iter().filter_map(|m| if let Ty::Obj(c) = m { Some(c) } else { None }).filter(|c| self.literal_fits(o, *c)).collect();
+        let all = fits.len();
         let fits = match self.fitting_types(func, o, &fits) {
             left if left.is_empty() => fits,
             left => match (left[..].first(), left.len() < fits.len()) {
@@ -1477,6 +1505,16 @@ impl<'a> Compiler<'a> {
             },
         };
         let [first, .., last] = fits[..] else { return Ok(None) };
+        let made = self.by_value(func, o, &fits, (first, last))?;
+        if made.is_none() && fits.len() < all {
+            // Any of those that are left.
+            return self.object_lit(func, o, Some(Ty::Obj(first))).map(Some);
+        }
+        Ok(made)
+    }
+
+    /// The same for the members `fits`, by the value of a field with literals.
+    fn by_value(&mut self, func: &mut Func, o: &ast::ObjectLit, fits: &[usize], (first, last): (usize, usize)) -> R<Option<Ty>> {
         let mut props = Vec::new();
         for p in &o.props {
             let ast::PropOrSpread::Prop(p) = p else { return Ok(None) };
@@ -1520,7 +1558,7 @@ impl<'a> Compiler<'a> {
         self.object_lit(func, &made, Some(Ty::Obj(last)))?;
         fits[1..].iter().for_each(|_| func.emit("end"));
         func.scopes.pop();
-        Ok(Some(self.union_of(fits.into_iter().map(Ty::Obj).collect())))
+        Ok(Some(self.union_of(fits.iter().map(|c| Ty::Obj(*c)).collect())))
     }
 
     /// `const n = { v, next: null }; last.next = n;`: `null` alone does not
@@ -1798,12 +1836,11 @@ impl<'a> Compiler<'a> {
     /// Whether every object of type `c` has field `name`, though perhaps as
     /// `undefined`: `{ x: undefined }`.
     pub(super) fn always_there(&self, c: usize, name: &str) -> bool {
+        let key = (self.classes[c].name.clone(), name.to_string());
+        let left_out = self.spec.left_out.contains(&key) || self.left_out.borrow().contains(&key);
         match &self.classes[c].object {
-            Some(Object::Shape(_)) => {
-                let key = (self.classes[c].name.clone(), name.to_string());
-                !self.in_javascript && !self.spec.left_out.contains(&key) && !self.left_out.borrow().contains(&key)
-            }
-            Some(Object::Decl(_)) => self.required(c, name),
+            Some(Object::Shape(_)) => !self.in_javascript && !left_out,
+            Some(Object::Decl(_)) => self.required(c, name) && !left_out,
             None => !self.in_javascript && !self.added(c, name),
         }
     }

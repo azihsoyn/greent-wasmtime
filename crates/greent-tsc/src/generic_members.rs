@@ -323,6 +323,9 @@ impl<'a> Compiler<'a> {
     /// `c`, and whether it is the first of them, which stands for them all
     /// where the fields are listed.
     pub(super) fn version<'n>(&'n self, c: usize, field: &'n str) -> Option<(&'n str, bool)> {
+        if let Some(name) = field.strip_suffix(super::heirs::STORED) {
+            return Some((name, true));
+        }
         self.classes[c].object.as_ref()?;
         let base = self.method_base(field);
         (base != field).then(|| (base, self.classes[c].fields.iter().find(|f| self.method_base(&f.0) == base).is_some_and(|f| f.0 == field)))

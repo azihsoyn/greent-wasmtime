@@ -908,30 +908,10 @@ impl VisitMut for File {
         }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
             // `interface D { [k: string]: V }` is a record, as with `type`.
-            let named = i.extends.iter().all(|e| matches!(&*e.expr, ast::Expr::Ident(_)));
-            if named && super::records::index_and_others(&i.body.body).is_some() {
-                let members = i.body.body.clone();
-                let own = Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span: i.span, members }));
-                let mut types: Vec<Box<ast::TsType>> = Vec::new();
-                for e in &i.extends {
-                    let ast::Expr::Ident(of) = &*e.expr else { unreachable!("as checked") };
-                    let of = ast::TsTypeRef { span: e.span, type_name: ast::TsEntityName::Ident(of.clone()), type_params: e.type_args.clone() };
-                    types.push(Box::new(ast::TsType::TsTypeRef(of)));
+            if super::records::index_and_others(&i.body.body).is_some() {
+                if let Some(t) = super::heirs::as_type(i) {
+                    *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(t)));
                 }
-                let type_ann = if types.is_empty() {
-                    own
-                } else {
-                    types.push(own);
-                    let all = ast::TsIntersectionType { span: i.span, types };
-                    Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(all)))
-                };
-                *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl {
-                    span: i.span,
-                    declare: false,
-                    id: i.id.clone(),
-                    type_params: i.type_params.clone(),
-                    type_ann,
-                })));
             }
         }
         if let ast::Stmt::Expr(e) = s {

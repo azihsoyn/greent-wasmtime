@@ -1,6 +1,7 @@
 //! An `unknown` or `any` where another type is expected. A value of that type
 //! is taken as it is. A record or an array of `unknown`s, such as
-//! `JSON.parse` gives, becomes a new object or array of that type, so
+//! `JSON.parse` gives, becomes a new object or array of that type (and so do
+//! a `Set` and a `Map` of `unknown`s), so
 //! `const p: Point = JSON.parse(s)` works. Anything else traps.
 
 use std::collections::HashMap;
@@ -117,6 +118,28 @@ impl<'a> Compiler<'a> {
 
     /// A new value of type `ty`, from the record or array.
     fn build(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+        for (class, f) in [("Set", "__takeSet"), ("Map", "__takeMap")] {
+            let parts = |t: Ty| match t {
+                Ty::Obj(c) => self.classes[c].generic.as_ref().filter(|g| g.0 == class).map(|g| g.1.clone()),
+                _ => None,
+            };
+            let Some(own) = parts(ty) else { continue };
+            // One of `unknown`s, such as `new Set(x)` gives for an `any`.
+            let unknown = self.unknown();
+            let names: Vec<String> = (0..own.len()).map(|i| format!("{PART}{i}")).collect();
+            let has = |c: usize| parts(Ty::Obj(c)).is_some_and(|p| p.iter().all(|t| *t == unknown));
+            let Some(any) = (0..self.classes.len()).find(|c| has(*c)) else { break };
+            if own.iter().all(|t| *t == unknown) {
+                break;
+            }
+            func.emit(&format!("local.get $p_v\nref.test (ref ${})\ni32.eqz\nif\nunreachable\nend", self.cname(any)));
+            let params = names.iter().map(|n| Box::new(super::library::type_named(n, DUMMY_SP))).collect();
+            let type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: DUMMY_SP, params }));
+            self.type_env.borrow_mut().push(names.into_iter().zip(own).collect());
+            let r = self.call(func, &ast::CallExpr { type_args, ..call(f, vec![ident(VALUE, DUMMY_SP)]) });
+            self.type_env.borrow_mut().pop();
+            return r.map(drop);
+        }
         if let Ty::Fn(f) = ty {
             return self.build_function(func, ty, f);
         }

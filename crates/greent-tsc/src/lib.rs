@@ -58,6 +58,7 @@ mod known;
 mod lazy;
 mod makers;
 mod packages;
+mod error_fields;
 mod exceptions;
 mod flow;
 mod function_props;
@@ -70,6 +71,7 @@ mod own_methods;
 mod pairs;
 mod peeks;
 mod guards;
+mod heirs;
 mod hoist;
 mod library;
 mod lists;
@@ -356,6 +358,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            heir: Cell::new(None),
             asked_returns: RefCell::default(),
             absent: RefCell::new(HashSet::new()),
             nowhere: &nowhere,
@@ -750,6 +753,9 @@ struct Compiler<'a> {
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     used_early: RefCell<BTreeSet<String>>,
+    /// What `this` is in the interface that the next `object_members` reads,
+    /// for one that extends it.
+    heir: Cell<Option<Ty>>,
     /// Functions of which a type names what they return, and which do not say.
     asked_returns: RefCell<BTreeSet<String>>,
     /// The names that code asks for with `typeof` and that are not there.
@@ -1849,7 +1855,18 @@ impl<'a> Compiler<'a> {
 
     fn aside_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<(Ty, String)> {
         let before = std::mem::take(&mut func.code);
+        let (labels, finally, scopes) = (func.labels.len(), func.finally.len(), func.scopes.len());
+        let (loops, bounds, each) = (func.loops.len(), func.bounds.len(), func.each_of.len());
         let ty = self.expr_hint(func, e, hint);
+        if ty.is_err() {
+            // It stopped inside of these.
+            func.labels.truncate(labels);
+            func.finally.truncate(finally);
+            func.scopes.truncate(scopes);
+            func.loops.truncate(loops);
+            func.bounds.truncate(bounds);
+            func.each_of.truncate(each);
+        }
         let code = std::mem::replace(&mut func.code, before);
         Ok((ty?, code))
     }
@@ -3082,7 +3099,13 @@ impl<'a> Compiler<'a> {
                     func.emit("ref.null none");
                     return Ok(Ty::Str);
                 }
-                let got = self.expr_hint(func, &a.expr, Some(want))?;
+                let mut got = self.expr_hint(func, &a.expr, Some(want))?;
+                if let (Ty::Arr(w), Ty::Arr(g)) = (want, got) {
+                    // `Object.entries(o) as [string, any][]`
+                    if want != got && !self.assignable(want, got) && !self.same_fields(self.elem(w), self.elem(g)) {
+                        got = self.fresh_as(func, &a.expr, true, want, got)?;
+                    }
+                }
                 self.cast(func, a.span, want, got)
             }
             E::TsConstAssertion(a) => {
@@ -3323,8 +3346,24 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `(e as { code?: string }).code` of what a `catch` has, which can
+            // be any object.
+            (Ty::Obj(c), Ty::Union(_)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[c].object.is_some() && got == self.caught_type() => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
                 self.from_union(func, want);
+                Ok(want)
+            }
+            // `shape as { radius: number }`: one of those that have it.
+            (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript && self.members(u).iter().any(|m| matches!(m, Ty::Obj(_)) && self.assignable(want, *m)) => {
+                let fit = self.members(u).into_iter().filter(|m| matches!(m, Ty::Obj(_)) && self.assignable(want, *m)).collect();
+                let fit = self.union_of(fit);
+                self.from_union(func, fit);
+                self.coerce(func, span, want, fit)?;
                 Ok(want)
             }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
@@ -3337,6 +3376,12 @@ impl<'a> Compiler<'a> {
             // `out as User` for a `Record<string, unknown>` that a program has
             // filled: an object with those fields.
             (Ty::Obj(c), Ty::Obj(_)) if self.record_value(got).is_some_and(|v| self.is_unknown(v)) && self.classes[c].object.is_some() => {
+                // What the record does not have, the object does not either.
+                for (name, t) in &self.classes[c].fields {
+                    if self.takes_undefined(*t) && !func.name.starts_with("__") {
+                        self.left_out.borrow_mut().insert((self.classes[c].name.clone(), name.clone()));
+                    }
+                }
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, got)?;
                 self.take(func, want);
@@ -4174,11 +4219,44 @@ impl<'a> Compiler<'a> {
         self.picked(func, c, got)
     }
 
+    /// `((h) => h.times(h))(x)`: the parameters without a type have those of
+    /// the arguments. `None` for anything else.
+    fn called_at_once(&mut self, func: &mut Func, c: &ast::CallExpr, callee: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Arrow(a) = strip(callee) else { return Ok(None) };
+        let untyped = |p: &ast::Pat| matches!(p, ast::Pat::Ident(b) if b.type_ann.is_none());
+        if self.in_javascript || !a.params.iter().any(untyped) || a.params.len() > c.args.len() || c.args.iter().any(|a| a.spread.is_some()) {
+            return Ok(None);
+        }
+        let mut a = a.clone();
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        for (p, given) in a.params.iter_mut().zip(&c.args) {
+            let ast::Pat::Ident(b) = p else { continue };
+            if b.type_ann.is_some() {
+                continue;
+            }
+            let ty = match self.type_aside(func, &given.expr)? {
+                Ty::Int => Ty::Num,
+                Ty::Void | Ty::Null | Ty::Undef => return Ok(None),
+                ty => ty,
+            };
+            let name = format!("%given{}", b.id.span.lo.0);
+            b.type_ann = Some(Box::new(ast::TsTypeAnn { span: b.id.span, type_ann: Box::new(library::type_named(&name, b.id.span)) }));
+            env.insert(name, ty);
+        }
+        self.type_env.borrow_mut().push(env);
+        let r = self.call_one(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Arrow(a))), ..c.clone() });
+        self.type_env.borrow_mut().pop();
+        r.map(Some)
+    }
+
     fn call_one(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let callee = match &c.callee {
             ast::Callee::Expr(e) => e,
             _ => return self.err(c.span, "this call is not supported yet"),
         };
+        if let Some(ty) = self.called_at_once(func, c, callee)? {
+            return Ok(ty);
+        }
         let given = func.hint;
         if is_member(&c.callee, "String", "fromCharCode") {
             if c.args.iter().any(|a| a.spread.is_some()) {
