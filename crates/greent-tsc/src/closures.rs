@@ -316,8 +316,37 @@ impl<'a> Compiler<'a> {
             let f = "(ref.cast (ref $CL) (local.get $f))";
             let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (local.set $f (ref.cast (ref $CL) (struct.get $CL 2 {f}))) (br $next)))))");
         }
+        if !self.given.is_empty() {
+            // The function that these capture is alone in its cell.
+            let f = "(ref.cast (ref $CL) (local.get $f))";
+            let b = self.box_type(self.unknown());
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for &n in &self.given {
+                match ranges.last_mut() {
+                    Some(r) if r.1 + 1 == n => r.1 = n,
+                    _ => ranges.push((n, n)),
+                }
+            }
+            let number = format!("(struct.get $CL 0 {f})");
+            let test = ranges.iter().map(|(a, z)| format!("(i32.le_u (i32.sub {number} (i32.const {a})) (i32.const {}))", z - a)).reduce(|a, b| format!("(i32.or {a} {b})")).expect("has one");
+            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if {test} (then (local.set $f (ref.cast (ref $CL) (struct.get $B{b} 0 (ref.cast (ref $B{b}) (struct.get $CL 2 {f}))))) (br $next)))))");
+        }
         out.push_str(")\nlocal.get $f)\n");
         out
+    }
+
+    /// Lets `$u_eq` see that two functions are the same behind adapters.
+    pub(super) fn equal_functions(&self, out: &mut String) {
+        if self.given.is_empty() && self.first_adapter().is_none() {
+            return;
+        }
+        let Some(at) = out.find("(func $u_eq ") else { return };
+        let end = "  (i32.const 0))\n";
+        let Some(n) = out[at..].find(end) else { return };
+        let is = |x: &str| format!("(ref.test (ref $CL) (local.get {x}))");
+        let own = |x: &str| format!("(call $fn_own (ref.cast (ref $CL) (local.get {x})))");
+        let test = format!("  (if (i32.and {} {}) (then (return (ref.eq {} {}))))\n", is("$a"), is("$b"), own("$a"), own("$b"));
+        out.insert_str(at + n, &test);
     }
 
     /// The number of the first adapter in the table; all others follow it.

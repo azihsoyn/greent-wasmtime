@@ -1,0 +1,12 @@
+[x] 1 milk #-
+[ ] 2 tea #hot
+filter all => open
+[ ] 2 tea #hot
+[ ] 1 milk #-
+[ ] 2 tea #hot
+6 add,add,toggle,clearx,filter,undo,undo,undo,add 3
+{
+  past: [ { todos: [Array], filter: 'all' } ],
+  now: { todos: [ [Object], [Object] ], filter: 'all' }
+}
+AssertionError ERR_ASSERTION

@@ -531,7 +531,11 @@ impl<'a> Compiler<'a> {
             ast::ArrowFunctionBody::Expr(Box::new(body))
         };
         let arrow = ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(body), ..Default::default() });
+        let before = self.fn_table.len();
         let got = self.expr_hint(func, &arrow, Some(Ty::Fn(f)))?;
+        if self.fn_table.len() > before {
+            self.given.insert(self.fn_table.len() - 1);
+        }
         self.coerce(func, DUMMY_SP, Ty::Fn(f), got)?;
         func.emit("end");
         func.scopes.pop();
