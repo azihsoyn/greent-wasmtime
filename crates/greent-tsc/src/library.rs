@@ -97,6 +97,21 @@ impl<'a> Compiler<'a> {
     }
 
     /// `a.method(args)` with array `a`, of type `Ty::Arr(k)`, on the stack.
+    /// Whether it is an instance of a class that extends `Array`.
+    pub(super) fn is_list(&self, ty: Ty) -> bool {
+        let Ty::Obj(mut c) = ty else { return false };
+        let Some(&list) = self.class_ids.get(super::lists::LIST) else { return false };
+        loop {
+            if c == list {
+                return true;
+            }
+            match self.classes[c].parent {
+                Some(p) => c = p,
+                None => return false,
+            }
+        }
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
@@ -145,7 +160,10 @@ impl<'a> Compiler<'a> {
                 for a in args {
                     let got = self.aside_hint(func, &a.expr, Some(ty))?.0;
                     // An argument that is not an array is one element.
-                    let b = if matches!(got, Ty::Arr(_)) { a.clone() } else { arg(array_lit(std::slice::from_ref(a), a.span())) };
+                    let b = if self.is_list(got) {
+                        let items = ast::Callee::Expr(Box::new(ident("__itemsOf", a.span())));
+                        arg(ast::Expr::Call(ast::CallExpr { span: a.span(), callee: items, args: vec![a.clone()], ..Default::default() }))
+                    } else if matches!(got, Ty::Arr(_)) { a.clone() } else { arg(array_lit(std::slice::from_ref(a), a.span())) };
                     self.library_call(func, c.span, "__array_concat", ty, vec![b], None)?;
                 }
                 return Ok(ty);
@@ -427,21 +445,24 @@ impl<'a> Compiler<'a> {
                 }
                 // 6 is an array or a tuple.
                 t if self.is_unknown(t) => {
-                    let matched = self.class_ids.get("RegExpMatchArray").map(|&m| (self.cname(m), func.temp(t)));
+                    let like: Vec<String> = ["RegExpMatchArray", super::lists::LIST].iter().filter_map(|n| self.class_ids.get(*n)).map(|&m| self.cname(m)).collect();
+                    let matched = (!like.is_empty()).then(|| (like, func.temp(t)));
                     if let Some((_, x)) = &matched {
                         func.emit(&format!("local.tee {x}"));
                     }
                     let kind = self.library_call(func, c.span, "__kind", t, Vec::new(), None)?;
                     func.emit(if kind == Ty::Int { "i32.const 6\ni32.eq" } else { "f64.const 6\nf64.eq" });
-                    if let Some((class, x)) = matched {
-                        func.emit(&format!("local.get {x}\nref.test (ref ${class})\ni32.or"));
+                    if let Some((like, x)) = matched {
+                        for class in like {
+                            func.emit(&format!("local.get {x}\nref.test (ref ${class})\ni32.or"));
+                        }
                     }
                 }
                 Ty::Union(u) => {
                     let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| matches!(m, Ty::Arr(_))).collect();
                     self.test_any(func, &arrays);
                 }
-                t => func.emit(&format!("drop\ni32.const {}", matches!(t, Ty::Arr(_)) as u8)),
+                t => func.emit(&format!("drop\ni32.const {}", (matches!(t, Ty::Arr(_)) || self.is_list(t)) as u8)),
             }
             return Ok(Some(Ty::Bool));
         }

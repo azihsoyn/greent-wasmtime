@@ -257,6 +257,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::assigns::rewrite(files);
     super::by_name::rewrite(files, &own.0);
     files.iter_mut().for_each(super::prototypes::classes);
+    super::lists::rewrite(files);
     let reflects = super::reflect::rewrite(files);
     super::mixins::forward(files);
     super::templates::keep_raw(files);
@@ -287,6 +288,8 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     for f in files.iter() {
         f.visit_with(&mut Sooner { grown: &grown, classes: &mut classes.0 });
     }
+    // `length` of a list is no field of its class.
+    classes.0.insert(super::lists::LIST.into(), (None, HashSet::from(["length".to_string()]), Vec::new()));
     let mut onto = on_instances(files);
     onto.retain(|c, _| !grown.all.contains(c));
     let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), grown };
