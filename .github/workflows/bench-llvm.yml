@@ -33,11 +33,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
+      # Only Intel: the other CPUs are measured.
+      - id: cpu
+        run: |
+          lscpu | grep 'Model name'
+          if grep -q GenuineIntel /proc/cpuinfo; then echo intel=1 >> "$GITHUB_OUTPUT"; fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # main, without and with the prototype.
@@ -47,6 +53,7 @@ jobs:
           path: greent
 
       - name: Build
+        if: steps.cpu.outputs.intel
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1 --target wasm32-wasip2 --target wasm32-wasip1-threads
           rustup default "$RUST_TOOLCHAIN"
@@ -68,10 +75,11 @@ jobs:
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
 
       - name: Measure
+        if: steps.cpu.outputs.intel
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "p0=env PROMPT_US=0 $T/b-lto serve" "p50=env PROMPT_US=50 $T/b-lto serve" "p200=env PROMPT_US=200 $T/b-lto serve" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "off=$T/b-lto serve" "p50=env PROMPT_US=50 $T/b-lto serve" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
