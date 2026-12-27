@@ -1,0 +1,15 @@
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index da21fe91..ee11cf4f 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -2580,10 +2580,6 @@
+ ;; to select f32's with a f64 compare or even extend the mask of a f32 compare
+ ;; to select f64's, but even LLVM doesn't seem to do that right now so that's
+ ;; left for the future if necessary.
+-(rule 2 (lower (select ty @ (ty_scalar_float _) (maybe_uextend (fcmp _ cc a @ (value_type ty) b)) x y))
+-      (if-let mask (fcmp_mask cc a b))
+-      (select_by_mask (x64_cmp_mask ty mask) x y))
+-
+ ;; Selects `x` where the bits of `mask` are set and `y` elsewhere, where each
+ ;; 32-bit lane of `mask` is all ones or all zeros.
+ (decl select_by_mask (Xmm Xmm Xmm) Xmm)

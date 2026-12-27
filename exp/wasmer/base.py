@@ -4,7 +4,8 @@ E, G, NEW, SG = os.environ, os.environ["SGBIN"], os.environ["SGNEW"], os.environ
 MODEL = subprocess.run("lscpu | grep 'Model name'; uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled", shell=True, capture_output=True, text=True).stdout
 CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
 D = {"SG_DENSE": "1"}
-V = {"off": G, "off again": G, "new": NEW}
+V = {"off": G, "off again": G, "new": NEW, **dict(v.split("=") for v in E.get("MORE", "").split())}
+ONLY = E.get("ONLY", "").split()
 ROUNDS, rnd, tmp = int(E.get("ROUNDS", "60")), random.Random(int(E.get("SHARD", "1"))), tempfile.mkdtemp()
 q = lambda x: sorted(x)[len(x) // 10]
 print(MODEL)
@@ -17,7 +18,7 @@ def once(cmd, env):
     return p.returncode, o, u.ru_minflt, u.ru_maxrss, u.ru_utime + u.ru_stime
 
 
-for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#" and "kotlin" not in l]:
+for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#" and "kotlin" not in l and (not ONLY or any(o in l for o in ONLY))]:
     code = tmp + "/code"
     runs = {}
     for v in V:
