@@ -110,6 +110,8 @@ impl<'a> Compiler<'a> {
                 (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), Ty::Null) => true,
                 (Ty::Obj(a), Ty::Obj(b)) => self.subclass(b, a) || self.conforms(a, b),
                 (Ty::Union(u), g) => self.in_union(u, g),
+                // `Circle | Square` as a `Shape`.
+                (Ty::Obj(_), Ty::Union(u)) if !self.in_javascript => self.members(u).iter().all(|m| matches!(m, Ty::Obj(_) | Ty::Null) && self.assignable(want, *m)),
                 (Ty::Opt, Ty::Union(u)) => self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Undef)),
                 (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
@@ -1001,6 +1003,8 @@ impl<'a> Compiler<'a> {
                 let any = matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) | ast::Expr::Object(_));
                 self.members(u).into_iter().find(fits).or(hint.filter(|h| any && self.is_unknown(*h)))
             }
+            // `object` says nothing of what is in it.
+            Some(Ty::Any) if matches!(super::strip(e), ast::Expr::Array(_) | ast::Expr::Object(_)) => None,
             h => h,
         };
         if let (ast::Expr::Arrow(a), Some(Ty::Fn(f))) = (super::strip(e), hint) {
@@ -1011,6 +1015,9 @@ impl<'a> Compiler<'a> {
                     return self.closure(func, &super::desugar::console_value(log, n, a.span), hint);
                 }
             }
+        }
+        if let Some(ty) = self.generic_value(func, super::strip(e), hint)? {
+            return Ok(ty);
         }
         if let x @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) = super::strip(e) {
             return self.closure(func, x, hint);
@@ -1788,14 +1795,30 @@ local.set $x
         // `new Array(n).fill(x)`: an array of what it is filled with.
         let hint = match (super::strip(&m.obj), c.args.first()) {
             (ast::Expr::New(n), Some(a)) if &*p.sym == "fill" && n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array") => {
+                let expected = func.expected.filter(|e| e.0 == c.span && matches!(e.1, Ty::Arr(_))).map(|e| e.1);
                 match self.aside(func, &a.expr)?.0 {
+                    _ if expected.is_some() => expected,
                     Ty::Int => Some(self.array(Ty::Num)),
+                    // `new Array(n).fill(null).map(f)`
+                    t if t.nullish() => Some(self.array(self.unknown())),
                     t => Some(self.array(t)),
                 }
             }
             _ => None,
         };
+        let start = func.code.len();
         let obj = self.expr_hint(func, &m.obj, hint)?;
+        let named;
+        let mut p = p;
+        if let Ty::Obj(cid) = obj {
+            if let Some(name) = self.member_called(func, c, cid, &p.sym, p.span)? {
+                named = ast::IdentName::new(name.into(), p.span);
+                p = &named;
+            } else if self.field(cid, &p.sym).is_some_and(|(_, t)| self.is_generic_fn(t)) {
+                func.code.truncate(start);
+                return self.generic_call(func, c, &ast::Expr::Member(m.clone()));
+            }
+        }
         let obj = if &*p.sym == "hasOwnProperty" { obj } else { self.holder(func, &m.obj, obj, &m.prop, false)? };
         // `x[Symbol.iterator]()` of what is not a class of the library.
         let values = ast::IdentName::new("values".into(), p.span);

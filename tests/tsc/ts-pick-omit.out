@@ -1,0 +1,8 @@
+{ name: 'ann', id: 2147483648 } 2147483649 ANN
+{ name: 'ann', admin: true } 3 1 { id: 2147483648, name: 'ann', admin: true }
+{ id: 2147483648 } [ 'id' ] false 2147483648 undefined
+{"a":0,"c":null} x
+{ id: 2147483648 } { name: 'ann', admin: true }
+n { admin: true }
+{ id: 2147483648, name: 'ann', admin: true }
+[ 1, 2, 3 ] [ { id: 1, n: 'b' } ] [ 'a' ]

@@ -1,0 +1,11 @@
+1 + 2 * 3 => 7
+2 ^ 3 ^ 2 => 512
+-(4 - 6) * x => 10
+max(1, x, 3) + sum() => 5
+x > 3 ? sqrt(16) : 0 => 4
+1 + !! SyntaxError unexpected eof
+1 $ 2 !! SyntaxError unexpected " " at 1
+y !! ReferenceError y
+(1 !! SyntaxError expected )
+!0 + 10 % 4 => 3
+{"type":"Bin","op":"*","left":{"type":"Var","name":"a"},"right":{"type":"Un","op":"-","arg":{"type":"Var","name":"b"}}}

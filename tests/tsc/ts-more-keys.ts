@@ -1,0 +1,4 @@
+const prop = <T, K extends keyof T>(o: T, k: K): T[K] => o[k]; const setProp = <T, K extends keyof T>(o: T, k: K, v: T[K]): T => { o[k] = v; return o; };
+const u = { name: "a", age: 3, tags: ["x"] }; console.log(prop(u, "name").length, prop(u, "age") + 1, prop(u, "tags").concat("y"), setProp(u, "age", 9).age);
+function pluck<T, K extends keyof T>(xs: readonly T[], k: K): T[K][] { const out: T[K][] = []; for (const x of xs) out.push(x[k]); return out; } console.log(pluck([u], "age").map((n) => n * 2), pluck([u, u], "tags").flat().length); for (const k of ["name", "age"] as const) console.log(prop(u, k)); const ks: (keyof typeof u)[] = ["name", "tags"]; console.log(ks.map((k) => prop(u, k)));
+const keyed = <T extends Record<K, string>, K extends string>(xs: T[], k: K): Map<string, T> => new Map(xs.map((x) => [x[k], x])); console.log(keyed([{ id: "q", n: 1 }], "id").get("q")?.n);

@@ -1,0 +1,5 @@
+7 7 true
+select * from t where a=1 and b=2 limit 5
+select * from u
+select * from v where x limit 1 select * from v where x limit 1
+8 8

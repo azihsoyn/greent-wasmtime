@@ -2989,6 +2989,8 @@ function __console_table(rows: unknown): void {
 type TemplateStringsArray = string[];
 type PropertyKey = string | number;
 interface ErrorOptions { cause?: unknown }
+interface Disposable { [Symbol.dispose](): void }
+interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 

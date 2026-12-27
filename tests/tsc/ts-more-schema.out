@@ -1,0 +1,6 @@
+[
+  '$.x: missing',
+  '$.id: number',
+  '$.tags[1]: short',
+  '$.tags[2]: string'
+] [ '$: object' ] []

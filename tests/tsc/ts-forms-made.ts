@@ -1,0 +1,1 @@
+class Base { v = 0; name() { return "base"; } static create<T extends Base>(this: new () => T) { return new this(); } static of<T extends Base>(this: new () => T, n: number): T { const o = new this(); o.v = n; return o; } } class Derived extends Base { name() { return "derived" + this.v; } } console.log(Base.create().name(), Derived.create().name(), Derived.of(3).name());

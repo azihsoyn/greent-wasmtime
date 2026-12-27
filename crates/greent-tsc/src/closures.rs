@@ -173,6 +173,9 @@ impl Visit for OwnVars {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The type of the rest parameter that `in_tuple` makes a tuple.
+const GIVEN: &str = "%Given";
+
 impl<'a> Compiler<'a> {
     /// The type of functions with this signature.
     pub(super) fn fn_type(&self, sig: Sig) -> Ty {
@@ -271,6 +274,7 @@ impl<'a> Compiler<'a> {
         match (want, got) {
             (Ty::Fn(w), Ty::Fn(g)) => w == g,
             (Ty::Union(u), Ty::Fn(_)) => self.members(u).contains(&got),
+            (Ty::Obj(_), Ty::Union(_)) => false,
             _ => true,
         }
     }
@@ -563,6 +567,22 @@ impl<'a> Compiler<'a> {
         (!spread.others).then_some(ast::Expr::Arrow(a))
     }
 
+    /// `(...a) => { log(a); f(...a); }`, where a function with two parameters
+    /// is expected: `a` is a tuple of what they take.
+    fn in_tuple(&self, e: &ast::Expr, f: usize) -> R<Option<(ast::Expr, Ty)>> {
+        let ast::Expr::Arrow(a) = e else { return Ok(None) };
+        let sig = self.sig_of(f);
+        let Some(ast::Pat::Rest(r)) = a.params.last().filter(|_| a.type_params.is_none() && !sig.rest) else { return Ok(None) };
+        let (Some(given), true, None) = (sig.params.get(a.params.len() - 1..), r.arg.is_ident(), &r.type_ann) else { return Ok(None) };
+        let tuple = self.tuple_of(r.span, given)?;
+        let mut a = a.clone();
+        let Some(ast::Pat::Rest(r)) = a.params.last_mut() else { unreachable!() };
+        let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(GIVEN.into(), r.span));
+        let of = ast::TsType::TsTypeRef(ast::TsTypeRef { span: r.span, type_name: name, type_params: None });
+        r.type_ann = Some(Box::new(ast::TsTypeAnn { span: r.span, type_ann: Box::new(of) }));
+        Ok(Some((ast::Expr::Arrow(a), tuple)))
+    }
+
     /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
     fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
         let ast::Expr::Arrow(f) = e else { return Ok(None) };
@@ -605,8 +625,28 @@ impl<'a> Compiler<'a> {
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
+            if let Some(env) = self.own_params(e, f) {
+                let mut e = e.clone();
+                match &mut e {
+                    ast::Expr::Arrow(a) => a.type_params = None,
+                    ast::Expr::Fn(f) => f.function.type_params = None,
+                    _ => unreachable!("as `own_params` says"),
+                }
+                self.type_env.borrow_mut().push(env);
+                let done = self.closure(func, &e, hint);
+                self.type_env.borrow_mut().pop();
+                return done;
+            }
             if let Some(fixed) = self.passed_on(e, f) {
                 return self.closure(func, &fixed, hint);
+            }
+            if let Some((fixed, tuple)) = self.in_tuple(e, f)? {
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.insert(GIVEN.into(), tuple);
+                self.type_env.borrow_mut().push(env);
+                let done = self.closure(func, &fixed, hint);
+                self.type_env.borrow_mut().pop();
+                return done;
             }
         }
         if let Some(Ty::Fn(f)) = hint {
@@ -865,6 +905,9 @@ impl<'a> Compiler<'a> {
             self.fn_names.insert(format!("${name}"), own.clone());
         }
         let number = self.fn_number(format!("${name}"));
+        if let (Some(class), false, true) = (this, matches!(e, ast::Expr::Arrow(_)), func.literal_this.is_some()) {
+            self.own_this.push(super::spread_this::Method { closure: n, number, class, captured: caps.len(), name: String::new() });
+        }
         func.emit(&format!("i32.const {number}\ni32.const {f}"));
         for (_, cell, _, _) in &caps {
             func.emit(&format!("local.get {cell}"));
@@ -937,7 +980,9 @@ impl<'a> Compiler<'a> {
             }
             let target = if self.int_version(name) { "w" } else { "f" };
             let _ = writeln!(out, "call ${target}_{name})");
-            let own = self.own.get(name).cloned().unwrap_or(name.to_string());
+            // An instance of a generic function has the name of that.
+            let base = name.rsplit_once("__g").map(|(base, _)| base).filter(|base| self.generics.contains_key(*base)).unwrap_or(name);
+            let own = self.own.get(base).cloned().unwrap_or(base.to_string());
             // Its kind can be kept with the name it has here.
             let kind = self.fn_lengths.get(name).filter(|_| *own != *name).map_or(0, |n| n & !0xFFFF);
             let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len()) | kind;

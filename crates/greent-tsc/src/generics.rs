@@ -19,7 +19,7 @@ use super::{Compiler, Func, R, Sig, Ty};
 
 /// More instances of generic classes than this are taken for a class that
 /// names ever larger instances of itself.
-const MAX_CLASS_INSTANCES: usize = 500;
+pub(super) const MAX_CLASS_INSTANCES: usize = 500;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
@@ -51,6 +51,17 @@ fn generic_name(t: &ast::TsType) -> Option<&str> {
     }
 }
 
+/// The instances of generic functions that compiles have found. A new one is
+/// no reason to compile again.
+#[derive(Clone, Default)]
+pub(super) struct Numbers(Vec<(String, Vec<TyKey>)>);
+
+impl PartialEq for Numbers {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot { lifted: self.lifted.len(), closure_types: self.closure_types.len(), fn_table: self.fn_table.len() }
@@ -60,6 +71,7 @@ impl<'a> Compiler<'a> {
         self.lifted.truncate(s.lifted);
         self.closure_types.truncate(s.closure_types);
         self.fn_table.truncate(s.fn_table);
+        self.own_this.retain(|m| m.closure < s.closure_types);
     }
 
     /// Whether `name` here calls a generic function.
@@ -105,7 +117,7 @@ impl<'a> Compiler<'a> {
             TyKey::Plain("void") => Ty::Void,
             TyKey::Plain("null") => Ty::Null,
             TyKey::Plain("undefined") => Ty::Undef,
-            TyKey::Plain("object") => Ty::Any,
+            TyKey::Plain("object" | super::objects::SELF) => Ty::Any,
             TyKey::Plain(name) => match super::typed::STORES.iter().position(|s| s.0 == *name) {
                 Some(k) => Ty::Arr(k),
                 None => Ty::Str,
@@ -124,12 +136,19 @@ impl<'a> Compiler<'a> {
     /// Adds the instances of generic classes that earlier compiles met.
     pub(super) fn declare_instances(&mut self) {
         for (i, (name, keys)) in self.spec.class_instances.clone().into_iter().enumerate() {
-            let args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
+            let mut args: Vec<Ty> = keys.iter().map(|k| self.key_ty(k)).collect();
             let shown: Vec<String> = args.iter().map(|t| self.tn(*t)).collect();
-            self.class_instances.insert((name.clone(), keys), self.classes.len());
+            self.class_instances.insert((name.clone(), keys.clone()), self.classes.len());
             if name.starts_with('{') {
+                let shown = self.shape_shown(&Self::shape_members(&name, &args));
+                for (t, k) in args.iter_mut().zip(&keys) {
+                    let itself = matches!(k, TyKey::Fn(_, _, ret) if **ret == TyKey::Plain(super::objects::SELF));
+                    if let (Ty::Fn(f), true) = (*t, itself) {
+                        *t = self.fn_type(Sig { ret: Ty::Obj(self.classes.len()), ..self.sig_of(f) });
+                    }
+                }
                 let members = Self::shape_members(&name, &args);
-                self.add_object(format!("shape__c{i}"), self.shape_shown(&members), Object::Shape(members), None);
+                self.add_object(format!("shape__c{i}"), shown, Object::Shape(members), None);
                 continue;
             }
             let shown = match name.as_str() {
@@ -249,7 +268,7 @@ impl<'a> Compiler<'a> {
             match env.get(p) {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // Nothing can say what it is.
-                None if !self.told_by_ctor(decl, p) => args.push(self.unknown()),
+                None if n.args.as_ref().is_none_or(|a| a.is_empty()) || !self.told_by_ctor(decl, p) => args.push(self.unknown()),
                 Some(Ty::Null) | None => {
                     return self.err(n.span, format!("cannot infer `{p}` of `{}`; give it as `new {}<...>(...)`", c.sym, c.sym));
                 }
@@ -276,11 +295,32 @@ impl<'a> Compiler<'a> {
         names.1
     }
 
+    /// The name of instance `idx`. Its number is the same in the compiles that
+    /// follow, whatever order the instances are found in then, as what a
+    /// compile learns is kept by name.
+    fn instance_name(&mut self, idx: usize) -> String {
+        let (name, args) = &self.instances[idx];
+        let key = (name.clone(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
+        let all = &mut self.spec.numbers.0;
+        let known = all.iter().position(|k| *k == key);
+        let n = known.unwrap_or_else(|| {
+            all.push(key);
+            all.len() - 1
+        });
+        format!("{name}__g{n}")
+    }
+
     /// The name of the instance of generic `name` that call `c` calls,
     /// declaring it if it is new.
     pub(super) fn instance(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, span: Span) -> R<String> {
         let f: &'a ast::Function = self.generics[name];
         let args = self.type_args(func, c, f, name, span, HashMap::new())?;
+        self.instance_for(name, args)
+    }
+
+    /// The same for the instance with these type arguments.
+    pub(super) fn instance_for(&mut self, name: &str, args: Vec<Ty>) -> R<String> {
+        let f: &'a ast::Function = self.generics[name];
         let env = Self::type_params(f).into_iter().zip(args.iter().copied()).collect();
         let key = (name.to_string(), args);
         let idx = match self.instances.iter().position(|i| *i == key) {
@@ -290,7 +330,7 @@ impl<'a> Compiler<'a> {
                 self.instances.len() - 1
             }
         };
-        let inst = format!("{name}__g{idx}");
+        let inst = self.instance_name(idx);
         if !self.fns.contains_key(&inst) {
             self.type_env.borrow_mut().push(env);
             let sig = self.signature(f);
@@ -309,7 +349,7 @@ impl<'a> Compiler<'a> {
 
     /// The type arguments of call `c` of `f`, given or inferred. `env` is
     /// what the type parameters around `f` stand for.
-    fn type_args(
+    pub(super) fn type_args(
         &mut self,
         func: &mut Func,
         c: &ast::CallExpr,
@@ -343,6 +383,10 @@ impl<'a> Compiler<'a> {
                 env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c))));
             }
             self.infer(func, &pats, &c.args, &tps, &mut env)?;
+            if !self.in_javascript {
+                // `keyof T` is known once `T` is.
+                self.bind_literals(f, &c.args, &mut env);
+            }
             if let (Some(h), Some(ret)) = (hint, &f.return_type) {
                 let mut wide = HashMap::new();
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
@@ -424,7 +468,7 @@ impl<'a> Compiler<'a> {
     fn method_envs(&self, id: usize, root: usize, name: &str, tps: &[String]) -> Vec<(String, HashMap<String, Ty>)> {
         let root = &self.classes[root].name;
         let all = self.spec.method_instances.iter().enumerate();
-        all.filter(|(_, (c, m, _))| c == root && m == name)
+        all.filter(|(_, (c, m, k))| (c == root || c == super::generic_members::ANY_CLASS && k.len() == tps.len()) && m == name)
             .map(|(i, (_, _, keys))| {
                 let mut env = self.classes[id].env.clone();
                 env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
@@ -544,7 +588,9 @@ impl<'a> Compiler<'a> {
     /// are not closures, then closures typed by what is known so far.
     fn infer(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let snap = self.snapshot();
-        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+        // A generic function by its name takes its types from what is expected.
+        let generic: Vec<Span> = args.iter().filter(|a| !self.in_javascript && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym))).map(|a| swc_common::Spanned::span(&a.expr)).collect();
+        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || generic.contains(&swc_common::Spanned::span(&a.expr));
         fn ann(p: &ast::Pat) -> Option<&ast::TsType> {
             match p {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().map(|t| &*t.type_ann),
@@ -715,7 +761,7 @@ impl<'a> Compiler<'a> {
 
     /// Binds what `ts` (a parameter's declared type) says of the type
     /// parameters, given the argument's type `got`.
-    fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+    pub(super) fn unify(&self, ts: &ast::TsType, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
         let got = if let Ty::Lit(_) = got { Ty::Str } else { got };
         // A function with fields of its own, where a function is expected.
         let got = match super::strip_ts(ts) {
@@ -949,10 +995,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn compile_instances(&mut self, out: &mut String, i: &mut usize) -> R<()> {
         while *i < self.instances.len() {
             let (name, args) = self.instances[*i].clone();
+            let inst = self.instance_name(*i);
             let f: &'a ast::Function = self.generics[&*name];
             let env: HashMap<String, Ty> = Self::type_params(f).into_iter().zip(args).collect();
             self.type_env.borrow_mut().push(env);
-            let code = self.compile_fn(&format!("{name}__g{i}"), f);
+            let code = self.compile_fn(&inst, f);
             self.type_env.borrow_mut().pop();
             out.push_str(&code?);
             *i += 1;

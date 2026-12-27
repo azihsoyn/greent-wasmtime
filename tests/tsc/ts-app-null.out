@@ -1,0 +1,5 @@
+{ v: 2, next: { v: 1, next: null } } null
+a 1 b undefined
+1
+{ x: 1, y: null } true
+amz

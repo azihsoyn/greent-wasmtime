@@ -1,0 +1,7 @@
+2 true false 1
+dbl 6
+neg -3
+2 2
+1 { p: 'q', r: [ 1 ] }
+function
+2 true

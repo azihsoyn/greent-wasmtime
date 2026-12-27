@@ -18,7 +18,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 
-use super::{strip, unions, Class, Compiler, Func, Kind, R, Ty};
+use super::{strip, unions, Class, Compiler, Func, Kind, Ty, TyKey, R};
 
 /// Between the fields in a shape's name, and before each literal of a field.
 const FIELD: char = '\u{1}';
@@ -35,7 +35,7 @@ pub(super) enum Object<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ObjectDecl<'a> {
     pub(super) type_params: &'a Option<Box<ast::TsTypeParamDecl>>,
-    extends: &'a [ast::TsExprWithTypeArgs],
+    pub(super) extends: &'a [ast::TsExprWithTypeArgs],
     pub(super) members: &'a [ast::TsTypeElement],
 }
 
@@ -116,6 +116,66 @@ fn is_one_of(x: &ast::Expr, literals: &[String], span: Span) -> ast::Expr {
     literals.iter().map(is).reduce(|l, r| bin(ast::BinaryOp::LogicalOr, l, r)).expect("a literal type has a value")
 }
 
+/// Whether `get.x` or `set.x` is a getter, and `x`.
+fn accessor_of(name: &str) -> Option<(bool, &str)> {
+    name.strip_prefix("get.").map(|x| (true, x)).or_else(|| name.strip_prefix("set.").map(|x| (false, x)))
+}
+
+/// The name in `Spec::guesses` of what the literals of a type are.
+fn null_guess(shape: &str) -> String {
+    format!("%null {shape}")
+}
+
+/// In the key of an object type: the type itself.
+pub(super) const SELF: &str = "%self";
+
+/// The methods of a literal that do not say what they return, and only return
+/// `this`.
+fn chained(o: &ast::ObjectLit) -> HashSet<String> {
+    /// How many `return`s there are, and how many of them give `this`.
+    #[derive(Default)]
+    struct Returns(usize, usize);
+    impl Visit for Returns {
+        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+            self.0 += 1;
+            self.1 += matches!(r.arg.as_deref().map(strip), Some(ast::Expr::This(_))) as usize;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let of = |p: &ast::PropOrSpread| {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::Method(m) = &**p else { return None };
+        let body = m.function.body.as_ref().filter(|_| m.function.return_type.is_none())?;
+        let mut all = Returns::default();
+        body.visit_with(&mut all);
+        (all.0 > 0 && all.0 == all.1 && super::returns::ends(&body.stmts)).then(|| prop_name(&m.key)).flatten()
+    };
+    let mut found: HashSet<String> = HashSet::new();
+    for p in &o.props {
+        match of(p) {
+            Some(n) => _ = found.insert(n),
+            None => {
+                if let ast::PropOrSpread::Prop(p) = p {
+                    let name = match &**p {
+                        ast::Prop::KeyValue(kv) => prop_name(&kv.key),
+                        ast::Prop::Method(m) => prop_name(&m.key),
+                        ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                        _ => None,
+                    };
+                    name.map(|n| found.remove(&n));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The fields with functions that come from a spread, with the type that they
+/// come from.
+pub(super) type Copied = std::collections::BTreeMap<usize, (usize, Span)>;
+
 impl<'a> Compiler<'a> {
     /// `[A, B]`: an object type with the fields `0` and `1`.
     pub(super) fn tuple(&self, t: &ast::TsTupleType) -> R<Ty> {
@@ -135,6 +195,31 @@ impl<'a> Compiler<'a> {
             members.push(Member { name: i.to_string(), ty: if optional { self.optional(ty) } else { ty }, literals });
         }
         self.shape(t.span, members)
+    }
+
+    /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
+    /// all of them are of one type.
+    pub(super) fn fixed_rows(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Array(a) = strip(e) else { return Ok(None) };
+        let mut found = None;
+        for row in &a.elems {
+            let Some(ast::ExprOrSpread { spread: None, expr }) = row else { return Ok(None) };
+            let ast::Expr::Array(row) = strip(expr) else { return Ok(None) };
+            let mut types = Vec::new();
+            for e in &row.elems {
+                let Some(ast::ExprOrSpread { spread: None, expr }) = e else { return Ok(None) };
+                types.push(match self.type_aside(func, expr)? {
+                    Ty::Int => Ty::Num,
+                    t => t,
+                });
+            }
+            if types.is_empty() || found.get_or_insert_with(|| types.clone()) != &types {
+                return Ok(None);
+            }
+        }
+        let Some(types) = found.filter(|_| !self.in_javascript) else { return Ok(None) };
+        let row = self.tuple_of(a.span, &types)?;
+        Ok(Some(self.array(row)))
     }
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
@@ -185,7 +270,7 @@ impl<'a> Compiler<'a> {
         let (Ty::Obj(a), Ty::Obj(b)) = (a, b) else { return false };
         let shape = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let (x, y) = (&self.classes[a].fields, &self.classes[b].fields);
-        shape(a) && shape(b) && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric())))
+        shape(a) && shape(b) && x.len() == y.len() && x.iter().all(|x| y.iter().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
     }
 
     /// `[a, b]` as an instance of tuple type `c`.
@@ -292,6 +377,12 @@ impl<'a> Compiler<'a> {
                 let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).collect();
                 if all.iter().any(Vec::is_empty) { Vec::new() } else { all.concat() }
             }
+            // `string & keyof T`
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(u)) => {
+                let all: Vec<Vec<String>> = u.types.iter().map(|t| self.literals(t, depth)).filter(|l| !l.is_empty()).collect();
+                let Some((first, rest)) = all.split_first() else { return Vec::new() };
+                first.iter().filter(|l| rest.iter().all(|r| r.contains(l))).cloned().collect()
+            }
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
                 Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
                     let members = self.members_of(c, o.span).unwrap_or_default();
@@ -380,6 +471,11 @@ impl<'a> Compiler<'a> {
     /// The object type with these fields. If there is none, the next compile
     /// has it, and this one fails (as `class_instance`).
     pub(super) fn shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
+        self.shape_with(span, members, &HashSet::new())
+    }
+
+    /// The same, where the methods in `chained` return the object itself.
+    fn shape_with(&self, span: Span, members: Vec<Member>, chained: &HashSet<String>) -> R<Ty> {
         let mut name = String::from("{");
         let mut keys = Vec::new();
         for m in &members {
@@ -389,7 +485,10 @@ impl<'a> Compiler<'a> {
                 name.push(LITERAL);
                 name.push_str(l);
             }
-            keys.push(self.ty_key(m.ty));
+            keys.push(match self.ty_key(m.ty) {
+                TyKey::Fn(params, rest, _) if chained.contains(&m.name) => TyKey::Fn(params, rest, Box::new(TyKey::Plain(SELF))),
+                k => k,
+            });
         }
         self.instance_with(span, "an object type", (name, keys)).map(Ty::Obj)
     }
@@ -479,7 +578,13 @@ impl<'a> Compiler<'a> {
                 }
                 ast::TsTypeElement::TsMethodSignature(m) => {
                     if m.type_params.is_some() {
-                        return self.err(m.span, "methods with type parameters are not supported in object types yet");
+                        let ast::Expr::Ident(k) = &*m.key else { return self.err(e.span(), "a field needs a plain name") };
+                        for (name, ty) in self.member_versions(m, &k.sym)? {
+                            let ty = if m.optional { self.optional(ty) } else { ty };
+                            out.retain(|o| o.name != name);
+                            out.push(Member { name, ty, literals: Vec::new() });
+                        }
+                        continue;
                     }
                     let Some(ret) = &m.type_ann else { return self.err(m.span, "a method needs a return type") };
                     (&m.key, m.optional, self.ts_signature(&m.params, &ret.type_ann)?, Vec::new())
@@ -516,8 +621,36 @@ impl<'a> Compiler<'a> {
             }
             fields.push((m.name, ty));
         }
+        if let Some(order) = self.spec.orders.get(&self.classes[id].name) {
+            // Those that no literal has come last, as a later store adds them.
+            fields.sort_by_key(|(name, _)| if self.method_base(name) == CALL { 0 } else { 1 + order.iter().position(|o| o == name).unwrap_or(order.len()) });
+        }
         self.classes[id].fields = fields;
         Ok(())
+    }
+
+    /// Notes the order of the fields in a literal of object type `id`. The
+    /// first literal says it, and later ones only add fields to it.
+    fn written(&mut self, func: &Func, id: usize, names: Vec<String>) {
+        // The library's own types are written in the order that is shown.
+        if self.loose_arrays(func) || self.classes[id].object.is_none() || func.name.starts_with("__") {
+            return;
+        }
+        let order = self.spec.orders.entry(self.classes[id].name.clone()).or_default();
+        let (mut at, mut seen) = (0, HashSet::new());
+        for name in names {
+            // One that is written again stays where it was.
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            match order.iter().position(|o| *o == name) {
+                Some(i) => at = i + 1,
+                None => {
+                    order.insert(at, name);
+                    at += 1;
+                }
+            }
+        }
     }
 
     /// Whether every value of class `got` is one of object type `want`.
@@ -551,6 +684,13 @@ impl<'a> Compiler<'a> {
         }
         if let Some((_, Ty::Fn(f))) = self.field(got, &getter) {
             return self.assignable(ty, self.sig_of(f).ret);
+        }
+        // And a field as a getter or setter is, as in a copy of the object.
+        if let (Some((get, x)), Ty::Fn(f)) = (accessor_of(name), ty) {
+            if let Some((_, t)) = self.field(got, x) {
+                let sig = self.sig_of(f);
+                return if get { self.assignable(sig.ret, t) } else { sig.params.first().is_some_and(|p| self.assignable(t, *p)) };
+            }
         }
         match (self.classes[got].methods.get(name), self.fn_member(ty)) {
             (Some((sig, _)), Some(f)) => {
@@ -590,7 +730,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            (Ty::Union(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
+            (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
         }
     }
@@ -896,6 +1036,23 @@ impl<'a> Compiler<'a> {
                     let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
                     return Ok(s);
                 }
+                if let Some((get, idx, ty)) = accessor_of(&name).and_then(|(get, x)| self.field(id, x).map(|f| (get, f.0, f.1))) {
+                    let (obj, cn) = cast(self, idx);
+                    return Ok(match params.first() {
+                        None if get => {
+                            self.flow(result, ty);
+                            format!("{obj}struct.get ${cn} {idx}\n{}", self.convert(ty, result))
+                        }
+                        Some(&given) if !get => {
+                            if super::leaves_int(ty, given) {
+                                self.demote_field(id, idx);
+                            }
+                            self.flow(ty, given);
+                            format!("{obj}local.get $a0\n{}struct.set ${cn} {idx}\n", self.convert(given, ty))
+                        }
+                        _ => "unreachable\n".into(),
+                    });
+                }
                 let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {
                     // An optional method that is not there; the call was guarded.
                     return Ok("unreachable\n".into());
@@ -1066,6 +1223,30 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.union_of(fits.into_iter().map(Ty::Obj).collect())))
     }
 
+    /// `const n = { v, next: null }; last.next = n;`: `null` alone does not
+    /// say what `next` can hold, so this goes by where `n` goes.
+    pub(super) fn null_fits(&self, want: Ty, got: Ty) {
+        let Ty::Obj(g) = got else { return };
+        if !self.with_null.contains(&g) {
+            return;
+        }
+        let all = match want {
+            Ty::Union(u) => self.members(u),
+            t => vec![t],
+        };
+        let fits = |t: &Ty| {
+            let Ty::Obj(w) = *t else { return false };
+            let all = |(name, ty): &(String, Ty)| match self.field(g, name) {
+                Some((_, t)) => self.assignable(*ty, t) || self.is_unknown(t) && self.assignable(*ty, Ty::Null),
+                None => self.takes_undefined(*ty),
+            };
+            self.classes[w].object.is_some() && self.classes[w].fields.iter().all(all) && self.classes[g].fields.iter().all(|f| self.field(w, &f.0).is_some())
+        };
+        if let Some(to) = all.iter().find(|t| fits(t)) {
+            self.null_goes.borrow_mut().push((null_guess(&self.classes[g].name), self.ty_key(*to)));
+        }
+    }
+
     fn own_accessors(&self, o: &ast::ObjectLit, c: usize) -> bool {
         o.props.iter().any(|p| {
             let ast::PropOrSpread::Prop(p) = p else { return false };
@@ -1097,10 +1278,21 @@ impl<'a> Compiler<'a> {
                     return self.record_lit(func, o, t);
                 }
                 let members = self.literal_members(func, o)?;
-                let Ty::Obj(c) = self.shape(o.span, members)? else { unreachable!() };
-                c
+                let Ty::Obj(c) = self.shape_with(o.span, members, &chained(o))? else { unreachable!() };
+                let null = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(strip(&kv.value), ast::Expr::Lit(ast::Lit::Null(_)))));
+                if self.in_javascript || !o.props.iter().any(null) {
+                    c
+                } else {
+                    self.with_null.insert(c);
+                    match self.spec.guesses.get(&null_guess(&self.classes[c].name)).map(|k| self.key_ty(k)) {
+                        Some(Ty::Obj(to)) => to,
+                        _ => c,
+                    }
+                }
             }
         };
+        let versions = self.with_versions(o, id)?;
+        let o = versions.as_ref().unwrap_or(o);
         self.impure(func);
         self.spec.made.insert(self.classes[id].name.clone());
         let cn = self.cname(id);
@@ -1118,6 +1310,7 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         if let Some(order) = order.filter(|o| o.windows(2).all(|w| w[0] < w[1])) {
+            self.written(func, id, order.iter().map(|i| self.classes[id].fields[i - 1].0.clone()).collect());
             // The values are computed in the order of the fields.
             func.emit(&format!("i32.const {id}"));
             let mut props = o.props.iter().zip(order).peekable();
@@ -1141,6 +1334,7 @@ impl<'a> Compiler<'a> {
         // are stored once it is there.
         let mut values: Vec<Option<String>> = vec![None; n + 1];
         let mut methods = Vec::new();
+        let mut from = Copied::new();
         // What a later property or spread stores over does not have the type
         // of the field in JavaScript.
         let mut over: Vec<HashSet<String>> = vec![HashSet::new()];
@@ -1163,12 +1357,13 @@ impl<'a> Compiler<'a> {
             }
             over.push(names);
         }
+        let mut names = Vec::new();
         for p in &o.props {
             let over = over.pop().expect("one for each");
             let p = match p {
                 ast::PropOrSpread::Prop(p) => p,
                 ast::PropOrSpread::Spread(s) => {
-                    self.spread_fields(func, id, &s.expr, &mut values, &over)?;
+                    self.spread_fields(func, id, &s.expr, &mut values, &over, &mut names, &mut from, &mut methods)?;
                     continue;
                 }
             };
@@ -1184,6 +1379,8 @@ impl<'a> Compiler<'a> {
             let Some((idx, ty)) = self.field(id, &name) else {
                 return self.err(p.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
             };
+            names.push(name.clone());
+            from.remove(&idx);
             if over.contains(&name) {
                 if self.expr(func, &value)? != Ty::Void {
                     func.emit("drop");
@@ -1201,6 +1398,7 @@ impl<'a> Compiler<'a> {
             methods.retain(|(i, _)| *i != idx);
             values[idx] = Some(t);
         }
+        self.written(func, id, names);
         func.emit(&format!("i32.const {id}"));
         for (idx, v) in values.iter().enumerate().skip(1) {
             match v {
@@ -1213,17 +1411,27 @@ impl<'a> Compiler<'a> {
             }
         }
         func.emit(&format!("struct.new ${cn}"));
+        self.spread_this(func, id, from);
         if !methods.is_empty() {
             let this = func.temp(Ty::Obj(id));
             func.emit(&format!("local.set {this}"));
             for (idx, value) in methods {
                 let (Ty::Obj(_), cast) = (Ty::Obj(id), self.own_struct(id)) else { unreachable!() };
+                if values[idx].is_some() {
+                    // Unless a spread after it has one.
+                    func.emit(&format!("local.get {this}{cast}\nstruct.get ${cn} {idx}\nref.is_null\nif"));
+                }
                 func.emit(&format!("local.get {this}{cast}"));
                 func.literal_this = Some((id, this.clone()));
+                let closures = self.closure_types.len();
                 let r = self.field_value(func, id, idx, &value);
                 func.literal_this = None;
                 r?;
+                self.name_methods(closures, id, idx);
                 func.emit(&format!("struct.set ${cn} {idx}"));
+                if values[idx].is_some() {
+                    func.emit("end");
+                }
             }
             func.emit(&format!("local.get {this}"));
         }
@@ -1231,7 +1439,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The cast from a value of open type `id` to its own struct.
-    fn own_struct(&self, id: usize) -> String {
+    pub(super) fn own_struct(&self, id: usize) -> String {
         if self.open(id) { format!("\nref.cast (ref ${})", self.cname(id)) } else { String::new() }
     }
 
@@ -1265,7 +1473,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `...e` in a literal of type `id`: the fields that both have.
-    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>) -> R<()> {
+    fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>, names: &mut Vec<String>, from: &mut Copied, methods: &mut Vec<(usize, ast::Expr)>) -> R<()> {
         let got = self.expr(func, e)?;
         let Ty::Obj(c) = got else {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
@@ -1273,14 +1481,38 @@ impl<'a> Compiler<'a> {
         if self.record_value(got).is_some() {
             return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
         }
-        if self.classes[c].fields.iter().any(|f| f.0.starts_with("get.") || f.0.starts_with("set.")) {
-            return self.err(e.span(), "an object with getters or setters cannot be spread yet");
-        }
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
-        for (k, (name, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+        for (k, (own, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            // What a getter gives becomes a field.
+            let accessor = accessor_of(&own).map(|(get, x)| (get, x.to_string()));
+            let name = accessor.as_ref().map_or_else(|| own.clone(), |a| a.1.clone());
+            let getter = accessor.map(|a| a.0);
+            if getter == Some(false) && self.field(c, &format!("get.{name}")).is_some() {
+                continue;
+            }
+            if self.field(id, &name).is_some() {
+                names.push(name.clone());
+            }
             let Some((idx, want)) = self.field(id, &name).filter(|_| !over.contains(&name)) else { continue };
-            func.emit(&format!("local.get {obj}\n{}", self.get_field(c, k + 1)));
+            func.emit(&format!("local.get {obj}"));
+            let t = match getter {
+                Some(true) => self.accessor(func, e.span(), got, &own, Vec::new())?,
+                Some(false) => {
+                    func.emit("drop");
+                    func.emit(self.undefined_of(Ty::Undef));
+                    Ty::Undef
+                }
+                None => {
+                    func.emit(&self.get_field(c, k + 1));
+                    t
+                }
+            };
+            if getter.is_none() && !self.in_javascript && self.has_function(want) {
+                from.insert(idx, (c, e.span()));
+            } else {
+                from.remove(&idx);
+            }
             let x = func.temp(want);
             let t = if t == Ty::Opt {
                 self.boxed(func, t);
@@ -1296,6 +1528,8 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.tee {v}\nref.test (ref $Und)\nif (result {})", self.wt(want)));
                 match &values[idx] {
                     Some(old) => func.emit(&format!("local.get {old}")),
+                    // It is stored later, if there is nothing then.
+                    None if methods.iter().any(|m| m.0 == idx) => func.emit("ref.null none"),
                     None => self.missing_field(func, e.span(), id, idx)?,
                 }
                 func.emit(&format!("else\nlocal.get {v}"));
@@ -1309,6 +1543,7 @@ impl<'a> Compiler<'a> {
                 func.code.push_str(&self.convert(present, want));
                 func.emit("end");
             } else {
+                methods.retain(|m| m.0 != idx);
                 if super::leaves_int(want, t) {
                     self.demote_field(id, idx);
                 }
@@ -1331,6 +1566,16 @@ impl<'a> Compiler<'a> {
     /// The type of `c ? { a: 1 } : {}`: as in TypeScript, an `a` that need not
     /// be there. `None` unless one of the literals has all fields of the other.
     pub(super) fn both_literals(&mut self, func: &mut Func, (a, yes): (&ast::Expr, &super::narrow::State), (b, no): (&ast::Expr, &super::narrow::State)) -> R<Option<Ty>> {
+        // `[]` where the other one is an array.
+        let none = |e: &ast::Expr| matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
+        if none(a) != none(b) && !self.in_javascript {
+            let (other, when) = if none(a) { (b, no) } else { (a, yes) };
+            let before = func.narrow.clone();
+            func.narrow_to(when.clone());
+            let ty = self.type_aside(func, other);
+            func.narrow = before;
+            return Ok(ty.ok().filter(|t| matches!(t, Ty::Arr(_)) && !self.has_elements(*t)));
+        }
         if self.in_javascript || !matches!((strip(a), strip(b)), (ast::Expr::Object(_), ast::Expr::Object(_))) {
             return Ok(None);
         }
@@ -1397,6 +1642,19 @@ impl<'a> Compiler<'a> {
                         return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
                     };
                     for (name, ty) in self.classes[c].fields.clone() {
+                        // What a getter gives becomes a field. One with only a
+                        // setter has `undefined`.
+                        let (name, ty) = match (accessor_of(&name), ty) {
+                            (Some((true, x)), Ty::Fn(f)) => (x.to_string(), self.sig_of(f).ret),
+                            (Some((false, x)), _) if self.field(c, &format!("get.{x}")).is_some() => continue,
+                            (Some((false, x)), Ty::Fn(f)) => {
+                                let sig = self.sig_of(f);
+                                let mut all: Vec<Ty> = sig.params.first().map(|t| if *t == Ty::Int { Ty::Num } else { *t }).into_iter().collect();
+                                all.push(Ty::Undef);
+                                (x.to_string(), self.union_of(all))
+                            }
+                            _ => (name, ty),
+                        };
                         if (name.starts_with("__") || name == CALL || self.marked(c, &name) || self.inner(c, &name)) && self.hidden(c, &name) {
                             continue;
                         }
@@ -1433,7 +1691,7 @@ impl<'a> Compiler<'a> {
             let outer = func.literal_this.take();
             if this.0 {
                 // `this` has what is known so far.
-                let Ty::Obj(c) = self.shape(o.span, out.clone())? else { unreachable!() };
+                let Ty::Obj(c) = self.shape_with(o.span, out.clone(), &chained(o))? else { unreachable!() };
                 func.literal_this = Some((c, "$this".into()));
             }
             let ty = self.aside(func, &f);

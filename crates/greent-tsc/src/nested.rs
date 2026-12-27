@@ -561,6 +561,8 @@ struct Lift {
     names: Vec<(String, String)>,
     /// The variables that lifted classes take (`captures.rs`).
     needs: super::captures::Needs,
+    /// The names that are assigned to in a TypeScript file.
+    changed: HashSet<String>,
 }
 
 impl Lift {
@@ -600,6 +602,9 @@ impl Lift {
             later(stmts);
         }
         let needs = if self.javascript { super::captures::close(stmts, &self.needs) } else { Default::default() };
+        if !self.javascript {
+            super::closed::close(stmts, &self.around, &self.changed);
+        }
         let mut found: Vec<(String, u32, HashSet<String>)> = Vec::new();
         let mut stored = Stored::default();
         for s in stmts.iter() {
@@ -1214,7 +1219,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default() };
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();

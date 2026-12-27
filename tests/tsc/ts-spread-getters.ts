@@ -1,0 +1,1 @@
+const base = { a: 1, get twice() { return this.a * 2; }, hi() { return "hi" + this.a; } }; const c = { ...base, a: 5 }; console.log(c.twice, c.a, c.hi(), Object.keys(c).join()); const d = { get x() { return 3; }, y: 1 }; const e = { ...d }; console.log(e.x + e.y, e);

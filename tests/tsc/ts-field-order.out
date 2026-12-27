@@ -1,0 +1,10 @@
+{ y: 1, x: 2 } [ 'y', 'x' ] {"y":1,"x":2}
+y
+x
+4 q
+{ value: 1, left: { value: 0 }, right: { value: 2 } } {"value":1,"left":{"value":0},"right":{"value":2}}
+{ tags: [], id: 1 } {"tags":[],"id":1,"by":"me"}
+ccc,a,bb { c: 3, a: 1, b: 2 } [ [ 'c', 3 ], [ 'a', 1 ], [ 'b', 2 ] ]
+Holder { at: { y: 5, x: 6 } } true
+{ c: 2147483648, a: -0, b: 0.5 } [ 2147483648, -0, 0.5 ]
+{ tags: [], id: 7, meta: 'm' }

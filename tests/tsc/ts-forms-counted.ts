@@ -1,0 +1,2 @@
+const g = new Array(3).fill(null).map(() => new Array(2).fill(0)); g[0][1] = 2; console.log(g); const h = Array(3).fill(undefined).map((_, i) => i * 2); console.log(h); const k = [...Array(3)].map((_, i) => i); console.log(k, [...Array(2).keys()]); const z = Array.from(Array(3), (_, i) => i + 1); console.log(z);
+let slots: (string | null)[] = new Array(2).fill(null); slots[1] = "x"; console.log(slots); const p = Array.from({ length: 2 }).map((_, i) => i); console.log(p);

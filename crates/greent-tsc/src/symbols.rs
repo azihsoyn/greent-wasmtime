@@ -17,6 +17,10 @@ pub(super) const KEY: &str = "@@:";
 /// And those of `Symbol.for`.
 const FOR: &str = "@@:for:";
 
+/// The methods that `using` calls (`usings.rs`).
+const DISPOSE: &str = "@@:Symbol.dispose";
+const ASYNC_DISPOSE: &str = "@@:Symbol.asyncDispose";
+
 /// Whether `name` is the key of a symbol.
 pub(super) fn is_key(name: &str) -> bool {
     name.starts_with(KEY) || matches!(name, "@iterator" | "@asyncIterator")
@@ -72,7 +76,6 @@ struct Symbols {
     /// The key of the symbol that is made next, if it is one of those.
     next: Option<String>,
     error: Option<(Span, String)>,
-    javascript: bool,
 }
 
 impl Symbols {
@@ -88,7 +91,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && !(self.javascript && [super::primitives::TO_PRIMITIVE, super::primitives::TAG].contains(&&*k.0))) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -103,6 +106,17 @@ impl VisitMut for Symbols {
         if let ast::MemberProp::Computed(c) = p {
             if let Some(k) = self.key(&c.expr) {
                 *p = ast::MemberProp::Ident(ast::IdentName::new(k.into(), c.span));
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+
+    /// `super[Symbol.iterator]()`
+    fn visit_mut_super_prop(&mut self, p: &mut ast::SuperProp) {
+        if let ast::SuperProp::Computed(c) = p {
+            if let Some(k) = self.key(&c.expr) {
+                *p = ast::SuperProp::Ident(ast::IdentName::new(k.into(), c.span));
                 return;
             }
         }
@@ -203,12 +217,22 @@ fn declares(m: &ast::Module) -> bool {
     names.contains("Symbol")
 }
 
+/// Replaces the symbols in the interfaces of the library, `Disposable` and
+/// `AsyncDisposable`.
+pub(super) fn interfaces(m: &mut ast::Module) {
+    for i in &mut m.body {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsInterface(t))) = i {
+            t.visit_mut_with(&mut Symbols::default());
+        }
+    }
+}
+
 /// Replaces the symbols of a file.
-pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span, String)> {
+pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
     if declares(m) {
         return Ok(());
     }
-    let mut symbols = Symbols { javascript, ..Symbols::default() };
+    let mut symbols = Symbols::default();
     let mut consts = Vec::new();
     for i in &m.body {
         let d = match i {

@@ -1,0 +1,3 @@
+type Q = ReturnType<typeof make>; const make = () => ({ items: [] as number[], push(x: number) { if (x < 0) return this; this.items.push(x); return this; }, sum() { return this.items.reduce((a, b) => a + b, 0); } });
+const q: Q = make(); console.log(q.push(1).push(-5).push(2).sum(), q.items); const list: Q[] = [make().push(4), q]; console.log(list.map((x) => x.sum())); interface Sum { sum(): number } const s: Sum = make().push(9); console.log(s.sum()); console.log(make());
+const log = { lines: [] as string[], info(m: string) { this.lines.push("i:" + m); return this; }, nested: { v: 1, twice() { this.v *= 2; return this; } } }; console.log(log.info("a").info("b").lines, log.nested.twice().twice().v);

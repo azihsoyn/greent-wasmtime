@@ -1,0 +1,3 @@
+interface Api { get<T = string>(path: string): Promise<T>; on<K extends keyof Ev>(k: K, f: (e: Ev[K]) => void): void } type Ev = { open: { id: number }; close: string };
+class Fake implements Api { private subs: { k: string; f: (e: never) => void }[] = []; async get<T = string>(path: string): Promise<T> { return JSON.parse(path) as T; } on<K extends keyof Ev>(k: K, f: (e: Ev[K]) => void) { this.subs.push({ k, f }); } get n() { return this.subs.length; } }
+(async () => { const f = new Fake(); const api: Api = f; const n = await api.get<number[]>("[1,2]"); console.log(n.length, await api.get('"s"')); api.on("open", (e) => console.log(e.id)); api.on("close", (s) => console.log(s.length)); console.log(f.n); })();

@@ -1,0 +1,34 @@
+open a
+open b
+close b
+close a
+early a
+open a
+open b
+close b
+close a
+end b-
+open a
+open b
+open c
+close c
+close b
+close a
+end bc
+open a
+open b
+open c
+close c
+close b
+close a
+bad
+open r0
+close r0
+open r1
+close r1
+true
+false
+in
+r1
+bye
+1

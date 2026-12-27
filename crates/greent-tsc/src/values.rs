@@ -316,8 +316,12 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         func.labels.push(Label::Other);
         let before = std::mem::take(&mut func.code);
+        let narrow = func.narrow.clone();
         let ty = self.chain_link(func, o, &block, true);
         let code = std::mem::replace(&mut func.code, before);
+        // After it, `a` in `a?.f(a.b)` can be `undefined` again.
+        func.narrow = narrow;
+        self.forget_assigned(func, o);
         func.labels.pop();
         let ty = ty?;
         if !code.contains(CUT) {
@@ -434,6 +438,9 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("br {block}\nend\nlocal.get {x}"));
             if rest != ty {
                 self.from_union(func, rest);
+                if let Some((key, _)) = self.path(func, e).filter(|_| !self.in_javascript) {
+                    func.narrow_to(vec![(key, rest)]);
+                }
             }
             ty = rest;
         }

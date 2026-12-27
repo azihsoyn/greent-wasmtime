@@ -1872,3 +1872,95 @@ fn ts_gaps_6_match_node() {
 fn js_library_classes_match_node() {
     run_file("js-library-classes", "js");
 }
+
+/// Objects list their fields in the order of the literals that make them.
+#[test]
+fn ts_field_order_matches_node() {
+    run("ts-field-order");
+}
+
+/// `Symbol.toPrimitive`, `Symbol.toStringTag`, `valueOf` and calls through
+/// prototypes in typed code.
+#[test]
+fn ts_symbol_methods_match_node() {
+    run("ts-symbol-methods");
+}
+
+/// `pick` and `omit`, `delete o[k]`, and instances that are found in another
+/// order when a program is compiled again.
+#[test]
+fn ts_pick_omit_matches_node() {
+    run("ts-pick-omit");
+}
+
+/// Rest parameters that are used as arrays, generic functions that capture
+/// variables, and static methods with a `this` type.
+#[test]
+fn ts_gaps_7_matches_node() {
+    run("ts-gaps-7");
+}
+
+/// `using` and `await using`.
+#[test]
+fn ts_using_matches_node() {
+    run("ts-using");
+}
+
+/// Generic methods of object types, and generic functions as values.
+#[test]
+fn ts_generic_values_match_node() {
+    for name in ["visitor", "container", "functions", "option", "inherited", "tools", "api", "shown", "limit"] {
+        run(&format!("ts-generic-{name}"));
+    }
+}
+
+/// Setters without types, and `x.constructor === C`.
+#[test]
+fn ts_setters_match_node() {
+    run("ts-setters");
+}
+
+/// Tuples in `as const`, mapped names, keys as literals, functions with
+/// properties, and other forms that programs of TypeScript use.
+#[test]
+fn ts_more_matches_node() {
+    for name in ["tuples", "mapped", "guards", "matrix", "sorting", "shapes", "keys", "signal", "schema", "empty", "unions"] {
+        run(&format!("ts-more-{name}"));
+    }
+}
+
+/// Functions that extend the class they are given, with types.
+#[test]
+fn ts_mixins_match_node() {
+    run("ts-mixins");
+    run("ts-mixins-parents");
+    run("ts-mixins-names");
+    run_file("js-mixins-names", "js");
+}
+
+/// `{ ...o }` where `o` has methods that use `this`, getters or setters, and
+/// spreads that come after a method of the same name.
+#[test]
+fn ts_spread_matches_node() {
+    for name in ["getters", "this", "order", "assign", "async", "defaults", "instances"] {
+        run(&format!("ts-spread-{name}"));
+    }
+}
+
+/// Identity, order of evaluation, classes that make themselves, arrays of a
+/// given length and the type `object`.
+#[test]
+fn ts_forms_match_node() {
+    for name in ["identity", "order", "classes", "values", "object", "counted", "made", "money"] {
+        run(&format!("ts-forms-{name}"));
+    }
+}
+
+/// Programs with event logs, a parser, async pools and generic collections,
+/// and the parts of them that did not compile at first.
+#[test]
+fn ts_apps_match_node() {
+    for name in ["chained", "chained-types", "events", "parser", "async", "generics", "optional", "pairs", "typeof", "local-types", "null"] {
+        run(&format!("ts-app-{name}"));
+    }
+}

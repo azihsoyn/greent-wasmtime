@@ -1,0 +1,9 @@
+[ '0:25', '1:1', '2:9', '3:4' ] 2
+ok3
+RetryError failed 2 times 2 [ 'bad', 'bad' ]
+3 3 3 1
+[ 0, 1, 2, 3, 4, 5 ]
+aborted stop
+[ 1, 'x', 's' ]
+fast now
+done

@@ -55,6 +55,29 @@ pub(super) fn defined(files: &[Vec<ast::Stmt>]) -> BTreeSet<String> {
     found.0
 }
 
+/// What `[Symbol.toPrimitive]` is given, by the numbers `__ownPrimitive` takes.
+pub(super) const HINTS: [&str; 3] = ["default", "string", "number"];
+
+/// The library for the typed files `body`, where the compiler finds the
+/// methods of a class, if JavaScript has not asked for its own.
+pub(super) fn typed(mut text: String, body: &[ast::ModuleItem]) -> String {
+    let mut found = Defined::default();
+    body.iter().for_each(|i| i.visit_with(&mut found));
+    found.0.remove("toString");
+    if !found.0.is_empty() && !text.contains("function __primitive(") {
+        text = text.replace("//% ", "")
+            + "function __primitive(x: unknown, how: string): unknown { return __kind(x) !== 7 ? x : __ownPrimitive(x, how === \"string\" ? 1 : how === \"number\" ? 2 : 0); }\n\
+               function __textOf(x: unknown): string { return __text(__primitive(x, \"default\")); }\n";
+    }
+    let mut tags = Tags(TAG, false);
+    body.iter().for_each(|i| i.visit_with(&mut tags));
+    if tags.1 && !text.contains("function __tagOf(") {
+        text = text.replace("//%t ", "")
+            + "function __tagOf(x: unknown): string { const tag: unknown = __kind(x) !== 7 ? null : __ownTag(x); return typeof tag === \"string\" ? tag : \"\"; }\n";
+    }
+    text
+}
+
 /// The key of `util.inspect.custom`.
 pub(super) const CUSTOM: &str = "@@:for:nodejs.util.inspect.custom";
 

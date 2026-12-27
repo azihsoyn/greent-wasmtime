@@ -501,6 +501,41 @@ impl Values {
     }
 }
 
+impl Values {
+    /// `Object.prototype.hasOwnProperty.call(o, k)` as `Object.hasOwn(o, k)`,
+    /// `Object.prototype.toString.call(x)` as the library's `__tag(x)`, and
+    /// `Array.prototype.slice.call(x, 1)` as `Array.from(x).slice(1)`.
+    fn on_prototype(&self, c: &ast::CallExpr) -> Option<ast::Expr> {
+        fn name(m: &ast::MemberExpr) -> &str {
+            if let ast::MemberProp::Ident(p) = &m.prop { &p.sym } else { "" }
+        }
+        let ast::Callee::Expr(callee) = &c.callee else { return None };
+        let of = callee.as_member().filter(|m| name(m) == "call")?.obj.as_member()?;
+        let class = of.obj.as_member().filter(|p| name(p) == "prototype")?.obj.as_ident().filter(|i| !self.0.contains(&*i.sym))?;
+        let (this, rest) = c.args.split_first()?;
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            return None;
+        }
+        let of_class = |prop: &str| {
+            let obj = Box::new(ast::Expr::Ident(class.clone()));
+            ast::Expr::Member(ast::MemberExpr { span: of.span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new(prop.into(), of.span)) })
+        };
+        let call = |f: ast::Expr, args: Vec<ast::ExprOrSpread>| ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() };
+        let new = match (&*class.sym, name(of), rest) {
+            ("Object", "toString", _) => call(ast::Expr::Ident(ast::Ident::new_no_ctxt("__tag".into(), of.span)), vec![this.clone()]),
+            // The fields of objects can all be listed here.
+            ("Object", "hasOwnProperty" | "propertyIsEnumerable", [_]) => call(of_class("hasOwn"), c.args.clone()),
+            // Not those that change the array, as they are to change `x`.
+            ("Array", "at" | "every" | "filter" | "find" | "findIndex" | "flatMap" | "forEach" | "includes" | "indexOf" | "join" | "lastIndexOf" | "map" | "reduce" | "reduceRight" | "slice" | "some", _) => {
+                let obj = Box::new(ast::Expr::Call(call(of_class("from"), vec![this.clone()])));
+                call(ast::Expr::Member(ast::MemberExpr { span: of.span, obj, prop: of.prop.clone() }), rest.to_vec())
+            }
+            _ => return None,
+        };
+        Some(ast::Expr::Call(new))
+    }
+}
+
 impl VisitMut for Values {
     fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
         // `Math.max(a)` is a call as it is; so is `Math.max.apply(...)`.
@@ -513,6 +548,9 @@ impl VisitMut for Values {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::Call(c) = e {
             self.applied(c);
+            if let Some(new) = self.on_prototype(c) {
+                *e = new;
+            }
         }
         e.visit_mut_children_with(self);
         if let ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, span }) = &*e {

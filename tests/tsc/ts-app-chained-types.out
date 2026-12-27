@@ -1,0 +1,5 @@
+3 [ 1, 2 ]
+[ 4, 3 ]
+9
+{ items: [], push: [Function: push], sum: [Function: sum] }
+[ 'i:a', 'i:b' ] 4

@@ -377,6 +377,76 @@ pub(super) fn typed(m: &mut ast::Module) {
         m.visit_mut_with(&mut rewrite);
         rewrite.declare(m.body.iter_mut().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }));
     }
+    m.visit_mut_with(&mut Local);
+}
+
+/// `const f = () => v; f.set = (n) => { v = n; };` in a function, as
+/// `const f = Object.assign(() => v, { set: (n) => { v = n; } })`.
+struct Local;
+
+impl VisitMut for Local {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        all.visit_mut_children_with(self);
+        let mut out: Vec<ast::Stmt> = Vec::new();
+        // The last statement of `out` declares it.
+        let mut function: Option<String> = None;
+        for s in all.drain(..) {
+            if let (Some(f), Some((name, value))) = (&function, store(&s, function.as_deref())) {
+                let ast::Stmt::Decl(ast::Decl::Var(v)) = out.last_mut().expect("it declares the function") else { unreachable!() };
+                let init = v.decls[0].init.as_mut().expect("the function");
+                if add(init, name, value, f) {
+                    continue;
+                }
+            }
+            function = match &s {
+                ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Const => match &v.decls[..] {
+                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }] if b.type_ann.is_none() && matches!(super::strip(e), ast::Expr::Arrow(_)) => Some(b.id.sym.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            out.push(s);
+        }
+        *all = out;
+    }
+}
+
+/// The name and the value in `f.name = value;`.
+fn store(s: &ast::Stmt, f: Option<&str>) -> Option<(ast::IdentName, Box<ast::Expr>)> {
+    let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return None };
+    let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = &**expr else { return None };
+    let (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
+    (Some(&*o.sym) == f && !OF_ALL.contains(&&*p.sym)).then(|| (p.clone(), right.clone()))
+}
+
+/// Adds a property to `Object.assign(function, { .. })`, unless its value uses
+/// the function before it is there.
+fn add(init: &mut Box<ast::Expr>, name: ast::IdentName, value: Box<ast::Expr>, f: &str) -> bool {
+    struct Uses<'f>(&'f str, bool);
+    impl Visit for Uses<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= &*i.sym == self.0;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    }
+    let mut uses = Uses(f, false);
+    value.visit_with(&mut uses);
+    if uses.1 {
+        return false;
+    }
+    let span = name.span;
+    let prop = ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(name), value })));
+    if let ast::Expr::Call(c) = &mut **init {
+        let ast::Expr::Object(o) = &mut *c.args[1].expr else { unreachable!("as made below") };
+        o.props.push(prop);
+        return true;
+    }
+    let object = ast::Expr::Object(ast::ObjectLit { span, props: vec![prop] });
+    let assign = ast::MemberExpr { span, obj: Box::new(super::records::ident("Object", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("assign".into(), span)) };
+    let args = vec![super::records::arg((**init).clone()), super::records::arg(object)];
+    *init = Box::new(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(assign))), args, ..Default::default() }));
+    true
 }
 
 /// Whether TypeScript can have functions with fields of their own as values.
@@ -385,6 +455,11 @@ pub(super) struct WithFields(pub(super) bool);
 impl Visit for WithFields {
     fn visit_ts_call_signature_decl(&mut self, _: &ast::TsCallSignatureDecl) {
         self.0 = true;
+    }
+    fn visit_ts_method_signature(&mut self, m: &ast::TsMethodSignature) {
+        // A generic function (`generic_members.rs`).
+        self.0 |= matches!(&*m.key, ast::Expr::Ident(k) if &*k.sym == super::objects::CALL);
+        m.visit_children_with(self);
     }
     fn visit_ts_intersection_type(&mut self, t: &ast::TsIntersectionType) {
         self.0 |= t.types.iter().any(|t| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(_)));

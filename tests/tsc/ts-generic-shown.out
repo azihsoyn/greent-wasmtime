@@ -1,0 +1,4 @@
+2 a { id: [Function: id], n: 1 }
+function [ 'id', 'n' ] {"n":1}
+1 s { v: 1, get: [Function: get] } [ 'v', 'get' ] {"v":1}
+function number

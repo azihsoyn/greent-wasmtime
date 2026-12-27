@@ -1,0 +1,2 @@
+class A { v = 1; } function f(o: object) { return o instanceof A ? o.v : o instanceof Map ? "map" + o.size : Array.isArray(o) ? "arr" : "other"; } console.log(f(new A()), f(new Map([[1, 2]])), f([1]), f({}));
+const isObj = (x: unknown): x is object => typeof x === "object" && x !== null; console.log(isObj({}), isObj(null)); const keys = (o: object) => Object.keys(o).length; console.log(keys({ a: 1, b: 2 }));

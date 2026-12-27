@@ -41,6 +41,7 @@ mod captures;
 mod reflect;
 mod class_values;
 mod classes;
+mod closed;
 mod closures;
 mod commonjs;
 mod compiled;
@@ -58,6 +59,7 @@ mod packages;
 mod exceptions;
 mod flow;
 mod function_props;
+mod generic_members;
 mod generic_props;
 mod generics;
 mod globals;
@@ -88,6 +90,9 @@ mod promises;
 mod protos;
 mod prototypes;
 mod returns;
+mod setters;
+mod static_this;
+mod spread_this;
 mod strings;
 mod symbols;
 mod system;
@@ -100,6 +105,8 @@ mod this;
 mod big_typed;
 mod typed;
 mod undeclared;
+mod usings;
+mod deletes;
 mod dynamic;
 mod unicode;
 mod unions;
@@ -227,6 +234,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
     let mut spec = Spec::default();
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
+    let members = generic_members::functions(module);
     loop {
         let mut c = Compiler {
             at: &at,
@@ -250,6 +258,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             closure_types: Vec::new(),
             lifted: Vec::new(),
             fn_table: Vec::new(),
+            own_this: Vec::new(),
+            respread: BTreeMap::new(),
             given: BTreeSet::new(),
             unions: RefCell::new(Vec::new()),
             generics: HashMap::new(),
@@ -261,11 +271,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             generic_classes: HashMap::new(),
             class_instances: HashMap::new(),
             new_instances: RefCell::new(Vec::new()),
+            with_null: HashSet::new(),
+            null_goes: RefCell::new(Vec::new()),
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
             no_class: &no_class,
             generic_objects: HashMap::new(),
+            members: &members,
             aliases: HashMap::new(),
             conforming: RefCell::new(Vec::new()),
             new_flows: RefCell::new(BTreeSet::new()),
@@ -276,6 +289,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
             views: false,
             copies: false,
             quick_json: false,
+            primitives: false,
             in_javascript: false,
             javascript: needs.javascript.clone(),
             own: needs.own.clone(),
@@ -299,6 +313,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         };
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.find_types(out);
+        spec.numbers = c.spec.numbers.clone();
         // Another function of the library may need classes that were left out.
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__") && !n.starts_with("__uncaught"));
         c.spec.library.extend(called.cloned());
@@ -306,6 +321,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs) 
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
             continue;
+        }
+        for (shape, to) in c.null_goes.take() {
+            c.spec.guesses.entry(shape).or_insert(to);
         }
         if c.spec.guesses != spec.guesses {
             // Return types may have been found with the old ones.
@@ -380,11 +398,16 @@ struct Spec {
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
     made: BTreeSet<String>,
+    /// The fields of object types in the order in which literals write them,
+    /// which is the order that a program sees (`Compiler::written`).
+    orders: BTreeMap<String, Vec<String>>,
     /// Whether objects are keys of a Map or Set, so each needs a hash.
     identity: bool,
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The numbers of the instances of generic functions.
+    numbers: generics::Numbers,
     /// The return types that the source does not give, by function.
     returns: BTreeMap<String, generics::TyKey>,
     /// The types that are found from the values stored, by name and type
@@ -454,6 +477,10 @@ struct Compiler<'a> {
     closure_types: Vec<String>,
     lifted: Vec<String>,
     fn_table: Vec<String>,
+    /// The methods of object literals that use `this`, and the types that
+    /// objects are spread from and into (`spread_this.rs`).
+    own_this: Vec<spread_this::Method>,
+    respread: BTreeMap<(usize, usize), (Span, BTreeSet<String>)>,
     /// The numbers of those that pass on to a function of another type,
     /// which they capture (`give_function`).
     given: BTreeSet<usize>,
@@ -483,11 +510,17 @@ struct Compiler<'a> {
     generic_classes: HashMap<String, &'a ast::Class>,
     class_instances: HashMap<(String, Vec<TyKey>), usize>,
     new_instances: RefCell<Vec<(String, Vec<TyKey>)>>,
+    /// The types of object literals with a field that is only `null`, and
+    /// the types that values of them turned out to go to (`null_fits`).
+    with_null: HashSet<usize>,
+    null_goes: RefCell<Vec<(String, TyKey)>>,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
     no_class: &'a ast::Class,
     generic_objects: HashMap<String, objects::ObjectDecl<'a>>,
+    /// The generic methods of object types (`generic_members.rs`).
+    members: &'a generic_members::Functions,
     aliases: HashMap<String, &'a ast::TsTypeAliasDecl>,
     /// The pairs being compared by `conforms`, what goes into `Spec::flows`,
     /// and the functions for open types' fields that are needed.
@@ -506,6 +539,8 @@ struct Compiler<'a> {
     copies: bool,
     /// Whether `$j_start` is called (`json.rs`).
     quick_json: bool,
+    /// Whether `$v_primitive` or `$v_tag` is called.
+    primitives: bool,
     /// Where the files of JavaScript are, and whether what is being compiled
     /// is in one.
     javascript: Vec<Span>,
@@ -990,6 +1025,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.dynamic_funcs());
         out.push_str(&self.access_funcs()?);
         out.push_str(&self.adapter_funcs());
+        out.push_str(&self.spread_this_funcs()?);
         out.push_str(&self.hash_funcs());
         out.push_str(&self.array_helpers());
         out.push_str(&self.view_funcs());
@@ -1342,6 +1378,7 @@ impl<'a> Compiler<'a> {
         if self.assignable(want, got) {
             Ok(())
         } else {
+            self.null_fits(want, got);
             self.err(
                 span,
                 format!("expected {}, found {}", self.tn(want), self.tn(got)),
@@ -1402,6 +1439,7 @@ impl<'a> Compiler<'a> {
                 func.code.push_str(&self.convert(got, to.unwrap_or(got)));
             }
             (Ty::Union(_), g) if !matches!(g, Ty::Union(_)) => self.to_union(func, g),
+            (Ty::Obj(_), Ty::Union(_)) => func.code.push_str(&self.convert(got, want)),
             (Ty::Num, Ty::Int) => func.emit("f64.convert_i32_s"),
             (Ty::Int, Ty::Num) => func.emit("i32.trunc_sat_f64_s"),
             _ => {}
@@ -2446,7 +2484,14 @@ impl<'a> Compiler<'a> {
                 }
                 self.fn_value(func, &i.sym)
             }
-            E::Arrow(_) | E::Fn(_) => self.closure(func, e, None),
+            E::Ident(i) if self.is_generic(func, &i.sym) => match self.generic_value(func, e, None)? {
+                Some(ty) => Ok(ty),
+                None => self.err(i.span, format!("`{}` is not declared", i.sym)),
+            },
+            E::Arrow(_) | E::Fn(_) => match self.generic_value(func, e, None)? {
+                Some(ty) => Ok(ty),
+                None => self.closure(func, e, None),
+            },
             E::Ident(i) if func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) => {
                 if i.optional {
                     // `globalThis.x`
@@ -2501,7 +2546,10 @@ impl<'a> Compiler<'a> {
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.cast(func, a.span, want, got)
             }
-            E::TsConstAssertion(a) => self.expr(func, &a.expr),
+            E::TsConstAssertion(a) => {
+                let hint = self.fixed_rows(func, &a.expr)?;
+                self.expr_hint(func, &a.expr, hint)
+            }
             E::TsSatisfies(a) => {
                 let want = self.ty(&a.type_ann)?;
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
@@ -2665,7 +2713,7 @@ impl<'a> Compiler<'a> {
                 if let Some(ty) = self.big_unary(func, u.span, ty, false)? {
                     return Ok(ty);
                 }
-                if ty == Ty::Str || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
+                if matches!(ty, Ty::Str | Ty::Obj(_)) || self.is_unknown(ty) || self.loose_arrays(func) && ty.is_ref() {
                     ty = self.to_number(func, u.arg.span(), ty)?;
                 }
                 self.check(u.arg.span(), Ty::Num, ty)?;
@@ -3099,6 +3147,9 @@ impl<'a> Compiler<'a> {
         if b.op == B::InstanceOf {
             return self.instance_of(func, b);
         }
+        if let Some(ty) = self.made_by(func, b)? {
+            return Ok(ty);
+        }
         if b.op == B::In {
             return self.has_key(func, b);
         }
@@ -3185,6 +3236,25 @@ impl<'a> Compiler<'a> {
         if matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             l = self.date_time(l, &mut func.code);
             r = self.date_time(r, &mut code);
+            if !self.loose_arrays(func) {
+                let of_left = self.primitive(func, b.left.span(), l, "number")?;
+                let said = of_left.is_some();
+                l = of_left.unwrap_or(l);
+                let before = std::mem::replace(&mut func.code, code);
+                let of_right = self.primitive(func, b.right.span(), r, "number")?;
+                r = of_right.unwrap_or(r);
+                // Two strings or not is only known when it runs.
+                let mixed = matches!(l, Ty::Union(_)) || matches!(r, Ty::Union(_));
+                if (said || of_right.is_some()) && mixed {
+                    let unknown = self.unknown();
+                    self.coerce(func, b.right.span(), unknown, r)?;
+                    let right = std::mem::replace(&mut func.code, before);
+                    self.coerce(func, b.left.span(), unknown, l)?;
+                    (l, r, code) = (unknown, unknown, right);
+                } else {
+                    code = std::mem::replace(&mut func.code, before);
+                }
+            }
         }
         if (l, r) == (Ty::Str, Ty::Str) && matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq) {
             func.code.push_str(&code);
@@ -3236,7 +3306,9 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(Ty::Bool);
         }
-        if (big || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
+        // `a[k] < b[k]`, where they can be numbers and strings.
+        let mixed = order.is_some() && [l, r].iter().any(|t| matches!(t, Ty::Union(_)));
+        if (big || mixed || self.loose_arrays(func) && (l != r || compares)) && !(l.numeric() && r.numeric()) && l != Ty::Void && r != Ty::Void {
             let unknown = self.unknown();
             self.coerce(func, b.left.span(), unknown, l)?;
             let before = std::mem::replace(&mut func.code, code);
@@ -3372,7 +3444,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.call_one(func, c)
+        let got = self.call_one(func, c)?;
+        self.picked(func, c, got)
     }
 
     fn call_one(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
@@ -3543,6 +3616,9 @@ impl<'a> Compiler<'a> {
                 let unknown = self.unknown();
                 self.coerce(func, c.span, unknown, ty)?;
                 return self.any_call(func, c.span, &c.args);
+            }
+            if self.is_generic_fn(ty) {
+                return self.generic_call(func, c, callee);
             }
             let mut code = code;
             let before = std::mem::replace(&mut func.code, code);

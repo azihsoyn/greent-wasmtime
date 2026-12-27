@@ -490,6 +490,12 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, unknown, t)?;
                 return self.to_number(func, span, unknown);
             }
+            Ty::Obj(_) => {
+                return match self.primitive(func, span, ty, "number")? {
+                    Some(got) => self.to_number(func, span, got),
+                    None => self.err(span, format!("{} cannot be turned into a number yet", self.tn(ty))),
+                };
+            }
             t => return self.err(span, format!("{} cannot be turned into a number yet", self.tn(t))),
         }
         Ok(Ty::Num)

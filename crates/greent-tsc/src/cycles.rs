@@ -101,8 +101,88 @@ fn alias(item: &mut ast::ModuleItem) -> Option<&mut ast::TsTypeAliasDecl> {
     }
 }
 
+/// `C<T>["f"]` in `C`, as the alias `C%f<T>`, where `f` is a field with a type.
+struct Fields<'a> {
+    of: &'a str,
+    typed: HashSet<String>,
+    used: HashSet<String>,
+}
+
+impl VisitMut for Fields<'_> {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let ast::TsType::TsIndexedAccessType(a) = &*t else { return };
+        let (ast::TsType::TsTypeRef(r), ast::TsType::TsLitType(l)) = (super::strip_ts(&a.obj_type), super::strip_ts(&a.index_type)) else { return };
+        let (ast::TsEntityName::Ident(of), ast::TsLit::Str(f)) = (&r.type_name, &l.lit) else { return };
+        let name = f.value.to_string_lossy().into_owned();
+        if *of.sym != *self.of || !self.typed.contains(&name) {
+            return;
+        }
+        let id = ast::Ident::new_no_ctxt(format!("{}%{name}", self.of).into(), of.span);
+        self.used.insert(name);
+        *t = ast::TsType::TsTypeRef(ast::TsTypeRef { span: a.span, type_name: ast::TsEntityName::Ident(id), type_params: r.type_params.clone() });
+    }
+}
+
+/// Makes an alias of the type of each field that the types in its own class
+/// or interface name, as they can be part of themselves.
+fn fields(m: &mut ast::Module) {
+    /// The types of the fields, by name.
+    fn typed(d: &mut ast::Decl) -> Vec<(String, &mut Box<ast::TsTypeAnn>)> {
+        match d {
+            ast::Decl::Class(c) => c
+                .class
+                .body
+                .iter_mut()
+                .filter_map(|f| if let ast::ClassMember::ClassProp(p) = f { Some((super::objects::prop_name(&p.key)?, p.type_ann.as_mut()?)) } else { None })
+                .collect(),
+            ast::Decl::TsInterface(t) => t
+                .body
+                .body
+                .iter_mut()
+                .filter_map(|f| match f {
+                    ast::TsTypeElement::TsPropertySignature(p) => Some((p.key.as_ident()?.sym.to_string(), p.type_ann.as_mut()?)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    let mut made = Vec::new();
+    for i in &mut m.body {
+        let d = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &mut e.decl,
+            _ => continue,
+        };
+        let (of, params) = match &*d {
+            ast::Decl::Class(c) => (c.ident.clone(), c.class.type_params.clone()),
+            ast::Decl::TsInterface(t) => (t.id.clone(), t.type_params.clone()),
+            _ => continue,
+        };
+        let names = typed(d).into_iter().map(|f| f.0).collect();
+        let mut all = Fields { of: &of.sym, typed: names, used: HashSet::new() };
+        d.visit_mut_with(&mut all);
+        let used = all.used;
+        for (name, ann) in typed(d).into_iter().filter(|f| used.contains(&f.0)) {
+            let span = ann.span;
+            let id = ast::Ident::new_no_ctxt(format!("{}%{name}", of.sym).into(), span);
+            let args = params.as_ref().map(|p| {
+                let name = |p: &ast::TsTypeParam| ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(p.name.clone()), type_params: None };
+                let params = p.params.iter().map(|p| Box::new(ast::TsType::TsTypeRef(name(p)))).collect();
+                Box::new(ast::TsTypeParamInstantiation { span, params })
+            });
+            let named = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(id.clone()), type_params: args });
+            let type_ann = std::mem::replace(&mut ann.type_ann, Box::new(named));
+            made.push(ast::TsTypeAliasDecl { span, declare: false, id, type_params: params.clone(), type_ann });
+        }
+    }
+    m.body.extend(made.into_iter().map(|a| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(a))))));
+}
+
 /// Rewrites the type aliases of a file that name themselves.
 pub(super) fn rewrite(m: &mut ast::Module) {
+    fields(m);
     let mut names: HashMap<String, HashSet<String>> = HashMap::new();
     let used = |t: &ast::TsTypeAliasDecl| {
         let mut n = Named::default();

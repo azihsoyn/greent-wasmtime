@@ -1,0 +1,11 @@
+xx 1 false [ '2:[2,"x"]', 'xx', '0:[]', '1', '1:[true]', 'false' ]
+3 3 2147483650 2
+number,string30
+user 3 9 Admin { id: 5, role: 'u', level: 9 } [ 't0', 't1' ] 7
+{
+  one: [ 'a', 2147483648 ],
+  two: [ true, 2147483648 ],
+  all: [ 2147483648, 2147483648 ],
+  pair: { a: 1, b: 'x', tag: 't' },
+  three: [ 't', 't', 't' ]
+}

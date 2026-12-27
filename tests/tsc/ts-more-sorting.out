@@ -1,0 +1,7 @@
+[ 'Al', 'Bo', 'Cy' ]
+30 Bo,Cy
+25 Al
+[ 30, 25, 30 ] [ 'x', 'x', 'y' ]
+30 { name: 'Bo', tags: [ 'x' ] }
+[ 'name:Al', 'age:25', 'tags:' ]
+y

@@ -96,6 +96,10 @@ impl VisitMut for Keyed<'_> {
     }
 }
 
+fn is_name_of(e: &ast::TsEntityName, name: &str) -> bool {
+    matches!(e, ast::TsEntityName::Ident(i) if &*i.sym == name)
+}
+
 impl<'a> Compiler<'a> {
     fn env(&self) -> Env {
         self.type_env.borrow().last().cloned().unwrap_or_default()
@@ -131,18 +135,99 @@ impl<'a> Compiler<'a> {
             let Some(of) = &p.constraint else { continue };
             let mut uses = Indexed { name: &p.name.sym, found: false };
             f.params.visit_with(&mut uses);
+            f.return_type.visit_with(&mut uses);
             let is_k = |q: &ast::Param| match &q.pat {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found) else { continue };
+            // `T extends Record<K, string>, K extends string`
+            let is_text = matches!(super::strip_ts(of), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsStringKeyword);
+            let keys = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeRef(r) if is_name_of(&r.type_name, "Record") && r.type_params.as_ref().is_some_and(|a| a.params.first().is_some_and(|k| is_name(k, &p.name.sym))));
+            let of_record = is_text && f.type_params.iter().flat_map(|t| &t.params).any(|q| q.constraint.as_ref().is_some_and(|t| keys(super::strip_ts(t))));
+            let Some(i) = f.params.iter().position(is_k).filter(|_| uses.found || of_record) else { continue };
             let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
             let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(expr) else { continue };
             let s = s.value.to_string_lossy();
-            if self.with_types(env.clone(), HashMap::new(), || self.literals(of, 0)).contains(&format!("s{s}")) {
+            if of_record || self.with_types(env.clone(), HashMap::new(), || self.literals(of, 0)).contains(&format!("s{s}")) {
                 env.insert(p.name.sym.to_string(), self.literal(&s));
             }
         }
+    }
+
+    /// What call `c` of a function that gives a `Pick<T, K>` or `Omit<T, K>`
+    /// left on the stack, which is of type `got`, where none of the fields
+    /// need be there. If the call names the keys, as in `pick(o, "a", "b")`,
+    /// the fields that are left are known here, and so are their types.
+    pub(super) fn picked(&mut self, func: &mut super::Func, c: &ast::CallExpr, got: Ty) -> R<Ty> {
+        let (ast::Callee::Expr(callee), Ty::Obj(_), false) = (&c.callee, got, self.in_javascript) else { return Ok(got) };
+        let Some(name) = callee.as_ident().filter(|i| self.is_generic(func, &i.sym)) else { return Ok(got) };
+        let f: &ast::Function = self.generics[&*name.sym];
+        let Some(ast::TsType::TsTypeRef(r)) = f.return_type.as_ref().map(|r| super::strip_ts(&r.type_ann)) else { return Ok(got) };
+        let picks = is_name_of(&r.type_name, "Pick");
+        let (true, Some([t, k])) = (picks || is_name_of(&r.type_name, "Omit"), r.type_params.as_ref().map(|p| &p.params[..])) else { return Ok(got) };
+        let parameter = |t: &ast::TsType| f.type_params.iter().flat_map(|p| &p.params).find(|p| is_name(t, &p.name.sym)).map(|p| p.name.sym.clone());
+        let (Some(t), Some(k)) = (parameter(t), parameter(k)) else { return Ok(got) };
+        let (mut of, mut keys) = (None, Vec::new());
+        for (i, p) in f.params.iter().enumerate() {
+            let (ann, rest) = match &p.pat {
+                ast::Pat::Ident(b) => (&b.type_ann, false),
+                ast::Pat::Rest(r) => (&r.type_ann, true),
+                _ => return Ok(got),
+            };
+            let Some(ann) = ann.as_ref().map(|a| super::strip_ts(&a.type_ann)) else { continue };
+            // `readonly K[]`
+            let ann = match ann {
+                ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => super::strip_ts(&o.type_ann),
+                ann => ann,
+            };
+            let several = matches!(ann, ast::TsType::TsArrayType(a) if is_name(&a.elem_type, &k));
+            let given = c.args.get(i..if rest { c.args.len().max(i) } else { (i + 1).min(c.args.len().max(i)) }).unwrap_or(&[]);
+            if given.iter().any(|a| a.spread.is_some()) {
+                return Ok(got);
+            }
+            if is_name(ann, &t) {
+                of = given.first().map(|a| &a.expr);
+            } else if several || is_name(ann, &k) {
+                for a in given {
+                    let elems: Vec<&ast::Expr> = match super::strip(&a.expr) {
+                        ast::Expr::Array(l) if several && !rest && l.elems.iter().flatten().all(|e| e.spread.is_none()) => l.elems.iter().flatten().map(|e| &*e.expr).collect(),
+                        e if rest || !several => vec![e],
+                        _ => return Ok(got),
+                    };
+                    for e in elems {
+                        let ast::Expr::Lit(ast::Lit::Str(s)) = super::strip(e) else { return Ok(got) };
+                        keys.push(s.value.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        let Some(of) = of.filter(|_| !keys.is_empty()) else { return Ok(got) };
+        let of = self.type_aside(func, of)?;
+        let Ty::Obj(class) = of else { return Ok(got) };
+        if self.record_value(of).is_some() {
+            return Ok(got);
+        }
+        let mut all = self.members_of(class, c.span)?;
+        all.retain(|m| keys.contains(&m.name) == picks);
+        if picks {
+            all.sort_by_key(|m| keys.iter().position(|k| *k == m.name));
+        }
+        let from = format!("%picked{}", func.label_ids);
+        func.label_ids += 1;
+        let read = |m: &super::objects::Member| {
+            let prop = ast::MemberProp::Ident(ast::IdentName::new(m.name.as_str().into(), c.span));
+            let e = Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(super::records::ident(&from, c.span)), prop }));
+            let value = if self.takes_undefined(m.ty) { e } else { Box::new(ast::Expr::TsNonNull(ast::TsNonNullExpr { span: c.span, expr: e })) };
+            let key = ast::PropName::Ident(ast::IdentName::new(m.name.as_str().into(), c.span));
+            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
+        };
+        let lit = ast::Expr::Object(ast::ObjectLit { span: c.span, props: all.iter().map(read).collect() });
+        let want = self.shape(c.span, all)?;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &from, got);
+        let done = self.expr_hint(func, &lit, Some(want));
+        func.scopes.pop();
+        done
     }
 
     /// The body of `f` in the instance that is being compiled: where `k: K` and

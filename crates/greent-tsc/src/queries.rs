@@ -56,7 +56,69 @@ fn fields(t: &ast::TsType) -> Option<Vec<(String, &ast::TsType)>> {
         .collect()
 }
 
+/// The variables and functions that a declaration has, with what shows the
+/// type of each.
+fn shown(d: &ast::Decl) -> Vec<(String, Option<Shown>)> {
+    match d {
+        ast::Decl::Var(v) => v
+            .decls
+            .iter()
+            .filter_map(|d| {
+                let ast::Pat::Ident(b) = &d.name else { return None };
+                let shown = match (&b.type_ann, &d.init) {
+                    (Some(t), _) => Some(Shown::Type((*t.type_ann).clone())),
+                    (None, Some(e)) => Some(Shown::Value((**e).clone())),
+                    _ => None,
+                };
+                Some((b.id.sym.to_string(), shown))
+            })
+            .collect(),
+        ast::Decl::Fn(f) => {
+            let params = f.function.params.iter().map(|p| &p.pat);
+            let t = f.function.return_type.as_ref().and_then(|ret| super::desugar::fn_type(params, &ret.type_ann, f.function.span));
+            vec![(f.ident.sym.to_string(), t.map(Shown::Type))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A parameter, with its type if it has one.
+fn param(p: &ast::Pat) -> Option<(String, Option<Shown>)> {
+    let ast::Pat::Ident(b) = p else { return None };
+    Some((b.id.sym.to_string(), b.type_ann.as_ref().map(|t| Shown::Type((*t.type_ann).clone()))))
+}
+
 impl Queries {
+    /// Visits `node`, where `names` hide those outside.
+    fn inside<N: VisitMutWith<Self>>(&mut self, names: Vec<(String, Option<Shown>)>, node: &mut N, then: impl FnOnce(&mut Self, &mut N)) {
+        let mut before = Vec::new();
+        for (name, shown) in names {
+            let asked = self.asked.remove(&name);
+            let old = match shown {
+                Some(s) => self.top.insert(name.clone(), s),
+                None => self.top.remove(&name),
+            };
+            before.push((name, old, asked));
+        }
+        node.visit_mut_children_with(self);
+        then(self, node);
+        for (name, old, asked) in before.into_iter().rev() {
+            self.asked.remove(&name);
+            if asked {
+                self.asked.insert(name.clone());
+            }
+            match old {
+                Some(s) => self.top.insert(name, s),
+                None => self.top.remove(&name),
+            };
+        }
+    }
+
+    /// For what functions and blocks declare.
+    pub(super) fn locals() -> Self {
+        Self { top: HashMap::new(), depth: 0, asked: HashSet::new() }
+    }
+
     pub(super) fn new(m: &ast::Module) -> Self {
         let mut top = HashMap::new();
         for item in &m.body {
@@ -65,27 +127,7 @@ impl Queries {
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
                 _ => continue,
             };
-            match d {
-                ast::Decl::Var(v) => {
-                    for d in &v.decls {
-                        let ast::Pat::Ident(b) = &d.name else { continue };
-                        let shown = match (&b.type_ann, &d.init) {
-                            (Some(t), _) => Shown::Type((*t.type_ann).clone()),
-                            (None, Some(e)) => Shown::Value((**e).clone()),
-                            _ => continue,
-                        };
-                        top.insert(b.id.sym.to_string(), shown);
-                    }
-                }
-                ast::Decl::Fn(f) => {
-                    let Some(ret) = &f.function.return_type else { continue };
-                    let params = f.function.params.iter().map(|p| &p.pat);
-                    if let Some(t) = super::desugar::fn_type(params, &ret.type_ann, f.function.span) {
-                        top.insert(f.ident.sym.to_string(), Shown::Type(t));
-                    }
-                }
-                _ => {}
-            }
+            top.extend(shown(d).into_iter().filter_map(|(n, s)| Some((n, s?))));
         }
         Self { top, depth: 0, asked: HashSet::new() }
     }
@@ -99,13 +141,18 @@ impl Queries {
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &mut e.decl,
                 _ => continue,
             };
-            let ast::Decl::Var(v) = d else { continue };
-            for d in &mut v.decls {
-                let ast::Pat::Ident(b) = &mut d.name else { continue };
-                let fixed = matches!(d.init.as_deref(), Some(ast::Expr::TsConstAssertion(a)) if a.expr.is_object());
-                if fixed && b.type_ann.is_none() && self.asked.contains(&*b.id.sym) {
-                    b.type_ann = self.of_name(&b.id.sym).map(|t| Box::new(ast::TsTypeAnn { span: b.id.span, type_ann: Box::new(t) }));
-                }
+            if let ast::Decl::Var(v) = d {
+                self.annotate_var(v);
+            }
+        }
+    }
+
+    fn annotate_var(&mut self, v: &mut ast::VarDecl) {
+        for d in &mut v.decls {
+            let ast::Pat::Ident(b) = &mut d.name else { continue };
+            let fixed = matches!(d.init.as_deref(), Some(ast::Expr::TsConstAssertion(a)) if a.expr.is_object());
+            if fixed && b.type_ann.is_none() && self.asked.contains(&*b.id.sym) {
+                b.type_ann = self.of_name(&b.id.sym).map(|t| Box::new(ast::TsTypeAnn { span: b.id.span, type_ann: Box::new(t) }));
             }
         }
     }
@@ -205,6 +252,27 @@ impl Queries {
 }
 
 impl VisitMut for Queries {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        let names = all.iter().filter_map(|s| if let ast::Stmt::Decl(d) = s { Some(shown(d)) } else { None }).flatten().collect();
+        self.inside(names, all, |this, all| {
+            for s in all {
+                if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                    this.annotate_var(v);
+                }
+            }
+        });
+    }
+
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let names = f.params.iter().filter_map(|p| param(&p.pat)).collect();
+        self.inside(names, f, |_, _| {});
+    }
+
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        let names = f.params.iter().filter_map(param).collect();
+        self.inside(names, f, |_, _| {});
+    }
+
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         // `ReturnType<typeof f>` knows more (`Compiler::ty`).
         if matches!(t, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym == "ReturnType")) {

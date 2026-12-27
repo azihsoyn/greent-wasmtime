@@ -1,0 +1,1 @@
+function g() { type P = { a: number }; interface Q { b: string } const p: P = { a: 1 }; const q: Q = { b: "x" }; const c = { k: 1 }; const d: typeof c = { k: 2 }; return p.a + q.b + d.k; } console.log(g());
