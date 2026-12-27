@@ -1,27 +1,13 @@
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index da21fe91..95b6bf92 100644
+index da21fe91..e31af385 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -492,13 +492,6 @@
- ;; Note that `put_in_gpr` is forced here because the `movzx` instruction, when
- ;; working with memory, may operate on a different byte width than the type
- ;; of `x` so that's handled by just avoiding load sinking.
--(rule 17 (lower (band ty x (u64_from_iconst c)))
--      (if-let mode (zext_mask_mode ty c))
--      (x64_movzx mode (put_in_gpr x)))
--(rule 18 (lower (band ty (u64_from_iconst c) x))
--      (if-let mode (zext_mask_mode ty c))
--      (x64_movzx mode (put_in_gpr x)))
--
- (decl pure partial zext_mask_mode (Type u64) ExtMode)
- (rule (zext_mask_mode (ty_int_ref_16_to_64 _) 0xff) (ExtMode.BL))
- (rule (zext_mask_mode (ty_32_or_64 _) 0xffff) (ExtMode.WL))
-@@ -643,7 +636,7 @@
+@@ -500,8 +500,6 @@
+       (x64_movzx mode (put_in_gpr x)))
  
- ;; greent patch (on unless `GREENT_CRANELIFT_MASK32=0`): take the low 32 bits of
- ;; a 64-bit value that is shifted left with one 32-bit shift.
--(rule 19 (lower (band $I64 (ishl _ x (u64_from_iconst k)) (u64_from_iconst mask)))
-+(rule 18 (lower (band $I64 (ishl _ x (u64_from_iconst k)) (u64_from_iconst mask)))
-       (if-let amt (shl32_amount k mask))
-       (x64_shl $I32 (put_in_gpr x) (Imm8Gpr.Imm8 amt)))
- (decl pure partial shl32_amount (u64 u64) u8)
+ (decl pure partial zext_mask_mode (Type u64) ExtMode)
+-(rule (zext_mask_mode (ty_int_ref_16_to_64 _) 0xff) (ExtMode.BL))
+-(rule (zext_mask_mode (ty_32_or_64 _) 0xffff) (ExtMode.WL))
+ (rule (zext_mask_mode $I64 0xffffffff) (ExtMode.LQ))
+ 
+ ;; f32 and f64

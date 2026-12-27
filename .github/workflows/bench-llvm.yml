@@ -191,7 +191,7 @@ jobs:
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
           (cd exp/sg && CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
           cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-new"
-          for v in final; do
+          for v in nosel noimm noext; do
             git -C vendor/wasmtime-src apply "$PWD/exp/x64-$v.patch"
             (cd exp/sg && CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
             cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-$v"
@@ -205,4 +205,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$RUNNER_TEMP/sg-old" SGNEW="$RUNNER_TEMP/sg-new" SIGHTGLASS="$RUNNER_TEMP/sightglass" MORE="final=$RUNNER_TEMP/sg-final" ROUNDS=60 taskset -c 1 python3 exp/wasmer/base.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$RUNNER_TEMP/sg-old" SGNEW="$RUNNER_TEMP/sg-new" SIGHTGLASS="$RUNNER_TEMP/sightglass" MORE="nosel=$RUNNER_TEMP/sg-nosel noimm=$RUNNER_TEMP/sg-noimm noext=$RUNNER_TEMP/sg-noext" ROUNDS=60 taskset -c 1 python3 exp/wasmer/base.py | tee -a "$GITHUB_STEP_SUMMARY"
