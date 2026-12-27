@@ -295,6 +295,13 @@ pub(super) fn shown_itself(e: &ast::Expr) -> Option<ast::TsType> {
     }
 }
 
+/// The type of a parameter that only its default value tells. It has no place
+/// in the source, by which `closure_with` knows it: what is expected of the
+/// function says more.
+pub(super) fn guessed(t: ast::TsType) -> Box<ast::TsTypeAnn> {
+    Box::new(ast::TsTypeAnn { span: swc_common::DUMMY_SP, type_ann: Box::new(t) })
+}
+
 /// `(a: A) => R`, if every parameter has a type.
 pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
     let params: Option<Vec<ast::TsFnParam>> = params
@@ -512,7 +519,7 @@ impl File {
             ast::Pat::Object(o) => &mut o.type_ann,
             _ => return None,
         };
-        let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
+        let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(guessed));
         // A function as the default gets the types of its parameters from it.
         let function = |e: &ast::Expr| match e {
             ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
@@ -546,7 +553,7 @@ impl File {
             }
         }
         if b.type_ann.is_none() {
-            b.type_ann = shown_type(&a.right).map(ann);
+            b.type_ann = shown_type(&a.right).map(guessed);
         }
         let mut names = Names::default();
         a.right.visit_with(&mut names);

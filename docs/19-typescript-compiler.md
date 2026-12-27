@@ -102,11 +102,18 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `{ [k: string]: V; a: A }` や `Record<string, V> & { a: A }`、それと同じ形の interface は、一部のプロパティの型を知っている `Record` になる（`__Named`、`records.rs`）。wasm では `Record<string, V>` と同じ struct なので、どちらがどちらの場所に来ても写さずに渡せる。型の分かっているプロパティは、読むときに変換する
 - 関数は、後ろで宣言する `const` を使える（`const f = () => g(); const g = () => 1;`）。その定数を値なしで先に宣言し（`desugar.rs` の `early`）、型は、型を書いていない変数と同じように推測する
 - 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
+- 無い文字列（`split` の足りない部分、当てはまらなかったグループ、範囲の外の `words[i]`）は、`string` 型のまま内部では `null` で持ち、プログラムには `undefined` に見える（`Spec::lost_strings`）。変数・フィールド・引数・戻り値・`Map` のキーのどこに置いてもよい。`.length` やメソッドの呼び出し、`<` での比較はトラップする。`null` を文字列に cast するプログラム（`Spec::null_casts`）では、`null` は `null` のまま
+- 範囲の外の数値は、計算と大小比較では `NaN` になる。`const x = xs[i]` のように変数へ置く所や、`[xs[i - 1], x]` のような配列の中では、今もトラップする
+- `for (let i = 1; i < xs.length - 1; i++)` の中の `xs[i - 1]`・`xs[i]`・`xs[i + 1]` は必ずあるので、無い場合のコードを作らない（`records.rs` の `Each`）
+- `{} as User` は、フィールドを後から入れる `User` になる。ジェネリック関数の中の `{} as T` も同じ。無いことがありうるフィールドには、無いことを表す値を入れる（`Spec::begun`）。数値は専用の NaN、真偽値は 2、ほかは `null`。表示・比較・検査では `undefined` に見え、`Object.keys`・`in`・JSON には出ない。型に `null` があるフィールドは `undefined` との union で持つ。ほかの型のフィールドには費用がかからない（`begun.rs`）
+- `T extends Record<string, (s: S, n: number) => S>` への `create({ add: (s, n) => s + n })`: 関数の引数の型は制約から取り、`T` はそうして決まるリテラルの型になる（`arms.rs`）
+- 型を書かない `const out = [];` は、`push`・`unshift`・`splice`・`out[i] = x`・`out = xs` で入れる値の配列になる。内側の関数で入れる場合や、`rows[y].push(x)` も同じ。前のコンパイルが知らなかった型を記録して、次のコンパイルで使う（`Spec::guesses`、`filled.rs`）。そのあと、async 関数の戻り値の型は学び直す。何も入れない配列は数値の配列になる
+- `Omit<A | B, K>` と `Pick<A | B, K>` は `A` と `B` のフィールドを全部持ち、片方にしかないものは無くてもよい。`Array.fromAsync(xs, f)` は `for await` のループとしてコンパイルする（`resume.rs`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
 - クラスは、型引数 `S extends string` がどの文字列かを知らない。そのため `{ [P in S]: V }` は、クラスの中では `Record`、外ではオブジェクトになる。それが理由でコンパイルできないときは、その型をどこでも `Record` にする（`Spec::wide_maps`）
 - `new Machine(table)` の型引数がフィールドから決まらないときは、`const table: Table<S, E>` の別名の引数から取る（`alias_args`）
-- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` は、まだ trap する
+- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` も false になる
 - `v` に型のない `(v = start()) => ...` は、既定値を返すだけの関数を作り、その戻り値の型を使う（`defaults.rs` の `computed`）。その関数は呼ばれない。既定値が名前で使えるのは、ファイルの一番外で 1 回だけ宣言したものに限る
 - `Record` や添字シグネチャのある型を継承する `interface` は、名前の付いた項目を持つ `Record` になる。`interface C<T> extends Iterable<T>` は `[Symbol.iterator]` を持つ（`heirs.rs`）
 - 上のクラスのフィールド（抽象も含む）を下のクラスが getter で実装するとき、またはその逆のとき、その一族は全部 getter で読む。下のクラスのフィールドは `size%stored` という名前で持ち、表示や JSON では `size` に戻る。以前は、上のクラスから読むと違う値が出ていた
@@ -115,6 +122,28 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `catch (e)` の `e` は、`unknown` と同じ変換でオブジェクト型になる。クラスのインスタンスから `e as { code: string }` にすると写しができるので、そこへの書き込みは元に届かない
 - `unknown` の `Set`・`Map` は、`Set<string>` などとして使うと新しいものになる（配列や `Record` と同じ）。`Object.assign(new Game(), JSON.parse(s))` は、`Game` が持つフィールドだけを写す
 - `string[] | Set<string>` のように、どれも反復できる型の union は、`for...of` と `[...xs]` に使える
+- 正規表現のグループが一致に加わらなかったとき、TypeScript は `string` と言うが、値は `undefined`。`const [, a, b] = m` や `m[2]` は `string` として使え、`b === undefined`・`b ?? "x"`・`string | undefined` の引数・表示では `undefined` になる。型のないリテラル `{ a, b }` に入れると、そのフィールドは `string` なので、読んだ所でトラップする
+- `[name: string, ...args: string[]]` のような名前付きの残りは、`[name: string, ...string[]]` と同じ
+- `(a, b = 0) => …` を関数型が決まっている所に書くと、`b` の型は既定値からではなく、その関数型から決まる。`(...a: T[]) => R` が決まっている所には `(first, ...rest) => …` も書ける
+- `const c = { Cookie: "x" }` を `Record<string, string>` の引数に渡すと、`c` は最初から `Record` になる（ほかに方法がなくコンパイルが通らないときだけ）
+- `EventOf<K>` のような別名も、中で `K` を添字に使っていれば、`on("paid", …)` の `"paid"` から型が決まる。省略した型引数の既定値（`K extends keyof Events = keyof Events`）も、名前の一覧を持つ
+- `` S extends `${string}:${infer N}` `` の `S` の中身をコンパイラーが覚えていないとき、`N` はどんな文字列でもよいとみなす。`{ [K in N]: string }` は `Record<string, string>` になる
+- `Handler<any>[]` に入れた `(e: Event<User>) => …` を呼ぶと、`Event<any>` は `Event<User>` の写しになる（`instances.rs`）。書き込みが失われないように、プログラムがその型のフィールドのどれかに書き込むときは写さず、これまでどおりトラップする
+- `T[]` は `any[]` として使えない。写しになり、`push` や `sort` が元に届かないから。`(rows: Order[]) => …` を `(rows: any[]) => any[]` として使うこともできない。`any` なら使える
+- 例外は、`deps: readonly Target<any>[]` のように `readonly` と書かれた引数に、プログラムがどこでも変えない配列の変数を渡すとき。写しができるが、変わらないので違いは見えない（`read_only.rs`）。`Target<number>` の要素は、`Target<any>` として代入できて、そのフィールドに書き込む所がないときだけ
+- `providers.get(key) as Provider<T>` のような、`any` のインスタンスから別のインスタンスへの型変換も写しになる。条件は `Handler<any>` と同じ
+- `(...ns: number[]) => …` は `(...args: any[]) => …` として使える。残余引数の配列は呼び出しごとに新しいので、写してよい
+- `xs[0].kind === "text"` のあと、`xs[0]` はその種類として読める。配列を変えるかもしれない呼び出しや、`xs[i] = …` のあとは忘れる
+- `T` が `Token<T>` のような総称クラスの引数から決まるとき、期待される型が広くても `T` は変えない
+- `Promise<number>` を `Promise<unknown>` として `Map` などに入れると別の Promise になるが、受け手が付いているかは 2 つで 1 つと数える。以前は、処理した拒否が「処理されていない」としてプログラムを止めていた
+- 型の違う Promise の `Promise.allSettled([a, b])` は、`Promise.all` と同じく組（タプル）を返す
+- `T extends { default: unknown }` は、`T` に `default` が必ずあるときだけ成り立つ。`command({ options: { port: { kind: "number" } } })` の `options: O` のように、引数の型の中にある `O` でもリテラルの型が残る
+- `o.short ? a : b` で、`o` の型引数に `short` が無ければ、`a` はコンパイルしない（`decided.rs`）
+- `unknown` の場所に置いた `[]` や `{ … }` は、同じ場所への型変換（`(v.a as string[]).push("x")`）が 1 種類だけなら、最初からその型で作る（`empties.rs`）。以前は型変換が写しを作り、書き込みが黙って消えていた。同じ場所を 2 種類以上の型に変換するときや、別の名前から変換するときは、今も写しになる
+- `return { values: values as Record<string, V> }` のように、その関数が `{}` から作った `Record<string, unknown>` を最後に型変換するときは、別の `Record` に作り替える（`last_uses.rs`）
+- `r.exec(s) ?? []` の `[]` は、グループの無い一致になる
+- `x instanceof Map` のあとの `x.get(k)` は、キーの型が合わない `Map` では `undefined` になる
+- 条件型の `infer` は、メソッド（`run(i: I): infer O`）と `O | Promise<O>` の中でも使える。以前は当てはまらないとされ、値が黙って `undefined` になることがあった
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

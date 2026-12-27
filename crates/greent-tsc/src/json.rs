@@ -328,8 +328,8 @@ impl Compiler<'_> {
             Ty::Num => (format!("{get} call $j_num"), true),
             Ty::Int => (format!("{get} f64.convert_i32_s call $out_number"), true),
             Ty::Bool => (format!("{get} call $j_bool"), true),
-            Ty::Str if self.spec.null_strings => (format!("{get} call $out_quoted_or"), true),
-            Ty::Str => (format!("{get} call $out_quoted"), true),
+            Ty::Str if self.spec.null_strings && !self.lost_strings() => (format!("{get} call $out_quoted_or"), true),
+            Ty::Str if !self.lost_strings() => (format!("{get} call $out_quoted"), true),
             _ => {
                 let to = unions::to_union_code(ty).replace('\n', " ");
                 (format!("{get} {to} (i32.add (local.get $d) (i32.const 1)) call $j_any local.set $r\n(if (i32.eq (local.get $r) (i32.const 2)) (then (return (i32.const 2))))"), false)
@@ -414,7 +414,10 @@ impl Compiler<'_> {
                     continue;
                 }
                 let key = lit(self, &format!(",{}:", quoted(name)));
-                let (value, always) = self.json_value(&get, *ty);
+                let (value, always) = match self.begun(c, name) {
+                    true => self.json_value(&format!("{get} {}", Self::begun_code(*ty).replace('\n', " ")), self.unknown()),
+                    false => self.json_value(&get, *ty),
+                };
                 let _ = writeln!(out, "(local.set $m (global.get $out_n))\n(call $out_text (call $lit{key}))\n{value}");
                 if !always {
                     out.push_str("(if (i32.eqz (local.get $r)) (then (global.set $out_n (local.get $m))))\n");

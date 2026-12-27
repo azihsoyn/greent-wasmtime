@@ -322,10 +322,16 @@ impl<'a> Compiler<'a> {
                 if self.hidden(c, name) {
                     let _ = write!(inner, "(if (i32.eqz (local.get $all)) (then (return (call $lit{empty})))) ");
                 }
-                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.always_there(c, name)) || self.added(c, name) {
+                if self.can_lack(c, name, *ty) || self.added(c, name) {
                     let n = self.cname(c);
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
-                    let get = if *ty == Ty::Opt { format!("(call $opt_box {get})") } else { get };
+                    let get = if self.begun(c, name) && !matches!(ty, Ty::Union(_)) {
+                        format!("({} {get})", Self::begun_code(*ty).trim_end())
+                    } else if *ty == Ty::Opt {
+                        format!("(call $opt_box {get})")
+                    } else {
+                        get
+                    };
                     let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) {get})) (then (return (call $lit{empty})))) ");
                 }
                 let _ = writeln!(inner, "(return (call $lit{}))))", lits[from + i]);
@@ -340,7 +346,7 @@ impl<'a> Compiler<'a> {
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
             let mut inner = String::new();
             for (i, (name, ty)) in self.classes[c].fields.iter().enumerate() {
-                if (self.classes[c].object.is_some() && self.takes_undefined(*ty) && !self.always_there(c, name)) || self.added(c, name) {
+                if self.can_lack(c, name, *ty) || self.added(c, name) {
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 1))))");
                 }
             }
@@ -388,7 +394,7 @@ impl<'a> Compiler<'a> {
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
                     continue;
                 }
-                let to = unions::to_union_code(*ty).replace('\n', " ");
+                let to = self.field_as_any(c, name, *ty).replace('\n', " ");
                 let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v))) {to} return))", i + 1);
             }
             inner

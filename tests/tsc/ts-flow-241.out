@@ -1,0 +1,12 @@
+((1 + (2 * 3)) - (4 / 2)) = 5
+(-(1 + 2) * 3) = -9
+let f = fn (n) => if (n < 2) then 1 else (n * f((n - 1))) in f(10) = 3628800
+(max(1, len("hello"), 3) + "!") = 5!
+(((1 < 2) && !(2 < 1)) || x) = true
+fn (a, b) => (a % b)(17, 5) = 2
+SyntaxError unexpected end
+SyntaxError unexpected " " at 1
+ReferenceError y is not defined
+TypeError string is not a number
+TypeError not a function
+SyntaxError expected ), got end

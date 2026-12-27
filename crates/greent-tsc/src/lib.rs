@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod arms;
 mod assigns;
 mod auto_or;
 mod bigint;
@@ -55,11 +56,14 @@ mod factories;
 mod accessors;
 mod keys;
 mod known;
+mod last_uses;
+mod empties;
 mod lazy;
 mod makers;
 mod packages;
 mod error_fields;
 mod exceptions;
+mod filled;
 mod flow;
 mod function_props;
 mod generic_members;
@@ -112,6 +116,7 @@ mod takes;
 mod threads;
 mod templates;
 mod this;
+mod begun;
 mod big_typed;
 mod typed;
 mod undeclared;
@@ -124,6 +129,7 @@ mod unions;
 mod infer;
 mod json;
 mod set_protos;
+mod instances;
 mod intl;
 mod opt;
 mod phantom;
@@ -140,6 +146,9 @@ use generics::TyKey;
 pub use modules::Load;
 use strings::{Counter, LoopReads};
 
+/// Before the name of a constant in `Spec::guesses` that holds a group of a
+/// match.
+const GROUP: &str = "%group ";
 const RUNTIME: &str = include_str!("runtime.wat");
 /// Where string literals start in memory (after the runtime's own data).
 const STRING_BASE: u32 = 8224;
@@ -270,6 +279,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let mut relearn = false;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
+    let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
     loop {
@@ -317,16 +327,24 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             promise_casts: RefCell::default(),
             alias_args: RefCell::default(),
             wide_maps: RefCell::default(),
+            record_vars: RefCell::default(),
+            any_templates: RefCell::default(),
             booleans: RefCell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
+            filled: filled::Filled::default(),
             split: HashSet::new(),
             unsure: Vec::new(),
             postponed: None,
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
+            top_groups: Vec::new(),
+            steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
+            last_casts: last_uses::last_casts(module),
+            empties: empties::types(module),
+            stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
             no_class: &no_class,
             generic_objects: HashMap::new(),
             members: &members,
@@ -358,10 +376,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             relearn,
             top_vars: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            late_error: None,
             heir: Cell::new(None),
             asked_returns: RefCell::default(),
             absent: RefCell::new(HashSet::new()),
             nowhere: &nowhere,
+            null_names: &null_names,
+            begun: RefCell::default(),
+            beginning: false,
             keys: &keys,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
@@ -382,6 +404,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         }
         c.spec.mixed_strings.extend(c.mixed_strings.take());
         c.spec.left_out.extend(c.left_out.take());
+        c.spec.begun.extend(c.begun.take());
         let casts: Vec<TyKey> = c.promise_casts.take().into_iter().map(|t| c.ty_key(t)).collect();
         c.spec.promise_casts.extend(casts);
         let booleans: Vec<(TyKey, bool)> = c.booleans.take().into_iter().map(|(t, can)| (c.ty_key(t), can)).collect();
@@ -403,10 +426,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
                 let key = c.ty_key(c.unknown());
                 c.spec.guesses.insert(name, key);
             }
+            let key = c.ty_key(Ty::Num);
+            c.spec.guesses.extend(c.filled.never_filled().into_iter().map(|name| (name, key.clone())));
         }
         if c.spec.guesses != spec.guesses {
             // These only grow (`learn`), so this ends.
             relearn = c.spec.guesses.iter().any(|(k, t)| k.starts_with(resume::GUESS) && spec.guesses.get(k) != Some(t));
+            if c.filled.changed() {
+                c.spec.guesses.retain(|k, _| !k.starts_with(resume::GUESS));
+            }
             // Return types may have been found with the old ones.
             spec.guesses = c.spec.guesses;
             spec.returns.clear();
@@ -439,12 +467,28 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             continue;
         }
         c.spec.wide_maps = spec.wide_maps.clone();
+        // Or that a variable with an object literal goes where a record is
+        // expected.
+        if out.is_err() {
+            let before = spec.record_vars.len();
+            for (name, t) in c.record_vars.take() {
+                spec.record_vars.entry(name).or_insert(t);
+            }
+            if spec.record_vars.len() != before {
+                continue;
+            }
+        }
         // Or that `false` was taken for a boolean.
         if out.is_err() && c.spec.booleans != spec.booleans {
             spec.booleans = c.spec.booleans;
             continue;
         }
         // The error may be that `undefined` was taken for a value.
+        if out.is_err() && c.spec.begun != spec.begun {
+            spec.begun = c.spec.begun;
+            spec.num_fields = c.spec.num_fields;
+            continue;
+        }
         if out.is_err() && c.spec.left_out != spec.left_out {
             spec.left_out = c.spec.left_out;
             continue;
@@ -503,6 +547,9 @@ struct Spec {
     /// Fields of object types (by name) that some object does not have:
     /// `undefined` in one of the others is one that is there.
     left_out: HashSet<(String, String)>,
+    /// The types, and their fields, of which some object starts without the
+    /// field: `{} as T` (`begun.rs`).
+    begun: HashSet<(String, String)>,
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
@@ -540,6 +587,11 @@ struct Spec {
     /// Whether TypeScript code says that `null` is a string, as in
     /// `null as unknown as string`: tests ask then whether one is.
     null_strings: bool,
+    /// Whether `null_strings` is only for strings that are missing: a group of a
+    /// match that took no part, or `words[i]` past the end. Such a `null` is
+    /// `undefined`, unless `null_casts`.
+    lost_strings: bool,
+    null_casts: bool,
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
     promise_casts: HashSet<TyKey>,
@@ -547,6 +599,8 @@ struct Spec {
     /// class, which does not know the literals of its type parameters. It is a
     /// record everywhere then (`type_maps.rs`).
     wide_maps: HashSet<u32>,
+    /// The variables without a type whose object literals are records.
+    record_vars: HashMap<String, TyKey>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -611,6 +665,16 @@ struct Compiler<'a> {
     /// Top-level `const`s whose value is known when compiling.
     consts: HashMap<String, f64>,
     /// Names that functions assign, for top-level variables (`narrow.rs`).
+    /// The constants at the top that hold a group of a match (`patterns.rs`).
+    top_groups: Vec<String>,
+    /// Arguments that are arrays which never change (`read_only.rs`).
+    steady: HashSet<u32>,
+    /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
+    last_casts: HashSet<u32>,
+    /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
+    empties: HashMap<u32, Box<ast::TsType>>,
+    /// The fields that the program stores into (`instances.rs`).
+    stored_fields: HashSet<String>,
     assigned_inside: HashSet<String>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
@@ -680,6 +744,11 @@ struct Compiler<'a> {
     alias_args: RefCell<HashMap<String, Vec<(Ty, Option<Vec<Ty>>)>>>,
     /// See `Spec::wide_maps`.
     wide_maps: RefCell<HashSet<u32>>,
+    /// The conditional types that are looked at for a string of any text
+    /// (`type_maps.rs`).
+    any_templates: RefCell<HashSet<u32>>,
+    /// See `Spec::record_vars`.
+    record_vars: RefCell<HashMap<String, TyKey>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -689,6 +758,7 @@ struct Compiler<'a> {
     /// The variables of TypeScript that have neither a type nor a value, by
     /// function (or "") and key, with the name of the guess of their type.
     evolving: HashMap<(String, String), String>,
+    filled: filled::Filled,
     /// The guesses of those that were `const`: one value says what they are.
     split: HashSet<String>,
     /// The guesses of them that were asked for and that nothing is known of.
@@ -753,6 +823,8 @@ struct Compiler<'a> {
     /// were declared.
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     used_early: RefCell<BTreeSet<String>>,
+    /// What a class lacked, if `find_types` can find it.
+    late_error: Option<String>,
     /// What `this` is in the interface that the next `object_members` reads,
     /// for one that extends it.
     heir: Cell<Option<Ty>>,
@@ -762,6 +834,12 @@ struct Compiler<'a> {
     absent: RefCell<HashSet<String>>,
     /// The names that are read and that nothing declares (`undeclared.rs`).
     nowhere: &'a HashSet<String>,
+    /// The properties that can be `null` (`begun.rs`).
+    null_names: &'a HashSet<String>,
+    /// For `Spec::begun`.
+    begun: RefCell<HashSet<(String, String)>>,
+    /// Whether the literal compiled now is that of `{} as T`.
+    beginning: bool,
     keys: &'a keys::Keys,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
@@ -813,6 +891,9 @@ const OLD: &str = "%old";
 struct Func {
     /// The expression that may give an `Opt` (`opt::id`).
     opt: usize,
+    /// Which read of an element is the object of a member or a method: it
+    /// traps where nothing is there, as this would.
+    receiver: usize,
     name: String,
     kind: Kind,
     /// The class of `this`, in methods and constructors.
@@ -897,7 +978,7 @@ struct Func {
     /// the end of an array: TypeScript takes them for elements.
     past_end: HashSet<String>,
     /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
-    each_of: Vec<Option<(String, ast::Expr)>>,
+    each_of: Vec<Option<records::Each>>,
     /// The only strings that parameters and what is captured (by name), and
     /// constants (by key), can have, as `Class::strings`.
     param_strings: HashMap<String, Vec<String>>,
@@ -951,6 +1032,7 @@ impl Func {
             this_given: None,
             raw: false,
             opt: 0,
+            receiver: 0,
             missing: Default::default(),
             present: None,
             arms_missing: records::Missing::Trap,
@@ -1073,10 +1155,7 @@ impl<'a> Compiler<'a> {
                 self.decls.insert(f.ident.sym.to_string(), &f.function);
             }
         }
-        self.declare_classes(&stmts)?;
-        let mut inside = narrow::AssignedInside::default();
-        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
-        self.assigned_inside = inside.vars;
+        // Before the classes, which can name `typeof x`.
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
                 for d in &v.decls {
@@ -1086,8 +1165,16 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        match self.declare_classes(&stmts) {
+            // `f!: typeof x`: as for functions below.
+            Err(e) if !self.used_early.borrow().is_empty() => _ = self.late_error.get_or_insert(e),
+            r => r?,
+        }
+        let mut inside = narrow::AssignedInside::default();
+        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
+        self.assigned_inside = inside.vars;
         // Signatures first, so calls may come before the declaration.
-        let mut later = None;
+        let mut later = self.late_error.take();
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 if f.function.type_params.is_some() {
@@ -1131,6 +1218,8 @@ impl<'a> Compiler<'a> {
         let mut parts = top.split(worker);
         self.workers = top.iter().filter(|s| worker(s)).count();
         let mut starts = Vec::new();
+        self.top_groups = self.spec.guesses.keys().filter_map(|k| k.strip_prefix(GROUP)).map(String::from).collect();
+        self.top_groups.sort();
         let mut start = Func::new("_start", Kind::Plain, Ty::Void);
         self.begin_body(&mut start, parts.next().expect("the program's"));
         let mut globals = String::new();
@@ -1147,9 +1236,14 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
+                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d));
                         let ty = match &d.init {
                             Some(init) => {
-                                let missing = start.tested.missing(&name);
+                                let mut missing = start.tested.missing(&name);
+                                let group = missing == records::Missing::Trap && ann.is_none() && v.kind == ast::VarDeclKind::Const && self.is_group(&mut start, init)?;
+                                if group {
+                                    missing = records::Missing::Undefined;
+                                }
                                 // A function can call itself by its name.
                                 // So can one that is given to another function.
                                 let shown = match ann {
@@ -1167,6 +1261,13 @@ impl<'a> Compiler<'a> {
                                 let ty = ann.unwrap_or(got);
                                 if !self.assigned_inside.contains(&name) {
                                     self.narrow_stored(&mut start, format!("$g_{name}"), ty, got);
+                                }
+                                if group {
+                                    // Read as in a function, where it is
+                                    // missed only by what needs a string.
+                                    start.narrow_to(vec![(format!("$g_{name}"), Ty::Str)]);
+                                    start.perhaps.insert(name.clone());
+                                    self.top_groups.push(name.clone());
                                 }
                                 if v.kind == ast::VarDeclKind::Const {
                                     self.note_never_true(&mut start, format!("$g_{name}"), got, init);
@@ -1187,6 +1288,14 @@ impl<'a> Compiler<'a> {
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
                         if self.named_guess(&name).is_some_and(|t| t != ty) {
+                            // What it gives may have been found too early,
+                            // once: `const f = async () => ...`.
+                            let again = format!("{name} again");
+                            if !self.in_javascript && !self.spec.guesses.contains_key(&again) {
+                                let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+                                self.spec.guesses.insert(again, key.clone());
+                                self.spec.guesses.insert(name.clone(), key);
+                            }
                             return self.err(d.span, format!("`{name}` is used before it is declared, and needs a type"));
                         }
                         let _ = writeln!(
@@ -1203,7 +1312,8 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         start.emit(&format!("global.set $g_{name}"));
-                        self.globals.insert(name, ty);
+                        self.globals.insert(name.clone(), ty);
+                        self.note_filled(&start, &name, d, true);
                     }
                 }
                 s => self.stmt(&mut start, s)?,
@@ -1275,6 +1385,15 @@ impl<'a> Compiler<'a> {
                     self.compile_instances(&mut out, &mut instances)?;
                     continue;
                 }
+                // Fields that are read through another type, as those of a
+                // `Handler<string>` as a `Handler<any>`, can need adapters,
+                // and these can need more of what is above.
+                if !self.in_javascript && !self.accesses.borrow().is_empty() {
+                    self.access_funcs()?;
+                    if taken < self.takes.borrow().len() {
+                        continue;
+                    }
+                }
                 break;
             };
             let f = self.decls[&name];
@@ -1309,6 +1428,7 @@ impl<'a> Compiler<'a> {
         out.push_str(&self.view_funcs());
         out.push_str(&self.string_runtime());
         out.push_str(&self.closure_funcs());
+        begun::add(&mut out);
         opt::add(&mut out);
         if out.contains("call $fn_is") {
             out.push_str(Self::FN_IS);
@@ -1317,6 +1437,7 @@ impl<'a> Compiler<'a> {
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }
+        out = strings::texts_as_any(out, self.lost_strings());
         // Types last: arrays are added as they are met.
         let mut types = self.types();
         if ["$undef", "$Und"].iter().any(|n| out.contains(n) || types.contains(n)) {
@@ -1374,7 +1495,14 @@ impl<'a> Compiler<'a> {
                 (Ok(_), Some(init)) => {
                     let mut func = Func::new("_start", Kind::Plain, Ty::Void);
                     self.begin_body(&mut func, &**init);
-                    self.aside(&mut func, init)
+                    if self.is_group(&mut func, init).unwrap_or(false) {
+                        // Functions read it as a string (`begin_body`).
+                        let key = self.ty_key(Ty::Str);
+                        self.spec.guesses.insert(format!("{GROUP}{name}"), key);
+                        Ok((self.union_of(vec![Ty::Str, Ty::Undef]), String::new()))
+                    } else {
+                        self.aside(&mut func, init)
+                    }
                 }
                 (Ok(_), None) => self.err(d.span, format!("`{name}` needs a type")),
                 (Err(e), _) => Err(e),
@@ -1822,6 +1950,13 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+        if self.is_begun_null(want, got) {
+            // `n = n.next`, which can be `null`, of an object that began empty.
+            let t = func.temp(got);
+            func.emit(&format!("local.tee {t}\nglobal.get $undef\nref.eq\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
+            self.take(func, want);
+            return Ok(());
+        }
         self.check(span, want, got)?;
         self.flow(want, got);
         if self.other_function(want, got) {
@@ -1912,9 +2047,12 @@ impl<'a> Compiler<'a> {
         func.dead = false;
         let mut r = self.stmt_in(func, s);
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
-        if let (Err(e), false, false) = (&r, self.unsure.is_empty(), self.in_javascript) {
+        if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             func.scopes.truncate(scopes);
+            if self.may_be_filled() {
+                self.fill_inside(func, s);
+            }
             r = Ok(());
         }
         self.in_javascript = before;
@@ -1942,6 +2080,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
+                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -1987,6 +2126,9 @@ impl<'a> Compiler<'a> {
                                     perhaps = Some(self.non_nullish_undefined(got)).filter(|t| *t != got);
                                     func.perhaps.insert(name.clone());
                                 }
+                                if group && !self.in_javascript && !func.name.starts_with("__") {
+                                    func.perhaps.insert(name.clone());
+                                }
                                 got
                             };
                             stored = got;
@@ -2015,6 +2157,7 @@ impl<'a> Compiler<'a> {
                             self.evolving.insert((func.name.clone(), key), evolving_name(&func.name, d.span));
                         }
                     }
+                    self.note_filled(func, &name, d, false);
                     self.note_variable(func, &name, d);
                     self.note_link(func, &name, v.kind, d);
                     if d.init.is_some() {
@@ -2145,10 +2288,10 @@ impl<'a> Compiler<'a> {
             }
             S::While(w) => self.lp(func, None, Some(&w.test), None, &w.body, None, &[])?,
             S::For(f) => {
-                let each = f.test.as_deref().and_then(records::each_of);
+                let each = records::each_of(f);
                 // Not where the body moves on by itself, or changes the array's variable.
                 let set = captures::assigned(&*f.body);
-                let same = |(i, xs): &(String, ast::Expr)| !set.contains(i) && !matches!(strip(xs), ast::Expr::Ident(x) if set.contains(&*x.sym));
+                let same = |e: &records::Each| !set.contains(&e.i) && !matches!(strip(&e.xs), ast::Expr::Ident(x) if set.contains(&*x.sym));
                 func.each_of.push(each.filter(same));
                 func.scopes.push(HashMap::new());
                 // The cells of `let` variables that closures capture: each
@@ -2527,6 +2670,7 @@ impl<'a> Compiler<'a> {
 
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
         use ast::AssignOp as A;
+        self.fill_by_store(func, a);
         match a.op {
             A::AndAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalAnd, keep),
             A::OrAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalOr, keep),
@@ -2932,7 +3076,8 @@ impl<'a> Compiler<'a> {
                 Ty::Bool => func.emit("call $rt_bool"),
                 Ty::Str if self.spec.null_strings => {
                     let t = func.temp(Ty::Str);
-                    func.emit(&format!("local.tee {t}\nref.is_null\nif\ni32.const 8201\ni32.const 4\ncall $rt_str\nelse\nlocal.get {t}\ncall $str_print\nend"));
+                    let (at, len) = if self.lost_strings() { (8205, 9) } else { (8201, 4) };
+                    func.emit(&format!("local.tee {t}\nref.is_null\nif\ni32.const {at}\ni32.const {len}\ncall $rt_str\nelse\nlocal.get {t}\ncall $str_print\nend"));
                 }
                 Ty::Str => func.emit("call $str_print"),
                 Ty::Union(u) if self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Str | Ty::Bool | Ty::Null | Ty::Undef)) => {
@@ -3096,14 +3241,30 @@ impl<'a> Compiler<'a> {
                 // `null as unknown as string`
                 if let (Ty::Str, false, ast::Expr::Lit(ast::Lit::Null(_))) = (want, self.in_javascript, desugar::uncast(&a.expr)) {
                     self.spec.null_strings = true;
+                    self.spec.null_casts = true;
                     func.emit("ref.null none");
                     return Ok(Ty::Str);
                 }
-                let mut got = self.expr_hint(func, &a.expr, Some(want))?;
+                let begins = self.begins(func, &a.expr, want);
+                let before = std::mem::replace(&mut self.beginning, begins);
+                let got = self.expr_hint(func, if begins { desugar::uncast(&a.expr) } else { &a.expr }, Some(want));
+                self.beginning = before;
+                let mut got = got?;
                 if let (Ty::Arr(w), Ty::Arr(g)) = (want, got) {
                     // `Object.entries(o) as [string, any][]`
                     if want != got && !self.assignable(want, got) && !self.same_fields(self.elem(w), self.elem(g)) {
                         got = self.fresh_as(func, &a.expr, true, want, got)?;
+                    }
+                }
+                // `Object.fromEntries(all) as Record<string, number>`: nothing
+                // else has the record, so it can become another one.
+                if let (Some(to), Some(from), false) = (self.record_value(want), self.record_value(got), self.in_javascript) {
+                    let made = matches!(strip(&a.expr), E::Call(c) if is_member(&c.callee, "Object", "fromEntries")) || self.last_casts.contains(&a.span.lo.0)
+                        || matches!(strip(&a.expr), E::Seq(s) if applied::is_last_use(s));
+                    if made && want != got && self.is_unknown(from) && !self.is_unknown(to) && !func.name.starts_with("__") {
+                        let from = [to, from];
+                        self.with_value(func, a.span, got, |this, func, x| this.library_of(func, a.span, "__recordAs", vec![x], &from))?;
+                        return Ok(want);
                     }
                 }
                 self.cast(func, a.span, want, got)
@@ -3324,6 +3485,14 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `providers.get(key) as Provider<T> | undefined` of a
+            // `Provider<any>` (`instances.rs`).
+            _ if !self.in_javascript && self.copied_instance(self.non_nullish(got), self.non_nullish(want)) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
             _ if self.assignable(want, got) => {
                 self.coerce(func, span, want, got)?;
                 Ok(want)
@@ -3337,6 +3506,7 @@ impl<'a> Compiler<'a> {
             // `name as string` of a `string | null` may still be `null`.
             (Ty::Str, Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.members(u).contains(&Ty::Null) && self.assignable(got, Ty::Str) => {
                 self.spec.null_strings = true;
+                self.spec.null_casts = true;
                 func.emit("ref.cast (ref null $S)");
                 Ok(want)
             }
@@ -3510,6 +3680,11 @@ impl<'a> Compiler<'a> {
         right: &ast::Expr,
     ) -> R<Ty> {
         use ast::BinaryOp as B;
+        if self.as_nan(func, right, op != B::Add || l.numeric() || l == Ty::Opt) {
+            func.missing = records::Missing::NaN;
+        } else if op == B::Add && l == Ty::Str && self.may_be_past_end(func, right, true) {
+            func.missing = records::Missing::Undefined;
+        }
         let (mut r, mut code) = self.aside_opt(func, right)?;
         let mut l = l;
         if let Some(ty) = self.big_binary(func, span, op, l, (r, &code))? {
@@ -3906,7 +4081,13 @@ impl<'a> Compiler<'a> {
                 if let Some(missing) = self.beside_literal(func, b).filter(|_| !li) {
                     func.missing = missing;
                 }
+                if order && self.as_nan(func, &b.left, !li) {
+                    func.missing = records::Missing::NaN;
+                }
                 let (l, left) = self.side(func, &b.left, li)?;
+                if order && self.as_nan(func, &b.right, !ri) {
+                    func.missing = records::Missing::NaN;
+                }
                 let (r, right) = self.side(func, &b.right, ri)?;
                 if l.numeric() && r.numeric() {
                     func.code.push_str(&left);
@@ -3940,6 +4121,16 @@ impl<'a> Compiler<'a> {
         if lack_l {
             func.missing = records::Missing::Undefined;
         }
+        let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
+        if (compares || matches!(b.op, B::Add | B::Sub | B::Mul | B::Div | B::Mod)) && self.as_nan(func, &b.left, true) {
+            if b.op != B::Add || matches!(self.type_aside(func, &b.right), Ok(t) if t.numeric() || t == Ty::Opt) {
+                func.missing = records::Missing::NaN;
+            }
+        }
+        // `xs[i] + "a"` shows `undefined`.
+        if b.op == B::Add && func.missing == records::Missing::Trap && self.may_be_past_end(func, &b.left, true) && self.type_aside(func, &b.right) == Ok(Ty::Str) {
+            func.missing = records::Missing::Undefined;
+        }
         let mut l = match self.beside_literal(func, b) {
             Some(missing) => self.expr_missing(func, &b.left, missing)?,
             None => self.expr_opt(func, &b.left)?,
@@ -3962,9 +4153,11 @@ impl<'a> Compiler<'a> {
         if lack_r {
             func.missing = records::Missing::Undefined;
         }
+        if compares && self.as_nan(func, &b.right, l.numeric() || l == Ty::Opt) {
+            func.missing = records::Missing::NaN;
+        }
         let (mut r, mut code) = self.aside_opt(func, &b.right)?;
         if l == Ty::Opt || r == Ty::Opt {
-            let compares = matches!(b.op, B::Lt | B::LtEq | B::Gt | B::GtEq);
             let equal = matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq);
             if (l, r) == (Ty::Opt, Ty::Opt) && equal {
                 func.code.push_str(&code);
@@ -4215,7 +4408,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        self.fill_by_call(func, c);
         let got = self.call_one(func, c)?;
+        if !narrow::keeps_elements(c) {
+            narrow::forget_elements(func);
+        }
         self.picked(func, c, got)
     }
 
@@ -4511,8 +4708,9 @@ impl<'a> Compiler<'a> {
                 self.spec.num_params.insert((callee.clone(), i));
             }
             // A default, which is a constant, takes the place of `undefined`.
-            if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
-                if self.takes_undefined(got) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
+            if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") && func.name.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
+                let lost = got == Ty::Str && want == Ty::Str && self.lost_strings() && !callee.starts_with("__") && matches!(strip(a), ast::Expr::Ident(_) | ast::Expr::Member(_));
+                if (self.takes_undefined(got) || lost) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
                     self.or_constant(func, a.span(), (want, got), value)?;
                     continue;
                 }
@@ -5027,7 +5225,8 @@ mod tests {
         fails("let s = 'x'.anchor();", "string has no method `anchor` yet");
         fails("missing();", "`missing` is not a function");
         fails("const p = { x: 1 };\ndelete p.x;", "`delete` is only supported on records yet");
-        fails("const p = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
+        fails("type P = { x: number };\nconst p: P = { x: 1 };\nlet r: Record<string, number> = p;", "expected Record<string, number>");
+        ok("const p = { x: 1 };\nlet r: Record<string, number> = p;");
         fails("const k = 1;\nenum E { A = k }", "the value of an enum's member must be a constant");
         fails("function f(a: number, b: number = 1): number { return a + b; }\nf();", "`f` takes 1 to 2 arguments");
         ok("function none<T>(): T[] { return []; }\nnone();");

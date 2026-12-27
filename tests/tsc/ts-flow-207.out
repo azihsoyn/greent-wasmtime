@@ -1,0 +1,9 @@
+P /a { body: { t: 'a' } }
+P /b { body: { t: 'f', g: [ 'x' ] }, headers: { Cookie: 'x' } }
+G /c undefined
+[ [ 'P', { body: [Object] } ], [ 'P', { body: [Object] } ] ]
+2 [ 'P', { headers: { Cookie: 'x' } } ]
+2 [ 'P', { headers: { Cookie: 'x' }, body: 1 } ]
+x 0 z 3
+1/0 a/b
+3 1

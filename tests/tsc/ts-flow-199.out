@@ -1,0 +1,12 @@
+show Ada Lovelace
+hide Ada Lovelace
+show Grace Lovelace
+hide Grace Lovelace
+show Alan Turing (41)
+hide Alan Turing (41)
+show Alan Turing (41)
+hide Alan Turing (41)
+show Alan Turing (42)
+hide Alan Turing (42)
+3 5 Alan x 1 42
+{ first: 'Alan', last: 'x', kind: 'person' }

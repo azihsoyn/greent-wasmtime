@@ -119,6 +119,47 @@ fn declare(kind: ast::VarDeclKind, name: &str, ty: Option<ast::TsType>, init: Op
     ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind, decls: vec![d], ..Default::default() })))
 }
 
+/// `Array.fromAsync(xs, f)` as `(async () => { const all = []; let i = 0; for
+/// await (const x of xs) all.push(await f(x, i++)); return all; })()`.
+pub(super) struct FromAsync;
+
+impl VisitMut for FromAsync {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = e else { return };
+        if !super::is_member(&c.callee, "Array", "fromAsync") || !matches!(c.args.len(), 1 | 2) || c.args.iter().any(|a| a.spread.is_some()) {
+            return;
+        }
+        let span = c.span;
+        let mut args = std::mem::take(&mut c.args).into_iter().map(|a| *a.expr);
+        let (xs, f) = (args.next().expect("counted above"), args.next());
+        const NAMES: [&str; 4] = ["%all", "%at", "%item", "%made"];
+        let [all, at, item, made] = NAMES;
+        let paren = |e: ast::Expr| ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(e) });
+        let mut stmts = vec![declare(ast::VarDeclKind::Const, all, None, Some(super::library::array_lit(&[], span)), span)];
+        let mut inner = Vec::new();
+        let mut value = ident(item, span);
+        if let Some(f) = f {
+            let zero = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: 0.0, raw: None }));
+            stmts.push(declare(ast::VarDeclKind::Let, at, None, Some(zero), span));
+            let next = ast::Expr::Update(ast::UpdateExpr { span, op: ast::UpdateOp::PlusPlus, prefix: false, arg: Box::new(ident(at, span)) });
+            // As many as a function written here takes.
+            let one = matches!(strip(&f), ast::Expr::Arrow(a) if matches!(a.params[..], [ast::Pat::Ident(_) | ast::Pat::Object(_) | ast::Pat::Array(_)]));
+            let given = if one { vec![value] } else { vec![value, next] };
+            let got = ast::Expr::Await(ast::AwaitExpr { span, arg: Box::new(call(paren(f), given, span)) });
+            inner.push(declare(ast::VarDeclKind::Const, made, None, Some(got), span));
+            value = ident(made, span);
+        }
+        inner.push(effect(method(all, "push", vec![value], span)));
+        let ast::Stmt::Decl(ast::Decl::Var(left)) = declare(ast::VarDeclKind::Const, item, None, None, span) else { unreachable!() };
+        stmts.push(ast::Stmt::ForOf(ast::ForOfStmt { span, is_await: true, left: ast::ForHead::VarDecl(left), right: Box::new(xs), body: Box::new(block(inner, span)) }));
+        stmts.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident(all, span))) }));
+        let body = Box::new(ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() }));
+        let arrow = ast::ArrowExpr { span, is_async: true, body, ..Default::default() };
+        *e = call(paren(ast::Expr::Arrow(arrow)), Vec::new(), span);
+    }
+}
+
 /// Whether reading `e` twice is the same as reading it once.
 fn plain(e: &ast::Expr) -> bool {
     match strip(e) {
@@ -1177,7 +1218,7 @@ impl<'a> Compiler<'a> {
         Some(self.key_ty(&key))
     }
 
-    fn guess_key(&self, name: &str) -> String {
+    pub(super) fn guess_key(&self, name: &str) -> String {
         let env = self.type_env.borrow();
         let mut of: Vec<String> = env.last().map_or(Vec::new(), |e| e.iter().filter(|(k, _)| !k.starts_with('%')).map(|(k, t)| format!("{k}={}", self.tn(*t))).collect());
         of.sort();

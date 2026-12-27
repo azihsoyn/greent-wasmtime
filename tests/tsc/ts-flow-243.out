@@ -1,0 +1,52 @@
+<div id="app" hidden>
+  <h1>
+    Todo &lt;1>
+     (
+    0
+    )
+  </h1>
+  <ul/>
+  foot &amp; er
+</div>
+props 0 [{"hidden":false},[]]
+replace 0.0.2 1
+insert 0.1.0 <li>milk</li>
+--
+props 0 [{},[]]
+replace 0.0.2 3
+insert 0.1.1 <li>eggs</li>
+insert 0.1.2 <li>tea</li>
+--
+props 0 [{},[]]
+move 0.1 1->0
+move 0.1 2->1
+move 0.1 0->2
+props 0.1.2 [{"class":"done"},[]]
+insert 0.1.2.1 <b>ok</b>
+--
+props 0 [{},[]]
+replace 0.0.0 Done
+--
+<div id="app">
+  <h1>
+    Done
+     (
+    3
+    )
+  </h1>
+  <ul>
+    <li>
+      eggs
+    </li>
+    <li>
+      tea
+    </li>
+    <li class="done">
+      milk
+      <b>
+        ok
+      </b>
+    </li>
+  </ul>
+  foot &amp; er
+</div>

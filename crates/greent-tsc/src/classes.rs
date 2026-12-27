@@ -391,179 +391,199 @@ impl<'a> Compiler<'a> {
             }
         }
         for id in order {
-            if self.classes[id].object.is_some() {
-                self.declare_object_fields(id)?;
-                continue;
-            }
-            let class = self.classes[id].decl;
-            if let Some(p) = self.classes[id].parent {
-                self.classes[id].literals = self.classes[p].literals.clone();
-                self.classes[id].strings = self.classes[p].strings.clone();
-            }
-            self.type_env.borrow_mut().push(self.classes[id].env.clone());
-            let mut ctor_rest = self.classes[id].parent.is_some_and(|p| self.classes[p].ctor_rest);
-            let (mut fields, mut methods, mut generic, mut ctor) = match self.classes[id].parent {
-                Some(p) => {
-                    let p = &self.classes[p];
-                    (p.fields.clone(), p.methods.clone(), p.generic_methods.clone(), p.ctor.clone())
+            let depth = self.type_env.borrow().len();
+            match self.declare_members(id) {
+                // `f!: typeof x`: the other classes help to find the type.
+                Err(e) if !self.used_early.borrow().is_empty() => {
+                    self.type_env.borrow_mut().truncate(depth);
+                    self.late_error.get_or_insert(e);
                 }
-                None => (Vec::new(), Default::default(), Default::default(), Vec::new()),
-            };
-            for m in &class.body {
-                match m {
-                    ast::ClassMember::ClassProp(p) => {
-                        let ast::PropName::Ident(key) = &p.key else {
-                            return self.err(p.span, "a field needs a plain name");
-                        };
-                        if p.is_static {
-                            return self.err(p.span, "static fields are not supported yet");
-                        }
-                        // `readonly kind = "a"` for the parent's `kind: string`:
-                        // the same field, which gets another value.
-                        let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
-                        if let (Some(old), true) = (old, p.value.is_some() || p.declare) {
-                            let new = match &p.type_ann {
-                                Some(t) => self.ty(&t.type_ann)?,
-                                None => old,
-                            };
-                            if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
-                                if let Some(t) = &p.type_ann {
-                                    let literals = self.literals(&t.type_ann, 0);
-                                    self.classes[id].literals.insert(key.sym.to_string(), literals);
-                                }
-                                continue;
-                            }
-                        }
-                        // `x = new C(y)`, whose text does not say what type
-                        // arguments the generic class `C` gets.
-                        let inferred = matches!(p.value.as_deref().map(super::strip), Some(ast::Expr::New(n))
-                            if n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(c) if self.generic_classes.contains_key(&*c.sym)
-                                && matches!(p.type_ann.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsTypeRef(r)) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(t) if t.span == c.span))));
-                        let mut ty = match (p.type_ann.as_ref().filter(|_| !inferred), &p.value) {
-                            (Some(t), _) => self.ty(&t.type_ann)?,
-                            // What its initializer is, once an earlier compile has found it.
-                            (None, Some(init)) => {
-                                let name = format!("{}.{}", self.classes[id].name, key.sym);
-                                let known = self.named_guess(&name);
-                                // One with a promise may have been found before
-                                // what the promise gives.
-                                if known.is_none_or(|t| self.relearn && self.tn(t).contains("Promise<")) {
-                                    self.untyped_fields.push((id, name, init));
-                                }
-                                known.unwrap_or(Ty::Undef)
-                            }
-                            (None, None) => return self.err(p.span, "a field needs a type"),
-                        };
-                        if p.is_optional {
-                            ty = self.optional(ty);
-                        }
-                        if matches!(ty, Ty::Void | Ty::Null)
-                            || fields.iter().any(|(f, _)| *f == *key.sym)
-                        {
-                            return self.err(
-                                p.span,
-                                format!("the field `{}` cannot be declared here", key.sym),
-                            );
-                        }
-                        let literals = p.type_ann.as_ref().map_or(Vec::new(), |t| self.literals(&t.type_ann, 0));
-                        if !p.is_optional && !literals.is_empty() {
-                            self.classes[id].literals.insert(key.sym.to_string(), literals);
-                        }
-                        let strings = p.type_ann.as_ref().map_or(Vec::new(), |t| self.only_strings(&t.type_ann));
-                        if !strings.is_empty() {
-                            self.classes[id].strings.insert(key.sym.to_string(), strings);
-                        }
-                        // An int32 until a store shows otherwise (`Spec::num_fields`).
-                        let key = (self.classes[id].name.clone(), key.sym.to_string());
-                        let ty = if ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { ty };
-                        fields.push((key.1, ty));
-                    }
-                    ast::ClassMember::Method(m) if m.function.body.is_none() && !m.is_abstract => {}
-                    ast::ClassMember::Method(m) => {
-                        let ast::PropName::Ident(key) = &m.key else {
-                            return self.err(m.span, "a method needs a plain name");
-                        };
-                        if m.is_static || m.kind != ast::MethodKind::Method {
-                            return self.err(
-                                m.span,
-                                "static methods, getters and setters are not supported yet",
-                            );
-                        }
-                        let name = key.sym.to_string();
-                        if fields.iter().any(|(f, _)| *f == name) {
-                            return self.err(m.span, format!("`{name}` is a field"));
-                        }
-                        if m.function.type_params.is_some() {
-                            self.declare_generic_method(id, m, &name, &mut methods, &mut generic)?;
-                            continue;
-                        }
-                        if generic.contains_key(&name) {
-                            return self.err(m.span, format!("`{name}` overrides a method with another signature"));
-                        }
-                        let mut sig = self.signature(&m.function)?;
-                        let root = match self.classes[id].parent {
-                            Some(p) if methods.contains_key(&name) => self.method_root(p, &name),
-                            _ => id,
-                        };
-                        self.int_params(&format!("{}.{name}", self.classes[root].name), &mut sig.params);
-                        if let Some((old, def)) = methods.get(&name) {
-                            if *def == id {
-                                return self.err(m.span, format!("`{name}` is declared twice"));
-                            }
-                            if gives_this(&m.function) {
-                                sig.ret = old.ret;
-                            }
-                            if sig.infer {
-                                (sig.ret, sig.infer) = (old.ret, old.infer);
-                            }
-                            // What is overridden does not say what it gives,
-                            // and this does: it is the type of them all.
-                            let own = matches!(sig.ret, Ty::Obj(c) if self.classes[c].object.is_none() && self.classes[c].generic.is_none());
-                            if old.infer && !sig.infer && old.params == sig.params && sig.ret != Ty::Void && !own && !self.in_javascript {
-                                for k in 0..self.classes.len() {
-                                    if self.classes[k].methods.get(&name).is_some_and(|(s, _)| s.infer) && self.method_root(k, &name) == root {
-                                        let (s, _) = self.classes[k].methods.get_mut(&name).expect("just seen");
-                                        (s.ret, s.infer) = (sig.ret, false);
-                                    }
-                                }
-                                methods.insert(name, (sig, id));
-                                continue;
-                            }
-                            if (old.params != sig.params || old.ret != sig.ret) && !self.stands_for(&sig, old) {
-                                return self.err(
-                                    m.span,
-                                    format!("`{name}` overrides a method with another signature"),
-                                );
-                            }
-                        }
-                        methods.insert(name, (sig, id));
-                    }
-                    ast::ClassMember::Constructor(c) => {
-                        ctor.clear();
-                        ctor_rest = matches!(c.params.last(), Some(ast::ParamOrTsParamProp::Param(p)) if matches!(p.pat, ast::Pat::Rest(_)));
-                        for p in &c.params {
-                            let ast::ParamOrTsParamProp::Param(p) = p else {
-                                return self
-                                    .err(c.span, "parameter properties are not supported yet");
-                            };
-                            match self.binding(&p.pat)? {
-                                (_, Some(ty)) if !matches!(ty, Ty::Void | Ty::Null) => {
-                                    ctor.push(ty)
-                                }
-                                _ => return self.err(p.span, "a parameter needs a type"),
-                            }
-                        }
-                        self.int_params(&format!("{}.constructor", self.classes[id].name), &mut ctor);
-                    }
-                    ast::ClassMember::Empty(_) => {}
-                    m => return self.err(m.span(), "this class member is not supported yet"),
-                }
+                r => r?,
             }
-            let c = &mut self.classes[id];
-            (c.fields, c.methods, c.generic_methods, c.ctor, c.ctor_rest) = (fields, methods, generic, ctor, ctor_rest);
-            self.type_env.borrow_mut().pop();
         }
         (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
+    }
+
+    /// The fields and methods of class `id`, whose parent has its own.
+    fn declare_members(&mut self, id: usize) -> R<()> {
+        if self.classes[id].object.is_some() {
+            return self.declare_object_fields(id);
+        }
+        let class = self.classes[id].decl;
+        if let Some(p) = self.classes[id].parent {
+            self.classes[id].literals = self.classes[p].literals.clone();
+            self.classes[id].strings = self.classes[p].strings.clone();
+        }
+        self.type_env.borrow_mut().push(self.classes[id].env.clone());
+        let mut ctor_rest = self.classes[id].parent.is_some_and(|p| self.classes[p].ctor_rest);
+        let (mut fields, mut methods, mut generic, mut ctor) = match self.classes[id].parent {
+            Some(p) => {
+                let p = &self.classes[p];
+                (p.fields.clone(), p.methods.clone(), p.generic_methods.clone(), p.ctor.clone())
+            }
+            None => (Vec::new(), Default::default(), Default::default(), Vec::new()),
+        };
+        for m in &class.body {
+            match m {
+                ast::ClassMember::ClassProp(p) => {
+                    let ast::PropName::Ident(key) = &p.key else {
+                        return self.err(p.span, "a field needs a plain name");
+                    };
+                    if p.is_static {
+                        return self.err(p.span, "static fields are not supported yet");
+                    }
+                    // `readonly kind = "a"` for the parent's `kind: string`:
+                    // the same field, which gets another value.
+                    let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
+                    if let (Some(old), true) = (old, p.value.is_some() || p.declare) {
+                        let new = match &p.type_ann {
+                            Some(t) => self.ty(&t.type_ann)?,
+                            None => old,
+                        };
+                        if new == old || (new.numeric() && old.numeric()) || self.assignable(old, new) {
+                            if let Some(t) = &p.type_ann {
+                                let literals = self.literals(&t.type_ann, 0);
+                                self.classes[id].literals.insert(key.sym.to_string(), literals);
+                            }
+                            continue;
+                        }
+                    }
+                    // `x = new C(y)`, whose text does not say what type
+                    // arguments the generic class `C` gets.
+                    let inferred = matches!(p.value.as_deref().map(super::strip), Some(ast::Expr::New(n))
+                        if n.type_args.is_none() && matches!(&*n.callee, ast::Expr::Ident(c) if self.generic_classes.contains_key(&*c.sym)
+                            && matches!(p.type_ann.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsTypeRef(r)) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(t) if t.span == c.span))));
+                    let mut ty = match (p.type_ann.as_ref().filter(|_| !inferred), &p.value) {
+                        (Some(t), _) => self.ty(&t.type_ann)?,
+                        // What its initializer is, once an earlier compile has found it.
+                        (None, Some(init)) => {
+                            let name = format!("{}.{}", self.classes[id].name, key.sym);
+                            let known = self.named_guess(&name);
+                            // One with a promise may have been found before
+                            // what the promise gives.
+                            if known.is_none_or(|t| self.relearn && self.tn(t).contains("Promise<")) {
+                                self.untyped_fields.push((id, name, init));
+                            }
+                            known.unwrap_or(Ty::Undef)
+                        }
+                        (None, None) => return self.err(p.span, "a field needs a type"),
+                    };
+                    if p.is_optional {
+                        ty = self.optional(ty);
+                    }
+                    if matches!(ty, Ty::Void | Ty::Null)
+                        || fields.iter().any(|(f, _)| *f == *key.sym)
+                    {
+                        return self.err(
+                            p.span,
+                            format!("the field `{}` cannot be declared here", key.sym),
+                        );
+                    }
+                    let literals = p.type_ann.as_ref().map_or(Vec::new(), |t| self.literals(&t.type_ann, 0));
+                    if !p.is_optional && !literals.is_empty() {
+                        self.classes[id].literals.insert(key.sym.to_string(), literals);
+                    }
+                    let strings = p.type_ann.as_ref().map_or(Vec::new(), |t| self.only_strings(&t.type_ann));
+                    if !strings.is_empty() {
+                        self.classes[id].strings.insert(key.sym.to_string(), strings);
+                    }
+                    // An int32 until a store shows otherwise (`Spec::num_fields`).
+                    let key = (self.classes[id].name.clone(), key.sym.to_string());
+                    let ty = if ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { ty };
+                    fields.push((key.1, ty));
+                }
+                ast::ClassMember::Method(m) if m.function.body.is_none() && !m.is_abstract => {}
+                ast::ClassMember::Method(m) => {
+                    let ast::PropName::Ident(key) = &m.key else {
+                        return self.err(m.span, "a method needs a plain name");
+                    };
+                    if m.is_static || m.kind != ast::MethodKind::Method {
+                        return self.err(
+                            m.span,
+                            "static methods, getters and setters are not supported yet",
+                        );
+                    }
+                    let name = key.sym.to_string();
+                    if fields.iter().any(|(f, _)| *f == name) {
+                        return self.err(m.span, format!("`{name}` is a field"));
+                    }
+                    if m.function.type_params.is_some() {
+                        self.declare_generic_method(id, m, &name, &mut methods, &mut generic)?;
+                        continue;
+                    }
+                    if generic.contains_key(&name) {
+                        return self.err(m.span, format!("`{name}` overrides a method with another signature"));
+                    }
+                    let mut sig = match self.signature(&m.function) {
+                        // `typeof x`, as for functions (`lib.rs`).
+                        Err(e) if !self.used_early.borrow().is_empty() => {
+                            self.late_error.get_or_insert(e);
+                            continue;
+                        }
+                        sig => sig?,
+                    };
+                    let root = match self.classes[id].parent {
+                        Some(p) if methods.contains_key(&name) => self.method_root(p, &name),
+                        _ => id,
+                    };
+                    self.int_params(&format!("{}.{name}", self.classes[root].name), &mut sig.params);
+                    if let Some((old, def)) = methods.get(&name) {
+                        if *def == id {
+                            return self.err(m.span, format!("`{name}` is declared twice"));
+                        }
+                        if gives_this(&m.function) {
+                            sig.ret = old.ret;
+                        }
+                        if sig.infer {
+                            (sig.ret, sig.infer) = (old.ret, old.infer);
+                        }
+                        // What is overridden does not say what it gives,
+                        // and this does: it is the type of them all.
+                        let own = matches!(sig.ret, Ty::Obj(c) if self.classes[c].object.is_none() && self.classes[c].generic.is_none());
+                        if old.infer && !sig.infer && old.params == sig.params && sig.ret != Ty::Void && !own && !self.in_javascript {
+                            for k in 0..self.classes.len() {
+                                if self.classes[k].methods.get(&name).is_some_and(|(s, _)| s.infer) && self.method_root(k, &name) == root {
+                                    let (s, _) = self.classes[k].methods.get_mut(&name).expect("just seen");
+                                    (s.ret, s.infer) = (sig.ret, false);
+                                }
+                            }
+                            methods.insert(name, (sig, id));
+                            continue;
+                        }
+                        if (old.params != sig.params || old.ret != sig.ret) && !self.stands_for(&sig, old) {
+                            return self.err(
+                                m.span,
+                                format!("`{name}` overrides a method with another signature"),
+                            );
+                        }
+                    }
+                    methods.insert(name, (sig, id));
+                }
+                ast::ClassMember::Constructor(c) => {
+                    ctor.clear();
+                    ctor_rest = matches!(c.params.last(), Some(ast::ParamOrTsParamProp::Param(p)) if matches!(p.pat, ast::Pat::Rest(_)));
+                    for p in &c.params {
+                        let ast::ParamOrTsParamProp::Param(p) = p else {
+                            return self
+                                .err(c.span, "parameter properties are not supported yet");
+                        };
+                        match self.binding(&p.pat)? {
+                            (_, Some(ty)) if !matches!(ty, Ty::Void | Ty::Null) => {
+                                ctor.push(ty)
+                            }
+                            _ => return self.err(p.span, "a parameter needs a type"),
+                        }
+                    }
+                    self.int_params(&format!("{}.constructor", self.classes[id].name), &mut ctor);
+                }
+                ast::ClassMember::Empty(_) => {}
+                m => return self.err(m.span(), "this class member is not supported yet"),
+            }
+        }
+        let c = &mut self.classes[id];
+        (c.fields, c.methods, c.generic_methods, c.ctor, c.ctor_rest) = (fields, methods, generic, ctor, ctor_rest);
+        self.type_env.borrow_mut().pop();
+        Ok(())
     }
 
     /// The struct and array types, in one recursive group.
@@ -1005,6 +1025,44 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        if let (Some(want), ast::Expr::Array(_) | ast::Expr::Object(_), false) = (hint, super::strip(e), self.empties.is_empty()) {
+            let at = swc_common::Spanned::span(super::strip(e)).lo.0;
+            if let Some(ty) = self.empties.get(&at).filter(|_| self.is_unknown(want)).cloned() {
+                if let Ok(ty @ (Ty::Arr(_) | Ty::Obj(_))) = self.ty(&ty) {
+                    let snap = self.snapshot();
+                    let got = self.aside_hint(func, e, Some(ty));
+                    self.restore(snap);
+                    if matches!(got, Ok((t, _)) if t == ty) {
+                        return self.expr_hint(func, e, Some(ty));
+                    }
+                }
+            }
+        }
+        if let Some(want) = hint {
+            self.wants_record(func, e, want);
+            // `const p: any = { id: "7" }; f(p)`: what the variable is known to
+            // hold is no `want`, but an `any` can become one.
+            if let (ast::Expr::Ident(i), false, false) = (super::strip(e), self.in_javascript, self.is_unknown(want) || func.name.starts_with("__")) {
+                let declared = func.binding(&i.sym).map(|b| b.1).or_else(|| self.globals.get(&*i.sym).copied());
+                if declared.is_some_and(|t| self.is_unknown(t)) {
+                    let now = self.path(func, e).and_then(|(k, _)| func.narrowed(&k));
+                    if now.is_some_and(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_)) && !self.assignable(want, t)) {
+                        return Ok(self.expr_raw(func, e)?.0);
+                    }
+                }
+            }
+        }
+        // `const [, a, b] = match;`: `{ b }` as a `{ b?: string }`.
+        if let (ast::Expr::Ident(i), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
+            if func.perhaps.contains(&*i.sym) && self.takes_undefined(want) {
+                return Ok(self.expr_raw(func, e)?.0);
+            }
+        }
+        if let (ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
+            if self.takes_undefined(want) && !func.name.starts_with("__") && func.missing == super::records::Missing::Trap && self.is_group(func, e)? {
+                return self.expr_missing(func, e, super::records::Missing::Undefined);
+            }
+        }
         let before = self.enter(e.span());
         if matches!(hint, Some(Ty::Opt | Ty::Num)) {
             func.opt = super::opt::id(e);
@@ -1021,6 +1079,12 @@ impl<'a> Compiler<'a> {
     fn expr_hint_in(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
             return self.expr_hint(func, &a.expr, hint);
+        }
+        // `(r.next(), { kind: "hr" })`
+        if let (Some(_), ast::Expr::Seq(s), false) = (hint, super::strip(e), self.in_javascript) {
+            let (last, rest) = s.exprs.split_last().expect("a sequence has expressions");
+            rest.iter().try_for_each(|e| self.effect(func, e))?;
+            return self.expr_hint(func, last, hint);
         }
         // `if (x === undefined) add(y);` after `const x = xs[i], y = ys[i];`
         if let (Some(h), ast::Expr::Ident(i), false) = (hint, super::strip(e), self.in_javascript) {
@@ -1181,7 +1245,7 @@ impl<'a> Compiler<'a> {
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
-            Some(t) if self.loose && self.is_unknown(t) => self.array(t),
+            Some(t) if self.loose && self.is_unknown(t) => self.array(if self.in_javascript { t } else { self.unknown() }),
             // `[[k, 1]]` for an `Iterable<[K, V]>`.
             Some(t) if !self.in_javascript && self.iterated(t).is_some_and(|item| !self.is_unknown(item)) => {
                 let item = self.iterated(t).expect("just seen");
@@ -1227,18 +1291,36 @@ impl<'a> Compiler<'a> {
             ast::Expr::Fn(f) => (f.function.params.iter().map(|p| p.pat.clone()).collect(), f.function.span),
             _ => return None,
         };
-        if params.len() <= first || params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
+        let ends = matches!(params.last(), Some(ast::Pat::Rest(r)) if matches!(&*r.arg, ast::Pat::Ident(_))) && !self.in_javascript;
+        if params.len() <= first + ends as usize || !ends && params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
             return None;
         }
         let id = |n: &str| ast::Ident::new_no_ctxt(n.into(), span);
         let all = || Box::new(ast::Expr::Ident(id("%rest")));
         let number = |i: usize| Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
         let mut decls = Vec::new();
-        for (i, name) in params[first..].iter().cloned().enumerate() {
+        for (i, mut name) in params[first..].iter().cloned().enumerate() {
+            // `(a, b = 0) => ...`: the type is that of the elements, and there
+            // may be no element.
+            let mut optional = false;
+            if let ast::Pat::Ident(b) = &mut name {
+                optional = std::mem::take(&mut b.id.optional) && !self.in_javascript;
+                if b.type_ann.as_ref().is_some_and(|t| t.span.is_dummy()) {
+                    b.type_ann = None;
+                }
+            }
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: number(i) });
             let mut given = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop }));
+            if let ast::Pat::Rest(r) = name {
+                // `(sep, ...a) => ...`
+                let slice = ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span));
+                let slice = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop: slice })));
+                let from = ast::Expr::Call(ast::CallExpr { span, callee: slice, args: vec![ast::ExprOrSpread { spread: None, expr: number(i) }], ..Default::default() });
+                decls.push(ast::VarDeclarator { span, name: *r.arg, init: Some(Box::new(from)), definite: false });
+                break;
+            }
             let Ty::Arr(k) = sig.params[first] else { return None };
-            if self.takes_undefined(self.elem(k)) {
+            if self.takes_undefined(self.elem(k)) || optional {
                 let length = ast::MemberProp::Ident(ast::IdentName::new("length".into(), span));
                 let length = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: all(), prop: length }));
                 let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::Gt, left: length, right: number(i) }));
@@ -1408,7 +1490,20 @@ impl<'a> Compiler<'a> {
         }
         let mut all: Option<Ty> = None;
         let mut seen = Vec::new();
-        for el in a.elems.iter().flatten() {
+        // `[{ tags: [] }, { tags: ["x"] }]`: what is in the first `tags` is
+        // seen in the second.
+        let mut elems: Vec<&ast::ExprOrSpread> = a.elems.iter().flatten().collect();
+        let empty = |el: &ast::ExprOrSpread| el.spread.is_none() && super::filled::has_empty(&el.expr);
+        let some_empty = !self.in_javascript && elems.len() > 1 && !func.name.starts_with("__") && elems.iter().any(|e| empty(e));
+        if some_empty {
+            elems.sort_by_key(|e| (empty(e), std::cmp::Reverse(e.span().hi.0 - e.span().lo.0)));
+        }
+        for el in elems {
+            if let (true, Some(t @ (Ty::Obj(_) | Ty::Arr(_)))) = (some_empty && empty(el), all) {
+                if matches!(self.aside_hint(func, &el.expr, Some(t)), Ok((got, _)) if got == t) {
+                    continue;
+                }
+            }
             let ty = match (super::strip(&el.expr), el.spread) {
                 (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
                 (ast::Expr::Lit(ast::Lit::Str(_)), None) => Ty::Str,
@@ -1556,6 +1651,22 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        // `xs[0].text` after `xs[0].kind === "text"`.
+        let element = match &m.prop {
+            ast::MemberProp::Computed(_) if !func.raw && !func.narrow.is_empty() => self.member_path(func, m).filter(|(k, _)| k.ends_with(']')),
+            _ => None,
+        };
+        let got = self.member_as_it_is(func, m)?;
+        match element.map(|(k, ty)| (func.narrowed(&k), ty)) {
+            Some((Some(t), ty)) if ty == got => {
+                self.from_union(func, t);
+                Ok(t)
+            }
+            _ => Ok(got),
+        }
+    }
+
+    fn member_as_it_is(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
         let missing = std::mem::take(&mut func.missing);
         // `C.name`, where `C` has no such member of its own.
@@ -1582,6 +1693,9 @@ impl<'a> Compiler<'a> {
             return Ok(Self::number(func, v));
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
+        // Something is asked of what this reads.
+        let asked = func.receiver == super::opt::of_member(m);
+        func.receiver = super::opt::receiver(&m.obj);
         let obj = self.expr(func, &m.obj)?;
         if let Some(ty) = self.shapes_read(func, m, obj)? {
             return Ok(ty);
@@ -1656,6 +1770,18 @@ impl<'a> Compiler<'a> {
             let of_error = matches!(&*name, "message" | "name") && self.has_accessor(c, &format!("get.{name}"));
             if let Some((idx, ty)) = self.field(c, &name).filter(|_| !of_error) {
                 func.emit(&self.get_field(c, idx));
+                if self.begun(c, &name) {
+                    if matches!(missing, Missing::Undefined | Missing::Flag | Missing::Key) {
+                        if ty == Ty::Num {
+                            return Ok(Ty::Opt);
+                        }
+                        func.code.push_str(Self::begun_code(ty));
+                        return Ok(self.optional(ty));
+                    }
+                    if ty == Ty::Bool {
+                        func.emit("i32.const 1\ni32.and");
+                    }
+                }
                 // What a generator returned: nothing if it had ended before.
                 if let (Some((g, args)), "value", Missing::Trap) = (&self.classes[c].generic, &*name, missing) {
                     if g == "__Done" && !self.takes_undefined(args[0]) {
@@ -1696,8 +1822,23 @@ impl<'a> Compiler<'a> {
         match (obj, &m.prop) {
             (t, _) if self.is_unknown(t) => self.any_member(func, m.span, &m.prop, obj),
             (Ty::Obj(c), ast::MemberProp::Computed(_)) if Self::dynamic_key(m) && !self.is_typed(obj) => self.field_by_key(func, m, c, missing),
+            // `words[i]` past the end, where any string can be.
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if missing == Missing::Trap && self.elem(k) == Ty::Str && !super::records::in_loop(func, m) && !asked && self.lose_strings(func) => {
+                let v = func.temp(obj);
+                func.emit(&format!("local.set {v}"));
+                let i = match self.element_index(func, &c.expr)? {
+                    Some((i, _)) => i,
+                    None => {
+                        self.index(func, &c.expr)?;
+                        let i = func.temp(Ty::Int);
+                        func.emit(&format!("local.set {i}"));
+                        i
+                    }
+                };
+                Ok(self.element_or(func, k, &v, &i, Missing::Lost))
+            }
             // Past the end of an array that can hold `undefined`, too.
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
                 let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
@@ -1901,6 +2042,13 @@ impl<'a> Compiler<'a> {
             let r = self.expr(func, &value).and_then(|_| {
                 self.from_union(func, *t);
                 self.bind_local(func, &one, *t);
+                // A `Map` with numbers as keys has no text as one.
+                if self.never_key(func, *t, c, m) {
+                    self.effect(func, &c.args[0].expr)?;
+                    let gets = matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *"get");
+                    func.emit(if gets { "global.get $undef" } else { "i32.const 0" });
+                    return Ok(if gets { Ty::Undef } else { Ty::Bool });
+                }
                 self.call(func, &call)
             });
             func.scopes.pop();
@@ -1933,6 +2081,22 @@ impl<'a> Compiler<'a> {
         (1..count).for_each(|_| func.emit("end"));
         func.scopes.pop();
         Ok(ty)
+    }
+
+    /// Whether the key of `m.get(k)`, `m.has(k)` or `m.delete(k)` cannot be
+    /// one of a `ty`, which is a `Map` or a `Set`.
+    fn never_key(&mut self, func: &mut Func, ty: Ty, c: &ast::CallExpr, m: &ast::MemberExpr) -> bool {
+        let (Ty::Obj(k), ast::MemberProp::Ident(p), [ast::ExprOrSpread { spread: None, expr }], false) = (ty, &m.prop, &c.args[..], self.in_javascript) else { return false };
+        let of = match &self.classes[k].generic {
+            Some((name, args)) if (name == "Map" || name == "Set" && *p.sym != *"get") && matches!(&*p.sym, "get" | "has" | "delete") => args[0],
+            _ => return false,
+        };
+        let plain = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+        self.type_aside(func, expr).is_ok_and(|t| {
+            let (t, of) = (plain(t), plain(of));
+            let simple = |t: Ty| matches!(t, Ty::Num | Ty::Str | Ty::Bool);
+            (simple(t) || simple(of)) && !matches!(t, Ty::Union(_) | Ty::Any | Ty::Opt) && !self.assignable(of, t) && !self.assignable(t, of)
+        })
     }
 
     pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
@@ -2097,6 +2261,7 @@ local.set $x
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
             if self.takes_this() && super::untyped::plain(&m.obj) {
+                func.receiver = super::opt::receiver(&m.obj);
                 let ty = self.expr(func, &m.obj)?;
                 self.keep_this(func, ty);
                 func.emit("drop");
@@ -2135,6 +2300,7 @@ local.set $x
             return Ok(ty);
         }
         let start = func.code.len();
+        func.receiver = super::opt::receiver(&m.obj);
         let obj = self.expr_hint(func, &m.obj, hint)?;
         let named;
         let mut p = p;
@@ -2186,7 +2352,7 @@ local.set $x
         if let ("has" | "get" | "delete", [a], false) = (&*p.sym, &c.args[..], self.in_javascript) {
             let of = if let Ty::Obj(o) = obj { self.classes[o].generic.as_ref().filter(|g| matches!(&*g.0, "Map" | "Set")).map(|g| (o, g.1[0])) } else { None };
             let key = of.filter(|(o, _)| (self.at)(self.classes[*o].decl.span).starts_with("library.ts:")).map(|(_, k)| k);
-            if a.spread.is_none() && key.is_some_and(|k| !self.takes_undefined(k)) && self.may_be_past_end(func, &a.expr, false) {
+            if a.spread.is_none() && key.is_some_and(|k| !self.takes_undefined(k)) && self.may_be_past_end(func, &a.expr, false) && !(key == Some(Ty::Str) && self.lost_strings()) {
                 return self.search_missing(func, obj, p, &a.expr);
             }
         }
@@ -2496,6 +2662,7 @@ local.set $x
         let ty = if matches!(&*m.obj, ast::Expr::This(_)) {
             self.this(func, m.span)?
         } else {
+            func.receiver = super::opt::receiver(&m.obj);
             let ty = self.expr(func, &m.obj)?;
             let ty = self.holder(func, &m.obj, ty, &m.prop, sets)?;
             // Of an object that may be undefined, such as an element that was
@@ -2518,6 +2685,9 @@ local.set $x
             format!("local.get {t}")
         };
         if let (Ty::Obj(c), Some(name)) = (ty, field_name(&m.prop)) {
+            if sets {
+                self.stored_later(func, c, &name);
+            }
             return match self.field(c, &name) {
                 Some((idx, fty)) => Ok((
                     Place::Field {

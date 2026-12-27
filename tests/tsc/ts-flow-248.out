@@ -1,0 +1,24 @@
+<h1 id="hello-world-">Hello <em>world</em></h1>
+<p>Some <code>code &lt;b&gt;</code> and <strong>bold *nested</strong>* with a <a href="http://x.y/?a=1&amp;b=2">link</a>.</p>
+<ul>
+  <li>one</li>
+  <li><strong>two</strong></li>
+</ul>
+<pre class="ts">const a = 1 &lt; 2;</pre>
+<h2 id="table">Table</h2>
+<table>
+  <tr><th>a</th><th>b</th></tr>
+  <tr><td>1</td><td><em>x</em></td></tr>
+  <tr><td>2</td><td>y</td></tr>
+</table>
+<p>end</p>
+[
+  { level: 1, id: 'hello-world-', title: 'Hello *world*' },
+  { level: 2, id: 'table', title: 'Table' }
+] Hello *world*
+  Table
+name | age | city
+-----+-----+-----
+ann  | 31  |
+bob  |     | Oslo
+{ median: 2, modes: [ 2, 3 ] }

@@ -1,0 +1,42 @@
+tool <command>
+
+  build   build the sources
+  serve   serve a folder
+[] -> 0
+{ out: 'dist', jobs: 8, watch: false, target: undefined } undefined [ 'a.ts', 'b.ts' ]
+[build a.ts b.ts] -> 0
+{ out: 'lib=x', jobs: 16, watch: true, target: undefined } [ [ 'A', '1' ], [ 'B', '2' ], [ 'C', '3' ] ] [ '--raw' ]
+[build -j8 --out=lib=x --watch -DA=1,B=2 --define C=3 -- --raw] -> 0
+tool: --target must be one of es2022, esnext [target]
+[build --target es5] -> 64
+{ out: 'dist', jobs: 8, watch: false, target: 'ESNEXT' } undefined [ 'x' ]
+[build --target esnext x] -> 0
+tool: --jobs must be a number, got "many" [jobs]
+[build --jobs many] -> 64
+tool: missing --port [port]
+[serve] -> 64
+80.0 closed
+[serve -p 80 --no-open] -> 0
+tool: --port needs a value [port]
+[serve --port] -> 64
+tool: unknown option --wat [wat]
+[serve --wat] -> 64
+tool <command>
+
+  build   build the sources
+  serve   serve a folder
+[deploy] -> 2
+tool build: build the sources
+  -o, --out <string>            where to write (default "dist")
+  -j, --jobs <number>           how many at once (default 4)
+      --watch                   build again on changes
+      --target <es2022|esnext>  the target
+  -D, --define <list>           constants
+[build --help] -> 0
+tool serve: serve a folder
+  -p, --port <number>  the port
+      --open           open a browser (default true)
+[serve --help] -> 0
+{ out: 'dist', jobs: 8, watch: false, target: undefined } undefined [ 'a file.ts' ]
+[build "a file.ts" --no-watch] -> 0
+2 0 { port: 1, open: true }

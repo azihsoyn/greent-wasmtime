@@ -1,0 +1,7 @@
+3 users [ 'id', 'name', 'admin', 'born' ]
+[ '3:cy', '2:bob' ]
+[ 1985, 1990 ]
+admin ann
+user bob+cy
+{ id: 2, name: 'bob', admin: false, born: 1985-05-06T00:00:00.000Z }
+[ { id: 1, name: 'ann' }, { id: 3, name: 'abe' } ] 2 [ { id: 2, name: 'bob' } ]

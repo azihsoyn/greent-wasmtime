@@ -82,6 +82,24 @@ pub(super) fn literal_text(e: &ast::Expr) -> Option<String> {
 }
 
 /// Whether the fields are those of a tuple: 0, 1 and so on.
+/// `[name: string, ...args: string[]]` as `[name: string, ...string[]]`: the
+/// parser keeps the dots with the label.
+pub(super) struct LabeledRests;
+
+impl swc_ecma_visit::VisitMut for LabeledRests {
+    fn visit_mut_ts_tuple_element(&mut self, e: &mut ast::TsTupleElement) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(e, self);
+        if matches!(e.label, Some(ast::Pat::Rest(_))) {
+            e.label = None;
+            let span = e.ty.span();
+            if !matches!(&*e.ty, ast::TsType::TsRestType(_)) {
+                let type_ann = std::mem::replace(&mut e.ty, Box::new(ast::TsType::TsThisType(ast::TsThisType { span })));
+                e.ty = Box::new(ast::TsType::TsRestType(ast::TsRestType { span, type_ann }));
+            }
+        }
+    }
+}
+
 fn tuple_members(members: &[Member]) -> bool {
     !members.is_empty() && members.iter().enumerate().all(|(i, m)| m.name == i.to_string())
 }
@@ -462,7 +480,7 @@ impl<'a> Compiler<'a> {
         let t = *self.aliases.get(&*i.sym)?;
         let names = Self::type_param_names(&t.type_params);
         let given = ta.map_or(&[][..], |ta| &ta.params[..]);
-        let literals = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
+        let mut literals: HashMap<String, Vec<String>> = names.iter().cloned().zip(given.iter().map(|t| self.literals(t, 0))).filter(|l| !l.1.is_empty()).collect();
         let args = self.with_defaults(i, &t.type_params, given);
         let env: HashMap<String, Ty> = match args {
             Ok(args) => names.into_iter().zip(args).collect(),
@@ -470,6 +488,24 @@ impl<'a> Compiler<'a> {
         };
         if self.type_env.borrow().len() > 100 {
             return Some(self.err(i.span, format!("`{}` stands for itself", i.sym)));
+        }
+        // Those that are left out: `K extends keyof Events = keyof Events`.
+        for p in t.type_params.iter().flat_map(|p| &p.params).skip(given.len()) {
+            let Some(default) = &p.default else { continue };
+            let all = self.with_types(env.clone(), literals.clone(), || self.literals(default, 0));
+            if !all.is_empty() {
+                literals.insert(p.name.sym.to_string(), all);
+            }
+        }
+        // A `K` whose text the compiler does not keep is one of those that
+        // `K extends keyof Events` allows.
+        for p in t.type_params.iter().flat_map(|p| &p.params).take(given.len()) {
+            let name = p.name.sym.to_string();
+            let Some(of) = p.constraint.as_ref().filter(|_| !self.in_javascript && env.get(&name) == Some(&Ty::Str) && !literals.contains_key(&name)) else { continue };
+            let all = self.with_types(env.clone(), literals.clone(), || self.literals(of, 0));
+            if !all.is_empty() {
+                literals.insert(name, all);
+            }
         }
         let args: Vec<Ty> = Self::type_param_names(&t.type_params).iter().filter_map(|n| env.get(n).copied()).collect();
         let got = self.with_types(env, literals, || self.ty(&t.type_ann));
@@ -880,6 +916,12 @@ impl<'a> Compiler<'a> {
             // An int32 until a store shows otherwise, as in a class.
             let key = (self.classes[id].name.clone(), m.name.clone());
             let ty = if m.ty == Ty::Num && !self.spec.num_fields.contains(&key) { Ty::Int } else { m.ty };
+            // `next: Node | null`, which some object does not have yet.
+            let ty = if matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && self.null_names.contains(&m.name) && self.begun(id, &m.name) {
+                self.union_of(vec![ty, Ty::Null, Ty::Undef])
+            } else {
+                ty
+            };
             if !m.strings.is_empty() {
                 self.classes[id].strings.insert(m.name.clone(), m.strings);
             }
@@ -1643,6 +1685,7 @@ impl<'a> Compiler<'a> {
             // With methods that use `this`, it has only the properties that
             // are written here.
             Some(t) if self.loose && self.is_unknown(t) && !super::closures::own_this(o) => {
+                let t = if self.in_javascript { t } else { self.unknown() };
                 let t = self.record(o.span, t)?;
                 return self.record_lit(func, o, t);
             }
@@ -1816,9 +1859,12 @@ impl<'a> Compiler<'a> {
         if self.open(id) { format!("\nref.cast (ref ${})", self.cname(id)) } else { String::new() }
     }
 
-    fn missing_field(&self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
-        let (name, ty) = &self.classes[id].fields[idx - 1];
+    fn missing_field(&mut self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
+        let (name, ty) = &self.classes[id].fields[idx - 1].clone();
         if !self.takes_undefined(*ty) {
+            if self.beginning && self.begin_field(func, id, idx) {
+                return Ok(());
+            }
             return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
         }
         self.may_be_left_out(id, name);
@@ -1958,7 +2004,14 @@ impl<'a> Compiler<'a> {
                 t
             };
             // An object literal of JavaScript has all of its fields.
-            let there = self.classes[c].name.starts_with(super::infer::SHAPE) || self.always_there(c, &name);
+            let begun = getter.is_none() && self.begun(c, &name);
+            let t = if begun {
+                func.code.push_str(Self::begun_code(t));
+                self.union_of(vec![if t == Ty::Int { Ty::Num } else { t }, Ty::Undef])
+            } else {
+                t
+            };
+            let there = !begun && (self.classes[c].name.starts_with(super::infer::SHAPE) || self.always_there(c, &name));
             if self.takes_undefined(t) && !there {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
@@ -1967,7 +2020,13 @@ impl<'a> Compiler<'a> {
                     Some(old) => func.emit(&format!("local.get {old}")),
                     // It is stored later, if there is nothing then.
                     None if methods.iter().any(|m| m.0 == idx) => func.emit("ref.null none"),
-                    None => self.missing_field(func, e.span(), id, idx)?,
+                    None => {
+                        let before = self.beginning;
+                        self.beginning |= begun;
+                        let r = self.missing_field(func, e.span(), id, idx);
+                        self.beginning = before;
+                        r?
+                    }
                 }
                 func.emit(&format!("else\nlocal.get {v}"));
                 let present = self.non_nullish_undefined(t);

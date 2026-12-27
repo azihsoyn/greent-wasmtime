@@ -1,0 +1,20 @@
+[
+  'sum=3 big=false',
+  'clean',
+  'sum=4 big=false',
+  'clean',
+  'sum=6 big=true',
+  'clean',
+  'sum=7 big=true'
+] 4 4
+8 103 1
+filter all -> open
+items 2 -> 3
+[
+  [ 'write', 'test[ci]' ],
+  [ 'write' ],
+  [ 'write', 'ship[v1,x]' ],
+  [ 'test[ci]' ]
+] 2 { id: 3, title: 'ship', done: false, tags: [ 'v1', 'x' ] }
+9 open
+false true { x: 2 }

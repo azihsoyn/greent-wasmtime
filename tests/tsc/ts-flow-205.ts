@@ -1,0 +1,10 @@
+// Tuple types with names before a rest, and types that name themselves in `Extract`.
+{ type T = { f: [string, ...string[]][] }; const t: T = { f: "a:b|c".split("|").map((x) => x.split(":") as [string, ...string[]]) }; console.log(t); }
+{ type T = { f: [name: string, ...args: string[]][] }; const t: T = { f: "a:b|c".split("|").map((x) => x.split(":") as [string, ...string[]]) }; console.log(t); }
+{ const f = (xs: string[]) => xs.map((x) => x.split(":") as [string, ...string[]]); for (const [a, ...r] of f(["a:b:c", "d"])) console.log(a, r); }
+{ const f = (xs: [name: string, ...args: string[]][]) => xs.reduce<number>((n, [name, ...args]) => n + name.length + args.length, 0); console.log(f([["ab", "c"], ["d"]])); }
+{ type T = { t: "a"; s: string } | { t: "b"; n: number } | { t: "c" }; type N = Extract<T, { t: "a" | "b" }> | { t: "k"; yes: N[]; no: N[] }; const x: N = { t: "k", yes: [{ t: "a", s: "q" }], no: [] }; console.log(x); }
+{ type N = { t: "a"; s: string } | { t: "k"; yes: N[]; no: N[] }; const k = "k" as const; const mk = () => { const n = { t: "k" as const, yes: [], no: [] } as Extract<N, { t: "k" }>; const r: N[] = []; r.push(n); n.yes.push({ t: "a", s: "x" }); return r; }; console.log(mk()); }
+{ type N = { t: "a"; s: string } | { t: "k"; yes: N[]; no: N[] }; const mk = () => { const n: Extract<N, { t: "k" }> = { t: "k", yes: [], no: [] }; let into: N[] = n.yes; into.push({ t: "a", s: "x" }); into = n.no; return n; }; console.log(mk()); }
+{ type N = { t: "a"; s: string } | { t: "k"; yes: N[]; no: N[] }; const st: { node: Extract<N, { t: "k" }>; into: N[] }[] = []; const n = { t: "k", yes: [], no: [] } as Extract<N, { t: "k" }>; st.push({ node: n, into: n.yes }); st[0].into.push(n); console.log(st[0].node.yes.length); }
+{ type T = { t: "a"; s: string } | { t: "b"; n: number } | { t: "c" }; type N = Extract<T, { t: "a" | "b" }> | { t: "k"; yes: N[] }; const st: { node: Extract<N, { t: "k" }>; into: N[] }[] = []; const n = { t: "k", yes: [] } as Extract<N, { t: "k" }>; st.push({ node: n, into: n.yes }); st[0].into.push({ t: "b", n: 1 }); console.log(st[0].node); }

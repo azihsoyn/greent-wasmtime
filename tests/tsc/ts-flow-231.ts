@@ -1,0 +1,14 @@
+// Matches or nothing, lists of pairs, and maps with other keys.
+{ const f = (p: string) => { const [, name, rest] = /^(\w+)(?::(.*))?$/.exec(p) ?? []; return [name ?? "-", rest ?? "-"]; }; console.log(f("a:b"), f("a"), f("?")); }
+{ const f = (p: string) => { const [, name, rest] = /^(\w+)(?::(.*))?$/.exec(p) ?? []; const args = rest ? rest.split(",").map((a) => a.trim()) : []; return [name, args]; }; console.log(f("a:b, c"), f("a")); }
+{ const f = (ps: string[]) => ps.reduce<string>((s, p) => { const [, name, rest] = /^(\w+)(?::(.*))?$/.exec(p) ?? []; return s + name + (rest ? rest.length : 0); }, ""); console.log(f(["a:b", "c"])); }
+{ const f = (v: unknown) => { const p: [unknown, unknown][] = v && typeof v === "object" ? Object.entries(v) : []; return p; }; console.log(f({ a: 1 }), f(0)); }
+{ const f = (v: Record<string, number>, b: boolean) => { const p: [unknown, unknown][] = b ? Object.entries(v) : [[1, 2]]; return p; }; console.log(f({ a: 1 }, true), f({}, false)); }
+{ const f = (v: unknown) => { const p: [unknown, unknown][] = Array.isArray(v) ? v.map((x, i) => [i, x]) : v && typeof v === "object" ? Object.entries(v) : []; return p; }; console.log(f({ a: 1 }), f([5]), f(0)); }
+{ const xs = [3, 4]; const p: [unknown, number | string][] = xs.map((x, i): [number, number] => [i, x]); p.push(["a", "b"]); console.log(p); const m = new Map([["a", 1]]); const q: [unknown, unknown][] = [...m]; console.log(q); }
+{ const g = (o: unknown, k: string): unknown => (o === null || o === undefined ? undefined : typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined); const p = ["a", "b"]; const o: unknown = { a: { b: 5 } }; console.log(p.reduce(g, o), p.reduce<unknown>(g, o)); }
+{ const g = (o: unknown, k: string): unknown => { if (o instanceof Map) return o.get(k); return typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined; }; console.log(g(new Map([["a", 1]]), "a"), g({ a: 2 }, "a")); }
+{ const g = (o: unknown, k: string): unknown => { if (Array.isArray(o)) return k === "length" ? o.length : o[Number(k)]; if (typeof o === "string" && k === "length") return o.length; return 0; }; console.log(g([7, 8], "1"), g("abc", "length"), g([1], "length")); }
+{ const w = new WeakMap<object, string>(); const g = (o: unknown, k: string): unknown => { if (o instanceof Map) return o.get(k); return 0; }; const m = new Map([["a", 1]]); w.set(m, "x"); console.log(g(m, "a"), w.get(m), g(w, "a")); }
+{ const w = new Map<object, string>(); const g = (o: unknown, k: string): unknown => { if (o instanceof Map) return o.get(k); return 0; }; const m = new Map([["a", 1]]); w.set(m, "x"); console.log(g(m, "a"), w.get(m), g(w, "a")); }
+{ const n = new Map<number, string>([[1, "x"]]); const g = (o: unknown, k: string): unknown => (o instanceof Map ? (o.has(k) ? o.get(k) : [...o.keys()]) : 0); console.log(g(new Map([["a", 1]]), "a"), g(n, "a")); }

@@ -405,6 +405,34 @@ impl<'a> Compiler<'a> {
             types.extend(items);
             return self.library_first(func, span, "__promise_tuple", vec![from, arrow("%vs", all, span)], &types, 1).map(Some);
         }
+        if name == "allSettled" && mixed && !self.in_javascript && !matches!(hint, Some(Ty::Arr(_))) {
+            let one = |p: ast::Expr, i: usize| {
+                let type_args = Some(Box::new(ast::TsTypeParamInstantiation { span, params: vec![item_type(i, span)] }));
+                let callee = ast::Callee::Expr(Box::new(ident("__settled_one", span)));
+                ast::Expr::Call(ast::CallExpr { span, callee, args: vec![arg(p)], type_args, ..Default::default() })
+            };
+            let ast::Expr::Array(promises) = &from else { unreachable!("only a literal has several types") };
+            let mut members = Vec::new();
+            for (i, (t, p)) in items.iter().zip(promises.elems.iter().flatten()).enumerate() {
+                let mut env = self.env();
+                env.insert("%item1".into(), *t);
+                self.type_env.borrow_mut().push(env);
+                let ty = self.aside(func, &one((*p.expr).clone(), 1));
+                self.type_env.borrow_mut().pop();
+                let ty = ty?.0;
+                members.push(Member { name: i.to_string(), ty, literals: Vec::new(), strings: Vec::new(), given: false });
+            }
+            let mut types = vec![self.shape(span, members)?];
+            let value = |i: usize| {
+                let n = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }));
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(n) });
+                let v = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("%ps", span)), prop });
+                Some(arg(one(v, i + 1)))
+            };
+            let all = ast::Expr::Array(ast::ArrayLit { span, elems: (0..items.len()).map(value).collect() });
+            types.extend(items);
+            return self.library_first(func, span, "__settled_tuple", vec![from, arrow("%ps", all, span)], &types, 1).map(Some);
+        }
         let joined = items.into_iter().reduce(|a, b| self.joined(a, b)).unwrap_or_else(|| self.unknown());
         let item = match (name, hint) {
             ("all", Some(Ty::Arr(k))) => self.elem(k),

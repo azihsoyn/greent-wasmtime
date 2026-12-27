@@ -441,6 +441,7 @@ impl<'a> Compiler<'a> {
                 self.infer(func, &pats, &c.args, &tps, &mut env)?;
             }
             if !self.in_javascript {
+                self.bind_arms(func, &f.type_params, &pats, &c.args, &mut env);
                 // `keyof T` is known once `T` is.
                 self.bind_literals(f, &c.args, &mut env);
             }
@@ -460,6 +461,9 @@ impl<'a> Compiler<'a> {
                 for (p, w) in wide {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
+                        // `get(CLOCK)` of a `Token<Clock>` gives a `Clock`,
+                        // though a `Clock | null` is expected.
+                        Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,
                         Some(Ty::Obj(g)) if literal && self.record_value(w).is_some() && self.classes[*g].object.is_some() => true,
                         // `{ kind: "a" | "b" }`: the literal's strings are such.
                         Some(Ty::Obj(g)) if literal && matches!(w, Ty::Obj(c) if self.fits_literal(c, *g)) => true,
@@ -665,6 +669,7 @@ impl<'a> Compiler<'a> {
                 self.bind_tables(func, (&decl.type_params, &pats), args, &mut env);
             }
             self.infer(func, &pats, args, &tps, &mut env)?;
+            self.bind_arms(func, &decl.type_params, &pats, args, &mut env);
         } else if let (Some(ast::Expr::Ident(p)), Some(given)) = (decl.super_class.as_deref(), &decl.super_type_params) {
             if let Some(&parent) = self.generic_classes.get(&*p.sym) {
                 let parents = self.infer_ctor(func, parent, args)?;
@@ -1092,6 +1097,7 @@ impl<'a> Compiler<'a> {
                                 | (K::TsBooleanKeyword, Ty::Bool)
                         ),
                         ast::TsType::TsArrayType(_) => matches!(m, Ty::Arr(_)),
+                        t if self.is_function_type(t) => matches!(m, Ty::Fn(_)),
                         ast::TsType::TsTypeLit(l) => matches!(m, Ty::Obj(c) if self.like(&l.members, *c)),
                         t if matches!(generic_name(t), Some("AsyncIterable" | "AsyncIterableIterator")) => matches!(m, Ty::Obj(c) if self.classes[*c].methods.contains_key("@asyncIterator") || self.field(*c, "@asyncIterator").is_some()),
                         t if matches!(generic_name(t), Some("Iterable" | "IterableIterator")) => matches!(m, Ty::Arr(_) | Ty::Str) || self.iterated(*m).is_some(),
@@ -1106,6 +1112,10 @@ impl<'a> Compiler<'a> {
                 if let (Some(t), false) = (own, left.is_empty()) {
                     self.unify(t, self.union_of(left), tps, env);
                 }
+            }
+            // `(() => T) | (new () => T) | null` for a function or a class.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), Ty::Fn(_)) if u.types.iter().any(|t| self.is_function_type(t)) => {
+                u.types.iter().filter(|t| self.is_function_type(t)).for_each(|t| self.unify(t, got, tps, env));
             }
             // `Node<T> | null` for a `Node<number>`.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) => {
@@ -1156,6 +1166,29 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Whether `t` is a `Token<p>` or a union with one, where `Token` is a
+    /// generic class: its instances for two types are not the same.
+    fn held_by_class(&self, t: Option<&ast::TsType>, p: &str, depth: usize) -> bool {
+        match t.map(super::strip_ts) {
+            Some(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))) => u.types.iter().any(|t| self.held_by_class(Some(t), p, depth)),
+            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(given), .. })) => {
+                let Some(at) = given.params.iter().position(|t| bare_name(t) == Some(p)) else { return false };
+                if self.generic_classes.contains_key(&*i.sym) {
+                    return !(self.at)(self.generic_classes[&*i.sym].span).starts_with("library.ts:");
+                }
+                let alias = self.aliases.get(&*i.sym).filter(|_| depth < 5);
+                alias.and_then(|a| Some((a, a.type_params.as_ref()?.params.get(at)?))).is_some_and(|(a, q)| self.held_by_class(Some(&a.type_ann), &q.name.sym, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `t` is a type of functions, or an alias of one.
+    fn is_function_type(&self, t: &ast::TsType) -> bool {
+        let function = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsFnOrConstructorType(_));
+        function(t) || matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_name.as_ident().and_then(|i| self.aliases.get(&*i.sym)).is_some_and(|a| function(&a.type_ann)))
     }
 
     /// `Box<T>` for a `Box<number>` or a subclass of it.

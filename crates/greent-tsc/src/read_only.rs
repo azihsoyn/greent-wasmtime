@@ -3,7 +3,9 @@
 //! right if nothing can tell the two apart: the function reads the array, and
 //! neither changes it nor keeps it.
 
-use swc_common::Span;
+use std::collections::HashSet;
+
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -199,6 +201,82 @@ impl Visit for Named<'_> {
     }
 }
 
+/// The names whose arrays a program may change, or that it gives another name.
+#[derive(Default)]
+struct Changed(HashSet<String>);
+
+impl Changed {
+    fn add(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Ident(i) = super::strip(e) {
+            self.0.insert(i.sym.to_string());
+        }
+    }
+}
+
+impl Visit for Changed {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
+                if !READS.contains(&&*p.sym) {
+                    self.add(obj);
+                }
+            }
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => self.add(&m.obj),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => _ = self.0.insert(i.id.sym.to_string()),
+            _ => {}
+        }
+        self.add(&a.right);
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        if let ast::Expr::Member(m) = super::strip(&u.arg) {
+            self.add(&m.obj);
+        }
+        u.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        d.init.iter().for_each(|e| self.add(e));
+        d.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        match p {
+            ast::Prop::Shorthand(i) => _ = self.0.insert(i.sym.to_string()),
+            ast::Prop::KeyValue(kv) => self.add(&kv.value),
+            _ => {}
+        }
+        p.visit_children_with(self);
+    }
+}
+
+/// Where a call gets a variable whose array nothing changes.
+struct Steady<'c>(&'c Changed, HashSet<u32>);
+
+impl Visit for Steady<'_> {
+    fn visit_expr_or_spread(&mut self, a: &ast::ExprOrSpread) {
+        if let ast::Expr::Ident(i) = super::strip(&a.expr) {
+            if !self.0.0.contains(&*i.sym) {
+                self.1.insert(i.span.lo.0);
+            }
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// The arguments that are such variables.
+pub(super) fn steady(m: &ast::Module, library: &dyn Fn(Span) -> bool) -> HashSet<u32> {
+    let own: Vec<&ast::ModuleItem> = m.body.iter().filter(|i| !library(i.span())).collect();
+    let mut changed = Changed::default();
+    own.iter().for_each(|i| i.visit_with(&mut changed));
+    let mut s = Steady(&changed, HashSet::new());
+    own.iter().for_each(|i| i.visit_with(&mut s));
+    s.1
+}
+
 impl Compiler<'_> {
     /// Makes the array on the stack, the value of `e`, one with wider elements
     /// if a `want` needs that, and `e` has just made it: nothing else has it.
@@ -216,7 +294,18 @@ impl Compiler<'_> {
         let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
         let lists: Vec<Ty> = all.into_iter().filter(|t| matches!(t, Ty::Arr(_))).collect();
         let &[to @ Ty::Arr(k)] = &lists[..] else { return Ok(got) };
-        if !(self.copies_items((to, got)) || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+        // `[string, unknown][]` as `[unknown, unknown][]`
+        let pairs = match (self.elem(k), got) {
+            (Ty::Obj(w), Ty::Arr(g)) => match self.elem(g) {
+                Ty::Obj(g) if w != g && self.is_tuple(w) && self.is_tuple(g) => {
+                    let (w, g) = (&self.classes[w].fields, &self.classes[g].fields);
+                    w.len() == g.len() && w.iter().zip(g).all(|(w, g)| self.assignable(w.1, g.1))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !(self.copies_items((to, got)) || pairs || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
         self.library_call_as(func, c.span, "__array_filterAs", got, Vec::new(), self.elem(k))?;
@@ -268,6 +357,12 @@ impl Compiler<'_> {
         }
         let (Ty::Arr(to), Ty::Arr(from)) = (want, got) else { return false };
         let (to, from) = (self.elem(to), self.elem(from));
+        // `Target<number>[]` for a `Target<any>[]`.
+        // Its items become copies, unless they fit as they are.
+        let instances = self.copied_instance(to, from);
+        if instances && !self.assignable(want, got) && self.assignable(to, from) {
+            return true;
+        }
         self.is_unknown(to) || self.is_unknown(from) || matches!(to, Ty::Union(u) if match from {
             Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m)),
             _ => self.members(u).contains(&from),
@@ -300,6 +395,15 @@ impl Compiler<'_> {
                 _ => None,
             };
             let mut uses = Uses { name: &p.id.sym, kind, arrays: f.params.iter().filter_map(array).collect(), others: false };
+            // `deps: readonly Target<any>[]` may keep one that never changes.
+            let readonly = |t: &ast::TsType| match t {
+                ast::TsType::TsTypeOperator(o) => o.op == ast::TsTypeOperatorOp::ReadOnly,
+                ast::TsType::TsTypeRef(r) => r.type_name.as_ident().is_some_and(|i| &*i.sym == "ReadonlyArray"),
+                _ => false,
+            };
+            if kind == Kind::Array && self.steady.contains(&span.lo.0) && p.type_ann.as_ref().is_some_and(|t| readonly(&t.type_ann)) {
+                return true;
+            }
             body.visit_with(&mut uses);
             f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
             !uses.others

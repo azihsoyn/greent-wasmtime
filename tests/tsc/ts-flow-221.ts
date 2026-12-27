@@ -1,0 +1,7 @@
+// Rest parameters of `any`, and `undefined` for the defaults of the library.
+{ const f: (...a: any[]) => number = (...n: number[]) => n.reduce((a, b) => a + b, 0); console.log(f(1, 2, 3), f()); }
+{ const mk = <T,>(run: (...a: any[]) => T) => ({ run: (xs: readonly any[]) => run(...xs) }); console.log(mk((...n: number[]) => n.reduce((a, b) => a ^ b, 0)).run([5, 6]), mk((s: string, ...r: string[]) => s + r.join("-")).run(["a", "b", "c"]), mk((n: number) => n + 1).run([4])); }
+{ const all: ((...a: any[]) => unknown)[] = [(...s: string[]) => s.join("+"), (a: number, b: number) => a * b, () => null]; console.log(all.map((f) => f(...(f.length ? [2, 3] : ["x", "y"])))); }
+{ type Q = { limit?: number; from: string }; const q: Q = { from: "a" }; console.log([1, 2, 3].slice(0, q.limit), "abc".slice(0, q.limit), [1, 2, 3].slice(q.limit), "abcd".substring(1, q.limit)); }
+{ const f = (a?: number, b?: number) => console.log([1, 2, 3].slice(a, b), "abc".slice(a, b), new Uint8Array([1, 2, 3]).slice(a, b).length, "a-b".split("-", b)); f(); f(1); f(undefined, 1); f(0, 2); }
+{ const f = (k?: number, s?: string) => [[1, 2, 1].indexOf(1, k), [1, 2, 1].includes(2, k), "abcabc".indexOf("c", k), "ab".padEnd(5, s), "ab".padStart(4, s), [1, 2].join(s), new Array(3).fill(0, k).length, "a,b".split(s ?? ",").length, (3.14159).toFixed(k), parseInt("11", k), (255).toString(k)]; console.log(f(), f(2, "-")); }

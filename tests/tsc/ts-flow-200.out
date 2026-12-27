@@ -1,0 +1,21 @@
+{ done: 6, failed: 2, retried: 4 } 10
+00:00:05 bad      broken {"retry":false} (1)
+00:00:05 mail     no route {"retry":true} (1)
+00:00:25 mail     no route {"retry":true} (2)
+00:00:30 tick#1   1
+00:01:00 tick#2   2
+00:01:00 never    busy {"retry":true} (1)
+00:01:05 mail     sent
+00:01:20 never    busy {"retry":true} (2)
+00:01:30 tick#3   3
+00:01:35 backup   00:01:35
+00:02:00 tick#4   4
+00:02:00 never    busy {"retry":true} (3)
+RangeError cannot go back to 1
+[
+  'a',     'dog',
+  'fox',   'the',
+  'lazy',  'over',
+  'brown', 'jumps',
+  'quick'
+] 9 0

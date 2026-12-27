@@ -48,11 +48,36 @@ pub(super) fn id(e: &ast::Expr) -> usize {
     std::ptr::from_ref(super::strip(e)) as usize
 }
 
+/// Which read the member `m` is, for `Func::receiver`.
+pub(super) fn of_member(m: &ast::MemberExpr) -> usize {
+    std::ptr::from_ref(m) as usize
+}
+
+/// For `xs[i].length` and `xs[i].trim()`: the read of `xs[i]`.
+pub(super) fn receiver(obj: &ast::Expr) -> usize {
+    match super::strip(obj) {
+        ast::Expr::Member(m) => of_member(m),
+        _ => 0,
+    }
+}
+
 impl Compiler<'_> {
     /// `e`, which may be left on the stack as an `Opt`.
     pub(super) fn expr_opt(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         func.opt = id(e);
         self.expr(func, e)
+    }
+
+    /// Whether `e` is `xs[i]` with an array of numbers, which may be past the
+    /// end, next to a number (`beside`): there, `undefined` counts as NaN.
+    pub(super) fn as_nan(&mut self, func: &mut Func, e: &ast::Expr, beside: bool) -> bool {
+        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::strip(e) else { return false };
+        beside
+            && func.missing == super::records::Missing::Trap
+            && !self.in_javascript
+            && !super::records::in_loop(func, m)
+            && !func.name.starts_with("__")
+            && matches!(self.type_aside(func, obj), Ok(Ty::Arr(k)) if self.elem(k) == Ty::Num && k >= super::typed::STORES.len())
     }
 
     pub(super) fn aside_opt(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Ty, String)> {
@@ -93,6 +118,28 @@ impl Compiler<'_> {
             func.emit(&format!("local.set {i}"));
             return Ok(Some((i.clone(), format!("local.get {i}\nf64.convert_i32_s\n"))));
         }
+        // `i + 1` and `i - 1` wrap around to what is past every end.
+        if let ast::Expr::Bin(b) = super::strip(e) {
+            let small = matches!(super::strip(&b.right), ast::Expr::Lit(ast::Lit::Num(n)) if n.value.fract() == 0.0 && n.value.abs() < 1e6);
+            if small && func.kind != super::Kind::Int && matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub) && (self.is_int32(func, &b.left) || matches!(super::strip(&b.left), ast::Expr::Ident(_)) && self.aside(func, &b.left)?.0 == Ty::Int) {
+                let (from, op) = (func.temp(Ty::Int), if b.op == ast::BinaryOp::Add { "add" } else { "sub" });
+                self.operand32(func, &b.left)?;
+                func.emit(&format!("local.tee {from}"));
+                self.operand32(func, &b.right)?;
+                func.emit(&format!("i32.{op}\nlocal.set {i}"));
+                let ast::Expr::Lit(ast::Lit::Num(n)) = super::strip(&b.right) else { unreachable!("as `small` says") };
+                return Ok(Some((i, format!("local.get {from}\nf64.convert_i32_s\nf64.const {}\nf64.{op}\n", n.value))));
+            }
+        }
+        // `y * w + x`, as in `int_index`.
+        if func.kind != super::Kind::Int && matches!(super::strip(e), ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul)) {
+            if let Some((code, _)) = self.int64(func, e, true)? {
+                let wide = format!("$iw{}", func.raw_locals.len());
+                func.raw_locals.push((wide.clone(), "i64".into()));
+                func.emit(&format!("{code}local.tee {wide}\ni32.wrap_i64\ni32.const -1\nlocal.get {wide}\ni64.const 0xFFFFFFFF\ni64.le_u\nselect\nlocal.set {i}"));
+                return Ok(Some((i, format!("local.get {wide}\nf64.convert_i64_s\n"))));
+            }
+        }
         let before = std::mem::take(&mut func.code);
         let ty = self.expr_opt(func, e);
         let code = std::mem::replace(&mut func.code, before);
@@ -106,7 +153,7 @@ impl Compiler<'_> {
                 func.code.push_str(&code);
                 let x = func.temp(Ty::Num);
                 func.emit(&format!(
-                    "local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\ni32.const -1\nlocal.get {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.eq\nselect\nlocal.set {i}"
+                    "local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.ne\nif\ni32.const -1\nlocal.set {i}\nend"
                 ));
                 Ok(Some((i, format!("local.get {x}\n"))))
             }

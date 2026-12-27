@@ -1,0 +1,9 @@
+<h1>A &amp; B</h1>
+- Ann &lt;a&gt; [x/y] 3.1;
+- Bob (none) n/a.
+nothing &quot;O&quot;=&quot;O&quot; 5 ?
+a:1 b:true 
+[ 'TemplateError', 2, 'unexpected /if at line 2' ]
+[ 'TemplateError', 1, 'if is not closed at line 1' ]
+[ 'TemplateError', 1, 'else without a block at line 1' ]
+no filter nope

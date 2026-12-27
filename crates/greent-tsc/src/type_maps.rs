@@ -64,7 +64,7 @@ fn cased(name: &str, s: &str) -> Option<String> {
     })
 }
 
-fn is_name(t: &ast::TsType, name: &str) -> bool {
+pub(super) fn is_name(t: &ast::TsType, name: &str) -> bool {
     matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if *i.sym == *name)
 }
 
@@ -87,12 +87,28 @@ impl VisitMut for Put<'_> {
 struct Indexed<'n> {
     name: &'n str,
     found: bool,
+    aliases: &'n HashMap<String, &'n ast::TsTypeAliasDecl>,
+    depth: usize,
 }
 
 impl Visit for Indexed<'_> {
     fn visit_ts_indexed_access_type(&mut self, a: &ast::TsIndexedAccessType) {
         self.found |= is_name(&a.index_type, self.name);
         a.visit_children_with(self);
+    }
+    /// `EventOf<K>` of `type EventOf<P> = { [Q in P]: ... }[P]`
+    fn visit_ts_type_ref(&mut self, r: &ast::TsTypeRef) {
+        let alias = r.type_name.as_ident().and_then(|i| self.aliases.get(&*i.sym));
+        if let (Some(a), Some(given), true) = (alias, &r.type_params, self.depth < 5) {
+            for (p, t) in a.type_params.iter().flat_map(|p| &p.params).zip(&given.params) {
+                if is_name(t, self.name) {
+                    let mut inside = Indexed { name: &p.name.sym, found: false, aliases: self.aliases, depth: self.depth + 1 };
+                    a.type_ann.visit_with(&mut inside);
+                    self.found |= inside.found;
+                }
+            }
+        }
+        r.visit_children_with(self);
     }
 }
 
@@ -179,7 +195,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn bind_literals(&self, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
         for p in f.type_params.iter().flat_map(|t| &t.params) {
             let Some(of) = &p.constraint else { continue };
-            let mut uses = Indexed { name: &p.name.sym, found: false };
+            let mut uses = Indexed { name: &p.name.sym, found: false, aliases: &self.aliases, depth: 0 };
             f.params.visit_with(&mut uses);
             f.return_type.visit_with(&mut uses);
             let is_k = |q: &ast::Param| match &q.pat {
@@ -209,6 +225,34 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `{ port: ... }` of `command({ name: "x", options: { port: ... } })` for
+    /// a `c: Command<O>` with `options: O`.
+    fn held_table<'e>(&self, param: &ast::Pat, arg: &'e ast::ExprOrSpread, of: &str) -> Option<&'e ast::Expr> {
+        let (ast::Pat::Ident(b), None, ast::Expr::Object(o)) = (param, arg.spread, super::strip(&arg.expr)) else { return None };
+        let (name, args) = named(&b.type_ann.as_ref()?.type_ann)?;
+        let at = args.iter().position(|a| is_name(a, of))?;
+        let (types, members) = match (self.generic_objects.get(name), self.aliases.get(name)) {
+            (Some(g), _) => (g.type_params, g.members),
+            (None, Some(a)) => match strip_ts(&a.type_ann) {
+                ast::TsType::TsTypeLit(l) => (&a.type_params, &l.members[..]),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let own = types.iter().flat_map(|t| &t.params).nth(at)?;
+        let key = members.iter().find_map(|m| match m {
+            ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &own.name.sym)) => p.key.as_ident(),
+            _ => None,
+        })?;
+        o.props.iter().find_map(|p| match p {
+            ast::PropOrSpread::Prop(p) => match &**p {
+                ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some(&*key.sym) => Some(&*kv.value),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// The type of `{ port: { type: "number" } }` for a `T extends
     /// Record<string, { type: "number" | "string" }>` or a `const T`: its
     /// literals keep their types.
@@ -218,8 +262,16 @@ impl<'a> Compiler<'a> {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = params.iter().position(of) else { continue };
-            let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
+            let expr = match params.iter().position(of) {
+                Some(i) => match args.get(i) {
+                    Some(ast::ExprOrSpread { spread: None, expr }) => &**expr,
+                    _ => continue,
+                },
+                None => match params.iter().zip(args).find_map(|(q, a)| self.held_table(q, a, &p.name.sym)) {
+                    Some(expr) => expr,
+                    None => continue,
+                },
+            };
             let ast::Expr::Object(o) = super::strip(expr) else { continue };
             // `emit({ op: "char", test: (c) => ... })` for an `O extends Op`:
             // the one of `Op` that it is, if that has all of the fields.
@@ -582,9 +634,27 @@ impl<'a> Compiler<'a> {
         }
         let mut out = Vec::new();
         for (ty, literals) in parts {
+            // `P extends `${string}:${infer N}`` for a `P` whose text the
+            // compiler does not keep: `N` is any string, and an object with
+            // such names is a record. Inside of itself, it ends.
+            let any = match strip_ts(&t.extends_type) {
+                ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Tpl(p), .. }) if param.is_some() && ty == Ty::Str && literals.is_empty() && infers(&t.extends_type) => Some(p),
+                _ => None,
+            };
+            let any = any.filter(|_| self.any_templates.borrow_mut().insert(t.span.lo.0));
             let one = || -> R<Option<Ty>> {
                 let mut found = Found::default();
-                let yes = self.extends(ty, &literals, &t.extends_type, &mut found)?;
+                let yes = match any {
+                    Some(p) => {
+                        for part in &p.types {
+                            if let ast::TsType::TsInferType(i) = strip_ts(part) {
+                                found.types.insert(i.type_param.name.sym.to_string(), Ty::Str);
+                            }
+                        }
+                        true
+                    }
+                    None => self.extends(ty, &literals, &t.extends_type, &mut found)?,
+                };
                 let of = if yes { &t.true_type } else { &t.false_type };
                 if is_never(of) {
                     return Ok(None);
@@ -592,9 +662,13 @@ impl<'a> Compiler<'a> {
                 self.with_found(found, || self.ty(of)).map(Some)
             };
             let got = match param {
-                Some(p) => self.with_type(p, ty, literals.clone(), one)?,
-                None => one()?,
+                Some(p) => self.with_type(p, ty, literals.clone(), one),
+                None => one(),
             };
+            if any.is_some() {
+                self.any_templates.borrow_mut().remove(&t.span.lo.0);
+            }
+            let got = got?;
             out.extend(got.filter(|t| *t != Ty::Void));
         }
         Ok(if out.is_empty() { Ty::Void } else { self.union_of(out) })
@@ -636,6 +710,28 @@ impl<'a> Compiler<'a> {
                 return Ok(!literals.is_empty());
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
+            // `O | Promise<infer O>`: the `infer` that stands alone comes last.
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) if infers(want) => {
+                let alone = |t: &ast::TsType| matches!(strip_ts(t), ast::TsType::TsInferType(_));
+                let (last, first): (Vec<&ast::TsType>, Vec<&ast::TsType>) = u.types.iter().map(|t| &**t).partition(|t| alone(t));
+                for t in first.into_iter().chain(last) {
+                    if self.extends(ty, literals, t, found)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            // `{ required: true } | { default: unknown }`
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))
+                if matches!(ty, Ty::Obj(_)) && u.types.iter().all(|t| matches!(strip_ts(t), ast::TsType::TsTypeLit(_))) =>
+            {
+                for t in &u.types {
+                    if self.extends(ty, literals, t, found)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             ast::TsType::TsArrayType(a) => return elem(&a.elem_type, found),
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => return self.extends(ty, literals, &o.type_ann, found),
             ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) => {
@@ -703,11 +799,19 @@ impl<'a> Compiler<'a> {
                 let Ty::Obj(c) = ty else { return Ok(false) };
                 let all = self.members_of(c, l.span)?;
                 for m in &l.members {
-                    let ast::TsTypeElement::TsPropertySignature(p) = m else { return self.err(l.span, "this type is not supported yet") };
-                    let (ast::Expr::Ident(i), Some(t)) = (&*p.key, &p.type_ann) else { return self.err(p.span, "this type is not supported yet") };
+                    let (key, optional, t) = match m {
+                        ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { key, optional, type_ann: Some(t), .. }) => (key, *optional, Cow::Borrowed(&*t.type_ann)),
+                        // `run(x: infer I): infer O`
+                        ast::TsTypeElement::TsMethodSignature(ast::TsMethodSignature { span, key, optional, params, type_ann: Some(t), type_params: None, .. }) => {
+                            let f = ast::TsFnType { span: *span, params: params.clone(), type_params: None, type_ann: t.clone() };
+                            (key, *optional, Cow::Owned(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f))))
+                        }
+                        _ => return self.err(l.span, "this type is not supported yet"),
+                    };
+                    let ast::Expr::Ident(i) = &**key else { return self.err(l.span, "this type is not supported yet") };
                     match all.iter().find(|m| *m.name == *i.sym) {
-                        Some(m) if self.extends(m.ty, &m.literals, &t.type_ann, found)? => {}
-                        None if p.optional => {}
+                        Some(m) if self.extends(m.ty, &m.literals, &t, found)? => {}
+                        None if optional => {}
                         _ => return Ok(false),
                     }
                 }
@@ -765,7 +869,7 @@ impl<'a> Compiler<'a> {
     fn written_out(&self, name: &str, args: &[Box<ast::TsType>]) -> Option<ast::TsType> {
         let (params, mut body) = match (self.aliases.get(name), self.generic_objects.get(name)) {
             (Some(a), _) => (&a.type_params, (*a.type_ann).clone()),
-            (None, Some(o)) if o.extends.is_empty() && o.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(_))) => {
+            (None, Some(o)) if o.extends.is_empty() && o.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(_) | ast::TsTypeElement::TsMethodSignature(_))) => {
                 (o.type_params, ast::TsType::TsTypeLit(ast::TsTypeLit { span: Span::default(), members: o.members.to_vec() }))
             }
             _ => return None,
@@ -835,8 +939,9 @@ impl<'a> Compiler<'a> {
         let got = self.members_of(g, Span::default())?;
         Ok(self.members_of(w, Span::default())?.iter().all(|m| match got.iter().find(|o| o.name == m.name) {
             Some(o) => m.literals.is_empty() || !o.literals.is_empty() && o.literals.iter().all(|l| m.literals.contains(l)),
-            None => self.takes_undefined(m.ty),
-        }))
+            // `{ default: unknown }` needs the field, whatever it holds.
+            None => self.takes_undefined(m.ty) && !self.always_there(w, &m.name),
+        }) && !self.members_of(w, Span::default())?.iter().any(|m| self.is_unknown(m.ty) && self.always_there(w, &m.name) && got.iter().any(|o| o.name == m.name && self.takes_undefined(o.ty) && !self.is_unknown(o.ty) && !self.always_there(g, &m.name))))
     }
 
     /// The tuple type `[A, B]`.

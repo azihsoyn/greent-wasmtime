@@ -1,0 +1,11 @@
+1 + 2 * 3 :: Int
+\x -> x :: a -> a
+\f g x -> f (g x) :: (a -> b) -> (c -> a) -> c -> b
+let id = \x -> x in if id true then id 1 else 2 :: Int
+\x -> x x !! TypeError infinite type a = a -> b
+\f x y -> f y x :: (a -> b -> c) -> b -> a -> c
+if 1 then 2 else 3 !! TypeError Int is not Bool
+let twice = \f x -> f (f x) in twice (\n -> n * 2) :: Int -> Int
+foo 1 !! ReferenceError foo is not defined
+(1 !! SyntaxError expected ), got end
+\x -> if x < 3 then \y -> y else \z -> x :: Int -> Int -> Int

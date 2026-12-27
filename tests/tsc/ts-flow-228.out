@@ -1,0 +1,12 @@
+<h1>A &lt;b&gt; &amp; &quot;c&quot;</h1>A <B> & "C"
+<li>pen</li>, <li>bag!</li>
+a=1;b=1, 2;
+few E20.00 $1.50
+3.00 - v {&quot;a&quot;:1,&quot;b&quot;:[1,2]} 2
+none1+2 A
+TemplateError no filter wat (line 2) 2
+TemplateError missing end (line 3) 3
+TemplateError unknown tag wat (line 1) 1
+TemplateError bad expression "a b" (line 1) 1
+TemplateError no partial gone (line 1) 1
+1 1 1

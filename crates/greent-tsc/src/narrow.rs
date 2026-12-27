@@ -261,7 +261,17 @@ impl<'a> Compiler<'a> {
     fn member_after(&self, func: &Func, so_far: &[(String, Ty)], m: &ast::MemberExpr) -> Option<(String, Ty)> {
         let name = super::objects::field_name(&m.prop)?;
         let (key, ty) = self.path_after(func, so_far, &m.obj)?;
-        let Ty::Obj(c) = known(func, so_far, &key).unwrap_or(ty) else { return None };
+        let c = match known(func, so_far, &key).unwrap_or(ty) {
+            Ty::Obj(c) => c,
+            // `xs[0].kind === "text"`, where the elements are objects of
+            // several types.
+            Ty::Arr(k) if !self.in_javascript && !func.name.starts_with("__") && k >= super::typed::STORES.len() && matches!(m.prop, ast::MemberProp::Computed(_)) && name.bytes().all(|b| b.is_ascii_digit()) => {
+                let e = self.elem(k);
+                let objects = matches!(e, Ty::Union(u) if self.members(u).iter().all(|m| matches!(m, Ty::Obj(_))));
+                return objects.then(|| (format!("{key}.[{name}]"), e));
+            }
+            _ => return None,
+        };
         let (_, ty) = self.field(c, &name)?;
         Some((format!("{key}.{name}"), ty))
     }
@@ -278,9 +288,15 @@ impl<'a> Compiler<'a> {
 
     /// The type a read of the variable or field `key` (declared `ty`) gives
     /// here, converting the value on the stack if it is narrowed.
-    pub(super) fn narrowed_read(&self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
+    pub(super) fn narrowed_read(&mut self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {
         let (false, Ty::Union(_) | Ty::Obj(_), Some(key)) = (raw, ty, key) else { return ty };
         match func.narrowed(key) {
+            // A group that took no part, or the like.
+            Some(Ty::Str) if func.perhaps.iter().any(|n| self.var_key(func, n).is_some_and(|k| k.0 == key)) && self.lose_strings(func) => {
+                let t = func.temp(ty);
+                func.emit(&format!("local.tee {t}\nref.test (ref $S)\nif (result (ref null $S))\nlocal.get {t}\nref.cast (ref $S)\nelse\nref.null none\nend"));
+                Ty::Str
+            }
             Some(t) => {
                 // An `unknown` can be a record where `t` is an object type.
                 if self.is_unknown(ty) && !matches!(t, Ty::Obj(c) if self.classes[c].object.is_none()) {
@@ -309,6 +325,12 @@ impl<'a> Compiler<'a> {
                 }
             }
             ast::Expr::Member(m) => {
+                if let ast::MemberProp::Computed(_) = &m.prop {
+                    forget_elements(func);
+                    if let Some((key, ty)) = self.member_path(func, m).filter(|(k, _)| k.ends_with(']')) {
+                        self.narrow_stored(func, key, ty, got);
+                    }
+                }
                 if let ast::MemberProp::Ident(p) = &m.prop {
                     forget_field(&mut func.narrow, &p.sym);
                     if let Some((key, ty)) = self.member_path(func, m) {
@@ -439,6 +461,13 @@ impl<'a> Compiler<'a> {
                     all.extend(self.narrow_more(func, &there, false, &all));
                 }
                 all.extend(self.narrow_more(func, &plain, negate, &all));
+                all
+            }
+            t if self.with_field(func, t, negate, so_far).is_some() => {
+                let mut all = so_far.to_vec();
+                all.extend(self.with_field(func, t, negate, so_far));
+                let more = self.narrow_more(func, t, negate, &all);
+                all.extend(more);
                 all
             }
             t if self.discriminated(func, t, negate, so_far).is_some() => {
@@ -633,6 +662,33 @@ impl<'a> Compiler<'a> {
         same && (chain(&b.left) && there(&b.right) || chain(&b.right) && there(&b.left))
     }
 
+    /// `x.a` as a condition, or `x.a !== undefined`: `x` is one of the members
+    /// of its union that have an `a`.
+    fn with_field(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        let e = match strip(test) {
+            ast::Expr::Bin(b) => {
+                let (e, neg, _, undef) = super::values::nullish_test(b)?;
+                (undef && neg != negate).then(|| strip(e))?
+            }
+            e if !negate => e,
+            _ => return None,
+        };
+        let ast::Expr::Member(m) = e else { return None };
+        let name = super::objects::field_name(&m.prop)?;
+        let has = |t: Ty| match t {
+            Ty::Obj(c) if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) => self.field(c, &name).is_some_and(|(_, t)| t != Ty::Undef),
+            _ => true,
+        };
+        let (key, declared) = self.path_after(func, so_far, &m.obj)?;
+        let Ty::Union(u) = known(func, so_far, &key).unwrap_or(declared) else { return None };
+        let all = self.members(u);
+        let kept: Vec<Ty> = all.iter().copied().filter(|t| has(*t)).collect();
+        (!kept.is_empty() && kept.len() < all.len()).then(|| (key, self.union_of(kept)))
+    }
+
     /// `x.kind === "a"`, where only some members of the union `x` have that
     /// literal in the field.
     fn discriminated(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
@@ -724,6 +780,20 @@ pub(super) fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<T
 /// Forgets the variable or field `key` and the fields under it.
 fn forget(all: &mut State, key: &str) {
     all.retain(|(k, _)| !k.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+}
+
+/// Forgets what is known of elements of arrays, which a call may change.
+pub(super) fn forget_elements(func: &mut Func) {
+    func.narrow.retain(|(k, _)| !k.contains(".["));
+}
+
+/// Whether call `c` leaves the elements of all arrays as they are.
+pub(super) fn keeps_elements(c: &ast::CallExpr) -> bool {
+    const KEEP: &[&str] = &[
+        "join", "slice", "map", "filter", "includes", "indexOf", "some", "every", "find", "concat", "trim", "toUpperCase", "toLowerCase", "toFixed", "toString", "startsWith", "endsWith", "repeat",
+        "padStart", "padEnd", "split", "get", "has", "log", "at",
+    ];
+    matches!(&c.callee, ast::Callee::Expr(e) if matches!(strip(e), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if KEEP.contains(&&*p.sym)))
 }
 
 fn forget_field(all: &mut State, name: &str) {
