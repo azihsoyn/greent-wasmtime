@@ -23,6 +23,8 @@ const KNOWN: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Er
 struct Statics {
     of: HashMap<String, HashSet<String>>,
     parent: HashMap<String, String>,
+    /// Those that the program gives each class.
+    own: HashMap<String, HashSet<String>>,
 }
 
 impl Statics {
@@ -71,6 +73,178 @@ impl VisitMut for Is<'_> {
     }
     fn visit_mut_function(&mut self, _: &mut ast::Function) {}
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// What the flag for static field `x` of class `B` starts with, if the program
+/// stores in `B.x`, which `B` has from `A`: `B` has one of its own only then.
+const OWN: &str = "__own_";
+
+/// `B.x`, and what `B` has it from.
+fn of_class(e: &ast::Expr) -> Option<(&ast::Ident, &ast::IdentName)> {
+    match strip(e) {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match &**obj {
+            ast::Expr::Ident(c) => Some((c, p)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn target(a: &ast::AssignTarget) -> Option<ast::Expr> {
+    match a {
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => Some(ast::Expr::Member(m.clone())),
+        _ => None,
+    }
+}
+
+fn member_of(class: &str, name: &str, span: Span) -> ast::MemberExpr {
+    let obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(class.into(), span)));
+    ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) }
+}
+
+fn store(class: &str, name: &str, value: ast::Expr, span: Span) -> ast::Expr {
+    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member_of(class, name, span)));
+    ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) })
+}
+
+fn yes(span: Span) -> ast::Expr {
+    ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }))
+}
+
+/// The static fields that are stored in through a class which has them from
+/// another.
+struct Stored<'s> {
+    all: &'s Statics,
+    fields: &'s HashMap<String, HashMap<String, Option<ast::Expr>>>,
+    found: BTreeMap<String, BTreeMap<String, Option<ast::Expr>>>,
+}
+
+impl Stored<'_> {
+    fn stores(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = strip(e) {
+            // `this.constructor.x = 1`, or a variable with a class.
+            if !matches!(&**obj, ast::Expr::This(_)) && !matches!(&**obj, ast::Expr::Ident(i) if self.all.of.contains_key(&*i.sym)) {
+                for c in self.all.parent.keys() {
+                    let from = self.all.origin(c, &p.sym).filter(|f| *f != c);
+                    if let Some(value) = from.and_then(|f| self.fields.get(f)?.get(&*p.sym)) {
+                        self.found.entry(c.clone()).or_default().insert(p.sym.to_string(), value.clone());
+                    }
+                }
+            }
+        }
+        let Some((c, p)) = of_class(e) else { return };
+        let Some(from) = self.all.origin(&c.sym, &p.sym).filter(|f| **f != *c.sym) else { return };
+        if let Some(value) = self.fields.get(from).and_then(|f| f.get(&*p.sym)) {
+            self.found.entry(c.sym.to_string()).or_default().insert(p.sym.to_string(), value.clone());
+        }
+    }
+}
+
+impl Visit for Stored<'_> {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let Some(t) = target(&a.left) {
+            self.stores(&t);
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        self.stores(&u.arg);
+        u.visit_children_with(self);
+    }
+}
+
+/// Uses of those fields.
+struct Shadows<'s> {
+    all: &'s Statics,
+    of: &'s BTreeMap<String, BTreeMap<String, Option<ast::Expr>>>,
+}
+
+impl Shadows<'_> {
+    fn has(&self, class: &str, name: &str) -> bool {
+        self.of.get(class).is_some_and(|f| f.contains_key(name))
+    }
+    fn uses<'e>(&self, e: &'e ast::Expr) -> Option<(&'e ast::Ident, &'e ast::IdentName)> {
+        of_class(e).filter(|(c, p)| self.has(&c.sym, &p.sym))
+    }
+    /// `B.x` as `B.__own_x ? B.x : A.x`.
+    fn read(&self, class: &str, name: &str, span: Span) -> ast::Expr {
+        let own = ast::Expr::Member(member_of(class, name, span));
+        if !self.has(class, name) {
+            return own;
+        }
+        let test = Box::new(ast::Expr::Member(member_of(class, &format!("{OWN}{name}"), span)));
+        let alt = Box::new(self.read(&self.all.parent[class], name, span));
+        let cond = ast::Expr::Cond(ast::CondExpr { span, test, cons: Box::new(own), alt });
+        ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(cond) })
+    }
+    /// `B.x = v`, after which `B` has it.
+    fn set(&self, class: &str, name: &str, value: ast::Expr, span: Span) -> ast::Expr {
+        let all = [store(class, name, value, span), store(class, &format!("{OWN}{name}"), yes(span), span), ast::Expr::Member(member_of(class, name, span))];
+        let all = ast::Expr::Seq(ast::SeqExpr { span, exprs: all.into_iter().map(Box::new).collect() });
+        ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(all) })
+    }
+    /// `e`, which changes `B.x`, once `B` has it.
+    fn change(&self, class: &str, name: &str, e: ast::Expr, span: Span) -> ast::Expr {
+        let first = self.set(class, name, self.read(class, name, span), span);
+        let all = ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(first), Box::new(e)] });
+        ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(all) })
+    }
+}
+
+impl VisitMut for Shadows<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let span = e.span();
+        match e {
+            ast::Expr::Assign(a) => {
+                if let Some(t) = target(&a.left) {
+                    if let Some((c, p)) = self.uses(&t) {
+                        a.right.visit_mut_with(self);
+                        let right = (*a.right).clone();
+                        *e = match a.op {
+                            ast::AssignOp::Assign => self.set(&c.sym, &p.sym, right, span),
+                            ast::AssignOp::AndAssign | ast::AssignOp::OrAssign | ast::AssignOp::NullishAssign => {
+                                let (left, right) = (self.read(&c.sym, &p.sym, span), self.set(&c.sym, &p.sym, right, span));
+                                ast::Expr::Bin(ast::BinExpr { span, op: a.op.to_update().expect("it has one"), left: Box::new(left), right: Box::new(right) })
+                            }
+                            _ => self.change(&c.sym, &p.sym, ast::Expr::Assign(a.clone()), span),
+                        };
+                        return;
+                    }
+                }
+            }
+            ast::Expr::Update(u) => {
+                if let Some((c, p)) = self.uses(&u.arg) {
+                    *e = self.change(&c.sym, &p.sym, ast::Expr::Update(u.clone()), span);
+                    return;
+                }
+            }
+            ast::Expr::Call(call) => {
+                // `Object.hasOwn(B, "x")` and `B.hasOwnProperty("x")`
+                let (of, key) = match (&call.callee, &call.args[..]) {
+                    (f, [of, key]) if super::is_member(f, "Object", "hasOwn") => (Some(&*of.expr), Some(key)),
+                    (ast::Callee::Expr(f), [key]) => (of_class(f).filter(|f| &*f.1.sym == "hasOwnProperty").and(f.as_member()).map(|m| &*m.obj), Some(key)),
+                    _ => (None, None),
+                };
+                if let (Some(ast::Expr::Ident(c)), Some(ast::Expr::Lit(ast::Lit::Str(k)))) = (of, key.map(|k| &*k.expr)) {
+                    let k = k.value.to_string_lossy();
+                    if let Some(own) = self.all.own.get(&*c.sym) {
+                        *e = match self.has(&c.sym, &k) {
+                            true => ast::Expr::Member(member_of(&c.sym, &format!("{OWN}{k}"), span)),
+                            false => ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: own.contains(&*k) || matches!(&*k, "name" | "length" | "prototype") })),
+                        };
+                        return;
+                    }
+                }
+            }
+            _ => {
+                if let Some((c, p)) = self.uses(e) {
+                    *e = self.read(&c.sym, &p.sym, span);
+                    return;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
 }
 
 /// `B.x` as `A.x`, if `B` has it from `A`.
@@ -156,7 +330,7 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
             set_in_blocks(c);
         }
     }
-    let mut all = Statics { of: HashMap::new(), parent: HashMap::new() };
+    let mut all = Statics { of: HashMap::new(), parent: HashMap::new(), own: HashMap::new() };
     let mut with_this: HashMap<String, Vec<ast::ClassMember>> = HashMap::new();
     for c in classes(files) {
         let name = c.ident.sym.to_string();
@@ -168,6 +342,7 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
             let mut this = This::default();
             if let ast::ClassMember::Method(m) = m {
                 m.function.body.visit_with(&mut this);
+                m.function.params.visit_with(&mut this);
             }
             this.0 && is_static(m).is_some()
         };
@@ -176,6 +351,7 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
     if all.of.values().all(|s| s.is_empty()) {
         return;
     }
+    all.own = all.of.clone();
     for s in files.iter_mut().flatten() {
         let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
         let name = c.ident.sym.to_string();
@@ -192,14 +368,45 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
         }
         for m in &mut c.class.body {
             match m {
-                ast::ClassMember::Method(m) if m.is_static => m.function.body.visit_mut_children_with(&mut Is(&c.ident)),
+                ast::ClassMember::Method(m) if m.is_static => {
+                    m.function.params.visit_mut_with(&mut Is(&c.ident));
+                    m.function.body.visit_mut_children_with(&mut Is(&c.ident));
+                }
                 ast::ClassMember::ClassProp(p) if p.is_static => p.value.visit_mut_with(&mut Is(&c.ident)),
                 _ => {}
             }
         }
     }
     all.of = classes(files).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(is_static).collect())).collect();
+    shadows(files, &mut all);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut Origins(&all)));
+}
+
+/// Declares the static fields that a class gets when the program stores in
+/// one that it has from another class.
+fn shadows(files: &mut [Vec<ast::Stmt>], all: &mut Statics) {
+    let field = |m: &ast::ClassMember| match m {
+        ast::ClassMember::ClassProp(p) if p.is_static => prop_name(&p.key).map(|n| (n, p.value.as_deref().filter(|v| v.is_lit()).cloned())),
+        _ => None,
+    };
+    let fields = classes(files).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(field).collect())).collect();
+    let mut stored = Stored { all: &*all, fields: &fields, found: BTreeMap::new() };
+    files.iter().for_each(|f| f.visit_with(&mut stored));
+    let found = stored.found;
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Shadows { all: &*all, of: &found }));
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let Some(new) = found.get(&*c.ident.sym) else { continue };
+        let span = c.class.span;
+        let declare = |name: String, value: Option<ast::Expr>| {
+            let key = ast::PropName::Ident(ast::IdentName::new(name.into(), span));
+            ast::ClassMember::ClassProp(ast::ClassProp { span, key, value: value.map(Box::new), is_static: true, ..Default::default() })
+        };
+        let no = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: false }));
+        let members = new.iter().flat_map(|(n, v)| [declare(n.clone(), v.clone()), declare(format!("{OWN}{n}"), Some(no.clone()))]);
+        c.class.body.splice(0..0, members);
+        all.of.get_mut(&*c.ident.sym).expect("every class is there").extend(new.keys().flat_map(|n| [n.clone(), format!("{OWN}{n}")]));
+    }
 }
 
 /// `A.prototype.m` as a value: a function with the body of the method.
@@ -472,7 +679,7 @@ impl Visit for Makers {
 }
 
 /// The functions that `library.ts` has for a program without such classes.
-pub(super) const ASKED: [&str; 3] = ["__classIs", "__classMember", "__classOf"];
+pub(super) const ASKED: [&str; 4] = ["__classIs", "__classMember", "__classOf", "__classStore"];
 
 /// Gives `$C{n}` the names of the classes.
 pub(super) struct Named<'n>(pub(super) &'n [String]);
@@ -550,7 +757,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         (line, Some(at))
     };
     let mut names = used.clone();
-    let (mut text, mut is, mut member, mut numbers) = (String::new(), String::new(), String::new(), Vec::new());
+    let (mut text, mut is, mut member, mut store_in, mut numbers) = (String::new(), String::new(), String::new(), String::new(), Vec::new());
     for (n, name) in used.iter().enumerate() {
         let (line, foreign) = line(name);
         // The constructor that it has, or has from another class.
@@ -603,14 +810,31 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p)));
         let mut seen = HashSet::new();
         let mut fields = String::new();
+        // The fields that a class may have of its own as the program runs.
+        let mut may: HashMap<String, String> = HashMap::new();
+        let mut sets = String::new();
         for (far, c) in line.into_iter().enumerate() {
+            let flags: HashSet<String> = c.class.body.iter().filter_map(is_static).filter_map(|n| n.strip_prefix(OWN).map(str::to_string)).collect();
             for m in &c.class.body {
                 let Some(key) = is_static(m) else { continue };
-                let sets = matches!(m, ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Setter);
+                let setter = matches!(m, ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Setter);
                 let plain = !key.is_empty() && !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
-                if !sets && plain && seen.insert(key.clone()) {
+                if key.starts_with(OWN) {
+                    continue;
+                }
+                if plain && far == 0 && matches!(m, ast::ClassMember::ClassProp(_)) {
+                    let own = if flags.contains(&key) { format!(" $C{n}.{OWN}{key} = true;") } else { String::new() };
+                    let _ = write!(sets, " case \"{key}\": $C{n}.{key} = v;{own} return true;");
+                }
+                if flags.contains(&key) && !seen.contains(&key) {
                     names.push(c.ident.sym.to_string());
-                    let _ = write!(keys, " case \"{key}\": return $C{}.{key};", names.len() - 1);
+                    let _ = write!(may.entry(key.clone()).or_default(), " if ($C{0}.{OWN}{key}) return $C{0}.{key};", names.len() - 1);
+                    continue;
+                }
+                if !setter && plain && seen.insert(key.clone()) {
+                    names.push(c.ident.sym.to_string());
+                    let own = may.get(&key).map_or("", |m| m);
+                    let _ = write!(keys, " case \"{key}\":{own} return $C{}.{key};", names.len() - 1);
                     if far == 0 && matches!(m, ast::ClassMember::ClassProp(_)) {
                         let _ = write!(fields, "{key}: $C{}.{key}, ", names.len() - 1);
                     }
@@ -620,12 +844,16 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         if !fields.is_empty() {
             let _ = write!(keys, " case \"%fields\": return {{ {fields} }};");
         }
+        if !sets.is_empty() {
+            let _ = writeln!(store_in, "case {n}: switch (key) {{ {sets} }} break;");
+        }
         if !keys.is_empty() {
             let _ = writeln!(member, "case {n}: switch (key) {{ {keys} }} break;");
         }
     }
     let _ = writeln!(text, "function __classIs(n: number, x: any): boolean {{ switch (n) {{ {is} }} return false; }}");
     let _ = writeln!(text, "function __classMember(n: number, key: string): any {{ switch (n) {{ {member} }} return undefined; }}");
+    let _ = writeln!(text, "function __classStore(n: number, key: string, v: any): boolean {{ switch (n) {{ {store_in} }} return false; }}");
     // The classes that extend others first.
     let mut order: Vec<usize> = (0..used.len()).filter(|n| by_name.contains_key(&*used[*n])).collect();
     order.sort_by_key(|n| std::cmp::Reverse(line(&used[*n]).0.len()));

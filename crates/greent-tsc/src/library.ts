@@ -1464,6 +1464,7 @@ function __classNumber(f: unknown): number { return (__fnKind(f) >> 20) - 1; }
 function __classIs(n: number, x: any): boolean { return false; }
 function __classMember(n: number, key: string): any { return undefined; }
 function __classOf(x: any): any { return undefined; }
+function __classStore(n: number, key: string, v: any): boolean { return false; }
 function __construct(f: unknown, a: unknown[]): any {
   if (__kind(f) !== 5) throw new TypeError(__show(f) + " is not a constructor");
   return __call(f, a);
@@ -3090,6 +3091,10 @@ function __keysOf(x: unknown): string[] {
   return isArray ? out : __ordered(out);
 }
 
+// `key in x`
+function __within(x: unknown, key: string): boolean {
+  return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
+}
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
@@ -3100,6 +3105,7 @@ function __hasKey(x: unknown, key: string): boolean {
     for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return true;
     return __property(x, key) !== undefined;
   }
+  //%v if (__kind(x) === 7) { const n = __size(x); for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return true; }
   return __keysOf(x).includes(key);
 }
 
@@ -3459,6 +3465,7 @@ function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
+  //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);

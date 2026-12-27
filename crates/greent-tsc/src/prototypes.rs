@@ -2,7 +2,7 @@
 //! stored in `P.prototype`: they become classes before anything else looks at
 //! the file. What does not fit is left as it is, and is an error later.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -602,6 +602,12 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
         made.insert(p);
     }
     let mut members: Vec<(String, ast::ClassMember)> = Vec::new();
+    // One that can have the member from another class gets its own later.
+    let extends = |s: &ast::Stmt| match s {
+        ast::Stmt::Decl(ast::Decl::Class(c)) => Some((c.ident.sym.to_string(), name(c.class.super_class.as_deref()?)?.to_string())),
+        _ => None,
+    };
+    let extends: HashMap<String, String> = stmts.iter().filter_map(extends).collect();
     // The static members that the classes have themselves come first.
     let mut statics: HashSet<(String, String)> = HashSet::new();
     for s in stmts.iter() {
@@ -626,8 +632,16 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
                     ast::ClassMember::ClassProp(f) => super::objects::prop_name(&f.key),
                     _ => None,
                 };
+                let name = name.unwrap_or_default();
+                let (mut at, mut far) = (&p, 0);
+                while let Some(q) = extends.get(at).filter(|_| far < 100) {
+                    if statics.contains(&(q.clone(), name.clone())) {
+                        return true;
+                    }
+                    (at, far) = (q, far + 1);
+                }
                 // Stored again: only the first makes the member.
-                if !statics.insert((p.clone(), name.unwrap_or_default())) {
+                if !statics.insert((p.clone(), name)) {
                     return true;
                 }
                 members.push((p, m));
@@ -673,5 +687,122 @@ pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
         stmts.visit_with(&mut Declared(&mut others));
         called.retain(|p| !others.contains(p));
         stmts.visit_mut_with(&mut WithNew(called));
+    }
+}
+
+/// `Object.defineProperty(this, "x", { value: v })` in a class as
+/// `(this.x = v, this)`. If the property is not enumerable, the class gets a
+/// field with marks that no program can write together (`abstract x!`), which
+/// `records.rs` hides.
+#[derive(Default)]
+pub(super) struct OnThis {
+    in_class: bool,
+    hides: BTreeSet<String>,
+}
+
+pub(super) fn is_marked(p: &ast::ClassProp) -> bool {
+    p.is_abstract && p.definite && !p.is_static
+}
+
+/// Whether a class has such a field.
+pub(super) fn any_marked(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Marked(bool);
+    impl Visit for Marked {
+        fn visit_class_prop(&mut self, p: &ast::ClassProp) {
+            self.0 |= is_marked(p);
+            p.visit_children_with(self);
+        }
+    }
+    let mut found = Marked(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
+/// The value of a descriptor with only a value, and whether it is enumerable.
+fn plain_value(o: &ast::Expr) -> Option<(ast::Expr, bool)> {
+    let ast::Expr::Object(o) = o else { return None };
+    let (mut value, mut shown) = (None, false);
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let (what, v) = match &**p {
+            ast::Prop::KeyValue(kv) => (super::objects::prop_name(&kv.key)?, (*kv.value).clone()),
+            ast::Prop::Shorthand(i) => (i.sym.to_string(), ast::Expr::Ident(i.clone())),
+            _ => return None,
+        };
+        match (&*what, &v) {
+            ("value", _) => value = Some(v),
+            ("enumerable", ast::Expr::Lit(ast::Lit::Bool(b))) => shown = b.value,
+            ("writable" | "configurable", ast::Expr::Lit(ast::Lit::Bool(_))) => {}
+            _ => return None,
+        }
+    }
+    Some((value?, shown))
+}
+
+impl VisitMut for OnThis {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        let old = std::mem::replace(self, OnThis { in_class: true, hides: BTreeSet::new() });
+        c.body.visit_mut_with(self);
+        let found = std::mem::replace(self, old);
+        let known: HashSet<String> = (c.body.iter())
+            .filter_map(|m| match m {
+                ast::ClassMember::ClassProp(p) if !p.is_static => super::objects::prop_name(&p.key),
+                ast::ClassMember::Method(m) if !m.is_static => super::objects::prop_name(&m.key),
+                _ => None,
+            })
+            .collect();
+        for m in &mut c.body {
+            if let ast::ClassMember::ClassProp(p) = m {
+                if !p.is_static && super::objects::prop_name(&p.key).is_some_and(|n| found.hides.contains(&n)) {
+                    (p.is_abstract, p.definite) = (true, true);
+                }
+            }
+        }
+        let new = found.hides.into_iter().filter(|n| !known.contains(n));
+        let new = new.map(|n| ast::ClassMember::ClassProp(ast::ClassProp { span: c.span, key: key(&n, c.span), is_abstract: true, definite: true, ..Default::default() }));
+        c.body.splice(0..0, new.collect::<Vec<_>>());
+        c.super_class.visit_mut_with(self);
+    }
+    fn visit_mut_class_member(&mut self, m: &mut ast::ClassMember) {
+        // `this` is the class itself there.
+        let is_static = match m {
+            ast::ClassMember::Method(m) => m.is_static,
+            ast::ClassMember::PrivateMethod(m) => m.is_static,
+            ast::ClassMember::ClassProp(p) => p.is_static,
+            ast::ClassMember::PrivateProp(p) => p.is_static,
+            ast::ClassMember::StaticBlock(_) => true,
+            _ => false,
+        };
+        let old = std::mem::replace(&mut self.in_class, !is_static);
+        match m {
+            ast::ClassMember::Method(m) => m.function.visit_mut_children_with(self),
+            ast::ClassMember::PrivateMethod(m) => m.function.visit_mut_children_with(self),
+            _ => m.visit_mut_children_with(self),
+        }
+        self.in_class = old;
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let old = std::mem::replace(&mut self.in_class, false);
+        f.visit_mut_children_with(self);
+        self.in_class = old;
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = &*e else { return };
+        if !self.in_class || !super::is_member(&c.callee, "Object", "defineProperty") {
+            return;
+        }
+        let [of, name, about] = &c.args[..] else { return };
+        let (ast::Expr::This(this), ast::Expr::Lit(ast::Lit::Str(k))) = (&*of.expr, &*name.expr) else { return };
+        let Some((value, shown)) = plain_value(&about.expr) else { return };
+        let (k, span) = (k.value.to_string_lossy().into_owned(), c.span);
+        let left = ast::MemberExpr { span, obj: of.expr.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new(k.as_str().into(), span)) };
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left));
+        let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) });
+        let all = ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(set), Box::new(ast::Expr::This(*this))] });
+        if !shown {
+            self.hides.insert(k);
+        }
+        *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(all) });
     }
 }

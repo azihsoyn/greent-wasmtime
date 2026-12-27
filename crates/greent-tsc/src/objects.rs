@@ -1137,7 +1137,7 @@ impl<'a> Compiler<'a> {
                         return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
                     };
                     for (name, ty) in self.classes[c].fields.clone() {
-                        if name.starts_with("__") && self.hidden(c, &name) {
+                        if (name.starts_with("__") || self.marked(c, &name)) && self.hidden(c, &name) {
                             continue;
                         }
                         let ty = if ty == Ty::Int { Ty::Num } else { ty };

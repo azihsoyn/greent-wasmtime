@@ -20,7 +20,9 @@ export class AssertionError extends Error {
 
 function failed(message: Message, own: string, actual: unknown, expected: unknown, operator: string): never {
   if (message instanceof Error) throw message;
-  throw new AssertionError(typeof message === "string" ? message : own, actual, expected, operator, message === undefined);
+  // Node adds the two values to a message of the program.
+  const more = operator === "strictEqual" && typeof message === "string" && __kind(actual) < 5 && __kind(expected) < 5;
+  throw new AssertionError(typeof message !== "string" ? own : more ? message + "\n\n" + __inspect(actual) + " !== " + __inspect(expected) + "\n" : message, actual, expected, operator, message === undefined);
 }
 function two(why: string, a: unknown, b: unknown, op: string): string {
   return why + "\n\n" + __inspect(a) + " " + op + " " + __inspect(b) + "\n";
@@ -30,6 +32,7 @@ export function ok(x: unknown, message?: Message): void {
   if (!x) failed(message, "The expression evaluated to a falsy value", x, true, "==");
 }
 export default ok;
+export * as strict from "node:assert/strict";
 export function equal(a: unknown, b: unknown, message?: Message): void {
   if (!(a === b || (a !== a && b !== b) || __looseEqual(a, b))) failed(message, __inspect(a) + " == " + __inspect(b), a, b, "==");
 }

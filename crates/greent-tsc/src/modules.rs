@@ -300,7 +300,11 @@ impl Joiner<'_> {
                         let from = match &s {
                             ast::ImportSpecifier::Named(n) => {
                                 let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
-                                From::Name(from, name)
+                                if name == "strict" && matches!(&*d.src.value.to_string_lossy(), "assert" | "node:assert") {
+                                    From::Namespace(self.built_in("assert/strict")?.expect("in the list"))
+                                } else {
+                                    From::Name(from, name)
+                                }
                             }
                             // `import fs from "node:fs"` is all of it, and so
                             // is what `require` gives.
@@ -449,6 +453,7 @@ impl Joiner<'_> {
         let source = match name {
             "fs" => include_str!("node/fs.ts"),
             "assert" => include_str!("node/assert.ts"),
+            "assert/strict" => include_str!("node/assert_strict.ts"),
             "events" => include_str!("node/events.ts"),
             "perf_hooks" => include_str!("node/perf_hooks.ts"),
             "util" => include_str!("node/util.ts"),
@@ -748,6 +753,7 @@ impl Joiner<'_> {
             renamed.splice(0..0, names);
             if values {
                 replaced = &super::class_values::ASKED;
+                library_text = library_text.replace("//%c ", "");
             }
             if by_name || on_values {
                 let mut names = MethodNames::default();
@@ -776,6 +782,9 @@ impl Joiner<'_> {
                 library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
             }
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
+            if super::prototypes::any_marked(&scripts) {
+                library_text = library_text.replace("//%v ", "");
+            }
             if super::grown::any(&scripts) {
                 library_text = library_text.replace("//%g ", "");
             }
@@ -1396,9 +1405,23 @@ impl Rename<'_> {
         }
     }
 
+    /// The file that `e` is the namespace of: `ns`, or `ns.name` for
+    /// `export * as name from "./file.js"` in that of `ns`.
+    fn namespace(&self, e: &ast::Expr) -> Option<usize> {
+        let entity = match e {
+            ast::Expr::Ident(i) => self.names.get(&*i.sym).cloned()?,
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
+                let f = self.namespace(obj)?;
+                self.joiner.exported(f, &p.sym, p.span, &mut HashSet::new()).ok()??
+            }
+            _ => return None,
+        };
+        if let Entity::Namespace(f) = entity { Some(f) } else { None }
+    }
+
     /// The declaration that `ns.name` stands for, if `ns` is a namespace.
-    fn member(&mut self, ns: &ast::Ident, name: &ast::IdentName) -> Option<ast::Ident> {
-        let Some(Entity::Namespace(f)) = self.names.get(&*ns.sym) else { return None };
+    fn member(&mut self, ns: &ast::Expr, name: &ast::IdentName) -> Option<ast::Ident> {
+        let f = &self.namespace(ns)?;
         let own = self.joiner.files[*f].exports.contains_key(super::commonjs::OWN_DEFAULT);
         let wanted = match &*name.sym {
             "default" | super::compiled::EITHER_DEFAULT if own => super::commonjs::OWN_DEFAULT,
@@ -1407,10 +1430,17 @@ impl Rename<'_> {
         match self.joiner.exported(*f, wanted, name.span, &mut HashSet::new()) {
             Ok(Some(e)) => match self.name_of(&e) {
                 Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
-                None => self.fail(name.span, "a namespace inside a namespace is not supported yet".into()),
+                None => self.fail(name.span, format!("`{}` is a namespace; only its members are supported yet", name.sym)),
             },
             Ok(None) if self.joiner.files[*f].mixed() && self.joiner.files[*f].exports.contains_key(DEFAULT) => {}
-            Ok(None) => self.fail(name.span, format!("`{}` has no export `{}`", ns.sym, name.sym)),
+            Ok(None) => {
+                let shown = match ns {
+                    ast::Expr::Ident(i) => i.sym.to_string(),
+                    ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => p.sym.to_string(),
+                    _ => "the namespace".into(),
+                };
+                self.fail(name.span, format!("`{shown}` has no export `{}`", name.sym));
+            }
             Err(e) => _ = self.error.get_or_insert(e),
         }
         None
@@ -1450,8 +1480,10 @@ impl VisitMut for Rename<'_> {
         }
         self.either_default(e);
         if let ast::Expr::Member(m) = e {
-            if let (ast::Expr::Ident(ns), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) {
-                if let Some(i) = self.member(ns, name) {
+            if let ast::MemberProp::Ident(name) = &m.prop {
+                // `a.b` is one of its own in `a.b.c`.
+                let inner = matches!(&*m.obj, ast::Expr::Member(_)) && self.namespace(&m.obj).is_none();
+                if let Some(i) = (!inner).then(|| self.member(&m.obj, name)).flatten() {
                     *e = ast::Expr::Ident(i);
                     return;
                 }
@@ -1513,7 +1545,7 @@ impl VisitMut for Rename<'_> {
     fn visit_mut_ts_entity_name(&mut self, t: &mut ast::TsEntityName) {
         if let ast::TsEntityName::TsQualifiedName(q) = t {
             if let ast::TsEntityName::Ident(ns) = &q.left {
-                if let Some(i) = self.member(ns, &q.right) {
+                if let Some(i) = self.member(&ast::Expr::Ident(ns.clone()), &q.right) {
                     *t = ast::TsEntityName::Ident(i);
                     return;
                 }

@@ -1,0 +1,20 @@
+users blog_entries boxes [ 'users', 'blog_entries' ]
+User {
+  active: true,
+  name: 'Ann',
+  age: 30,
+  slug: 'ann',
+  seen: 1,
+  id: 1
+}
+[ 'Dee (41)', 'Ann (30)' ]
+SELECT * FROM users WHERE active = true AND name in ["Ann","Bob","Cy"] AND name like "%n%" ORDER BY name, id DESC LIMIT 5 1
+Ann [ 'x1971-01-01', 'y1971-01-01' ] true
+Bob [ 'z1971-01-01' ] true
+ValidationError: name is required, age must be int 2
+ValidationError: name min 2, name match /^[A-Z]/, age max 150 3
+ValidationError: name match /^[A-Z]/, active must be bool 2
+2 26 true null 3
+RangeError: operator ~
+[{"at":"1971-01-01T00:00:00.000Z","title":"x","userId":1,"id":1},{"at":"1971-01-01T00:00:00.000Z","title":"y","userId":1,"id":2}]
+12 false false

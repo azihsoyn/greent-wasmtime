@@ -30,6 +30,10 @@ fn target(e: &ast::Expr) -> Option<&ast::Expr> {
             Some(a) if a.spread.is_none() => Some(super::strip(&a.expr)),
             _ => None,
         },
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperty") => match &c.args[..] {
+            [a, k, _] if a.spread.is_none() && k.spread.is_none() && !k.expr.is_lit() => Some(super::strip(&a.expr)),
+            _ => None,
+        },
         _ => None,
     }
 }
