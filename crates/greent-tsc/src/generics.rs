@@ -402,7 +402,18 @@ impl<'a> Compiler<'a> {
             // A type that what is expected of the call gives is taken instead
             // of a narrower one.
             let hint = func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h);
+            // `xs.map(f)` where a `string | Node | (string | Node)[]` is.
+            let hint = match (hint, f.return_type.as_ref().map(|t| super::strip_ts(&t.type_ann))) {
+                (Some(Ty::Union(u)), Some(ast::TsType::TsArrayType(_))) if !self.in_javascript => {
+                    let lists: Vec<Ty> = self.members(u).into_iter().filter(|t| matches!(t, Ty::Arr(_))).collect();
+                    if let [one] = lists[..] { Some(one) } else { hint }
+                }
+                _ => hint,
+            };
             self.bind_literals(f, &c.args, &mut env);
+            if !self.in_javascript {
+                self.bind_tables(func, f, &c.args, &mut env);
+            }
             // A tuple that is expected says that `[a, b]` is one.
             if let (Some(h), Some(ret), false) = (hint, &f.return_type, self.in_javascript) {
                 let mut wide = HashMap::new();
@@ -911,6 +922,7 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        self.infer_phantom(func, ts, e, tps, env);
         let (got, _) = self.aside(func, e)?;
         self.unify(ts, got, tps, env);
         Ok(())

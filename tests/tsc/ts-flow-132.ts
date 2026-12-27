@@ -1,0 +1,1 @@
+type C = { r<T>(id: string): T; n: number }; const m = new Map<string, unknown>([["a", [1, 2]], ["b", "q"]]); const c: C = { n: 1, r<T>(id: string) { return m.get(id) as T; } }; const g = (c: C) => { const { r: read, n } = c; return read<string>("b") + n; }; function h({ r }: C) { return [1].map(() => r<string>("b")); } console.log(g(c), h(c));

@@ -2536,6 +2536,25 @@ fn const_literal(e: &ast::Expr) -> Option<String> {
     }
 }
 
+/// The object literal of `{ a: 1, b: ["x"] } as const`, with or without
+/// `satisfies T`, if it holds nothing but literals.
+pub(super) fn const_table(e: &ast::Expr) -> Option<&ast::ObjectLit> {
+    fn plain(e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Lit(l) => !matches!(l, ast::Lit::Regex(_)),
+            ast::Expr::Unary(u) => u.op == ast::UnaryOp::Minus && matches!(strip(&u.arg), ast::Expr::Lit(ast::Lit::Num(_))),
+            ast::Expr::Array(a) => a.elems.iter().all(|e| matches!(e, Some(e) if e.spread.is_none() && plain(&e.expr))),
+            ast::Expr::Object(o) => o.props.iter().all(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if prop_name(&kv.key).is_some() && plain(&kv.value)))),
+            _ => false,
+        }
+    }
+    match strip(e) {
+        ast::Expr::TsSatisfies(s) => const_table(&s.expr),
+        ast::Expr::TsConstAssertion(a) => strip(&a.expr).as_object().filter(|_| plain(&a.expr)),
+        _ => None,
+    }
+}
+
 /// `{ kind: "a", at: { x: 1 } } as const`, with `as const` at the values.
 pub(super) fn const_values(o: &ast::ObjectLit) -> ast::Expr {
     let mut o = o.clone();

@@ -630,7 +630,7 @@ impl File {
 }
 
 /// `NEVER(f())` is a call that does not return, where a value is needed.
-const NEVER: &str = "__never";
+pub(super) const NEVER: &str = "__never";
 
 /// The call in `NEVER(call)`.
 pub(super) fn never(e: &ast::Expr) -> Option<&ast::Expr> {

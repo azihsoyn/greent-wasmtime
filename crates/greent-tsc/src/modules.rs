@@ -390,7 +390,8 @@ impl Joiner<'_> {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
-                module.visit_mut_with(&mut super::pairs::Pairs);
+                module.visit_mut_with(&mut super::pairs::Pairs::new(&module));
+                super::known_keys::rewrite(&mut module);
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
@@ -1270,6 +1271,9 @@ impl Joiner<'_> {
             }
         }
         super::static_this::rewrite(&mut body);
+        if !self.files.iter().any(|f| f.javascript) {
+            super::taken_out::rewrite(&mut body);
+        }
         super::generic_members::rewrite(&mut body);
         super::ctors::types(&mut body);
         // A program without JavaScript: `typed` has done this for the others.

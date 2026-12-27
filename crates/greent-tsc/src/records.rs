@@ -212,7 +212,7 @@ impl<'a> Compiler<'a> {
         if ann.is_none() && matches!(strip(e), ast::Expr::Member(_)) {
             return self.expr_missing(func, e, missing);
         }
-        if ann.is_none() && matches!(strip(e), ast::Expr::Cond(_)) {
+        if ann.is_none() && (matches!(strip(e), ast::Expr::Cond(_)) || matches!(strip(e), ast::Expr::Bin(_)) && !func.name.starts_with("__")) {
             self.missing_in(func, e, missing);
         }
         if let Some(want) = ann {
@@ -235,6 +235,8 @@ impl<'a> Compiler<'a> {
         match strip(e) {
             ast::Expr::Member(_) => func.missing = missing,
             ast::Expr::Cond(_) => func.arms_missing = missing,
+            // The right side of `given ?? xs[i]`.
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => func.arms_missing = missing,
             _ => {}
         }
     }
@@ -435,6 +437,66 @@ impl<'a> Compiler<'a> {
         }
         self.from_union(func, value);
         Ok(value)
+    }
+
+    /// `w[kind](v)`, where `w` is of a class and `kind` a string that is not
+    /// known here: a call of the method that has the name, compiled for each
+    /// one that takes the arguments. TypeScript has seen that no other can be
+    /// meant.
+    pub(super) fn method_by_key(&mut self, func: &mut Func, c: &ast::CallExpr, callee: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Member(m) = strip(callee) else { return Ok(None) };
+        if self.in_javascript || func.name.starts_with("__") || !Self::dynamic_key(m) || c.args.iter().any(|a| a.spread.is_some()) {
+            return Ok(None);
+        }
+        let Ok(of @ Ty::Obj(id)) = self.type_aside(func, &m.obj) else { return Ok(None) };
+        let function = |t: &Ty| matches!(t, Ty::Fn(_));
+        if self.classes[id].object.is_some() || self.record_value(of).is_some() || self.is_typed(of) || self.classes[id].name.starts_with("__") || self.classes[id].fields.iter().any(|f| function(&f.1)) {
+            return Ok(None);
+        }
+        let plain = |n: &String| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') && !n.starts_with("__") && !n.contains("__g") && !n.contains('.') && *n != "constructor";
+        let mut names: Vec<String> = self.classes[id].methods.keys().filter(|n| plain(n)).cloned().collect();
+        names.sort();
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let span = m.span;
+        self.bound(func, m, |this, func, of, key| {
+            // The arguments are computed once.
+            let mut args = Vec::new();
+            for a in &c.args {
+                if matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::Lit(_) | ast::Expr::Ident(_)) {
+                    args.push(a.clone());
+                    continue;
+                }
+                let name = format!("%a{}", func.label_ids);
+                func.label_ids += 1;
+                let ty = this.expr(func, &a.expr)?;
+                this.bind_local(func, &name, ty);
+                args.push(arg(ident(&name, a.expr.span())));
+            }
+            let call = |name: &str| {
+                let member = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+                ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(member))), args: args.clone(), ..c.clone() })
+            };
+            let helper = |name: &str, x: ast::Expr| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(name, span))), args: vec![arg(x)], ..Default::default() });
+            let mut error = None;
+            let mut e = helper(super::desugar::NEVER, helper("__notThere", key.clone()));
+            let mut found = false;
+            for n in names.iter().rev() {
+                let one = call(n);
+                if let Err(e) = this.type_aside(func, &one) {
+                    error.get_or_insert(e);
+                    continue;
+                }
+                found = true;
+                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(n, span)) });
+                e = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test), cons: Box::new(one), alt: Box::new(e) });
+            }
+            match error {
+                Some(e) if !found => Err(e),
+                _ => this.expr(func, &e).map(Some),
+            }
+        })
     }
 
     /// `r[key] = value`, `r[key] += value` and the like, for a record `r`;

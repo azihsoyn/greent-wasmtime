@@ -1,0 +1,4 @@
+{ built: 40 } { cached: 40 } 40 true 2074365672
+{ built: 5, failed: 2 } { kind: 'failed', why: 'x failed' } { kind: 'failed', why: 'bad cost -1' }
+ReferenceError: a needs b
+Error: cycle among a,b

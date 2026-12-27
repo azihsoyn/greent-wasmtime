@@ -209,6 +209,67 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The type of `{ port: { type: "number" } }` for a `T extends
+    /// Record<string, { type: "number" | "string" }>` or a `const T`: its
+    /// literals keep their types.
+    pub(super) fn bind_tables(&mut self, func: &mut super::Func, f: &ast::Function, args: &[ast::ExprOrSpread], env: &mut Env) {
+        for p in f.type_params.iter().flat_map(|t| &t.params) {
+            let of = |q: &ast::Param| match &q.pat {
+                ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
+                _ => false,
+            };
+            let Some(i) = f.params.iter().position(of) else { continue };
+            let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
+            let ast::Expr::Object(o) = super::strip(expr) else { continue };
+            // `emit({ op: "char", test: (c) => ... })` for an `O extends Op`:
+            // the one of `Op` that it is, if that has all of the fields.
+            if let (Some(of), false) = (&p.constraint, p.is_const) {
+                let of = self.with_types(env.clone(), HashMap::new(), || self.ty(of).ok());
+                let marked = |t: &Ty| matches!(t, Ty::Obj(c) if !self.classes[*c].literals.is_empty());
+                let marked = match of {
+                    Some(Ty::Union(u)) => self.members(u).iter().any(marked),
+                    Some(t) => marked(&t),
+                    None => false,
+                };
+                let names = o.props.iter().map(|p| match p {
+                    ast::PropOrSpread::Prop(p) => match &**p {
+                        ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                        ast::Prop::KeyValue(kv) => super::objects::prop_name(&kv.key),
+                        ast::Prop::Method(m) => super::objects::prop_name(&m.key),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let names: Option<Vec<String>> = names.collect();
+                if let (Some(of), Some(names)) = (of.filter(|_| marked || self.type_aside(func, expr).is_err()), names) {
+                    let snap = self.snapshot();
+                    let got = self.aside_hint(func, expr, Some(of));
+                    self.restore(snap);
+                    if let Ok((t @ Ty::Obj(c), _)) = got {
+                        if names.iter().all(|n| self.field(c, n).is_some()) {
+                            env.insert(p.name.sym.to_string(), t);
+                            continue;
+                        }
+                    }
+                }
+            }
+            let kinds = |me: &Self| {
+                let of = me.with_types(env.clone(), HashMap::new(), || me.ty(p.constraint.as_ref()?).ok())?;
+                let all = match me.record_value(of)? {
+                    Ty::Union(u) => me.members(u),
+                    t => vec![t],
+                };
+                Some(all.iter().any(|t| matches!(t, Ty::Obj(c) if !me.classes[*c].literals.is_empty())))
+            };
+            if !p.is_const && kinds(self) != Some(true) {
+                continue;
+            }
+            if let Ok(t) = self.type_aside(func, &super::objects::const_values(o)) {
+                env.insert(p.name.sym.to_string(), t);
+            }
+        }
+    }
+
     /// What call `c` of a function that gives a `Pick<T, K>` or `Omit<T, K>`
     /// left on the stack, which is of type `got`, where none of the fields
     /// need be there. If the call names the keys, as in `pick(o, "a", "b")`,
@@ -450,6 +511,8 @@ impl<'a> Compiler<'a> {
                 None if !left_out.contains(&l) => {}
                 _ => (m.ty, m.literals) = (self.optional(m.ty), Vec::new()),
             }
+            // `{ [K in keyof T]: V }` has all of the keys.
+            m.given = !matches!(t.optional, Some(ast::TruePlusMinus::True | ast::TruePlusMinus::Plus)) && !left_out.contains(&l);
             if self.takes_undefined(m.ty) {
                 m.literals.clear();
             }

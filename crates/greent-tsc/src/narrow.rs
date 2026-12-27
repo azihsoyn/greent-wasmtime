@@ -393,11 +393,14 @@ impl<'a> Compiler<'a> {
             all.retain(|(k, _)| *k != key);
             all.push((key, ty));
         }
+        if !func.links.is_empty() {
+            self.linked_narrowings(func, test, negate, &mut all);
+        }
         all
     }
 
     /// `narrowings` where `so_far` holds on top of what `func` knows.
-    fn narrow_more(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Vec<(String, Ty)> {
+    pub(super) fn narrow_more(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Vec<(String, Ty)> {
         use ast::BinaryOp as B;
         let both = |l: &ast::Expr, r: &ast::Expr| {
             let mut all = so_far.to_vec();

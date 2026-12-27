@@ -251,6 +251,9 @@ impl Queries {
     }
 }
 
+/// `THERE(a, x)` is `x` as the type that the variable `a` has there.
+pub(super) const THERE: &str = "%typeof ";
+
 impl VisitMut for Queries {
     fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
         let names = all.iter().filter_map(|s| if let ast::Stmt::Decl(d) = s { Some(shown(d)) } else { None }).flatten().collect();
@@ -271,6 +274,29 @@ impl VisitMut for Queries {
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
         let names = f.params.iter().filter_map(param).collect();
         self.inside(names, f, |_, _| {});
+    }
+
+    /// `b as typeof a`: what `a` is known to be there, which can be less than
+    /// what it was declared as. It is `THERE(a, b)`, so that a closure has `a`.
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::TsAs(a) = e else { return };
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) = &*a.type_ann else { return };
+        let Some(name) = i.sym.strip_prefix(THERE) else { return };
+        let args = vec![super::records::arg(super::records::ident(name, a.span)), super::records::arg((*a.expr).clone())];
+        *e = ast::Expr::Call(ast::CallExpr { span: a.span, callee: ast::Callee::Expr(Box::new(super::records::ident(THERE, a.span))), args, ..Default::default() });
+    }
+
+    fn visit_mut_ts_as_expr(&mut self, a: &mut ast::TsAsExpr) {
+        if let ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(n @ ast::TsEntityName::Ident(i)), type_args: None }) = strip_ts(&a.type_ann) {
+            if matches!(self.of_entity(n), Some(ast::TsType::TsTypeRef(_) | ast::TsType::TsUnionOrIntersectionType(_))) {
+                let there = super::library::type_named(&format!("{THERE}{}", i.sym), *span);
+                a.expr.visit_mut_with(self);
+                *a.type_ann = there;
+                return;
+            }
+        }
+        a.visit_mut_children_with(self);
     }
 
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {

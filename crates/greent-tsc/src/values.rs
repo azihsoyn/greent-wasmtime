@@ -176,7 +176,7 @@ impl<'a> Compiler<'a> {
 
     /// `left || right`, `left && right` or `left ?? right`, with `left` (of
     /// type `l`, narrowed to `now`) on the stack, as the value of one of them.
-    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, (l, now): (Ty, Ty), hint: Option<Ty>) -> R<Ty> {
+    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, (l, now): (Ty, Ty), hint: Option<Ty>, missing: super::records::Missing) -> R<Ty> {
         use ast::BinaryOp as B;
         if l == Ty::Void {
             return self.err(b.left.span(), "a void value has no result");
@@ -211,6 +211,7 @@ impl<'a> Compiler<'a> {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
         let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
+        self.missing_in(func, &b.right, missing);
         let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, &b.right);

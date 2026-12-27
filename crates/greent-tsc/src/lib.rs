@@ -124,6 +124,10 @@ mod json;
 mod set_protos;
 mod intl;
 mod opt;
+mod phantom;
+mod linked;
+mod known_keys;
+mod taken_out;
 mod untyped;
 mod values;
 mod views;
@@ -828,11 +832,18 @@ struct Func {
     /// The constants (by their keys) that are never `true`: of
     /// `const m = ok && re.exec(s)`, only `false` is left of `ok`.
     never_true: HashSet<String>,
+    /// Variables that can hold `undefined` only because they were read past
+    /// the end of an array: TypeScript takes them for elements.
+    past_end: HashSet<String>,
     /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
     each_of: Vec<Option<(String, ast::Expr)>>,
     /// The only strings that parameters and what is captured (by name), and
     /// constants (by key), can have, as `Class::strings`.
     param_strings: HashMap<String, Vec<String>>,
+    /// See `linked.rs`.
+    links: Vec<linked::Link>,
+    /// See `phantom.rs`.
+    phantoms: HashMap<String, phantom::Phantom>,
     strings: HashMap<String, Vec<String>>,
     assigned_inside: HashSet<String>,
     code: String,
@@ -888,8 +899,11 @@ impl Func {
             perhaps: HashSet::new(),
             copies: MOST_COPIES,
             never_true: HashSet::new(),
+            past_end: HashSet::new(),
             each_of: Vec::new(),
             param_strings: HashMap::new(),
+            phantoms: HashMap::new(),
+            links: Vec::new(),
             strings: HashMap::new(),
             assigned_inside: HashSet::new(),
             code: String::new(),
@@ -1847,6 +1861,13 @@ impl<'a> Compiler<'a> {
                                     missing = records::Missing::Undefined;
                                 }
                                 let mut got = self.init(func, init, ann, missing)?;
+                                func.past_end.remove(&name);
+                                if missing == records::Missing::Undefined && ann.is_none() && !given && !self.in_javascript && !func.name.starts_with("__") && self.takes_undefined(got) {
+                                    // Whether the elements themselves can be `undefined`.
+                                    if matches!(self.type_aside(func, init), Ok(t) if !self.takes_undefined(t)) {
+                                        func.past_end.insert(name.clone());
+                                    }
+                                }
                                 // `const r = f();` in a generic function, where `f` gives nothing.
                                 if got == Ty::Void && ann.is_none() && !self.in_javascript && matches!(strip(init), ast::Expr::Call(_)) {
                                     func.emit("global.get $undef");
@@ -1885,6 +1906,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     self.note_variable(func, &name, d);
+                    self.note_link(func, &name, v.kind, d);
                     if d.init.is_some() {
                         let name = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), d.span));
                         self.narrow_assigned(func, &name, stored);
@@ -1936,6 +1958,8 @@ impl<'a> Compiler<'a> {
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     // `const r = f(); return r;` where `R` is void.
                     (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Ident(_)) => self.effect(func, e)?,
+                    // `return void f();`, `return ok ? f() : g();`
+                    (Some(e), Ty::Void) if !self.in_javascript && (matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef))) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let perhaps = matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) && self.takes_undefined(ret);
@@ -2517,6 +2541,11 @@ impl<'a> Compiler<'a> {
                 Ok(got)
             }
             (Ty::Opt, Ty::Num | Ty::Int) if !self.in_javascript => Ok(Ty::Num),
+            // A union without the `undefined` of the variable's.
+            (Ty::Union(_), Ty::Union(g)) if ty != got && keep && !self.in_javascript && !func.name.starts_with("__") && self.members(g).iter().all(|m| self.assignable(ty, *m)) => {
+                self.from_union(func, got);
+                Ok(got)
+            }
             _ => Ok(ty),
         }
     }
@@ -2903,6 +2932,15 @@ impl<'a> Compiler<'a> {
                 None => self.binary(func, b),
             },
             E::Cond(_) => self.expr_hint(func, e, None),
+            // `x as typeof a` (`queries.rs`).
+            E::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == queries::THERE)) => {
+                let want = match self.type_aside(func, &c.args[0].expr)? {
+                    Ty::Int => Ty::Num,
+                    t => t,
+                };
+                let got = self.expr_hint(func, &c.args[1].expr, Some(want))?;
+                self.cast(func, c.span, want, got)
+            }
             E::Call(c) => self.call(func, c),
             E::OptChain(o) => self.opt_chain(func, o),
             E::Seq(s) => {
@@ -3560,11 +3598,12 @@ impl<'a> Compiler<'a> {
     fn binary(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         use ast::BinaryOp as B;
         let hint = func.hint.take();
+        let missing = std::mem::replace(&mut func.arms_missing, records::Missing::Trap);
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
             // On booleans: `a && b` as `if a then b else false`.
             let l = if b.op == B::LogicalOr { self.expr_missing(func, &b.left, records::Missing::False)? } else { self.expr(func, &b.left)? };
             if l != Ty::Bool {
-                return self.logical_value(func, b, (l, l), hint);
+                return self.logical_value(func, b, (l, l), hint, missing);
             }
             // The right side runs only when the left decided nothing.
             let before = func.narrow.clone();
@@ -3574,7 +3613,7 @@ impl<'a> Compiler<'a> {
             self.forget_assigned(func, &b.right);
             let (r, right) = right?;
             if r != Ty::Bool {
-                return self.logical_value(func, b, (l, l), hint);
+                return self.logical_value(func, b, (l, l), hint, missing);
             }
             func.emit("if (result i32)");
             if b.op == B::LogicalOr {
@@ -3608,7 +3647,7 @@ impl<'a> Compiler<'a> {
                 func.missing = records::Missing::Flag;
             }
             let (l, now) = self.expr_raw(func, &b.left)?;
-            return self.logical_value(func, b, (l, now), hint);
+            return self.logical_value(func, b, (l, now), hint, missing);
         }
         if let Some(ty) = self.typeof_compare(func, b)? {
             return Ok(ty);
@@ -4104,6 +4143,9 @@ impl<'a> Compiler<'a> {
             }
         }
         if !named {
+            if let Some(ty) = self.method_by_key(func, c, callee)? {
+                return Ok(ty);
+            }
             let (ty, code) = self.aside(func, callee)?;
             if self.is_unknown(ty) {
                 func.code.push_str(&code);

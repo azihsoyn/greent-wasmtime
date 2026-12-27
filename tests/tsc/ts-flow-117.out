@@ -1,0 +1,15 @@
+<ul class="l" hidden><li key="a">a</li><li key="b">b</li></ul>
+<ul class="l"><li key="a">a</li><li key="c">c</li><li key="d">d</li><p>a&lt;b</p></ul>
+props  [ { hidden: false }, [] ]
+props 1 [ { key: 'c' }, [] ]
+text 1.0 
+add  <li key="d">d</li>
+add  <p>a&lt;b</p>
+{
+  tag: 'ul',
+  props: { class: 'l', hidden: true },
+  kids: [
+    { tag: 'li', props: [Object], kids: [Array] },
+    { tag: 'li', props: [Object], kids: [Array] }
+  ]
+}

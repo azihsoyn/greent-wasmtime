@@ -1,0 +1,21 @@
+[
+  'cash: $1,233,354.16',
+  'rent: $1,200.50',
+  'food: $12.34',
+  'job: -$1,234,567.00'
+]
+[
+  { month: '2024-01', n: 1, total: 120050n },
+  { month: '2024-02', n: 2, total: 123457934n }
+]
+id,date,from,to,amount,memo
+1,2024-01-31,cash,rent,"1,200.50",
+3,2024-02-03,job,cash,"1,234,567.00",
+true 3 true false 2
+id,date,from,to,amount,memo
+1,2024-01-31,cash,rent,"1,200.50",
+2,2024-02-01,cash,food,12.34,"a ""big"", lunch"
+3,2024-02-03,job,cash,"1,234,567.00",
+TypeError not money: "1.234"
+ReferenceError no entry 99
+RangeError amount must be positive

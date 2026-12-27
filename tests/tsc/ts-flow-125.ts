@@ -1,0 +1,1 @@
+const f = (o: string[] | (string | undefined)[], p: number[] | string[]) => o.join("-") + p.join("+") + p.length + p.map(String).join(); console.log(f(["a"], [1, 2]), f(["a", undefined, "b"], ["x"]));

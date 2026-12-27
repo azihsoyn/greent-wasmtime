@@ -841,8 +841,10 @@ impl<'a> Compiler<'a> {
         // The type of what it has of each.
         let held: Vec<String> = caps.iter().map(|(_, _, ty, b)| b.map_or_else(|| self.wt(*ty), |b| format!("(ref null $B{b})"))).collect();
         let bare = caps.is_empty() && this.is_none() && !resumable;
+        let phantoms = func.phantoms.clone();
         let build = |this_: &Self, ret: Ty| {
             let mut inner = Func::new(&name, Kind::Plain, ret);
+            inner.phantoms = phantoms.clone();
             inner.this = this;
             let mut wasm_params = vec![("$env".to_string(), Ty::Void)];
             for (k, (pname, ty)) in params.iter().enumerate() {

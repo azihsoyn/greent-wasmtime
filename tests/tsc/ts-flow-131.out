@@ -1,0 +1,14 @@
+[ 1, 2, 1, 3, 2, 1 ] [
+  'compute x',
+  'compute yy',
+  'compute zzz',
+  'evict yy=2',
+  'compute yy',
+  'evict x=1',
+  'compute x',
+  'evict zzz=3'
+] 0.17 [ [ 'yy', 2 ], [ 'x', 1 ] ] true
+kid hi
+true true
+cycle: a > b > a
+nothing for clock

@@ -1,0 +1,19 @@
+HELLO BIG WORLD
+===============
+Some bold and *nested* text
+with 'code' and a link
+<http://x.y> that wraps.
+* one
+* two three four five six
+  seven
+name |  n | mid
+-----+----+----
+a    |  1 |  x 
+bcd  | 22 |    
+1|let x = 1;
+2|
+3|x++;
+End
+---
+6 blocks
+[{"t":"p","kids":[{"t":"text","s":"a "},{"t":"em","kids":[{"t":"text","s":"b"}]},{"t":"text","s":" "},{"t":"link","href":"d","kids":[{"t":"text","s":"c"}]}]},{"t":"pre","lines":["q"]}]

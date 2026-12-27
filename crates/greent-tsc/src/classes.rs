@@ -986,6 +986,49 @@ impl<'a> Compiler<'a> {
         if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
             return self.expr_hint(func, &a.expr, hint);
         }
+        // `if (x === undefined) add(y);` after `const x = xs[i], y = ys[i];`
+        if let (Some(h), ast::Expr::Ident(i), false) = (hint, super::strip(e), self.in_javascript) {
+            if func.past_end.contains(&*i.sym) && !self.takes_undefined(h) {
+                let got = self.expr(func, e)?;
+                let present = self.non_nullish_undefined(got);
+                if present == got || !self.assignable(h, present) {
+                    return Ok(got);
+                }
+                self.from_union(func, present);
+                return Ok(present);
+            }
+        }
+        // `({ a: [1, 0], b: [0, 1] } as const)[k]` where a tuple is expected.
+        if let (Some(h @ Ty::Obj(c)), ast::Expr::Member(m), false) = (hint, super::strip(e), self.in_javascript) {
+            let table = match super::strip(&m.obj) {
+                ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => self.top_vars.get(&*i.sym).and_then(|d| super::objects::const_table(d.init.as_deref()?)).is_some(),
+                of => super::objects::const_table(of).is_some(),
+            };
+            if table && self.is_tuple(c) && matches!(self.type_aside(func, e), Ok(Ty::Arr(_))) {
+                let got = self.expr(func, e)?;
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.insert("%kind".into(), h);
+                self.type_env.borrow_mut().push(env);
+                let r = self.with_value(func, m.span, got, |this, func, x| {
+                    let of = ast::TsAsExpr { span: m.span, expr: Box::new(x), type_ann: Box::new(super::library::type_named("%kind", m.span)) };
+                    this.expr(func, &ast::Expr::TsAs(of))
+                });
+                self.type_env.borrow_mut().pop();
+                return r;
+            }
+        }
+        // `help(spec)`, where `const spec = { ... } as const` and a record is
+        // expected: nothing writes to it, so a copy will do.
+        if let (Some(h), ast::Expr::Ident(i), false) = (hint, super::strip(e), self.in_javascript) {
+            if self.record_value(h).is_some() && func.binding(&i.sym).is_none() {
+                let table = self.top_vars.get(&*i.sym).and_then(|d| super::objects::const_table(d.init.as_deref()?));
+                if let Some(table) = table {
+                    if matches!(self.type_aside(func, e), Ok(t) if self.record_value(t).is_none()) {
+                        return self.expr_hint(func, &ast::Expr::Object(table.clone()), hint);
+                    }
+                }
+            }
+        }
         if let (Some(h), ast::Expr::Object(o)) = (hint, super::strip(e)) {
             if let Some((_, item)) = self.iteration(h) {
                 return self.iterator_lit(func, o, item);
@@ -1053,8 +1096,9 @@ impl<'a> Compiler<'a> {
                 };
                 let any = matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) | ast::Expr::Object(_));
                 let mut fit: Vec<Ty> = self.members(u).into_iter().filter(fits).collect();
-                // Of several functions, the one that gives what it does.
-                if fit.len() > 1 && matches!(fit[0], Ty::Fn(_)) && !self.in_javascript {
+                // Of several functions, the one that gives what it does, and
+                // of several arrays, the one that can hold the elements.
+                if fit.len() > 1 && matches!(fit[0], Ty::Fn(_) | Ty::Arr(_)) && !self.in_javascript {
                     let mut best = 0;
                     for (i, m) in fit.iter().enumerate() {
                         if matches!(self.aside_hint(func, e, Some(*m)), Ok((t, _)) if self.assignable(*m, t)) {
@@ -2134,6 +2178,12 @@ local.set $x
             let all = self.members(u);
             let has = |t: &Ty| matches!(t, Ty::Obj(k) if self.classes[*k].methods.contains_key(&*p.sym) || self.classes[*k].generic_methods.contains_key(&*p.sym) || self.field(*k, &p.sym).is_some());
             if all.iter().all(has) {
+                return self.each_method(func, c, m, obj, all);
+            }
+            // `string[] | (string | undefined)[]`, if a test tells them apart.
+            let lists: std::collections::HashSet<String> = all.iter().filter_map(|t| if let Ty::Arr(k) = t { Some(self.wt(self.elem(*k))) } else { None }).collect();
+            let arrays = all.iter().filter(|t| matches!(t, Ty::Arr(_))).count();
+            if !self.in_javascript && arrays > 0 && lists.len() == arrays && all.iter().all(|t| matches!(t, Ty::Arr(_)) || has(t)) {
                 return self.each_method(func, c, m, obj, all);
             }
             if let Some(rest) = self.with_member(u, &p.sym) {
