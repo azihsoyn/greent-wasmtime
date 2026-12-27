@@ -1340,7 +1340,7 @@ fn js_whole_functions_match_node() {
 /// Larger programs: a template engine, a scheduler, and queries over CSV.
 #[test]
 fn js_apps_match_node() {
-    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-store"] {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv", "js-app-bundler", "js-app-store"] {
         run_file(name, "js");
     }
 }
@@ -1353,6 +1353,11 @@ fn compiled_js_matches_node() {
     for n in 1..=12 {
         run_file(&format!("compiled/case{n}"), "js");
     }
+    for name in ["generator", "generator-async"] {
+        run_file(&format!("compiled/{name}"), "js");
+    }
+    // What Node gives with functions that do the same as those of `tslib`.
+    run_file("compiled/tslib", "js");
 }
 
 /// `for (var k in o)`, `for (k of xs)`, `for (this.k of xs)`.
@@ -1364,4 +1369,9 @@ fn js_loop_heads_match_node() {
 #[test]
 fn js_same_functions_match_node() {
     run_file("js-same-functions", "js");
+}
+
+#[test]
+fn js_later_variables_match_node() {
+    run_file("js-later-variables", "js");
 }

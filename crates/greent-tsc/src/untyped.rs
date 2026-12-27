@@ -582,6 +582,15 @@ impl Visit for Together {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// All names, also in functions.
+struct All<'n>(&'n mut Names);
+
+impl Visit for All<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 .0.push(i.clone());
+    }
+}
+
 impl VisitMut for Assigned<'_> {
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         s.visit_mut_children_with(self);
@@ -830,6 +839,29 @@ impl Types {
             });
             let first: Vec<ast::Stmt> = first.collect();
             stmts.splice(0..0, first);
+        }
+        // The others are declared once, by a statement that always runs. Only
+        // functions made before it can use them, which `desugar.rs` handles
+        // for `let`.
+        let mut inside = HashSet::new();
+        let mut at = 0;
+        while at < stmts.len() {
+            let mut names = Names::default();
+            stmts[at].visit_with(&mut All(&mut names));
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = &stmts[at] {
+                let mut heads = Names::default();
+                v.decls.iter().for_each(|d| d.name.visit_with(&mut heads));
+                let early = |i: &ast::Ident| inside.contains(&*i.sym) || v.decls.len() > 1 && names.0.iter().filter(|n| n.sym == i.sym).count() > 1;
+                if v.kind == ast::VarDeclKind::Var && heads.0.iter().any(early) {
+                    let one = |d: &ast::VarDeclarator| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { kind: ast::VarDeclKind::Let, decls: vec![d.clone()], ..(**v).clone() })));
+                    let split: Vec<ast::Stmt> = v.decls.iter().map(one).collect();
+                    let n = split.len();
+                    stmts.splice(at..=at, split);
+                    at += n - 1;
+                }
+            }
+            inside.extend(names.0.into_iter().map(|i| i.sym.to_string()));
+            at += 1;
         }
         let mut later = HashSet::new();
         let mut keep: Vec<bool> = stmts.iter().rev().map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { later.insert(f.ident.sym.to_string()) } else { true }).collect();

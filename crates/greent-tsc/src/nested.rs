@@ -16,7 +16,7 @@ use super::modules::declared;
 /// The names that a function or block declares, but not those of functions
 /// inside.
 #[derive(Default)]
-struct Bound(HashSet<String>);
+pub(super) struct Bound(HashSet<String>);
 
 impl Visit for Bound {
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
@@ -37,7 +37,7 @@ impl Visit for Bound {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
-fn bound(n: &impl VisitWith<Bound>) -> HashSet<String> {
+pub(super) fn bound(n: &impl VisitWith<Bound>) -> HashSet<String> {
     let mut b = Bound::default();
     n.visit_children_with(&mut b);
     b.0

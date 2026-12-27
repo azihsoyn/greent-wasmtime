@@ -10,6 +10,8 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
+use super::nested::Rename;
+
 type Fail = (Span, String);
 
 /// The export for `exports.default`. "default" is all of the exports.
@@ -535,11 +537,61 @@ impl VisitMut for File<'_> {
     }
 }
 
+/// Gives locals with the names of the module's own variables other names.
+struct Hiding;
+
+impl Hiding {
+    fn within<N: VisitWith<super::nested::Bound> + VisitMutWith<Rename<'static>>>(&self, n: &mut N) {
+        let own = super::nested::bound(n);
+        for (name, new) in [("exports", "exports%1"), ("module", "module%1"), ("require", "require%1")] {
+            if own.contains(name) {
+                n.visit_mut_with(&mut Rename(name, new));
+            }
+        }
+    }
+}
+
+impl VisitMut for Hiding {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.within(f);
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        self.within(f);
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
+        self.within(c);
+        c.visit_mut_children_with(self);
+    }
+    fn visit_mut_block_stmt(&mut self, b: &mut ast::BlockStmt) {
+        self.within(b);
+        b.visit_mut_children_with(self);
+    }
+    fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
+        self.within(f);
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_for_stmt(&mut self, f: &mut ast::ForStmt) {
+        self.within(f);
+        f.visit_mut_children_with(self);
+    }
+    fn visit_mut_catch_clause(&mut self, c: &mut ast::CatchClause) {
+        self.within(c);
+        c.visit_mut_children_with(self);
+    }
+}
+
 /// Rewrites a file. Gives whether it is one with `require` or
 /// `module.exports`.
 pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Result<bool, Fail> {
     let mut uses = Uses(false);
     m.visit_with(&mut uses);
+    if uses.0 {
+        m.visit_mut_with(&mut Hiding);
+        uses.0 = false;
+        m.visit_with(&mut uses);
+    }
     if !uses.0 || m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) {
         return Ok(false);
     }
