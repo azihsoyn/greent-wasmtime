@@ -234,7 +234,8 @@ pub type BlockOn = Box<dyn Fn(Pin<&mut dyn Future<Output = ()>>) + Send + Sync>;
 pub type PollIo = Box<dyn Fn() + Send + Sync>;
 
 /// Who waits for I/O (`Executor::drive_io`): one idle worker, which then runs
-/// the task it woke itself, or the `greent-io` thread while workers are busy.
+/// the task it woke itself, or the `greent-io` thread while workers are busy
+/// with long tasks.
 struct Io {
     block_on: BlockOn,
     poll: PollIo,
