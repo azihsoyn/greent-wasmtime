@@ -228,11 +228,20 @@ struct Shared {
 
 /// Runs a future on the calling thread and handles I/O while it is pending.
 pub type BlockOn = Box<dyn Fn(Pin<&mut dyn Future<Output = ()>>) + Send + Sync>;
+/// Handles the I/O that is ready, without waiting.
+pub type PollIo = Box<dyn Fn() + Send + Sync>;
 
 /// Who waits for I/O (`Executor::drive_io`): one idle worker, which then runs
 /// the task it woke itself, or the `greent-io` thread while workers are busy.
 struct Io {
     block_on: BlockOn,
+    poll: PollIo,
+    /// Ticks left since a worker was last seen in a long task (`see_long`).
+    /// Only then is the thread worth its context switches: otherwise a busy
+    /// worker is soon back to look for I/O itself.
+    long: AtomicUsize,
+    /// Per worker, at the last tick: its runs, times 2, plus 1 in a task.
+    ticked: Box<[AtomicU64]>,
     held: AtomicBool,
     /// The worker that waits, plus 1; 0 for none.
     worker: AtomicUsize,
@@ -252,6 +261,10 @@ struct Io {
 /// A wait that ends sooner had its I/O ready before.
 const LATE_IO: Duration = Duration::from_micros(3);
 const LATE_TURNS: usize = 64;
+/// How many ticks after a long task the I/O thread helps out.
+const LONG_TICKS: usize = 10;
+/// A busy worker looks for I/O before every this many tasks (as in tokio).
+const POLL_IO_EVERY: u32 = 61;
 
 impl Io {
     fn wake(&self) {
@@ -259,6 +272,21 @@ impl Io {
         if let Some(w) = waker {
             w.wake();
         }
+    }
+
+    /// For every tick: a worker in a task now and at the last tick that has
+    /// begun at most two in between runs a long one.
+    fn see_long(&self, exec: &Shared) {
+        let mut long = self.long.load(Ordering::Relaxed).saturating_sub(1);
+        for (id, last) in self.ticked.iter().enumerate() {
+            let polling = exec.polling[id].load(Ordering::Relaxed);
+            let now = exec.stats[id].runs.load(Ordering::Relaxed) * 2 + u64::from(polling);
+            let before = last.swap(now, Ordering::Relaxed);
+            if polling && before % 2 == 1 && now - before <= 4 {
+                long = LONG_TICKS;
+            }
+        }
+        self.long.store(long, Ordering::Relaxed);
     }
 
     /// Handles I/O until `done`; `wake` has it checked again.
@@ -362,10 +390,12 @@ impl Shared {
             self.preempt_batch();
         }
         // The next idle worker waits for I/O itself.
-        if IO_THREAD.with(|t| t.get()) && self.idle.busy() <= 1 {
+        if IO_THREAD.with(|t| t.get()) {
             let io = self.io.get().expect("the I/O thread runs");
-            io.give_up.store(true, Ordering::Release);
-            io.wake();
+            if self.idle.busy() <= 1 || io.long.load(Ordering::Relaxed) == 0 {
+                io.give_up.store(true, Ordering::Release);
+                io.wake();
+            }
         }
     }
 
@@ -999,11 +1029,14 @@ impl Executor {
     }
 
     /// Has idle workers wait for I/O through `block_on`, so the task it wakes
-    /// runs without waking another thread. The caller must call `io_tick`
-    /// periodically.
-    pub fn drive_io(&self, block_on: BlockOn) {
+    /// runs without waking another thread, and busy ones look for I/O with
+    /// `poll` now and then. The caller must call `io_tick` periodically.
+    pub fn drive_io(&self, block_on: BlockOn, poll: PollIo) {
         let set = self.shared.io.set(Io {
             block_on,
+            poll,
+            long: AtomicUsize::new(0),
+            ticked: self.shared.stats.iter().map(|_| AtomicU64::new(0)).collect(),
             held: AtomicBool::new(false),
             worker: AtomicUsize::new(0),
             waker: Mutex::new(None),
@@ -1050,6 +1083,7 @@ impl Executor {
     /// For a ticker: has the I/O thread wait if nobody has since the last tick.
     pub fn io_tick(&self) {
         let Some(io) = self.shared.io.get() else { return };
+        io.see_long(&self.shared);
         let n = io.releases.load(Ordering::Relaxed);
         if io.seen.swap(n, Ordering::Relaxed) == n && !io.held.load(Ordering::Relaxed) {
             io.call_thread();
@@ -1383,6 +1417,13 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
     exec.live_workers.fetch_add(1, Ordering::SeqCst);
     loop {
         tick = tick.wrapping_add(1);
+        if tick % POLL_IO_EVERY == 0
+            && let Some(io) = exec.io.get()
+            && !io.held.swap(true, Ordering::SeqCst)
+        {
+            (io.poll)();
+            io.release();
+        }
         let Some(t) = exec.idle.next_task_or_closed(
             id,
             &mut spinning,
@@ -1434,7 +1475,7 @@ impl idle::Events for Counters<'_> {
         if turns > 0 {
             io.late.store(turns - 1, Ordering::Relaxed);
         }
-        if turns > 0 || ctx.exec.idle.busy() > me {
+        if io.long.load(Ordering::Relaxed) > 0 && (turns > 0 || ctx.exec.idle.busy() > me) {
             io.call_thread();
         }
         if ctx.got.get() { idle::Wait::Found } else { idle::Wait::Woken }
@@ -1469,7 +1510,12 @@ mod tests {
         let io = runtime.handle().clone();
         let ex = Executor::new(3, None);
         ex.defer_wakes_when_alone();
-        ex.drive_io(Box::new(move |fut| runtime.block_on(fut)));
+        let runtime = Arc::new(runtime);
+        let poll = runtime.clone();
+        ex.drive_io(
+            Box::new(move |fut| runtime.block_on(fut)),
+            Box::new(move || poll.block_on(tokio::task::yield_now())),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let ticker = std::thread::spawn({
             let (ex, stop) = (ex.clone(), stop.clone());
