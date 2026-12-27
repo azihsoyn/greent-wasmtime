@@ -1,0 +1,14 @@
+3 [ 'report/0', 'mail/3' ]
+10ms done mail#1 "ann:5"
+20ms retry mail#2 at 120
+30ms retry mail#3 at 130
+130ms done resize#4 ["a.png@1","a.png@2"]
+140ms done mail#2 "slow:7"
+150ms retry mail#3 at 350
+200ms dead report#5 no handler for report
+360ms dead mail#3 bounced
+*/15 * * * *   2026-01-05T10:00 2026-01-05T10:15 2026-01-05T10:30
+0 9-17 * * 1   2026-01-05T10:00 2026-01-05T11:00 2026-01-05T12:00
+30 6 29 2 *    2028-02-29T06:30 2032-02-29T06:30 2036-02-29T06:30
+minute: x
+AbortError

@@ -425,6 +425,9 @@ impl<'a> Compiler<'a> {
             // What a generic function that returns a function gives, as far as
             // its parameters show it.
             let shown = f.return_type.as_ref().map(|r| (*r.type_ann).clone()).or_else(|| returned_function(f));
+            if !self.in_javascript && !name.starts_with("__") {
+                self.bind_functions(func, (&f.type_params, &pats), &c.args, &tps, &mut env);
+            }
             let before = env.clone();
             if let Err(e) = self.infer(func, &pats, &c.args, &tps, &mut env) {
                 // `xs.sort(by((x) => x.v))`: the type of `x` comes from what
@@ -865,6 +868,70 @@ impl<'a> Compiler<'a> {
         if let Some(p) = name(&ft.type_ann.type_ann).filter(given) {
             if env.get(&p).is_some_and(|t| sig.ret != Ty::Void && (self.is_unknown(sig.ret) || !self.assignable(*t, sig.ret))) {
                 env.insert(p, self.unknown());
+            }
+        }
+    }
+
+    /// The type of `{ add: (s, n: number) => ... }` for an `A extends
+    /// Record<string, (s: S, ...args: any[]) => S>`: the types of parameters
+    /// without one come from there, with the `S` that other arguments give.
+    fn bind_functions(&mut self, func: &mut Func, (types, params): (&Option<Box<ast::TsTypeParamDecl>>, &[&ast::Pat]), args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) {
+        for p in types.iter().flat_map(|t| &t.params) {
+            let Some(of) = p.constraint.as_ref().filter(|_| !env.contains_key(&*p.name.sym)) else { continue };
+            let Some(i) = params.iter().position(|q| super::ctors::annotation(q).and_then(bare_name) == Some(&*p.name.sym)) else { continue };
+            let Some(ast::Expr::Object(o)) = args.get(i).filter(|a| a.spread.is_none()).map(|a| super::strip(&a.expr)) else { continue };
+            if self.type_aside(func, &args[i].expr).is_ok() {
+                continue;
+            }
+            let mut known = env.clone();
+            let others = |k: &usize| *k != i && *k < args.len();
+            let pats: Vec<&ast::Pat> = (0..params.len()).filter(others).map(|k| params[k]).collect();
+            let rest: Vec<ast::ExprOrSpread> = (0..params.len()).filter(others).map(|k| args[k].clone()).collect();
+            let _ = self.infer(func, &pats, &rest, tps, &mut known);
+            let Ok(of) = self.with_types(known, HashMap::new(), || self.ty(of)) else { continue };
+            let mut inner = self.type_env.borrow().last().cloned().unwrap_or_default();
+            let mut o = o.clone();
+            for prop in &mut o.props {
+                let ast::PropOrSpread::Prop(prop) = prop else { continue };
+                let (key, pats, returns): (_, Vec<&mut ast::Pat>, _) = match &mut **prop {
+                    ast::Prop::KeyValue(kv) => match &mut *kv.value {
+                        ast::Expr::Arrow(a) => (&kv.key, a.params.iter_mut().collect(), Some(&mut a.return_type).filter(|_| !a.is_async)),
+                        ast::Expr::Fn(f) => (&kv.key, f.function.params.iter_mut().map(|p| &mut p.pat).collect(), None),
+                        _ => continue,
+                    },
+                    ast::Prop::Method(m) => (&m.key, m.function.params.iter_mut().map(|p| &mut p.pat).collect(), None),
+                    _ => continue,
+                };
+                let Some(name) = super::objects::prop_name(key) else { continue };
+                let value = self.record_value(of).or_else(|| if let Ty::Obj(c) = of { self.field(c, &name).map(|f| f.1) } else { None });
+                let Some(Ty::Fn(f)) = value.map(|t| self.non_nullish(t)) else { continue };
+                let sig = self.sig_of(f);
+                let given = sig.params.len() - usize::from(sig.rest);
+                // `(s) => ({ ...s, n: 1 })` gives an `S`.
+                if let (Some(slot @ None), Ty::Obj(_), false) = (returns, sig.ret, self.is_unknown(sig.ret)) {
+                    let name = format!("%c{}", inner.len());
+                    *slot = Some(Box::new(ast::TsTypeAnn { span: o.span, type_ann: Box::new(super::library::type_named(&name, o.span)) }));
+                    inner.insert(name, sig.ret);
+                }
+                for (pat, ty) in pats.into_iter().zip(&sig.params[..given]) {
+                    let slot = match pat {
+                        ast::Pat::Ident(b) => &mut b.type_ann,
+                        ast::Pat::Object(o) => &mut o.type_ann,
+                        ast::Pat::Array(a) => &mut a.type_ann,
+                        _ => continue,
+                    };
+                    if slot.is_none() {
+                        let name = format!("%c{}", inner.len());
+                        *slot = Some(Box::new(ast::TsTypeAnn { span: o.span, type_ann: Box::new(super::library::type_named(&name, o.span)) }));
+                        inner.insert(name, *ty);
+                    }
+                }
+            }
+            self.type_env.borrow_mut().push(inner);
+            let got = self.type_aside(func, &ast::Expr::Object(o));
+            self.type_env.borrow_mut().pop();
+            if let Ok(t) = got {
+                env.insert(p.name.sym.to_string(), t);
             }
         }
     }

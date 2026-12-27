@@ -283,6 +283,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
+    let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
     loop {
         let mut c = Compiler {
             at: &at,
@@ -350,6 +351,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             no_class: &no_class,
             generic_objects: HashMap::new(),
             members: &members,
+            named_functions: &named_functions,
             aliases: HashMap::new(),
             conforming: RefCell::new(Vec::new()),
             new_flows: RefCell::new(BTreeSet::new()),
@@ -782,6 +784,7 @@ struct Compiler<'a> {
     generic_objects: HashMap<String, objects::ObjectDecl<'a>>,
     /// The generic methods of object types (`generic_members.rs`).
     members: &'a generic_members::Functions,
+    named_functions: &'a read_only::ByName,
     aliases: HashMap<String, &'a ast::TsTypeAliasDecl>,
     /// The pairs being compared by `conforms`, what goes into `Spec::flows`,
     /// and the functions for open types' fields that are needed.
@@ -990,6 +993,8 @@ struct Func {
     /// Variables that can hold `undefined` only because they were read past
     /// the end of an array: TypeScript takes them for elements.
     past_end: HashSet<String>,
+    /// The variable whose function the next `call_closure` calls.
+    callee: Option<String>,
     /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
     each_of: Vec<Option<records::Each>>,
     /// The only strings that parameters and what is captured (by name), and
@@ -1056,6 +1061,7 @@ impl Func {
             copies: MOST_COPIES,
             never_true: HashSet::new(),
             past_end: HashSet::new(),
+            callee: None,
             each_of: Vec::new(),
             param_strings: HashMap::new(),
             phantoms: HashMap::new(),
@@ -2168,7 +2174,9 @@ impl<'a> Compiler<'a> {
                                 got
                             };
                             stored = got;
-                            if got.nullish() && ann.is_none() && (v.kind != ast::VarDeclKind::Const || self.in_javascript) {
+                            // A part of a `[data?: undefined, delay?: number]` has one.
+                            let part = !self.in_javascript && matches!(strip(init), ast::Expr::Member(_));
+                            if got.nullish() && ann.is_none() && !part && (v.kind != ast::VarDeclKind::Const || self.in_javascript) {
                                 return self.err(d.span, format!("`{name}` needs a type"));
                             }
                             let mut ty = ann.unwrap_or(got);
@@ -2754,6 +2762,14 @@ impl<'a> Compiler<'a> {
         if let (ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)), A::Assign, false) = (&a.left, a.op, keep) {
             return self.super_accessor(func, s, "set.", vec![ast::ExprOrSpread { spread: None, expr: a.right.clone() }]);
         }
+        if let ast::Expr::Member(m) = assign_target(a) {
+            if let Some(classes) = self.union_target(func, &m)? {
+                return match a.op.to_update() {
+                    None => self.union_store(func, a, &m, &classes, keep),
+                    Some(op) => self.assign_op(func, a.span, &ast::Expr::Member(m), op, &a.right, keep),
+                };
+            }
+        }
         let before = func.code.len();
         let (place, ty) = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
@@ -2933,6 +2949,15 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = set {
                 was(func);
                 return Ok(ty);
+            }
+            if self.union_target(func, m)?.is_some() {
+                let ty = self.assign_op(func, u.span, strip(&u.arg), op, &one, keep)?;
+                if !keep || u.prefix {
+                    return Ok(ty);
+                }
+                self.coerce(func, u.span, Ty::Num, ty)?;
+                was(func);
+                return Ok(Ty::Num);
             }
         }
         let (place, ty) = self.place(func, &u.arg)?;
@@ -4703,6 +4728,7 @@ impl<'a> Compiler<'a> {
             let Ty::Fn(f) = ty else {
                 return self.err(c.span, format!("{} cannot be called", self.tn(ty)));
             };
+            func.callee = if let ast::Expr::Ident(i) = strip(callee) { Some(i.sym.to_string()) } else { None };
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let ast::Expr::Ident(name) = &**callee else { unreachable!() };

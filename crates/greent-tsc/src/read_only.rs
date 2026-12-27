@@ -3,7 +3,7 @@
 //! right if nothing can tell the two apart: the function reads the array, and
 //! neither changes it nor keeps it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -253,6 +253,69 @@ impl Visit for Changed {
     }
 }
 
+/// The functions that each name stands for, wherever in the program it is
+/// declared; `None` if it is also the name of something else.
+pub(super) type ByName = HashMap<String, Option<Vec<ast::Function>>>;
+
+#[derive(Default)]
+struct Functions(ByName);
+
+impl Functions {
+    fn put(&mut self, name: &str, f: Option<ast::Function>) {
+        let all = self.0.entry(name.to_string()).or_insert_with(|| Some(Vec::new()));
+        match (all.as_mut(), f) {
+            (Some(all), Some(f)) => all.push(f),
+            _ => *all = None,
+        }
+    }
+}
+
+impl Visit for Functions {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.put(&f.ident.sym, Some((*f.function).clone()));
+        f.function.visit_with(self);
+    }
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in &v.decls {
+            let made = match (&d.name, d.init.as_deref().map(super::strip), v.kind) {
+                (ast::Pat::Ident(_), Some(ast::Expr::Arrow(a)), ast::VarDeclKind::Const) => Some(function(a)),
+                (ast::Pat::Ident(_), Some(ast::Expr::Fn(f)), ast::VarDeclKind::Const) => Some((*f.function).clone()),
+                _ => None,
+            };
+            match (&d.name, made) {
+                (ast::Pat::Ident(i), made @ Some(_)) => self.put(&i.id.sym, made),
+                (name, _) => name.visit_with(self),
+            }
+            d.init.visit_with(self);
+        }
+    }
+    // A parameter, or what a pattern takes apart.
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.put(&i.id.sym, None);
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.put(&p.key.id.sym, None);
+        p.value.visit_with(self);
+    }
+}
+
+/// The function `(p) => e`, for looking at what it does.
+fn function(a: &ast::ArrowExpr) -> ast::Function {
+    let span = a.span;
+    let body = match &*a.body {
+        ast::ArrowFunctionBody::FunctionBody(b) => b.clone(),
+        ast::ArrowFunctionBody::Expr(e) => ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(e.clone()) })], ..Default::default() },
+    };
+    let params = a.params.iter().map(|pat| ast::Param { span, decorators: Vec::new(), pat: pat.clone() }).collect();
+    ast::Function { span, params, body: Some(body), is_async: a.is_async, ..Default::default() }
+}
+
+pub(super) fn functions(m: &ast::Module, library: &dyn Fn(Span) -> bool) -> ByName {
+    let mut f = Functions::default();
+    m.body.iter().filter(|i| !library(i.span())).for_each(|i| i.visit_with(&mut f));
+    f.0
+}
+
 /// Where a call gets a variable whose array nothing changes.
 struct Steady<'c>(&'c Changed, HashSet<u32>);
 
@@ -323,6 +386,19 @@ impl Compiler<'_> {
         self.copy_items(func, span, &all, i, types)
     }
 
+    /// The same for the function that the variable `name` holds.
+    pub(super) fn wide_copy_in(&mut self, func: &mut Func, span: Span, (name, i): (&str, usize), types: (Ty, Ty)) -> R<bool> {
+        if !self.copies_items(types) {
+            return Ok(false);
+        }
+        let named = self.named_functions;
+        let Some(Some(all)) = named.get(name) else { return Ok(false) };
+        // Another function of that name, which takes a number.
+        let number = |f: &&ast::Function| f.params.get(i).and_then(|p| super::ctors::annotation(&p.pat)).is_some_and(|t| matches!(t, ast::TsType::TsKeywordType(k) if !matches!(k.kind, ast::TsKeywordTypeKind::TsAnyKeyword | ast::TsKeywordTypeKind::TsUnknownKeyword | ast::TsKeywordTypeKind::TsObjectKeyword)));
+        let all: Vec<&ast::Function> = all.iter().filter(|f| !number(f) && f.params.len() > i).collect();
+        self.copy_items(func, span, &all, i, types)
+    }
+
     /// The same for the method that `key` names, `A.m`: also those of the
     /// classes that extend `A` only read it.
     pub(super) fn wide_copy_for(&mut self, func: &mut Func, span: Span, (key, i): (&str, usize), types: (Ty, Ty)) -> R<bool> {
@@ -331,6 +407,13 @@ impl Compiler<'_> {
         }
         let Some((class, name)) = key.rsplit_once('.') else { return Ok(false) };
         let Some(&root) = self.class_ids.get(class) else { return Ok(false) };
+        if name == "constructor" {
+            let made = self.classes[root].decl.body.iter().find_map(|m| if let ast::ClassMember::Constructor(c) = m { Some(c) } else { None });
+            let Some(c) = made.filter(|c| c.body.is_some()) else { return Ok(false) };
+            let params = c.params.iter().filter_map(|p| if let ast::ParamOrTsParamProp::Param(p) = p { Some(p.clone()) } else { None }).collect();
+            let f = ast::Function { span: c.span, params, body: c.body.clone(), ..Default::default() };
+            return self.copy_items(func, span, &[&f], i, types);
+        }
         let all: Vec<&ast::Function> = (0..self.classes.len()).filter(|k| self.subclass(*k, root)).filter_map(|k| self.method_decl(k, name)).filter(|f| f.body.is_some()).collect();
         self.copy_items(func, span, &all, i, types)
     }
@@ -370,7 +453,8 @@ impl Compiler<'_> {
             return true;
         }
         self.is_unknown(to) || self.is_unknown(from) || matches!(to, Ty::Union(u) if match from {
-            Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m)),
+            Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m) || matches!(m, Ty::Obj(_)) && self.members(u).iter().any(|w| matches!(w, Ty::Obj(_)) && self.assignable(*w, *m))),
+            Ty::Obj(_) => self.members(u).iter().any(|m| *m == from || matches!(m, Ty::Obj(_)) && self.assignable(*m, from)),
             _ => self.members(u).contains(&from),
         })
     }
@@ -398,7 +482,16 @@ impl Compiler<'_> {
                 _ => Vec::new(),
             },
         };
-        for (to, from) in pairs {
+        let pairs = pairs.into_iter().flat_map(|(to, from)| match from {
+            Ty::Union(u) if !self.is_unknown(from) => self.members(u).into_iter().map(|m| (to, m)).collect(),
+            _ => vec![(to, from)],
+        });
+        for (to, from) in pairs.collect::<Vec<_>>() {
+            // `R[]` as a `(string | Q)[]`
+            let to = match to {
+                Ty::Union(u) if !self.is_unknown(to) => self.members(u).into_iter().find(|m| matches!(m, Ty::Obj(_)) && self.assignable(*m, from)).unwrap_or(to),
+                _ => to,
+            };
             if matches!((to, from), (Ty::Obj(_), Ty::Obj(_))) && self.assignable(to, from) {
                 self.flow(to, from);
             }

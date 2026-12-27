@@ -2695,6 +2695,63 @@ impl<'a> Compiler<'a> {
         Some(ty)
     }
 
+    /// The classes of a union of objects `m.obj`, which all have the property
+    /// `m` names.
+    pub(super) fn union_target(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<Vec<usize>>> {
+        let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
+        if self.in_javascript || func.name.starts_with("__") || matches!(strip(&m.obj), ast::Expr::This(_)) {
+            return Ok(None);
+        }
+        let of = self.type_aside(func, &m.obj)?;
+        let Ty::Union(u) = self.non_nullish(of) else { return Ok(None) };
+        let all: Option<Vec<usize>> = self.members(u).into_iter().map(|t| match t {
+            Ty::Obj(c) if self.record_value(t).is_none() && (self.field(c, &p.sym).is_some() || self.has_accessor(c, &format!("set.{}", p.sym))) => Some(c),
+            _ => None,
+        }).collect();
+        Ok(all.filter(|a| a.len() > 1))
+    }
+
+    /// `job.tries = v` for a `job` of one of the `classes`: a store in the
+    /// field of the one that it is.
+    pub(super) fn union_store(&mut self, func: &mut Func, a: &ast::AssignExpr, m: &ast::MemberExpr, classes: &[usize], keep: bool) -> R<Ty> {
+        let ast::MemberProp::Ident(p) = &m.prop else { unreachable!("as `union_target` says") };
+        let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+        let types: Vec<Ty> = classes.iter().filter_map(|c| self.field(*c, &p.sym).map(|f| wide(f.1))).collect();
+        let hint = (!types.is_empty()).then(|| self.union_of(types));
+        let of = self.expr(func, &m.obj)?;
+        let got = self.with_value(func, m.span, of, |this, func, x| {
+            let got = wide(this.init(func, &a.right, hint, super::records::Missing::Trap).map(|t| {
+                if t == Ty::Int {
+                    func.emit("f64.convert_i32_s");
+                }
+                t
+            })?);
+            this.with_value(func, m.span, got, |this, func, v| {
+                for (i, c) in classes.iter().enumerate() {
+                    let last = i + 1 == classes.len();
+                    this.expr(func, &x)?;
+                    if !last {
+                        func.emit(&format!("{}\nif", this.is_class(*c)));
+                        this.expr(func, &x)?;
+                    }
+                    this.from_union(func, Ty::Obj(*c));
+                    this.with_value(func, m.span, Ty::Obj(*c), |this, func, one| {
+                        let left = ast::MemberExpr { span: m.span, obj: Box::new(one), prop: m.prop.clone() };
+                        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left));
+                        this.assign(func, &ast::AssignExpr { span: a.span, op: ast::AssignOp::Assign, left, right: Box::new(v.clone()) }, false)
+                    })?;
+                    if !last {
+                        func.emit("else");
+                    }
+                }
+                classes[1..].iter().for_each(|_| func.emit("end"));
+                if keep { this.expr(func, &v) } else { Ok(got) }
+            })
+        })?;
+        self.narrow_assigned(func, &ast::Expr::Member(m.clone()), got);
+        Ok(if keep { got } else { Ty::Void })
+    }
+
     /// `x.f === literal` and `x.f` as a condition: `x`, the field and the
     /// literal, and whether the test holds when they are equal.
     pub(super) fn field_test(test: &ast::Expr) -> Option<(&ast::Expr, String, String, bool)> {

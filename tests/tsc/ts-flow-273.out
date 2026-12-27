@@ -1,0 +1,25 @@
+user 7
+a b/3/1
+500 failed TypeError
+404 no route for /none undefined
+[
+  '> /users/7',
+  '< /users/7',
+  '> /users/a%20b/posts/3',
+  '< /users/a%20b/posts/3',
+  '> /boom',
+  '< /boom'
+]
+{
+  todos: [
+    { id: 1, text: 'write', done: false },
+    { id: 2, text: 'test', done: true }
+  ],
+  next: 3
+}
+true true [ 'write' ]
+true true false
+[
+  1, 2, 2, 2,
+  1, 2, 2
+] 1 4

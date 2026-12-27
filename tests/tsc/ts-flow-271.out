@@ -1,0 +1,23 @@
+1 2
+1
+1 { q: 1, z: 'a' }
+2 2
+1|2 a
+3|4
+1
+4
+1 true [ { q: 1, z: 'a' } ]
+[ { q: 7, z: 'a' }, { q: 2 } ]
+true [ { q8: 1, z: 'a' } ]
+true { q: 1, z: 'a' }
+true { q: 1, z: 'a' }
+true { q: 1, z: 'a' }
+true { q: 1, z: 'a' }
+[ 1 ] [ 1, 3 ] [ 's', '-', 1 ] [ 't' ]
+m {"to":"x"} 0 r undefined 0 r undefined 4
+open:0:[] msg:1:[{"t":"a"}]
+open
+hi
+mx rundefined
+mx1 rundefined1
+{ name: 'm', data: { to: 'x' }, tries: 1 } { name: 'r', data: undefined, tries: 1 }

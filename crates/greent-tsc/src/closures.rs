@@ -1099,6 +1099,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
         let this = func.this_given.take();
+        let name = func.callee.take();
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
@@ -1118,7 +1119,13 @@ impl<'a> Compiler<'a> {
                 return self.err(a.span(), "only an array literal or a tuple can be spread into these parameters");
             }
             let got = self.expr_hint(func, &a.expr, Some(*want))?;
-            self.pass(func, a.span(), *want, got)?;
+            let copied = match &name {
+                Some(name) if !(sig.rest && i + 1 == sig.params.len()) => self.wide_copy_in(func, a.span(), (name, i), (*want, got))?,
+                _ => false,
+            };
+            if !copied {
+                self.pass(func, a.span(), *want, got)?;
+            }
         }
         if let Some(this) = this {
             self.give_this(func, span, this, &t, Ty::Fn(f))?;
