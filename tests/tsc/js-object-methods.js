@@ -1,0 +1,24 @@
+// Object literals with methods that get other properties later.
+(function () { const c = { n: 0, f() { return 1; } }; c.q = 7; console.log(c, c.f()); })();
+(function () { const c = { n: 0, f() { return this.n; } }; c.n = 7; console.log(c.f()); })();
+(function () { const c = { f() { return this.n; } }; c.n = 7; console.log(c.f()); })();
+(function () { const c = { n: 1, f() { return this.q; } }; c.q = 7; console.log(c.f()); })();
+(function () { const c = { n: 1, f() { this.q = 5; } }; c.f(); console.log(c.q, c.n); })();
+(function () { const c = { n: 1, f() { return this.n; } }; c.g = function () { return this.n + 1; }; console.log(c.g(), c.f()); })();
+(function () { const c = { n: 1, get f() { return this.n; } }; c.q = 2; console.log(c.f, c.q); })();
+(function () { function make() { const c = { n: 1, f() { return this.n; } }; c.q = 2; return c; } console.log(make().q, make().f()); })();
+(function () { const app = { init() { this.items = []; this.n = 0; return this; }, add(x) { this.items.push(x); this.n += 1; } }; app.init(); app.add(3); app.add(4); console.log(app.items, app.n, app); })();
+(function () { const o = { a: 1, m() { return this.zz === undefined ? "none" : this.zz; } }; console.log(o.m()); o.zz = 3; console.log(o.m()); })();
+(function () { const cache = { get(k) { return (this.map ??= new Map()).get(k); }, set(k, v) { (this.map ??= new Map()).set(k, v); return this; } }; console.log(cache.set("a", 1).get("a"), cache.get("b")); })();
+(function () { const c = { n: 1, each(f) { [1, 2].forEach((x) => f(x, this.n)); } }; c.extra = "e"; c.each((x, n) => console.log(x, n)); for (const k in c) console.log(k); })();
+(function () { const c = { _v: 1, get v() { return this._v; }, set v(x) { this._v = x; } }; c.v = 5; c.other = 1; console.log(c.v, c.other, c._v); })();
+(function () { const c = { n: 1, f() { return this.n; } }; c["g h"] = 2; const k = "dyn"; c[k] = 3; console.log(c["g h"], c.dyn, c.f(), Object.keys(c)); })();
+(function () { const store = { state: { n: 0 }, listeners: [], on(f) { this.listeners.push(f); }, set(p) { this.state = { ...this.state, ...p }; this.last = p; this.listeners.forEach((f) => f(this.state)); } }; store.on((s) => console.log(s)); store.set({ n: 2 }); store.set({ m: 1 }); console.log(store.last); })();
+(function () { const c = { n: 1, async f() { this.r = await Promise.resolve(this.n + 1); return this.r; } }; c.f().then((x) => console.log(x, c.r)); })();
+(function () { const c = { *g() { yield this.a; yield this.b; }, a: 1 }; c.b = 2; console.log([...c.g()]); })();
+(function () { const c = { *g(k = 2) { for (let i = 0; i < k; i++) yield this.a + i; }, a: 1 }; c.b = 2; console.log([...c.g()], [...c.g(3)]); })();
+(function () { function* g(x) { yield this.a; yield x; } console.log([...g.call({ a: 5 }, 6)]); const o = { a: 7, g }; console.log([...o.g(8)]); })();
+(function () { const o = { items: [1, 2], *[Symbol.iterator]() { for (const x of this.items) yield x; } }; o.more = 1; console.log([...o], o.more); })();
+(function () { const o = { n: 1, get d() { return this.n * 2; }, up() { this.n++; this.log = "up" + this.d; } }; o.up(); console.log(o.d, o.log, Object.keys(o)); })();
+(function () { const c = { n: 0, inc() { this.n++; return this; } }; console.log(c.inc().inc().n); c.q ??= 7; console.log(c); })();
+(function () { const c = { n: 0, inc() { this.n++; return this; } }; c.q = 7; console.log(c); })();

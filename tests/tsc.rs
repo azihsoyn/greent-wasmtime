@@ -1281,3 +1281,9 @@ fn replace_templates_match_node() {
 fn js_regexp_must_matches_node() {
     run_file("js-regexp-must", "js");
 }
+
+/// Properties that objects with methods get later.
+#[test]
+fn js_object_methods_match_node() {
+    run_file("js-object-methods", "js");
+}

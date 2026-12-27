@@ -769,6 +769,8 @@ impl<'a> Compiler<'a> {
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
+                // A function in a property of an object literal.
+                (None, None) if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => has.push((c, name.into())),
                 _ => {}
             }
         }
@@ -822,7 +824,11 @@ impl<'a> Compiler<'a> {
                     self.coerce(&mut func, DUMMY_SP, unknown, key)?;
                     func.emit("local.set $p_a0");
                 }
-                let sig = self.classes[c].methods[&method].0.clone();
+                let sig = match (self.classes[c].methods.get(&method), self.field(c, &method)) {
+                    (Some(m), _) => m.0.clone(),
+                    (None, Some((_, Ty::Fn(f)))) => self.sig_of(f),
+                    _ => unreachable!("it has one of them"),
+                };
                 let (scopes, labels, code) = (func.scopes.len(), func.labels.len(), func.code.len());
                 func.scopes.push(Default::default());
                 func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(Ty::Obj(c))));
