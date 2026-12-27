@@ -378,4 +378,10 @@ apply . wasmtime-leaf-samples.patch
 # aarch64: `ctz` and `popcnt` are one instruction where the CPU has FEAT_CSSC
 # (GREENT_CRANELIFT_CSSC=0 turns it off).
 apply . cranelift-aarch64-cssc.patch
+# TLS of wasi:http and wasi:tls uses ring, as before Wasmtime moved to
+# aws-lc-rs: with the latter the executable is larger and every start slower.
+apply . wasmtime-tls-ring.patch
+# x86_64: code forms that measured slower stay as they were: float selects on a
+# float comparison, narrow stores of constants, masks of the low 8 and 16 bits.
+apply . cranelift-x64-known-forms.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
