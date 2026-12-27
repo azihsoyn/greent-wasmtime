@@ -744,6 +744,7 @@ impl<'a> Compiler<'a> {
             self.piece_list(&mut func, 0)?;
             self.proxy_method(&mut func, name)?;
         }
+        let in_table = (self.takes_this() || matches!(name, "toString" | "valueOf")) && n != LIST && !name.contains('.') && !name.starts_with("__") && !name.starts_with('@');
         let mut has = Vec::new();
         // The field that is read or stored, of the classes that have it.
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
@@ -797,6 +798,9 @@ impl<'a> Compiler<'a> {
             func.emit("block $known (result i32)");
             for c in with.into_iter().take(MOST) {
                 func.emit(&format!("i32.const {c}\nlocal.get $p_x\nref.test (ref ${})\nbr_if $known\ndrop", self.cname(c)));
+            }
+            if in_table {
+                self.table_method(&mut func, name, n)?;
             }
             func.emit("local.get $p_x\ncall $o_id\nend\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
@@ -907,6 +911,8 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("{}{}\nif\nglobal.get $undef\nreturn\nend", tests.join("\n"), "\ni32.or".repeat(tests.len() - 1)));
             }
             func.emit("end");
+        } else if in_table {
+            self.table_method(&mut func, name, n)?;
         }
         if CHANGE.contains(&name) {
             func.emit(&format!("local.get $p_x\ncall $v_kind\ni32.const 6\ni32.eq\nif\nlocal.get $p_x{}\ncall $da_{name}_{n}\nreturn\nend", passed(n)));
@@ -927,6 +933,33 @@ impl<'a> Compiler<'a> {
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
         Ok(self.render("", &shown, &params, &func))
+    }
+
+    /// Calls the function that `x`, if it is a table, has as `name`.
+    fn table_method(&mut self, func: &mut Func, name: &str, n: usize) -> R<()> {
+        let unknown = self.unknown();
+        for c in 0..self.classes.len() {
+            if !self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v)) {
+                continue;
+            }
+            let class = self.cname(c);
+            func.emit(&format!("local.get $p_x\nref.test (ref ${class})\nif\nlocal.get $p_x\nref.cast (ref ${class})"));
+            func.scopes.push(Default::default());
+            let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
+            let got = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__get", vec![arg(key)])?;
+            self.coerce(func, DUMMY_SP, unknown, got)?;
+            self.bind_local(func, "%m", unknown);
+            let f = func.local("%m").expect("just bound").0;
+            self.views = true;
+            func.emit(&format!("local.get {f}\ncall $is_fn\nif\nlocal.get {f}"));
+            func.this_given = self.takes_this().then(|| ("$p_x".into(), unknown));
+            let args: Vec<_> = (0..n).map(|i| arg(ident(&format!("%g{i}")))).collect();
+            let ty = self.any_call(func, DUMMY_SP, &args)?;
+            self.piece_return(func, ty)?;
+            func.emit("end\nend");
+            func.scopes.pop();
+        }
+        Ok(())
     }
 
     /// Reads `name`, which class `c` does not have, from the table of the

@@ -765,6 +765,9 @@ impl Joiner<'_> {
                 library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key) {{{cases} }}"), 1);
             }
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
+            if super::this::stored(&scripts).values().any(|x| x.contains(&Some("toString".into()))) {
+                library_text = library_text.replace("//%r ", "");
+            }
             if super::grown::any(&scripts) {
                 library_text = library_text.replace("//%g ", "");
             }
