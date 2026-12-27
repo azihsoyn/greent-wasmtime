@@ -4,6 +4,7 @@ import os, random, re, shlex, socket, statistics as st, subprocess, sys, time
 W, *servers = sys.argv[1:]
 servers = dict(s.split("=", 1) for s in servers)
 SECS = 6
+ROUNDS = int(os.environ.get('ROUNDS', 3))
 TICK = os.sysconf("SC_CLK_TCK")
 def unit(s):
     n, u = re.match(r"([\d.]+)(us|ms|s|m)", s).groups()
@@ -22,8 +23,8 @@ def cpu(pid):
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / TICK
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
-rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'after500': 'RSS_MB'}
-for _ in range(3):
+rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'mixed1': 'long/s', 'after500': 'RSS_MB'}
+for _ in range(ROUNDS):
     for name in random.sample(list(servers), len(servers)):
         PORT += 1
         s = subprocess.Popen(["taskset", "-c", "0-2", *shlex.split(servers[name]), "--addr", f"127.0.0.1:{PORT}", W], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -43,6 +44,10 @@ for _ in range(3):
         time.sleep(0.5)
         short = result(wrk("/", 4, SECS - 1))
         rows.setdefault(("mixed", name), []).append((*short, result(long)[0]))
+        long = wrk("/fib/32", 6)
+        time.sleep(0.5)
+        short = result(wrk("/", 1, SECS - 1))
+        rows.setdefault(("mixed1", name), []).append((*short, result(long)[0]))
         # Resident memory a while after 500 requests at once.
         result(wrk("/fib/25", 500, 4))
         time.sleep(1)
@@ -51,5 +56,7 @@ for _ in range(3):
         s.kill()
         s.wait()
 for (what, name), r in sorted(rows.items()):
+    if what.startswith("mixed"):
+        print("ROUNDS", what, name, " ".join(f"{x[0]:.0f}/{x[1]:.2f}/{x[2]:.1f}/{x[3]:.0f}" for x in r))
     rps, p50, p99, x, *hwm = (st.median(c) for c in zip(*r))
     print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {UNIT.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)

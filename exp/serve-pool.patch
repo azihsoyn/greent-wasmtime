@@ -1,137 +1,182 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index efd83df7..984ddbe2 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -214,6 +214,13 @@ struct Shared {
+     /// (`Executor::defer_wakes`), and whether one did since the last tick.
+     lazy_wake: AtomicBool,
+     deferred: AtomicBool,
++    /// When each worker started the preempted task it polls, in ns since
++    /// `epoch`; 0 while it polls another task or none.
++    batch_since: Vec<AtomicU64>,
++    /// A preempted task runs at least this long (ns) before a task that a
++    /// thread outside the workers wakes stops it; `u64::MAX` for never.
++    prompt_after: AtomicU64,
++    epoch: Instant,
+ }
+ 
+ /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
+@@ -251,12 +258,42 @@ impl Shared {
+             }
+             None => Some(task),
+         };
++        let outside = local.is_some();
+         if let Some(task) = local {
+             self.injector.push(task);
+         }
+         // Even for runnext: the waker may keep running, and then a woken
+         // spinner steals the task (Go's `ready` calls `wakep` the same way).
+         self.wake_one();
++        #[cfg(unix)]
++        if outside {
++            self.preempt_batch();
++        }
++    }
++
++    /// With every worker busy, stops the task that has run longest of those
++    /// that used up a time slice before, so its worker takes the new one now
++    /// instead of at the next tick.
++    #[cfg(unix)]
++    fn preempt_batch(&self) {
++        let after = self.prompt_after.load(Ordering::Relaxed);
++        if after == u64::MAX || !self.idle.all_busy() {
++            return;
++        }
++        let oldest = (0..self.batch_since.len())
++            .map(|id| (self.batch_since[id].load(Ordering::Relaxed), id))
++            .filter(|(since, _)| *since != 0)
++            .min();
++        let Some((since, id)) = oldest else { return };
++        if (self.epoch.elapsed().as_nanos() as u64).saturating_sub(since) < after {
++            return;
++        }
++        // Once per run of a task: the next wake stops another worker.
++        let won = self.batch_since[id].compare_exchange(since, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
++        let thread = self.threads[id].load(Ordering::Relaxed);
++        if won && thread != 0 && self.polling[id].load(Ordering::Relaxed) {
++            crate::preempt::signal(thread as libc::pthread_t);
++        }
+     }
+ 
+     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
+@@ -771,6 +808,9 @@ impl Executor {
+             live_workers: AtomicUsize::new(0),
+             lazy_wake: AtomicBool::new(false),
+             deferred: AtomicBool::new(false),
++            batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
++            prompt_after: AtomicU64::new(u64::MAX),
++            epoch: Instant::now(),
+         });
+         let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
+         Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
+@@ -821,6 +861,13 @@ impl Executor {
+         self.shared.lazy_wake.store(true, Ordering::Relaxed);
+     }
+ 
++    /// Lets a task woken by a thread outside the workers (I/O) stop one that
++    /// used up a time slice before and has now run for `after`, if no worker
++    /// is free, instead of waiting for `preempt_running`.
++    pub fn preempt_for_wakes(&self, after: Duration) {
++        self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
++    }
++
+     /// For a ticker: wakes a sleeper if a wake was deferred since the last
+     /// tick and work is still visible.
+     pub fn tick(&self) {
+@@ -987,6 +1034,7 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+     ctx.exec.polling[ctx.id].store(true, Ordering::Relaxed);
+     let ready = fut.as_mut().poll(&mut cx).is_ready();
+     ctx.exec.polling[ctx.id].store(false, Ordering::Relaxed);
++    ctx.exec.batch_since[ctx.id].store(0, Ordering::Relaxed);
+     task.chain_worker.store(NO_WORKER, Ordering::Relaxed);
+     ctx.owner.set(std::ptr::null());
+     ctx.owner_cx.set(None);
+@@ -1036,7 +1084,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let runnext = &exec.runnext[ctx.id];
+     if tick % FAIRNESS_INTERVAL == 0 {
+-        if let Some(t) = steal_preempted(exec) {
++        if let Some(t) = take_preempted(ctx) {
+             return Some(t);
+         }
+         if let Some(t) = steal_into(ctx, |l| exec.injector.steal_batch_and_pop(l)) {
+@@ -1060,7 +1108,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     }
+     // Before stealing: a steal can wait `LOCAL_QUEUE_GRACE` per victim, and a
+     // preempted green thread is often the one another thread waits for.
+-    if let Some(t) = steal_preempted(exec) {
++    if let Some(t) = take_preempted(ctx) {
+         return Some(t);
+     }
+     if !steal {
+@@ -1082,6 +1130,15 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     t
+ }
+ 
++fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
++    let exec = &ctx.exec;
++    let t = steal_preempted(exec)?;
++    if exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
++        exec.batch_since[ctx.id].store(exec.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
++    Some(t)
++}
++
+ /// One at a time: a batch would land in the local queue, ahead of woken tasks.
+ fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
+     loop {
+diff --git a/src/idle.rs b/src/idle.rs
+index 7d396cd4..3d367485 100644
+--- a/src/idle.rs
++++ b/src/idle.rs
+@@ -71,6 +71,11 @@ impl Idle {
+         self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) != 0
+     }
+ 
++    /// Whether no worker is asleep or looking for work.
++    pub fn all_busy(&self) -> bool {
++        self.spinning.load(Ordering::Relaxed) == 0 && self.idle_count.load(Ordering::Relaxed) == 0
++    }
++
+     /// Wakes a sleeper as the new spinner, unless someone is already spinning.
+     /// Call after making work visible. True if a sleeper was woken.
+     pub fn wake_one(&self) -> bool {
 diff --git a/src/serve.rs b/src/serve.rs
-index 73e315a5..5f08f601 100644
+index 595e7235..e15f9dfc 100644
 --- a/src/serve.rs
 +++ b/src/serve.rs
-@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
- use hyper_util::server::conn::auto;
- use wasmtime::component::{Linker, ResourceTable, TaskGroupId};
- use hyper::header::{HeaderName, HeaderValue};
--use tokio::sync::{Semaphore, mpsc, watch};
-+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
- use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
- 
- use crate::parse_size;
-@@ -36,6 +36,9 @@ const IDLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(1);
- /// Wasmtime serve's default limits on connections and requests at a time.
- const MAX_CONCURRENT_CONNECTIONS: usize = 1000;
- const MAX_CONCURRENT_REQUESTS: usize = 1000;
-+/// Tables of all instances: a component's core instances have one each or none,
-+/// often two or three in all, for `MAX_CONCURRENT_REQUESTS` instances.
-+const POOL_TABLES: u32 = 4000;
+@@ -39,6 +39,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 1000;
+ /// Tables of all instances: a component's core instances have one each or none,
+ /// often two or three in all, for `MAX_CONCURRENT_REQUESTS` instances.
+ const POOL_TABLES: u32 = 4000;
++/// Bytes of a memory and of a table that stay resident for the next request.
++const KEEP_MEMORY: usize = 64 << 10;
++const KEEP_TABLE: usize = 16 << 10;
  const LISTEN_BACKLOG: u32 = 4096;
  /// Every instance yields to the other requests on its thread this often
  /// (greent's preemption tick).
-@@ -302,6 +305,9 @@ struct Server {
-     yield_for_timeouts: bool,
-     /// Requests handled at a time.
-     requests: Semaphore,
-+    /// Instances the pool has room for. Yielding requests can leave more
-+    /// unfinished than that; the rest wait here for one to finish.
-+    instances: Arc<Semaphore>,
-     /// Kept until the last instance is gone (workers hold the handler).
-     _active: mpsc::Sender<()>,
-     engine: Engine,
-@@ -353,6 +359,7 @@ impl HandlerState for Server {
-     type WorkerState = Worker;
- 
-     async fn instantiate(&self) -> wasmtime::Result<Instance<Host, Expiration, Worker>> {
-+        let slot = self.instances.clone().acquire_owned().await?;
-         let instance_id = self.next_instance.fetch_add(1, Ordering::Relaxed);
-         let mut store = self.new_store(instance_id)?;
-         let proxy = self.pre.instantiate_async(&mut store).await?;
-@@ -371,6 +378,7 @@ impl HandlerState for Server {
-                 max_reuse: self.max_reuse,
-                 max_concurrent_reuse: self.max_concurrent_reuse,
-                 request_timeout: request,
-+                _slot: slot,
-             },
-         })
-     }
-@@ -411,6 +419,9 @@ struct Worker {
-     max_reuse: usize,
-     max_concurrent_reuse: usize,
-     request_timeout: Duration,
-+    /// Its place in the pool, given back after `WorkerState::drop` has
-+    /// dropped the store.
-+    _slot: OwnedSemaphorePermit,
- }
- 
- impl WorkerState for Worker {
-@@ -454,6 +465,15 @@ fn async_preemption_supported() -> bool {
-     false
- }
- 
-+/// How many instances needing `each` fit in `pool` at once (at least one: a
-+/// component that does not fit at all fails with Wasmtime's own error).
-+fn live_instances(pool: &wasmtime::PoolingAllocationConfig, each: &wasmtime::ResourcesRequired) -> usize {
-+    let room = pool.get_total_component_instances().min(pool.get_total_stacks());
-+    let memories = pool.get_total_memories().checked_div(each.num_memories).unwrap_or(room);
-+    let tables = pool.get_total_tables().checked_div(each.num_tables).unwrap_or(room);
-+    room.min(memories).min(tables).max(1) as usize
-+}
-+
- /// Serves `bytes` (a wasi:http component) on `args.addr` until killed.
- /// GREENT_SERVE_PREEMPT=false turns the yields off,
- /// GREENT_SERVE_ASYNC_PREEMPTION=false yields through epoch checks compiled
-@@ -473,7 +493,17 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
-     config.wasm_component_model(true).wasm_component_model_async(true);
-     // Wasmtime serve's default where the address space allows it: instances
-     // come from preallocated slots instead of mmap per request.
--    config.allocation_strategy(wasmtime::PoolingAllocationConfig::default());
-+    let mut pool = wasmtime::PoolingAllocationConfig::default();
-+    // Core instances are only counted, not preallocated.
-+    pool.total_core_instances(u32::MAX).total_tables(POOL_TABLES);
-+    let var = |n: &str| std::env::var(n).ok().map(|v| v.parse::<usize>().unwrap());
-+    if let Some(n) = var("POOL_MEM") {
-+        pool.linear_memory_keep_resident(n).pagemap_scan(wasmtime::Enabled::Yes);
+@@ -496,6 +499,14 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+     let mut pool = wasmtime::PoolingAllocationConfig::default();
+     // Core instances are only counted, not preallocated.
+     pool.total_core_instances(u32::MAX).total_tables(POOL_TABLES);
++    // Giving a request's pages back to the OS interrupts every core that runs
++    // greent, so the pages it wrote are restored in place instead. Only where
++    // the kernel can list those pages (Linux 6.7).
++    if wasmtime::PoolingAllocationConfig::is_pagemap_scan_available() {
++        pool.linear_memory_keep_resident(KEEP_MEMORY)
++            .table_keep_resident(KEEP_TABLE)
++            .pagemap_scan(wasmtime::Enabled::Auto);
 +    }
-+    if let Some(n) = var("POOL_TABLE") {
-+        pool.table_keep_resident(n);
-+    }
-+    config.allocation_strategy(pool.clone());
+     config.allocation_strategy(pool.clone());
      // A long request would otherwise keep its thread until it finishes, and
      // the requests queued behind it wait (Wasmtime serve does this only with
-     // a timeout, and then traps instead of yielding).
-@@ -492,6 +522,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
-         // The signal handler keeps telling wasm code by these addresses.
-         std::mem::forget(component.clone());
-     }
-+    let live_instances = live_instances(&pool, &component.resources_required().module_resources);
-     let mut linker = Linker::new(&engine);
-     // All of WASI plus HTTP, as Wasmtime serve gives with `-Scli`: a guest
-     // built with Rust's std for wasm32-wasip2 imports more than the `proxy` world.
-@@ -558,6 +589,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
-         preempt,
-         yield_for_timeouts,
-         requests: Semaphore::new(args.max_concurrent_requests),
-+        instances: Arc::new(Semaphore::new(live_instances)),
-         _active: active.clone(),
-         engine,
-         pre,
-@@ -711,6 +743,26 @@ fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::Was
- mod tests {
-     use super::*;
- 
-+    #[test]
-+    fn live_instances_fit_in_the_pool() {
-+        let mut pool = wasmtime::PoolingAllocationConfig::default();
-+        pool.total_component_instances(100).total_stacks(90).total_memories(80).total_tables(120);
-+        let live = |num_memories, num_tables| {
-+            let each = wasmtime::ResourcesRequired {
-+                num_memories,
-+                num_tables,
-+                max_initial_memory_size: None,
-+                max_initial_table_size: None,
-+                size_of_vmctx: 0,
-+            };
-+            live_instances(&pool, &each)
-+        };
-+        assert_eq!(live(0, 0), 90);
-+        assert_eq!(live(1, 1), 80);
-+        assert_eq!(live(1, 3), 40);
-+        assert_eq!(live(1, 200), 1);
-+    }
-+
-     #[test]
-     fn durations_take_a_unit_or_seconds() {
-         assert_eq!(parse_duration("5"), Ok(Duration::from_secs(5)));
+@@ -556,6 +567,9 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+         let io = runtime.handle().clone();
+         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
+         if async_preemption {
++            if let Some(us) = std::env::var("PROMPT_US").ok().and_then(|v| v.parse().ok()) {
++                exec.preempt_for_wakes(Duration::from_micros(us));
++            }
+             // Signals only workers running a task while others wait, and with
+             // timeouts every worker running one now and then: the timeouts
+             // are checked when the guest yields.
