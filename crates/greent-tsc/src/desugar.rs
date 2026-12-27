@@ -692,6 +692,14 @@ impl VisitMut for File {
                 body: f.body.clone(),
             });
         }
+        if let ast::Stmt::ForOf(f) = s {
+            if matches!(f.left, ast::ForHead::Pat(_)) {
+                let t = self.temp();
+                if let Err((span, why)) = stored_each(&mut f.left, &mut f.body, &t) {
+                    return self.fail(span, why);
+                }
+            }
+        }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
             // `interface D { [k: string]: V }` is a record, as with `type`.
             if i.extends.is_empty() && super::records::index_signature(&i.body.body).is_some() {
@@ -1494,4 +1502,24 @@ impl VisitMut for Program {
         }
         e.visit_mut_children_with(self);
     }
+}
+
+/// `for (x of xs) ...` as `for (const t of xs) { x = t; ... }`, also with `in`.
+pub(super) fn stored_each(head: &mut ast::ForHead, body: &mut ast::Stmt, t: &str) -> Result<(), (Span, &'static str)> {
+    let ast::ForHead::Pat(p) = &*head else { return Ok(()) };
+    let span = p.span();
+    let left = match (**p).clone() {
+        ast::Pat::Ident(i) => ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)),
+        ast::Pat::Array(a) => ast::AssignTarget::Pat(ast::AssignTargetPat::Array(a)),
+        ast::Pat::Object(o) => ast::AssignTarget::Pat(ast::AssignTargetPat::Object(o)),
+        ast::Pat::Expr(e) if e.is_member() => ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(e.expect_member())),
+        _ => return Err((span, "this loop variable is not supported yet")),
+    };
+    let set = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(ident(t, span)) };
+    let set = ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Assign(set)) });
+    let decls = vec![ast::VarDeclarator { span, name: ast::Pat::Ident(name(t, span).into()), init: None, definite: false }];
+    *head = ast::ForHead::VarDecl(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls, ..Default::default() }));
+    let rest = std::mem::replace(body, ast::Stmt::Empty(ast::EmptyStmt { span }));
+    *body = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![set, rest], ..Default::default() });
+    Ok(())
 }

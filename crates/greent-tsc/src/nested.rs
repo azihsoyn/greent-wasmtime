@@ -667,6 +667,18 @@ impl Visit for Own {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// `arguments`, but not that of functions inside.
+#[derive(Default)]
+pub(super) struct Arguments(pub(super) bool);
+
+impl Visit for Arguments {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= &*i.sym == "arguments";
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_constructor(&mut self, _: &ast::Constructor) {}
+}
+
 /// `(function (p) { ...; return x; })(a)`, called on the spot.
 struct Once {
     span: Span,
@@ -721,14 +733,16 @@ fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
     let Some(body) = &mut f.function.body else { return };
     let mut names = Used::default();
     body.visit_with(&mut names);
-    if names.0.contains("arguments") || c.args.iter().any(|a| a.spread.is_some()) {
+    let mut own = Arguments::default();
+    body.visit_with(&mut own);
+    if own.0 || c.args.iter().any(|a| a.spread.is_some()) {
         return;
     }
     let mut at = 0;
     while at < f.function.params.len().min(c.args.len()) {
         if let (ast::Pat::Ident(p), ast::Expr::Ident(v)) = (&f.function.params[at].pat, &*c.args[at].expr) {
             let (p, v) = (p.id.sym.to_string(), v.sym.to_string());
-            if !names.0.contains(&v) && !assigned.contains(&p) && !assigned.contains(&v) {
+            if (p == v || !names.0.contains(&v)) && !assigned.contains(&p) && !assigned.contains(&v) {
                 body.visit_mut_with(&mut Global(&p, &v));
                 f.function.params.remove(at);
                 c.args.remove(at);
@@ -764,7 +778,9 @@ fn called(s: &mut ast::Stmt) -> Option<Once> {
     let mut own = Own::default();
     rest.visit_with(&mut own);
     last.iter().for_each(|e| e.visit_with(&mut own));
-    if own.0 || !rest.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))) {
+    let mut names = Used::default();
+    rest.visit_with(&mut names);
+    if own.0 || !names.0.contains("exports") && !rest.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))) {
         return None;
     }
     let once = Once {

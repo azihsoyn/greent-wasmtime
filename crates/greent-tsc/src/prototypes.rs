@@ -206,7 +206,7 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                     _ => None,
                 };
             }
-            if super::is_member(&c.callee, "util", "inherits") {
+            if super::is_member(&c.callee, "util", "inherits") || matches!(&c.callee, ast::Callee::Expr(f) if name(f) == Some("__extends")) {
                 let [to, from] = args[..] else { return None };
                 return Some((name(to)?.to_string(), Says::Extends(name(from)?.to_string())));
             }
@@ -361,6 +361,72 @@ pub(super) fn unwrapped(s: &ast::Stmt) -> Option<ast::Stmt> {
     (c.args.is_empty() && class.ident.sym == i.id.sym && name(r.arg.as_deref()?) == Some(&*i.id.sym)).then(|| body[0].clone())
 }
 
+/// The call in `P.call(this, x) || this` and `P !== null && P.apply(this, arguments) || this`.
+fn super_call<'e>(e: &'e ast::Expr, parent: &str) -> Option<&'e ast::CallExpr> {
+    let ast::Expr::Bin(b) = e else { return None };
+    if b.op != ast::BinaryOp::LogicalOr || !matches!(&*b.right, ast::Expr::This(_)) {
+        return None;
+    }
+    let c = match &*b.left {
+        ast::Expr::Bin(a) if a.op == ast::BinaryOp::LogicalAnd && matches!(&*a.left, ast::Expr::Bin(n) if name(&n.left) == Some(parent) && matches!(&*n.right, ast::Expr::Lit(ast::Lit::Null(_)))) => &a.right,
+        e => e,
+    };
+    match c {
+        ast::Expr::Call(c) if on_this(c).is_some_and(|(f, _)| name(&f) == Some(parent)) => Some(c),
+        _ => None,
+    }
+}
+
+/// A name as `this`, but not in functions that have one of their own.
+struct AsThis<'n>(&'n str);
+
+impl VisitMut for AsThis<'_> {
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Ident(i) = e {
+            if &*i.sym == self.0 {
+                *e = ast::Expr::This(ast::ThisExpr { span: i.span });
+            }
+        }
+    }
+}
+
+/// `var _this = P.call(this, x) || this; ...; return _this;` as `P.call(this,
+/// x); var _this = this; ...`, with `this` for `_this`.
+fn this_of_super(stmts: &mut Vec<ast::Stmt>, parent: &str) {
+    if let [ast::Stmt::Return(r)] = &stmts[..] {
+        if let Some(c) = r.arg.as_deref().and_then(|e| super_call(e, parent)).cloned() {
+            stmts[0] = ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: Box::new(ast::Expr::Call(c)) });
+        }
+        return;
+    }
+    let found = stmts.iter().enumerate().find_map(|(at, s)| {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+        v.decls.iter().enumerate().find_map(|(n, d)| match &d.name {
+            ast::Pat::Ident(i) => Some((at, n, i.id.sym.to_string(), super_call(d.init.as_deref()?, parent)?.clone())),
+            _ => None,
+        })
+    });
+    let Some((at, n, this, call)) = found else { return };
+    if !matches!(stmts.last(), Some(ast::Stmt::Return(r)) if r.arg.as_deref().and_then(name) == Some(&*this)) {
+        return;
+    }
+    stmts.pop();
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = stmts[at].clone() else { return };
+    let part = |decls: Vec<ast::VarDeclarator>| (!decls.is_empty()).then(|| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { decls, ..(*v).clone() }))));
+    let span = call.span;
+    stmts.visit_mut_with(&mut AsThis(&this));
+    let mut own = v.decls[n].clone();
+    own.init = Some(Box::new(ast::Expr::This(ast::ThisExpr { span })));
+    let mut after = v.decls[n + 1..].to_vec();
+    after.visit_mut_with(&mut AsThis(&this));
+    after.insert(0, own);
+    let new = [part(v.decls[..n].to_vec()), Some(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) })), part(after)];
+    stmts.splice(at..=at, new.into_iter().flatten());
+}
+
 /// The class of function `f`, or nothing if it cannot be one.
 fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Option<ast::Class> {
     let mut body = f.body.clone()?;
@@ -368,6 +434,14 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Optio
         body.stmts.remove(0);
     }
     if let Some(parent) = extends {
+        if let [ast::Stmt::Return(r)] = &body.stmts[..] {
+            // `return _super !== null && _super.apply(this, arguments) || this;`
+            if r.arg.as_deref().and_then(|e| super_call(e, parent)).is_some_and(|c| matches!(&c.args[..], [_, a] if name(&a.expr) == Some("arguments"))) {
+                let parent = ast::Ident::new_no_ctxt(parent.into(), span);
+                return Some(ast::Class { span, super_class: Some(Box::new(ast::Expr::Ident(parent))), ..Default::default() });
+            }
+        }
+        this_of_super(&mut body.stmts, parent);
         let mut supers = 0;
         for s in &mut body.stmts {
             let ast::Stmt::Expr(e) = s else { continue };

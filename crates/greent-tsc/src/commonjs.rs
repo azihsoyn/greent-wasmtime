@@ -12,6 +12,49 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 type Fail = (Span, String);
 
+/// The export for `exports.default`. "default" is all of the exports.
+pub(super) const OWN_DEFAULT: &str = "default%";
+
+/// The name of the export for `exports.k`.
+fn own(k: &str) -> &str {
+    if k == "default" { OWN_DEFAULT } else { k }
+}
+
+fn is_undefined(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void && matches!(&*u.arg, ast::Expr::Lit(_)))
+}
+
+/// `e` in `exports.a = exports.b = e`, and the names.
+fn chain(a: &ast::AssignExpr) -> Option<(Vec<String>, &ast::Expr)> {
+    let mut names = vec![exported(&target(a)?)?.sym.to_string()];
+    let mut value = &*a.right;
+    while let ast::Expr::Assign(b) = value {
+        names.push(exported(&target(b)?)?.sym.to_string());
+        value = &b.right;
+    }
+    Some((names, value))
+}
+
+/// What a getter that is only `return e` gives, in `{ enumerable: true, get: function () { return e; } }`.
+fn getter(e: &ast::Expr) -> Option<&ast::Expr> {
+    let ast::Expr::Object(o) = e else { return None };
+    o.props.iter().find_map(|p| {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let f = match &**p {
+            ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("get") => match &*kv.value {
+                ast::Expr::Fn(f) => &f.function,
+                _ => return None,
+            },
+            ast::Prop::Method(m) if super::objects::prop_name(&m.key).as_deref() == Some("get") => &m.function,
+            _ => return None,
+        };
+        match &f.body.as_ref()?.stmts[..] {
+            [ast::Stmt::Return(r)] => r.arg.as_deref(),
+            _ => None,
+        }
+    })
+}
+
 /// Whether a file uses `require`, `module` or `exports`, and does not declare
 /// them.
 struct Uses(bool);
@@ -27,7 +70,7 @@ fn ident(name: &str, span: Span) -> ast::Ident {
 }
 
 /// `m` in `require("m")`.
-fn required(e: &ast::Expr) -> Option<&ast::Str> {
+pub(super) fn required(e: &ast::Expr) -> Option<&ast::Str> {
     let ast::Expr::Call(c) = e else { return None };
     let ast::Callee::Expr(f) = &c.callee else { return None };
     match (&**f, &c.args[..]) {
@@ -52,7 +95,7 @@ fn member(e: &ast::Expr) -> Option<(&ast::Expr, &ast::IdentName)> {
 }
 
 /// `module.exports` or `exports`.
-fn all_exports(e: &ast::Expr) -> bool {
+pub(super) fn all_exports(e: &ast::Expr) -> bool {
     is_name(e, "exports") || member(e).is_some_and(|(of, p)| is_name(of, "module") && &*p.sym == "exports")
 }
 
@@ -61,7 +104,7 @@ fn exported(e: &ast::Expr) -> Option<&ast::IdentName> {
     member(e).filter(|(of, _)| all_exports(of)).map(|(_, k)| k)
 }
 
-fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
+pub(super) fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
     match &a.left {
         ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign => Some(ast::Expr::Member(m.clone())),
         ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if a.op == ast::AssignOp::Assign => Some(ast::Expr::Ident(i.id.clone())),
@@ -112,8 +155,16 @@ fn quiet(e: &ast::Expr) -> bool {
     }
 }
 
+/// `Object.defineProperty(exports, "k", ...)` and `__exportStar(require("m"), exports)`.
+fn about_exports(e: &ast::Expr) -> bool {
+    let ast::Expr::Call(c) = e else { return false };
+    let star = matches!((&c.callee, &c.args[..]), (ast::Callee::Expr(f), [m, _]) if is_name(f, "__exportStar") && required(&m.expr).is_some());
+    star || super::is_member(&c.callee, "Object", "defineProperty") && c.args.first().is_some_and(|a| all_exports(&a.expr))
+}
+
 fn quiet_stmt(s: &ast::Stmt) -> bool {
     match s {
+        ast::Stmt::Expr(e) if about_exports(&e.expr) => true,
         ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().all(|d| d.init.as_deref().is_none_or(quiet)),
         ast::Stmt::Decl(_) | ast::Stmt::Empty(_) => true,
         ast::Stmt::Expr(e) => quiet(&e.expr),
@@ -163,6 +214,12 @@ struct File<'p> {
     out: Vec<ast::ModuleItem>,
     /// The variable for each `exports.k`.
     exports: HashMap<String, String>,
+    /// The same for all that the statements of the file set.
+    later: HashMap<String, String>,
+    /// The names of those that getters give, which come from other files.
+    given: HashSet<String>,
+    /// The files whose exports variables hold.
+    modules: HashMap<String, ast::Str>,
     whole: bool,
     /// The names of modules that are required inside expressions.
     inline: HashMap<String, String>,
@@ -260,7 +317,12 @@ impl File<'_> {
 
     fn declarator(&mut self, kind: ast::VarDeclKind, d: ast::VarDeclarator) {
         match imported(&d) {
-            Some((src, names)) => self.import(d.span, &src, names),
+            Some((src, names)) => {
+                if let [ast::ImportSpecifier::Default(m)] = &names[..] {
+                    self.modules.insert(m.local.sym.to_string(), src.clone());
+                }
+                self.import(d.span, &src, names)
+            }
             None => self.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind, decls: vec![d], ..Default::default() })))),
         }
     }
@@ -287,12 +349,51 @@ impl File<'_> {
         if let Some(src) = required(&e) {
             return self.import(span, &src.clone(), Vec::new());
         }
+        if let ast::Expr::Call(c) = &*e {
+            // `__exportStar(require("m"), exports)`
+            if let (ast::Callee::Expr(f), [m, _]) = (&c.callee, &c.args[..]) {
+                if let (true, Some(src)) = (is_name(f, "__exportStar"), required(&m.expr)) {
+                    let d = ast::ExportAll { span, src: Box::new(src.clone()), type_only: false, with: None };
+                    return self.out.insert(0, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportAll(d)));
+                }
+            }
+            // `Object.defineProperty(exports, "a", { get: function () { return m.a; } })`
+            if let [to, name, about] = &c.args[..] {
+                if let (true, true, ast::Expr::Lit(ast::Lit::Str(name)), Some(value)) = (super::is_member(&c.callee, "Object", "defineProperty"), all_exports(&to.expr), &*name.expr, getter(&about.expr)) {
+                    let name = own(&name.value.to_string_lossy()).to_string();
+                    // `export { a } from "m"`
+                    if let Some((src, k)) = member(value).and_then(|(m, k)| if let ast::Expr::Ident(m) = m { Some((self.modules.get(&*m.sym)?, k)) } else { None }) {
+                        let of = |n: &str| ast::ModuleExportName::Ident(ident(n, span));
+                        let s = ast::ExportNamedSpecifier { span, orig: of(own(&k.sym)), exported: Some(of(&name)), is_type_only: false };
+                        let d = ast::NamedExport { span, specifiers: vec![ast::ExportSpecifier::Named(s)], src: Some(Box::new(src.clone())), type_only: false, with: None };
+                        return self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(d)));
+                    }
+                    return self.give(span, &name, Box::new(value.clone()));
+                }
+            }
+        }
         // `Object.defineProperty(exports, "__esModule", { value: true })`
         if matches!(&*e, ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperty") && c.args.first().is_some_and(|a| all_exports(&a.expr))) {
             return;
         }
         if let ast::Expr::Assign(a) = &mut *e {
             let to = target(a);
+            if let Some((names, value)) = chain(a).filter(|(names, value)| is_undefined(value) || names.len() > 1) {
+                // `exports.a = exports.b = void 0`: they are set later.
+                if is_undefined(value) && names.iter().all(|n| self.later.contains_key(own(n)) || self.given.contains(own(n))) {
+                    return;
+                }
+                let value = value.clone();
+                let mut names = names.iter().rev();
+                let first = own(names.next().expect("has one")).to_string();
+                self.give(span, &first, Box::new(value));
+                for n in names {
+                    let local = self.exports[&first].clone();
+                    self.declared.insert(local.clone());
+                    self.give(span, own(n), Box::new(ast::Expr::Ident(ident(&local, span))));
+                }
+                return;
+            }
             if to.as_ref().is_some_and(all_exports) {
                 // `module.exports = exports = value`
                 while let ast::Expr::Assign(b) = &mut *a.right {
@@ -306,8 +407,7 @@ impl File<'_> {
             if let Some(k) = to.as_ref().and_then(exported) {
                 return match &*k.sym {
                     "__esModule" => {}
-                    "default" => self.error(span, "`exports.default` is not supported yet"),
-                    k => self.give(span, k, a.right.clone()),
+                    k => self.give(span, own(k), a.right.clone()),
                 };
             }
         }
@@ -377,7 +477,7 @@ impl VisitMut for File<'_> {
         if let ast::SimpleAssignTarget::Member(m) = t {
             let e = ast::Expr::Member(m.clone());
             if let Some(k) = exported(&e) {
-                match self.exports.get(&*k.sym) {
+                match self.exports.get(own(&k.sym)) {
                     Some(local) => *t = ast::SimpleAssignTarget::Ident(ident(local, m.span).into()),
                     None => self.error(m.span, "an export that is first set inside a statement is not supported yet"),
                 }
@@ -411,7 +511,8 @@ impl VisitMut for File<'_> {
             }
         }
         if let Some(k) = exported(e) {
-            match self.exports.get(&*k.sym) {
+            let name = own(&k.sym);
+            match self.exports.get(name).or_else(|| self.later.get(name).filter(|_| self.in_function)) {
                 Some(local) => *e = ast::Expr::Ident(ident(local, span)),
                 None => self.error(span, "an export that is not set yet is read"),
             }
@@ -450,12 +551,35 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool) -> Resul
         }
     }
     super::untyped::var_names(&stmts, &mut declared);
+    let mut later = HashMap::new();
+    let mut given = HashSet::new();
+    for s in &stmts {
+        let ast::Stmt::Expr(e) = s else { continue };
+        if let ast::Expr::Call(c) = &*e.expr {
+            if let (true, Some(ast::Expr::Lit(ast::Lit::Str(name)))) = (about_exports(&e.expr), c.args.get(1).map(|a| &*a.expr)) {
+                given.insert(own(&name.value.to_string_lossy()).to_string());
+            }
+        }
+        let ast::Expr::Assign(a) = &*e.expr else { continue };
+        let Some((names, value)) = chain(a).filter(|(_, v)| !is_undefined(v)) else { continue };
+        for name in names {
+            let local = match value {
+                ast::Expr::Ident(i) if declared.contains(&*i.sym) => i.sym.to_string(),
+                ast::Expr::Class(c) => c.ident.as_ref().map(|i| i.sym.to_string()).filter(|n| !declared.contains(n)).unwrap_or(format!("%{}", own(&name))),
+                _ => format!("%{}", own(&name)),
+            };
+            later.entry(own(&name).to_string()).or_insert(local);
+        }
+    }
     let mut f = File {
         entry,
         path,
         declared,
         out: Vec::new(),
         exports: HashMap::new(),
+        later,
+        given,
+        modules: HashMap::new(),
         whole: false,
         inline: HashMap::new(),
         first: true,

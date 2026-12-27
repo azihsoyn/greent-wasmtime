@@ -565,6 +565,23 @@ impl Assigned<'_> {
     }
 }
 
+/// The names of each `var a, b`, but not those in functions.
+#[derive(Default)]
+struct Together(Vec<Vec<ast::Ident>>);
+
+impl Visit for Together {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        if v.kind == ast::VarDeclKind::Var {
+            let mut names = Names::default();
+            v.decls.iter().for_each(|d| d.name.visit_with(&mut names));
+            self.0.push(names.0);
+        }
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
 impl VisitMut for Assigned<'_> {
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         s.visit_mut_children_with(self);
@@ -772,16 +789,22 @@ impl Types {
         }
         seen.retain(|s| s.1);
         if !seen.is_empty() {
-            // All names of a pattern go the same way.
-            for (p, _) in &vars.found {
-                let mut names = Names::default();
-                p.visit_with(&mut names);
-                if names.0.iter().any(|i| seen.iter().any(|s| s.0.sym == i.sym)) {
-                    for i in names.0 {
-                        if !seen.iter().any(|s| s.0.sym == i.sym) {
-                            seen.push((i, true));
+            // All names of a declaration go the same way.
+            let mut together = Together::default();
+            stmts.visit_with(&mut together);
+            loop {
+                let before = seen.len();
+                for names in &together.0 {
+                    if names.iter().any(|i| seen.iter().any(|s| s.0.sym == i.sym)) {
+                        for i in names {
+                            if !seen.iter().any(|s| s.0.sym == i.sym) {
+                                seen.push((i.clone(), true));
+                            }
                         }
                     }
+                }
+                if seen.len() == before {
+                    break;
                 }
             }
             let names = seen.iter().map(|s| s.0.sym.to_string()).collect();
