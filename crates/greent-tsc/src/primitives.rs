@@ -55,21 +55,39 @@ pub(super) fn defined(files: &[Vec<ast::Stmt>]) -> BTreeSet<String> {
     found.0
 }
 
-struct Tags(bool);
+/// The key of `util.inspect.custom`.
+pub(super) const CUSTOM: &str = "@@:for:nodejs.util.inspect.custom";
+
+struct Tags(&'static str, bool);
 
 impl Visit for Tags {
     fn visit_prop_name(&mut self, p: &ast::PropName) {
         // `desugar.rs` has renamed the getters.
-        self.0 |= prop_name(p).is_some_and(|n| n.strip_prefix("get.").unwrap_or(&n) == TAG);
+        self.1 |= prop_name(p).is_some_and(|n| n.strip_prefix("get.").unwrap_or(&n) == self.0);
+        p.visit_children_with(self);
+    }
+    fn visit_member_prop(&mut self, p: &ast::MemberProp) {
+        self.1 |= matches!(p, ast::MemberProp::Ident(p) if &*p.sym == self.0);
         p.visit_children_with(self);
     }
 }
 
-/// Whether the program defines a `Symbol.toStringTag`.
-pub(super) fn tags(files: &[Vec<ast::Stmt>]) -> bool {
-    let mut found = Tags(false);
+/// Whether the program names a property with this key, such as `TAG`.
+pub(super) fn has_key(files: &[Vec<ast::Stmt>], key: &'static str) -> bool {
+    let mut found = Tags(key, false);
     files.iter().for_each(|f| f.visit_with(&mut found));
-    found.0
+    found.1
+}
+
+/// The library with the methods for `util.inspect.custom` called, in the lines
+/// that start with `//%k `.
+pub(super) fn customized(text: &str, named: &str) -> String {
+    text.replace("//%k ", "")
+        + &format!(
+            "function __ownInspect(x: unknown, level: number): string | null {{ const of: any = x, f: any = of.{named}; if (typeof f !== \"function\") return null;\n\
+             const options: any = {{ depth: 2 - level }}, inspect: any = (v: any) => __inspect(v), v: any = __callThis(f, x, [2 - level, options, inspect]);\n\
+             return v === x ? null : v !== null && typeof v === \"object\" ? __inspect(v) : __text(v); }}\n"
+        )
 }
 
 /// The library with those tags read, in the lines that start with `//%t `.

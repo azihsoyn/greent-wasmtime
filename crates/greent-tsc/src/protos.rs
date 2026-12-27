@@ -1,0 +1,344 @@
+//! Prototypes that JavaScript fills through a variable, in one long
+//! expression, or with functions that are made elsewhere:
+//! `var fn = P.prototype; fn.a = function () { ... }, fn.b = fn.c = make(1);`.
+//! This writes them as statements that `prototypes.rs` understands.
+
+use std::collections::{HashMap, HashSet};
+
+use swc_common::{Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::{by_name::constant, nested, records::ident, strip};
+
+/// What the names start with that this file makes.
+const MADE: &str = "%proto";
+
+fn member(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+    match strip(e) {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => Some((obj, &p.sym)),
+        _ => None,
+    }
+}
+
+/// `P` in `P.prototype`.
+fn prototype(e: &ast::Expr) -> Option<&str> {
+    let (of, name) = member(e)?;
+    match strip(of) {
+        ast::Expr::Ident(i) if name == "prototype" => Some(&i.sym),
+        _ => None,
+    }
+}
+
+/// `P` and `x` in `P.prototype.x`.
+fn property(e: &ast::Expr) -> Option<(&str, &str)> {
+    let (of, name) = member(e)?;
+    Some((prototype(of)?, name))
+}
+
+fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
+    match &a.left {
+        ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign => Some(ast::Expr::Member(m.clone())),
+        _ => None,
+    }
+}
+
+fn statement(e: ast::Expr) -> ast::Stmt {
+    ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
+}
+
+/// Whether a variable is stored in, or used in a function that has a local
+/// with the name `class`.
+struct Unfit<'n> {
+    var: &'n str,
+    class: &'n str,
+    hidden: bool,
+    found: bool,
+}
+
+impl Unfit<'_> {
+    fn within(&mut self, bound: HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let old = self.hidden;
+        self.hidden |= bound.contains(self.class);
+        visit(self);
+        self.hidden = old;
+    }
+}
+
+impl Visit for Unfit<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.found |= self.hidden && *i.sym == *self.var;
+    }
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        self.found |= matches!(t, ast::SimpleAssignTarget::Ident(i) if *i.id.sym == *self.var);
+        t.visit_children_with(self);
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.within(nested::bound(f), |v| f.visit_children_with(v));
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        self.within(nested::bound(f), |v| f.visit_children_with(v));
+    }
+    fn visit_constructor(&mut self, c: &ast::Constructor) {
+        self.within(nested::bound(c), |v| c.visit_children_with(v));
+    }
+}
+
+/// An expression in the place of a variable.
+struct Put<'n>(&'n str, &'n ast::Expr);
+
+impl VisitMut for Put<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if matches!(e, ast::Expr::Ident(i) if *i.sym == *self.0) {
+            *e = self.1.clone();
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// How properties are read: with a call (`x.f(1)`) or without.
+#[derive(Default)]
+struct Reads {
+    called: HashSet<String>,
+    plain: HashSet<String>,
+    stored: HashMap<String, usize>,
+}
+
+impl Visit for Reads {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            if let ast::Expr::Member(m) = strip(f) {
+                if let ast::MemberProp::Ident(p) = &m.prop {
+                    self.called.insert(p.sym.to_string());
+                }
+                m.obj.visit_with(self);
+                m.prop.visit_with(self);
+            } else {
+                f.visit_with(self);
+            }
+        }
+        c.args.visit_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if let ast::MemberProp::Ident(p) = &m.prop {
+            self.plain.insert(p.sym.to_string());
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            if let ast::MemberProp::Ident(p) = &m.prop {
+                *self.stored.entry(p.sym.to_string()).or_default() += 1;
+            }
+            m.visit_children_with(self);
+            return;
+        }
+        t.visit_children_with(self);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Spread {
+    count: usize,
+}
+
+/// `a, b, c` one by one.
+fn parts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
+    match e {
+        ast::Expr::Paren(p) if matches!(strip(&p.expr), ast::Expr::Seq(_)) => parts(*p.expr, out),
+        ast::Expr::Seq(s) => s.exprs.into_iter().for_each(|e| parts(*e, out)),
+        // `typeof Symbol !== "undefined" && (f.x = 1)`, which `by_name.rs` has settled.
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd && constant(&b.left) == Some(true) => parts(strip(&b.right).clone(), out),
+        e => out.push(e),
+    }
+}
+
+impl Spread {
+    fn name(&mut self) -> String {
+        self.count += 1;
+        format!("{MADE}{}", self.count)
+    }
+
+    /// Variables with `P.prototype` for a function `P` of the same list.
+    fn aliases(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let own = nested::direct(stmts.iter());
+        let mut found = Vec::new();
+        for s in stmts.iter_mut() {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+            for d in &mut v.decls {
+                let (ast::Pat::Ident(i), Some(init)) = (&mut d.name, &d.init) else { continue };
+                let Some(class) = prototype(init).filter(|c| own.contains(*c)) else { continue };
+                found.push((i.id.sym.to_string(), self.name(), class.to_string(), (**init).clone()));
+            }
+        }
+        for (old, new, class, value) in found {
+            for s in stmts.iter_mut() {
+                s.visit_mut_with(&mut nested::Global(&old, &new));
+            }
+            let mut unfit = Unfit { var: &new, class: &class, hidden: false, found: false };
+            stmts.visit_with(&mut unfit);
+            if unfit.found {
+                continue;
+            }
+            for s in stmts.iter_mut() {
+                if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                    v.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == *new));
+                    if v.decls.is_empty() {
+                        *s = ast::Stmt::Empty(ast::EmptyStmt { span: v.span });
+                        continue;
+                    }
+                }
+                s.visit_mut_with(&mut Put(&new, &value));
+            }
+        }
+    }
+
+    /// `P.prototype.a = P.prototype.b = v` one by one, and what is not a
+    /// function there as one that calls `v`, or as a getter.
+    fn members(&mut self, stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+        let own = nested::direct(stmts.iter());
+        let functions: HashSet<String> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some(f.ident.sym.to_string()) } else { None }).collect();
+        let mut reads = None;
+        // The functions that are there already.
+        let mut known: HashMap<(String, String), ast::Expr> = HashMap::new();
+        let mut out = Vec::new();
+        let all: Vec<ast::Stmt> = stmts;
+        for at in 0..all.len() {
+            let s = &all[at];
+            let ast::Stmt::Expr(e) = s else {
+                out.push(s.clone());
+                continue;
+            };
+            let (mut targets, mut value) = (Vec::new(), strip(&e.expr));
+            while let ast::Expr::Assign(a) = value {
+                let Some(t) = target(a).filter(|t| property(t).is_some_and(|(p, x)| own.contains(p) && x != "constructor")) else { break };
+                targets.push(t);
+                value = strip(&a.right);
+            }
+            if targets.is_empty() {
+                out.push(s.clone());
+                continue;
+            }
+            if let Some(f) = property(value).and_then(|(p, x)| known.get(&(p.to_string(), x.to_string()))) {
+                value = f;
+            }
+            let mut value = value.clone();
+            if !matches!(value, ast::Expr::Fn(_) | ast::Expr::Lit(_)) {
+                let reads: &Reads = reads.get_or_insert_with(|| {
+                    let mut r = Reads::default();
+                    all.visit_with(&mut r);
+                    r
+                });
+                let name_of = |t: &ast::Expr| property(t).expect("it is one").1.to_string();
+                let more = targets.iter().any(|t| reads.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
+                let is_value = matches!(value, ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Tpl(_) | ast::Expr::Bin(_) | ast::Expr::Unary(_))
+                    || !more && targets.iter().all(|t| reads.plain.contains(&name_of(t)) && !reads.called.contains(&name_of(t)) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym)));
+                if is_value && more {
+                    // Instances get their own: an error later.
+                    out.push(s.clone());
+                    continue;
+                }
+                let span = e.span;
+                let from = match &value {
+                    ast::Expr::Ident(i) if functions.contains(&*i.sym) => value.clone(),
+                    _ => {
+                        let new = self.name();
+                        let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(new.as_str().into(), span).into());
+                        let decls = vec![ast::VarDeclarator { span, name, init: Some(Box::new(value.clone())), definite: false }];
+                        out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls, ..Default::default() }))));
+                        ident(&new, span)
+                    }
+                };
+                if is_value {
+                    out.extend(targets.iter().map(|t| getter(t, from.clone(), span)));
+                    continue;
+                }
+                value = forward(from, span);
+            }
+            for t in targets.iter().rev() {
+                if let (ast::Expr::Fn(_), Some((p, x))) = (&value, property(t)) {
+                    known.insert((p.to_string(), x.to_string()), value.clone());
+                }
+                let ast::Expr::Member(to) = t.clone() else { unreachable!("it is one") };
+                let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to));
+                out.push(statement(ast::Expr::Assign(ast::AssignExpr { span: e.span, op: ast::AssignOp::Assign, left, right: Box::new(value.clone()) })));
+            }
+        }
+        out
+    }
+
+    fn list(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let mut out = Vec::new();
+        for s in std::mem::take(stmts) {
+            let mut all = Vec::new();
+            match s {
+                ast::Stmt::Expr(e) if matches!(strip(&e.expr), ast::Expr::Seq(_)) => {
+                    parts(*e.expr, &mut all);
+                    out.extend(all.into_iter().map(statement));
+                }
+                ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(e) }) if matches!(strip(&e), ast::Expr::Seq(_)) => {
+                    parts(*e, &mut all);
+                    let last = all.pop().expect("a sequence has parts");
+                    out.extend(all.into_iter().map(statement));
+                    out.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(last)) }));
+                }
+                s => out.push(s),
+            }
+        }
+        self.aliases(&mut out);
+        *stmts = self.members(out);
+    }
+}
+
+/// `function (...a) { return f.apply(this, a); }`
+fn forward(f: ast::Expr, span: Span) -> ast::Expr {
+    let on = |of: ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) });
+    let args = [ast::Expr::This(ast::ThisExpr { span }), ident("a", span)].into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
+    let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(on(f, "apply"))), args, ..Default::default() };
+    let a = ast::Pat::Ident(ast::Ident::new_no_ctxt("a".into(), span).into());
+    let rest = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(a), type_ann: None });
+    function(vec![ast::Param { span, decorators: Vec::new(), pat: rest }], ast::Expr::Call(call), span)
+}
+
+fn function(params: Vec<ast::Param>, value: ast::Expr, span: Span) -> ast::Expr {
+    let back = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(value)) });
+    let body = Some(ast::FunctionBody { span, stmts: vec![back], ..Default::default() });
+    ast::Expr::Fn(ast::FnExpr { ident: None, function: Box::new(ast::Function { span, params, body, ..Default::default() }) })
+}
+
+/// `Object.defineProperty(P.prototype, "x", { get: function () { return v; } })`
+fn getter(t: &ast::Expr, v: ast::Expr, span: Span) -> ast::Stmt {
+    let (of, name) = member(t).expect("it is one");
+    let get = ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new("get".into(), span)), value: Box::new(function(Vec::new(), v, span)) });
+    let about = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(get))] });
+    let define = ast::MemberExpr { span, obj: Box::new(ident("Object", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("defineProperty".into(), span)) };
+    let args = [of.clone(), super::records::text(name, span), about].into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
+    statement(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(define))), args, ..Default::default() }))
+}
+
+impl VisitMut for Spread {
+    fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        m.visit_mut_children_with(self);
+        // An `import` or `export` ends a list.
+        let mut out = Vec::new();
+        let mut stmts = Vec::new();
+        for i in std::mem::take(&mut m.body) {
+            match i {
+                ast::ModuleItem::Stmt(s) => stmts.push(s),
+                i => {
+                    self.list(&mut stmts);
+                    out.extend(stmts.drain(..).map(ast::ModuleItem::Stmt));
+                    out.push(i);
+                }
+            }
+        }
+        self.list(&mut stmts);
+        out.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
+        m.body = out;
+    }
+    fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+        b.visit_mut_children_with(self);
+        self.list(&mut b.stmts);
+    }
+}

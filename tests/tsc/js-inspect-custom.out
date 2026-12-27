@@ -1,0 +1,6 @@
+L! [ L! ] { a: L! }
+L1 object
+P<[ 1, 'a' ]> P<P<2>>
+5 5 app.key true Symbol(app.key)
+{ v: 1 }
+V

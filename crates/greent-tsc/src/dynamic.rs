@@ -863,7 +863,14 @@ impl<'a> Compiler<'a> {
                 func.scopes.push(Default::default());
                 func.emit(&format!("local.get $p_x\nref.cast {}", self.wt(Ty::Obj(c))));
                 self.bind_local(&mut func, "%o", Ty::Obj(c));
-                let args = self.piece_args(&mut func, &sig, n)?;
+                let args = if n > 0 && matches!(name, "test" | "exec") && self.library_class(Ty::Obj(c), "RegExp").is_some() {
+                    // What a pattern is tried on becomes a string.
+                    let unknown = self.unknown();
+                    let on = self.piece_arg(&mut func, 0, unknown)?;
+                    vec![arg(ast::Expr::Call(call(ident("__text"), vec![arg(ident(&on))])))]
+                } else {
+                    self.piece_args(&mut func, &sig, n)?
+                };
                 let m = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Ident(ast::IdentName::new(method.into(), DUMMY_SP)) };
                 match self.call(&mut func, &call(ast::Expr::Member(m), args)) {
                     Ok(ty) => self.piece_return(&mut func, ty)?,

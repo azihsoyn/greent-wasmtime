@@ -1673,6 +1673,29 @@ local.set $x
             return self.array_method(func, c, k, p);
         }
         if obj == Ty::Str {
+            // These turn what they get into numbers or text themselves.
+            let gives = match &*p.sym {
+                "padStart" | "padEnd" | "substr" => Some(Ty::Str),
+                "localeCompare" | "charCodeAt" => Some(Ty::Num),
+                "at" | "codePointAt" => Some(self.unknown()),
+                "replace" | "replaceAll" if c.args.len() == 2 => Some(Ty::Str),
+                _ => None,
+            };
+            if let Some(gives) = gives.filter(|_| self.loose_arrays(func) && c.args.iter().all(|a| a.spread.is_none())) {
+                let from = p.sym.starts_with("replace") as usize;
+                let mut other = false;
+                for a in &c.args[from..] {
+                    let ty = self.type_aside(func, &a.expr)?;
+                    other |= ty == Ty::Any || self.is_unknown(ty) || matches!(ty, Ty::Union(_));
+                }
+                if other {
+                    let unknown = self.unknown();
+                    self.coerce(func, m.span, unknown, obj)?;
+                    let ty = self.any_method(func, c.span, &p.sym, &c.args)?;
+                    self.coerce(func, c.span, gives, ty)?;
+                    return Ok(gives);
+                }
+            }
             return self.string_method(func, c, p);
         }
         if obj.numeric() || obj == Ty::Bool {
