@@ -49,14 +49,14 @@ for _ in range(ROUNDS):
         short = result(wrk("/", 1, SECS - 1))
         rows.setdefault(("mixed1", name), []).append((*short, result(long)[0]))
         # Resident memory a while after 500 requests at once.
-        result(wrk("/fib/25", 500, 4))
+        many = result(wrk("/fib/25", 500, 4))
         time.sleep(1)
-        rows.setdefault(("after500", name), []).append((0, 0, 0, int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024))
+        rows.setdefault(("after500", name), []).append((*many, int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024))
         rows[("mixed", name)][-1] += (int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024,)
         s.kill()
         s.wait()
 for (what, name), r in sorted(rows.items()):
-    if what.startswith("mixed"):
+    if what != "one":
         print("ROUNDS", what, name, " ".join(f"{x[0]:.0f}/{x[1]:.2f}/{x[2]:.1f}/{x[3]:.0f}" for x in r))
     rps, p50, p99, x, *hwm = (st.median(c) for c in zip(*r))
     print(f"SERVE {what:6} {name:9} {rps:9.0f} req/s  p50 {p50:7.3f} ms  p99 {p99:7.3f} ms  {UNIT.get(what, 'cpu us/req')} {x:8.1f}{'  max MB %.0f' % hwm[0] if hwm else ''}", flush=True)
