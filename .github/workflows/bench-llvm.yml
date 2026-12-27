@@ -56,6 +56,9 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
+          git apply ../exp/serve-pool.patch
+          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
+          cp "$T/lto/release/greent" "$T/b-new"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
@@ -79,12 +82,12 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" "big=$TUNED -Opooling-memory-keep-resident=2097152 -Opooling-table-keep-resident=65536" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
           sudo apt-get install -y -q "linux-tools-$(uname -r)" linux-tools-common > /dev/null
           PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           port=8500
-          for v in "greent $T/b-main serve" "tuned $TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"; do
+          for v in "greent $T/b-main serve" "new $T/b-new serve" "tuned $TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"; do
             port=$((port + 1))
             taskset -c 0-2 ${v#* } --addr 127.0.0.1:$port "$T/spin.wasm" > /dev/null 2>&1 &
             P=$!
