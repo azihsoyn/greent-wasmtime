@@ -108,6 +108,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `{} as User` は、フィールドを後から入れる `User` になる。ジェネリック関数の中の `{} as T` も同じ。無いことがありうるフィールドには、無いことを表す値を入れる（`Spec::begun`）。数値は専用の NaN、真偽値は 2、ほかは `null`。表示・比較・検査では `undefined` に見え、`Object.keys`・`in`・JSON には出ない。型に `null` があるフィールドは `undefined` との union で持つ。ほかの型のフィールドには費用がかからない（`begun.rs`）
 - `T extends Record<string, (s: S, n: number) => S>` への `create({ add: (s, n) => s + n })`: 関数の引数の型は制約から取り、`T` はそうして決まるリテラルの型になる（`arms.rs`）
 - 型を書かない `const out = [];` は、`push`・`unshift`・`splice`・`out[i] = x`・`out = xs` で入れる値の配列になる。内側の関数で入れる場合や、`rows[y].push(x)` も同じ。前のコンパイルが知らなかった型を記録して、次のコンパイルで使う（`Spec::guesses`、`filled.rs`）。そのあと、async 関数の戻り値の型は学び直す。何も入れない配列は数値の配列になる
+- 型を書かない `let best = null;` は、あとから入れる値の型と `null` の union になる。型を書かない `const counts = {};` は、`counts[k] = x` で入れる値の `Record` になる。学び方は `const out = []` と同じ（`filled.rs`）
+- 型を書かない引数は `any` になる（rest は `any[]`）。クラスの型のないフィールドも `any` で、`items = []` は `any[]`、`table = {}` は `any` の `Record` になる（`untyped_params.rs`）。引数の型が使う側で決まる `xs.map(x => …)` のような関数は変わらない
+- 戻り値の型を書かずに自分を呼ぶ関数は、中では自分の結果を `unknown` と見る。それで結果が数値・文字列・真偽値に決まればその型に、決まらなければ `any` になる（`returns.rs`）
 - `Omit<A | B, K>` と `Pick<A | B, K>` は `A` と `B` のフィールドを全部持ち、片方にしかないものは無くてもよい。`Array.fromAsync(xs, f)` は `for await` のループとしてコンパイルする（`resume.rs`）
 - `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
 - `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない

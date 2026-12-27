@@ -1,0 +1,11 @@
+{
+  north: { n: 2, total: 8 },
+  south: { n: 2, total: 3.55 },
+  east: { n: 1, total: 4 }
+}
+top: north 8
+{ '2024-01': 20, '2024-02': 21 }
+<h1>T</h1><ul><li>a: 2</li><li>b: 0</li></ul>x;y;!
+<h1>U</h1>!
+undefined 1 3 3 [ 'a', 'c' ]
+true false false

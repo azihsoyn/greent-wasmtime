@@ -111,6 +111,11 @@ impl<'a> Compiler<'a> {
             return Ok(self.key_ty(&t.clone()));
         }
         if self.inferring.contains(&key) {
+            if !self.in_javascript && !key.starts_with("__") {
+                // `n * fact(n - 1)` is a number, whatever `fact` gives.
+                self.circular.insert(key);
+                return Ok(self.unknown());
+            }
             return self.err(span, "a function that calls itself needs a return type");
         }
         self.inferring.push(key.clone());
@@ -118,7 +123,10 @@ impl<'a> Compiler<'a> {
         let ty = self.body_type(func, stmts);
         self.restore(before);
         self.inferring.pop();
-        let ty = ty?;
+        let mut ty = ty?;
+        if self.circular.remove(&key) && !matches!(ty, Ty::Num | Ty::Int | Ty::Str | Ty::Bool | Ty::Void) {
+            ty = self.unknown();
+        }
         if ty == Ty::Null {
             return self.err(span, "the function needs a return type");
         }

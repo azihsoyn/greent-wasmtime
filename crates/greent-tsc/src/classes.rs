@@ -1040,6 +1040,9 @@ impl<'a> Compiler<'a> {
         }
         if let Some(want) = hint {
             self.wants_record(func, e, want);
+            if self.is_unknown(want) {
+                self.fill_unknown(func, e);
+            }
             // `const p: any = { id: "7" }; f(p)`: what the variable is known to
             // hold is no `want`, but an `any` can become one.
             if let (ast::Expr::Ident(i), false, false) = (super::strip(e), self.in_javascript, self.is_unknown(want) || func.name.starts_with("__")) {

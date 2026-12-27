@@ -1,6 +1,7 @@
 //! `const out = []; for (const x of xs) out.push(x.name);`: the elements of an
 //! array that begins empty, without a type, are what the program puts into it.
 //! Each compile notes what the one before did not know (`Spec::guesses`).
+//! `const counts = {}; counts[k] = 1;` makes a record in the same way.
 use swc_ecma_ast as ast;
 
 use super::{strip, Compiler, Func, Ty};
@@ -8,10 +9,12 @@ use super::{strip, Compiler, Func, Ty};
 /// The arrays by the function and the key of their variable, with their guess.
 #[derive(Default)]
 pub(super) struct Filled {
-    all: Vec<(String, String, String, String, swc_common::Span)>,
+    all: Vec<(String, String, String, String, swc_common::Span, Kind)>,
     changed: bool,
     /// Those of whose elements nothing is known.
     open: Vec<String>,
+    /// Whether no element of one of them, or of a `{}`, is known for sure.
+    unsure: bool,
 }
 
 impl Filled {
@@ -27,10 +30,41 @@ impl Filled {
     }
 }
 
-/// Whether `d` is `x = []`.
-fn begins_empty(d: &ast::VarDeclarator) -> bool {
+/// An array or a record.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    List,
+    Record,
+}
+
+/// A variable that begins empty: its guess, and where in it something goes,
+/// from the outside: `[List]` for `rows[i]` that is a list.
+#[derive(Clone)]
+struct At {
+    guess: String,
+    path: Vec<Kind>,
+    /// Whether the variable is a record.
+    table: bool,
+}
+
+fn is_empty(e: &ast::Expr) -> Option<Kind> {
+    match strip(e) {
+        ast::Expr::Array(a) if a.elems.is_empty() => Some(Kind::List),
+        ast::Expr::Object(o) if o.props.is_empty() => Some(Kind::Record),
+        _ => None,
+    }
+}
+
+/// Whether `d` is `x = []` or `x = {}`.
+fn begins_empty(d: &ast::VarDeclarator) -> Option<Kind> {
     let bare = matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
-    bare && matches!(d.init.as_deref().map(strip), Some(ast::Expr::Array(a)) if a.elems.is_empty())
+    d.init.as_deref().filter(|_| bare).and_then(is_empty)
+}
+
+/// Whether `d` is `let x = null`, whose type is what `x` is given later.
+pub(super) fn begins_null(d: &ast::VarDeclarator, kind: ast::VarDeclKind) -> bool {
+    let bare = matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
+    bare && kind != ast::VarDeclKind::Const && matches!(d.init.as_deref().map(strip), Some(ast::Expr::Lit(ast::Lit::Null(_))))
 }
 
 /// Whether `e` is a literal with a `[]` in it.
@@ -45,7 +79,7 @@ pub(super) fn has_empty(e: &ast::Expr) -> bool {
 /// `x ?? []`, of which only the `[]` is new.
 fn or_empty(e: &ast::Expr) -> &ast::Expr {
     match strip(e) {
-        ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr) && matches!(strip(&b.right), ast::Expr::Array(a) if a.elems.is_empty()) => strip(&b.right),
+        ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr) && is_empty(&b.right).is_some() => strip(&b.right),
         e => e,
     }
 }
@@ -60,55 +94,90 @@ impl Compiler<'_> {
     /// The type of the array that `d` declares, if an earlier compile saw
     /// something put into it.
     pub(super) fn filled_type(&mut self, func: &Func, d: &ast::VarDeclarator) -> Option<Ty> {
-        if self.in_javascript || func.name.starts_with("__") || !begins_empty(d) {
-            return None;
-        }
+        let kind = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__"))?;
         let guess = self.filled_name(d);
+        // Errors before what is put into it may come from that.
+        self.filled.unsure |= self.known_as(&guess).is_none();
         let Some(elem) = self.known_as(&guess).or_else(|| self.known_as(&format!("{guess}?"))) else {
-            self.filled.open.push(guess);
+            if kind == Kind::List {
+                self.filled.open.push(guess);
+            }
             return None;
         };
-        Some(self.array(elem))
+        let ty = self.container(kind, elem);
+        self.filled.changed |= ty.is_none();
+        ty
+    }
+
+    /// Notes that a `{}` goes where a value of any type does: there it can get
+    /// any field.
+    pub(super) fn fill_unknown(&mut self, func: &mut Func, e: &ast::Expr) {
+        if self.filled.all.is_empty() || !matches!(strip(e), ast::Expr::Ident(_)) {
+            return;
+        }
+        let mut at = Vec::new();
+        self.filled_at(func, e, Kind::Record, Vec::new(), &mut at);
+        for at in at {
+            if at.table && self.known_as(&at.guess).is_none() {
+                self.fill(at, self.unknown());
+            }
+        }
+    }
+
+    /// `None` if the next compile has it.
+    fn container(&self, kind: Kind, of: Ty) -> Option<Ty> {
+        match kind {
+            Kind::List => Some(self.array(of)),
+            Kind::Record => self.record(Default::default(), of).ok(),
+        }
+    }
+
+    /// The kind of thing that a key like `e` is for.
+    fn kind_of_key(&mut self, func: &mut Func, e: &ast::Expr) -> Kind {
+        if matches!(self.type_aside(func, e), Ok(Ty::Num | Ty::Int | Ty::Opt)) { Kind::List } else { Kind::Record }
     }
 
     /// Notes variable `name`, which `d` has just declared.
     pub(super) fn note_filled(&mut self, func: &Func, name: &str, d: &ast::VarDeclarator, top: bool) {
-        if self.in_javascript || func.name.starts_with("__") || !begins_empty(d) {
-            return;
-        }
+        let Some(kind) = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__")) else { return };
         let Some((key, _)) = self.var_key(func, name) else { return };
         let of = if top { String::new() } else { func.name.clone() };
-        self.filled.all.push((of, key, name.into(), self.filled_name(d), d.span));
+        self.filled.all.push((of, key, name.into(), self.filled_name(d), d.span, kind));
     }
 
-    /// The guesses of the arrays that `target` can be, and how deep it is in
-    /// them: 1 for `rows[i]`.
-    fn filled_at(&self, func: &Func, target: &ast::Expr, depth: usize, out: &mut Vec<(String, usize)>) {
+    /// Where in which variables `target`, a list or a record, can be; `path`
+    /// is the way from there, from the inside.
+    fn filled_at(&mut self, func: &mut Func, target: &ast::Expr, kind: Kind, mut path: Vec<Kind>, out: &mut Vec<At>) {
         if self.filled.all.is_empty() || self.in_javascript || func.name.starts_with("__") {
             return;
         }
         let i = match strip(target) {
             ast::Expr::Ident(i) => i,
             ast::Expr::Cond(c) => {
-                self.filled_at(func, &c.cons, depth, out);
-                return self.filled_at(func, &c.alt, depth, out);
+                self.filled_at(func, &c.cons, kind, path.clone(), out);
+                return self.filled_at(func, &c.alt, kind, path, out);
             }
             // `(rows[i] ??= [])`
-            ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::NullishAssign | ast::AssignOp::OrAssign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. })), .. })
-            | ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) => return self.filled_at(func, obj, depth + 1, out),
+            ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::NullishAssign | ast::AssignOp::OrAssign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(key), .. })), .. })
+            | ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(key), .. }) => {
+                path.push(kind);
+                let of = self.kind_of_key(func, &key.expr);
+                return self.filled_at(func, obj, of, path, out);
+            }
             _ => return,
         };
+        path.reverse();
         let Some((key, _)) = self.var_key(func, &i.sym) else { return };
         let of = if func.binding(&i.sym).is_some() { &*func.name } else { "" };
         if let Some(f) = self.filled.all.iter().rev().find(|f| f.0 == of && f.1 == key) {
-            return out.push((f.3.clone(), depth));
+            return out.push(At { guess: f.3.clone(), path, table: f.5 == Kind::Record });
         }
         // From a function in the one that declares it: the last one of this
         // name before that, in the same file.
         let file = |s: swc_common::Span| (self.at)(s).split(".ts:").next().map(String::from);
         let named = self.filled.all.iter().enumerate().filter(|(_, f)| f.2 == *i.sym && f.4.lo < i.span.lo);
         if let Some((_, f)) = named.max_by_key(|(n, f)| (f.4.lo, *n)).filter(|(_, f)| file(f.4) == file(i.span)) {
-            out.push((f.3.clone(), depth));
+            out.push(At { guess: f.3.clone(), path, table: f.5 == Kind::Record });
         }
     }
 
@@ -117,24 +186,34 @@ impl Compiler<'_> {
         Some(self.key_ty(&key))
     }
 
-    /// `ty`, whose arrays `depth` deep can also have a `got` in them.
-    fn widened(&self, ty: Option<Ty>, depth: usize, got: Ty) -> Ty {
-        if depth == 0 {
-            return ty.map_or(got, |t| self.union_of(vec![t, got]));
+    /// What is in `ty`, if that is a container of this kind.
+    fn inside(&self, ty: Ty, kind: Kind) -> Option<Ty> {
+        match (kind, ty) {
+            (Kind::List, Ty::Arr(k)) => Some(self.elem(k)),
+            (Kind::Record, t) => self.record_value(t),
+            _ => None,
         }
+    }
+
+    /// `ty`, whose lists and records at `path` can also have a `got` in them.
+    /// `None` if the next compile has the type.
+    fn widened(&self, ty: Option<Ty>, path: &[Kind], got: Ty) -> Option<Ty> {
+        let Some((&kind, path)) = path.split_first() else {
+            return Some(ty.map_or(got, |t| self.union_of(vec![t, got])));
+        };
         let all = match ty {
             Some(Ty::Union(u)) => self.members(u),
             Some(t) => vec![t],
             None => Vec::new(),
         };
-        let inner = all.iter().find_map(|t| if let Ty::Arr(k) = t { Some(self.elem(*k)) } else { None });
-        let list = self.array(self.widened(inner, depth - 1, got));
-        let others = all.into_iter().filter(|t| !matches!(t, Ty::Arr(_)));
-        self.union_of(others.chain([list]).collect())
+        let inner = all.iter().find_map(|t| self.inside(*t, kind));
+        let one = self.container(kind, self.widened(inner, path, got)?)?;
+        let others = all.into_iter().filter(|t| self.inside(*t, kind).is_none());
+        Some(self.union_of(others.chain([one]).collect()))
     }
 
     /// Notes that the array with this guess, or one in it, gets a `got`.
-    fn fill(&mut self, (guess, depth): (String, usize), got: Ty) {
+    fn fill(&mut self, at: At, got: Ty) {
         let got = match got {
             Ty::Int => Ty::Num,
             Ty::Void => Ty::Undef,
@@ -144,27 +223,46 @@ impl Compiler<'_> {
         if self.is_unknown(got) && !self.unsure.is_empty() {
             return;
         }
-        let known = self.known_as(&guess);
-        let to = self.widened(known, depth, got);
-        let now = known.or_else(|| self.known_as(&format!("{guess}?")));
-        if now.is_some_and(|now| self.assignable(now, to)) {
+        let known = self.known_as(&at.guess);
+        let Some(to) = self.widened(known, &at.path, got) else {
+            self.filled.changed = true;
+            return;
+        };
+        // A `?` that is unknown takes everything, and says nothing.
+        let weak = self.known_as(&format!("{}?", at.guess)).filter(|t| !self.is_unknown(*t));
+        if known.or(weak).is_some_and(|now| self.assignable(now, to)) {
             return;
         }
-        self.learn_fill(guess, to);
+        self.learn_fill(at.guess, to);
     }
 
-    /// Notes that it gets a `[]`, which says little of what will be in that.
-    fn fill_empty(&mut self, (guess, depth): (String, usize)) {
-        let list = self.array(Ty::Num);
-        let to = self.widened(None, depth, list);
-        match self.known_as(&guess) {
-            Some(Ty::Arr(_)) => {}
-            Some(Ty::Union(u)) if self.members(u).iter().any(|m| matches!(m, Ty::Arr(_))) => {}
-            Some(_) => self.fill((guess, depth), list),
+    /// Notes that it gets a `[]` or `{}`, which says little of what will be in
+    /// that.
+    fn fill_empty(&mut self, at: At, kind: Kind) {
+        let Some(one) = self.container(kind, Ty::Num) else {
+            self.filled.changed = true;
+            return;
+        };
+        let has = |me: &Self, t: Ty| {
+            let mut t = Some(t);
+            for k in at.path.iter().chain([&kind]) {
+                let all = match t {
+                    Some(Ty::Union(u)) => me.members(u),
+                    t => t.into_iter().collect(),
+                };
+                t = all.into_iter().find_map(|t| me.inside(t, *k));
+            }
+            t.is_some()
+        };
+        match self.known_as(&at.guess) {
+            Some(t) if has(self, t) => {}
+            Some(_) => self.fill(at, one),
             None => {
-                let weak = format!("{guess}?");
-                if !matches!(self.known_as(&weak), Some(Ty::Arr(_))) {
-                    self.learn_fill(weak, to);
+                let weak = format!("{}?", at.guess);
+                if !self.known_as(&weak).is_some_and(|t| has(self, t)) {
+                    if let Some(to) = self.widened(None, &at.path, one) {
+                        self.learn_fill(weak, to);
+                    }
                 }
             }
         }
@@ -186,22 +284,34 @@ impl Compiler<'_> {
         }
     }
 
-    fn fill_with(&mut self, func: &mut Func, at: &[(String, usize)], e: &ast::Expr) {
+    fn fill_with(&mut self, func: &mut Func, at: &[At], e: &ast::Expr) {
         let e = or_empty(e);
-        if matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty()) {
-            at.iter().for_each(|g| self.fill_empty(g.clone()));
+        if let Some(kind) = is_empty(e) {
+            at.iter().for_each(|g| self.fill_empty(g.clone(), kind));
         } else if let Ok(got) = self.type_aside(func, e) {
             if self.is_vague(got) && matches!(strip(e), ast::Expr::Call(_) | ast::Expr::Await(_) | ast::Expr::Ident(_)) && !matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined") {
                 // What an async function gives is known one compile later.
-                for (guess, _) in at.iter().filter(|g| g.1 == 0) {
+                for At { guess, .. } in at.iter().filter(|g| g.path.is_empty()) {
                     let weak = format!("{guess}?");
                     if self.known_as(guess).is_none() && self.known_as(&weak).is_none() {
-                        self.learn_fill(weak, if got == Ty::Void { Ty::Undef } else { got });
+                        // As a `Promise<undefined>` it would say what the
+                        // function has to give.
+                        self.learn_fill(weak, if got == Ty::Void { Ty::Undef } else { self.unknown() });
                     }
                 }
                 return;
             }
             at.iter().for_each(|g| self.fill(g.clone(), got));
+        } else {
+            // `counts[k] = (counts[k] || 0) + 1`
+            for At { guess, path, .. } in at {
+                let weak = format!("{guess}?");
+                if self.known_as(guess).is_none() && self.known_as(&weak).is_none() {
+                    if let Some(to) = self.widened(None, path, Ty::Num) {
+                        self.learn_fill(weak, to);
+                    }
+                }
+            }
         }
     }
 
@@ -217,7 +327,7 @@ impl Compiler<'_> {
             _ => return,
         };
         let mut at = Vec::new();
-        self.filled_at(func, obj, 0, &mut at);
+        self.filled_at(func, obj, Kind::List, Vec::new(), &mut at);
         if at.is_empty() {
             return;
         }
@@ -238,26 +348,33 @@ impl Compiler<'_> {
         }
     }
 
-    /// `out[i] = x` and `out = out.concat(xs)`
+    /// `out[i] = x`, `counts[k] = n` and `out = out.concat(xs)`
     pub(super) fn fill_by_store(&mut self, func: &mut Func, a: &ast::AssignExpr) {
-        if !matches!(a.op, ast::AssignOp::Assign | ast::AssignOp::NullishAssign | ast::AssignOp::OrAssign) {
+        if self.filled.all.is_empty() {
             return;
         }
         let mut at = Vec::new();
         match &a.left {
-            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. })) => {
-                self.filled_at(func, obj, 0, &mut at);
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(key), .. })) => {
+                let kind = self.kind_of_key(func, &key.expr);
+                self.filled_at(func, obj, kind, Vec::new(), &mut at);
                 if !at.is_empty() {
                     self.fill_with(func, &at, &a.right);
                 }
             }
-            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => {
-                self.filled_at(func, &ast::Expr::Ident(i.id.clone()), 0, &mut at);
-                if at.is_empty() || matches!(strip(&a.right), ast::Expr::Array(a) if a.elems.is_empty()) {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if a.op == ast::AssignOp::Assign => {
+                self.filled_at(func, &ast::Expr::Ident(i.id.clone()), Kind::List, Vec::new(), &mut at);
+                if at.is_empty() || is_empty(&a.right).is_some() {
                     return;
                 }
-                if let Ok(Ty::Arr(k)) = self.type_aside(func, &a.right) {
-                    at.into_iter().for_each(|g| self.fill(g, self.elem(k)));
+                match self.type_aside(func, &a.right) {
+                    Ok(Ty::Arr(k)) => at.into_iter().for_each(|g| self.fill(g, self.elem(k))),
+                    Ok(t) => {
+                        if let Some(v) = self.record_value(t) {
+                            at.into_iter().for_each(|g| self.fill(g, v));
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             _ => {}
@@ -266,7 +383,7 @@ impl Compiler<'_> {
 
     /// Whether an error may come from an array whose elements are not known.
     pub(super) fn may_be_filled(&self) -> bool {
-        !self.filled.open.is_empty()
+        self.filled.unsure
     }
 
     /// The statements in `s`, which has an error of its own: they may say what

@@ -138,6 +138,7 @@ mod own_name;
 mod known_keys;
 mod taken_out;
 mod untyped;
+mod untyped_params;
 mod values;
 mod views;
 
@@ -389,6 +390,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             takes: RefCell::new(Vec::new()),
             reads: RefCell::new(Vec::new()),
             inferring: Vec::new(),
+            circular: HashSet::new(),
+            new_guesses: HashSet::new(),
         };
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.postponed.take().map_or(out, Err);
@@ -429,12 +432,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             let key = c.ty_key(Ty::Num);
             c.spec.guesses.extend(c.filled.never_filled().into_iter().map(|name| (name, key.clone())));
         }
+        if c.filled.changed() {
+            c.spec.guesses.retain(|k, _| !k.starts_with(resume::GUESS) && !k.contains(" again "));
+        }
         if c.spec.guesses != spec.guesses {
             // These only grow (`learn`), so this ends.
             relearn = c.spec.guesses.iter().any(|(k, t)| k.starts_with(resume::GUESS) && spec.guesses.get(k) != Some(t));
-            if c.filled.changed() {
-                c.spec.guesses.retain(|k, _| !k.starts_with(resume::GUESS));
-            }
             // Return types may have been found with the old ones.
             spec.guesses = c.spec.guesses;
             spec.returns.clear();
@@ -849,6 +852,10 @@ struct Compiler<'a> {
     reads: RefCell<Vec<Ty>>,
     /// The functions whose return type is being found.
     inferring: Vec<String>,
+    /// Those of them that call themselves.
+    circular: HashSet<String>,
+    /// The guesses that this compile was the first to make.
+    new_guesses: HashSet<String>,
     spec: Spec,
 }
 
@@ -1236,7 +1243,7 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
-                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d));
+                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d)).or_else(|| self.null_type(&start, &name, d, v.kind));
                         let ty = match &d.init {
                             Some(init) => {
                                 let mut missing = start.tested.missing(&name);
@@ -1288,10 +1295,10 @@ impl<'a> Compiler<'a> {
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
                         if self.named_guess(&name).is_some_and(|t| t != ty) {
-                            // What it gives may have been found too early,
-                            // once: `const f = async () => ...`.
-                            let again = format!("{name} again");
-                            if !self.in_javascript && !self.spec.guesses.contains_key(&again) {
+                            // What it gives may have been found too early:
+                            // `const f = async () => ...`.
+                            let again = (1..=4).map(|n| format!("{name} again {n}")).find(|k| !self.spec.guesses.contains_key(k));
+                            if let (Some(again), false) = (again, self.in_javascript) {
                                 let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
                                 self.spec.guesses.insert(again, key.clone());
                                 self.spec.guesses.insert(name.clone(), key);
@@ -1314,6 +1321,9 @@ impl<'a> Compiler<'a> {
                         start.emit(&format!("global.set $g_{name}"));
                         self.globals.insert(name.clone(), ty);
                         self.note_filled(&start, &name, d, true);
+                        if self.is_null_var(&start, d, v.kind) {
+                            self.evolving.insert((String::new(), format!("$g_{name}")), evolving_name(&start.name, d.span));
+                        }
                     }
                 }
                 s => self.stmt(&mut start, s)?,
@@ -1487,6 +1497,8 @@ impl<'a> Compiler<'a> {
             let d = self.top_vars[&name];
             let got = match (self.binding(&d.name), &d.init) {
                 (Ok((_, Some(ty))), _) => Ok((ty, String::new())),
+                // `let timer = null;`, which functions give a value.
+                (Ok(_), _) if !self.in_javascript && filled::begins_null(d, ast::VarDeclKind::Let) => Ok((self.unknown(), String::new())),
                 // `new Map([["a", 1]])` does not show its type arguments.
                 (Ok(_), Some(init)) if desugar::shown_type(init).is_some_and(|t| !matches!(&**init, ast::Expr::New(n) if n.type_args.is_none()) || self.ty(&t).is_ok()) => {
                     let shown = desugar::shown_type(init).expect("just checked");
@@ -1797,6 +1809,19 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn is_null_var(&self, func: &Func, d: &ast::VarDeclarator, kind: ast::VarDeclKind) -> bool {
+        !self.in_javascript && !func.name.starts_with("__") && filled::begins_null(d, kind)
+    }
+
+    /// The type of `let x = null;`: `null` or one of the types that it is
+    /// given.
+    fn null_type(&mut self, func: &Func, name: &str, d: &ast::VarDeclarator, kind: ast::VarDeclKind) -> Option<Ty> {
+        if !self.is_null_var(func, d, kind) {
+            return None;
+        }
+        self.evolving_type(func, name, d).map(|t| if self.is_unknown(t) { t } else { self.union_of(vec![Ty::Null, self.non_nullish_undefined(t)]) })
+    }
+
     /// Whether the type of variable `target` is not known yet.
     fn evolves(&self, func: &Func, target: &ast::Expr) -> bool {
         let ast::Expr::Ident(i) = strip(target) else { return false };
@@ -2080,7 +2105,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d));
+                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d)).or_else(|| self.null_type(func, &name, d, v.kind));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -2152,7 +2177,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.bind_local(func, &name, ty);
                     }
-                    if let (None, None, false) = (ann, &d.init, self.in_javascript) {
+                    if ann.is_none() && d.init.is_none() && !self.in_javascript || self.is_null_var(func, d, v.kind) {
                         if let Some((key, _)) = self.var_key(func, &name) {
                             self.evolving.insert((func.name.clone(), key), evolving_name(&func.name, d.span));
                         }
@@ -5206,11 +5231,8 @@ mod tests {
     #[test]
     fn unsupported_code_is_an_error_with_its_place() {
         fails("function f(x: typeof import(\"a\")): number { return 1; }", "t.ts:1:15");
-        fails(
-            "function f(x) { return 1; }",
-            "needs a `number` or `boolean` type",
-        );
-        fails("function f(x: number) { return f(x); }", "needs a return type");
+        ok("function f(x) { return 1; }");
+        ok("function f(x: number) { return f(x); }");
         fails(
             "let a = 1; let b = true; a = b;",
             "expected number, found boolean",

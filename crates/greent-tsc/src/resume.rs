@@ -1209,7 +1209,10 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn learned_type(&mut self, name: &str, ty: Ty) {
         let key = self.ty_key(ty);
-        self.spec.guesses.insert(self.guess_key(name), key);
+        let guess = self.guess_key(name);
+        if self.spec.guesses.insert(guess.clone(), key).is_none() {
+            self.new_guesses.insert(guess);
+        }
     }
 
     /// The type that `%Y1` stands for in this instance, as far as is known.

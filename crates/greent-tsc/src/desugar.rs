@@ -330,7 +330,7 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
 }
 
 /// Whether some `return` of the function itself has a value.
-fn returns_value(stmts: &[ast::Stmt]) -> bool {
+pub(super) fn returns_value(stmts: &[ast::Stmt]) -> bool {
     #[derive(Default)]
     struct Returns(bool);
     impl Visit for Returns {
