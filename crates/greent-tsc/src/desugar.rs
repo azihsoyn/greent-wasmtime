@@ -825,6 +825,7 @@ impl VisitMut for File {
                 });
             }
         }
+        super::aliases::records(m);
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
         queries.annotate(m);

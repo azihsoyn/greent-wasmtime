@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod aliases;
 mod arms;
 mod assigns;
 mod auto_or;
@@ -283,6 +284,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
+    let stored_names = aliases::stored(module, &|s| at(s).starts_with("library.ts:"));
     let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
     loop {
         let mut c = Compiler {
@@ -352,6 +354,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             generic_objects: HashMap::new(),
             members: &members,
             named_functions: &named_functions,
+            stored_names: &stored_names,
             aliases: HashMap::new(),
             conforming: RefCell::new(Vec::new()),
             new_flows: RefCell::new(BTreeSet::new()),
@@ -517,6 +520,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         if spec.merged.len() != known {
             continue;
         }
+        // Or that an object of another type is taken as it is where an
+        // `unknown` becomes a `T`: then it is copied.
+        if out.is_err() && !spec.copies && c.spec.flows.contains(&objects::shared()) {
+            spec = Spec { copies: true, ..Spec::default() };
+            continue;
+        }
         let out = out?;
         if c.spec == spec {
             return Ok(out);
@@ -575,6 +584,8 @@ struct Spec {
     /// Classes whose instances go where an object type is expected (from,
     /// to), and the object types that literals make (`objects.rs`).
     flows: BTreeSet<(String, String)>,
+    /// `u as Point` of an `unknown` copies an object of another type.
+    copies: bool,
     made: BTreeSet<String>,
     /// Object types that are taken as another one (`merged.rs`).
     merged: BTreeMap<String, String>,
@@ -785,6 +796,8 @@ struct Compiler<'a> {
     /// The generic methods of object types (`generic_members.rs`).
     members: &'a generic_members::Functions,
     named_functions: &'a read_only::ByName,
+    /// The names of the properties that the program assigns.
+    stored_names: &'a HashSet<String>,
     aliases: HashMap<String, &'a ast::TsTypeAliasDecl>,
     /// The pairs being compared by `conforms`, what goes into `Spec::flows`,
     /// and the functions for open types' fields that are needed.
@@ -1927,6 +1940,20 @@ impl<'a> Compiler<'a> {
         !self.in_javascript && want.iter().any(|m| matches!(m, Ty::Fn(_))) && self.members(g).iter().any(|m| matches!(m, Ty::Fn(_)) && !want.contains(m))
     }
 
+    /// Turns the record of type `got` on the stack into an object of class `c`
+    /// with what it holds.
+    fn fields_of_record(&self, func: &mut Func, span: Span, c: usize, got: Ty) -> R<()> {
+        // What the record does not have, the object does not either.
+        for (name, t) in &self.classes[c].fields {
+            if self.takes_undefined(*t) && !func.name.starts_with("__") {
+                self.left_out.borrow_mut().insert((self.classes[c].name.clone(), name.clone()));
+            }
+        }
+        self.coerce(func, span, self.unknown(), got)?;
+        self.take(func, Ty::Obj(c));
+        Ok(())
+    }
+
     /// Checks `got` against `want` and converts an integer to an f64. An f64
     /// where an integer is wanted happens only in a compile that has already
     /// recorded the variable as f64 for the next one, whose output is thrown away.
@@ -1963,6 +1990,15 @@ impl<'a> Compiler<'a> {
                     func.emit(&format!("local.tee {t}\nglobal.get $no_char\nref.eq\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {t}\nend"));
                     return Ok(());
                 }
+            }
+        }
+        // `{ limit?: number }` of a `Record<string, number>`.
+        if let (Ty::Obj(c), Ty::Obj(_), false) = (want, got, self.in_javascript) {
+            let fields = &self.classes[c].fields;
+            if self.classes[c].object.is_some() && !fields.is_empty() && self.record_value(want).is_none()
+                && self.record_value(got).is_some_and(|v| fields.iter().all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
+            {
+                return self.fields_of_record(func, span, c, got);
             }
         }
         match (want, got) {
@@ -3284,6 +3320,15 @@ impl<'a> Compiler<'a> {
                 }
                 self.expr(func, last)
             }
+            E::TsAs(a) if aliases::parts(&a.type_ann).is_some() => {
+                let (record, keys) = aliases::parts(&a.type_ann).expect("just checked");
+                let of = desugar::uncast(&a.expr);
+                let itself = matches!(self.type_aside(func, of)?, t if self.is_unknown(t)) || !matches!(of, E::Call(_)) && matches!(self.type_aside(func, of)?, t @ Ty::Obj(c) if self.record_value(t).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() && keys.iter().all(|k| self.field(c, k).is_some()));
+                if itself {
+                    return self.expr(func, of);
+                }
+                self.expr(func, &E::TsAs(ast::TsAsExpr { type_ann: Box::new(record.clone()), ..a.clone() }))
+            }
             E::TsAs(a) => {
                 let want = self.ty(&a.type_ann)?;
                 if self.json_read(func, &a.expr, want)? {
@@ -3642,13 +3687,17 @@ impl<'a> Compiler<'a> {
             (Ty::Arr(w), Ty::Arr(g)) if self.same_fields(self.elem(w), self.elem(g)) => Ok(got),
             // `out as User` for a `Record<string, unknown>` that a program has
             // filled: an object with those fields.
-            (Ty::Obj(c), Ty::Obj(_)) if self.record_value(got).is_some_and(|v| self.is_unknown(v)) && self.classes[c].object.is_some() => {
-                // What the record does not have, the object does not either.
-                for (name, t) in &self.classes[c].fields {
-                    if self.takes_undefined(*t) && !func.name.starts_with("__") {
-                        self.left_out.borrow_mut().insert((self.classes[c].name.clone(), name.clone()));
-                    }
-                }
+            (Ty::Obj(c), Ty::Obj(_))
+                if self.classes[c].object.is_some()
+                    && self.record_value(got).is_some_and(|v| self.is_unknown(v) || !self.in_javascript && self.record_value(want).is_none() && self.classes[c].fields.iter().all(|f| self.assignable(f.1, v))) =>
+            {
+                self.fields_of_record(func, span, c, got)?;
+                Ok(want)
+            }
+            // `(point as Record<string, unknown>)[k]`: a record of its fields.
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !self.functions_for(want, g) && self.record_value(got).is_none() && !self.is_tuple(g) && !self.classes[g].fields.is_empty()
+                && self.record_value(want).is_some_and(|v| self.is_unknown(v) || self.classes[g].fields.iter().all(|f| self.assignable(v, f.1))) =>
+            {
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, got)?;
                 self.take(func, want);

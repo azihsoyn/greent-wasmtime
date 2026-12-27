@@ -356,6 +356,7 @@ impl<'a> Compiler<'a> {
         fn plain(e: &ast::Expr) -> bool {
             match strip(e) {
                 ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Lit(_) => true,
+                ast::Expr::TsAs(a) => plain(&a.expr),
                 ast::Expr::Member(m) => plain(&m.obj) && !matches!(&m.prop, ast::MemberProp::Computed(c) if !plain(&c.expr)),
                 _ => false,
             }

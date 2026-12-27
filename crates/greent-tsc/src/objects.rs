@@ -206,8 +206,16 @@ fn chained(o: &ast::ObjectLit) -> HashSet<String> {
 }
 
 /// The fields with functions that come from a spread, with the type that they
-/// come from.
-pub(super) type Copied = std::collections::BTreeMap<usize, (usize, Span)>;
+/// come from, or those that it can be.
+pub(super) type Copied = std::collections::BTreeMap<usize, Vec<(usize, Span)>>;
+
+/// The name that stands for `unknown` in `Spec::flows`.
+const ANY: &str = "%any";
+
+/// Is in `Spec::flows` if `flow_unknown` added any.
+pub(super) fn shared() -> (String, String) {
+    ("%shared".into(), ANY.into())
+}
 
 impl<'a> Compiler<'a> {
     /// `[A, B]`: an object type with the fields `0` and `1`.
@@ -977,6 +985,11 @@ impl<'a> Compiler<'a> {
         if self.classes[want].object.is_none() {
             return false;
         }
+        // The keys of a record are no fields: `{ a?: number }` would not find
+        // the `a` in it.
+        if !self.in_javascript && !self.classes[want].fields.is_empty() && self.record_value(Ty::Obj(got)).is_some() && self.record_value(Ty::Obj(want)).is_none() {
+            return false;
+        }
         // Types that name themselves: what is being shown is taken as true.
         if self.conforming.borrow().contains(&(want, got)) {
             return true;
@@ -1062,6 +1075,9 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            (Ty::Any, Ty::Obj(g)) => {
+                self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), ANY.into()));
+            }
             (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
         }
@@ -1073,7 +1089,49 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn any_open(&self) -> bool {
-        !self.spec.flows.is_empty()
+        self.spec.flows.iter().any(|(_, to)| to != ANY)
+    }
+
+    /// The classes whose objects a value of type `unknown` can be, as far as
+    /// `flow` was told, and those of what such an object holds.
+    fn in_unknown(&self) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut todo: Vec<Ty> = self.spec.flows.iter().filter(|(_, to)| to == ANY).filter_map(|(from, _)| self.class_ids.get(from)).map(|c| Ty::Obj(*c)).collect();
+        let mut arrays = BTreeSet::new();
+        while let Some(t) = todo.pop() {
+            match t {
+                Ty::Obj(c) if out.insert(c) => {
+                    todo.extend(self.classes[c].fields.iter().map(|f| f.1));
+                    todo.extend(self.implementers(c).into_iter().map(Ty::Obj));
+                }
+                Ty::Arr(k) if arrays.insert(k) => todo.push(self.elem(k)),
+                Ty::Union(u) => todo.extend(self.members(u)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `x as Point` of an `unknown`: the objects of other types that have what
+    /// a `Point` has are taken as they are, not copied.
+    pub(super) fn flow_unknown(&self, want: usize) {
+        if self.spec.copies || self.in_javascript || self.classes[want].object.is_none() || self.is_tuple(want) || self.record_value(Ty::Obj(want)).is_some() || self.classes[want].fields.is_empty() {
+            return;
+        }
+        // `{ text?: string }` could be nearly any object.
+        if self.classes[want].fields.iter().all(|f| self.takes_undefined(f.1)) {
+            return;
+        }
+        for c in self.in_unknown() {
+            let hides = self.classes[want].fields.iter().any(|(n, _)| self.field(c, n).is_none() && self.classes[c].methods.contains_key(n));
+            if c != want && !hides && !self.classes[c].name.starts_with("__") && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none() && self.conforms(want, c)
+                // What it cannot hold is stored in a copy.
+                && self.classes[want].fields.iter().all(|(n, _)| self.field(c, n).is_some() || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))
+            {
+                self.flow(Ty::Obj(want), Ty::Obj(c));
+                self.new_flows.borrow_mut().insert(shared());
+            }
+        }
     }
 
     fn need(&self, a: Access) {
@@ -2037,7 +2095,7 @@ impl<'a> Compiler<'a> {
                 }
             };
             if getter.is_none() && !self.in_javascript && self.has_function(want) {
-                from.insert(idx, (c, e.span()));
+                from.insert(idx, vec![(c, e.span())]);
             } else {
                 from.remove(&idx);
             }
@@ -2400,7 +2458,7 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.set {x}\nend{}", if maybe { "\nend" } else { "" }));
                 values[idx] = Some(x);
                 if self.has_function(want) {
-                    from.insert(idx, (k, span));
+                    from.entry(idx).or_default().push((k, span));
                 }
             }
         }

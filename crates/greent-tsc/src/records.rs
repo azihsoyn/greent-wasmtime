@@ -679,6 +679,25 @@ impl<'a> Compiler<'a> {
         if !matches!(m.prop, ast::MemberProp::Computed(_) | ast::MemberProp::Ident(_)) {
             return Ok(None);
         }
+        if let Some(of) = self.unknown_behind_record(func, m) {
+            if let Some(op) = op {
+                return self.assign_op(func, m.span, &ast::Expr::Member(m.clone()), op, right, keep).map(Some);
+            }
+            // As the value that it is, not as the record that a test told.
+            let before = func.narrow.clone();
+            if let Some((key, _)) = self.path(func, &of) {
+                func.narrow.retain(|(k, _)| *k != key);
+            }
+            let name = format!("%u{}", func.label_ids);
+            func.label_ids += 1;
+            func.scopes.push(HashMap::new());
+            let ty = self.expr(func, &of)?;
+            func.narrow = before;
+            self.bind_local(func, &name, ty);
+            let r = self.any_assign(func, m.span, &ast::MemberExpr { obj: Box::new(ident(&name, m.span)), ..m.clone() }, None, right, keep);
+            func.scopes.pop();
+            return r;
+        }
         if let Some(m) = self.behind_record(func, m) {
             // `(o as Record<string, unknown>)["x"] = v`
             if let ast::MemberProp::Ident(_) = m.prop {
@@ -876,6 +895,28 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// `u` for `(u as Record<string, unknown>)[k]`, and for `u[k]` after a
+    /// test that `u` is such a record, where `u` can be any value.
+    fn unknown_behind_record(&mut self, func: &mut Func, m: &ast::MemberExpr) -> Option<ast::Expr> {
+        if self.in_javascript || func.name.starts_with("__") {
+            return None;
+        }
+        match strip(&m.obj) {
+            ast::Expr::TsAs(a) if self.ty(&a.type_ann).is_ok_and(|t| self.record_value(t).is_some()) => {
+                let of = super::desugar::uncast(&m.obj);
+                let plain = matches!(of, ast::Expr::Ident(_) | ast::Expr::This(_) | ast::Expr::Member(_));
+                let whole = self.path(func, of).is_some_and(|(_, t)| self.is_unknown(t));
+                (plain && (whole || self.type_aside(func, of).is_ok_and(|t| self.is_unknown(t)))).then(|| of.clone())
+            }
+            of @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => {
+                let (key, whole) = self.path(func, of)?;
+                let told = func.narrowed(&key)?;
+                (self.is_unknown(whole) && !self.is_unknown(told) && self.record_value(self.non_nullish(told)).is_some()).then(|| of.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// `o[k]` for `(o as Record<string, unknown>)[k]`, where `o` is an object
     /// with fields: the record would be a copy, and a store in it be lost.
     fn behind_record(&mut self, func: &mut Func, m: &ast::MemberExpr) -> Option<ast::MemberExpr> {
@@ -918,7 +959,10 @@ impl<'a> Compiler<'a> {
         if self.record_value(of).is_none() && !keyed {
             return Ok(None);
         }
+        // Not the copy that the cast makes.
+        let behind = self.unknown_behind_record(func, m).is_some() || self.behind_record(func, m).is_some();
         self.bound(func, m, |this, func, of, key| {
+            let of = if behind { &*m.obj } else { of };
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: m.span, expr: Box::new(key.clone()) });
             let place = ast::MemberExpr { span: m.span, obj: Box::new(of.clone()), prop };
             let ty = this.expr(func, &ast::Expr::Member(place.clone()))?;

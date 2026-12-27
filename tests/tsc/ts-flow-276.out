@@ -1,0 +1,56 @@
+x=1,n=a
+{ a: 1, c: true }
+true false
+{ host: 'h', port: 9 } 9
+{ host: 'h', port: 9 }
+{ a: 1, b: 2 }
+{ host: 'h', port: 9 }
+{ db: { port: 5, host: 'h' }, n: 2 }
+{ db: { port: 5, host: 'h' }, n: 2 }
+3 { host: 3, port: 3 } 3
+{ n: 4, s: 'b' } { n: 4, s: 'b' }
+{ a: 2, b: 1 }
+{ a: 1, c: true }
+{ a: 1, z: 3 } { a: 1, b: 'x' }
+{ host: 3, port: 2 }
+{ host: 3, port: 2 }
+{ host: 3, port: 2 }
+1 undefined
+{ n: 2 }
+{ a: 1, c: true } 1
+1
+1
+1
+[ 'n' ]
+1
+x
+{ n: 2 }
+{ n: 0 }
+{ db: { port: 7 } }
+true
+[
+  1,
+  { m: 'x' },
+  { n: 1, m: 'x', z: 1 },
+  [ 'n', 'm' ],
+  2,
+  undefined,
+  1,
+  true,
+  [ 1, 'x' ],
+  '{"n":1,"m":"x"}'
+]
+[
+  2,
+  {},
+  { n: 2, z: 1 },
+  [ 'n' ],
+  1,
+  undefined,
+  2,
+  true,
+  [ 2 ],
+  '{"n":2}'
+]
+? ERROR ?
+2 [ 1, 3 ]

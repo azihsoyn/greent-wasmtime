@@ -141,7 +141,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - フィールドの多いオブジェクトの配列（`readonly { price: number }[]` に渡す `Order[]` など）は、プログラムの関数がそれを読むだけなら渡せる。同じオブジェクトが入った新しい配列を渡す。`Order[]` を受ける関数が要る所に、もっと少ないフィールドだけを読む関数を置くこともできる。配列をしまっておくコンストラクタにも、引数が `readonly` で、プログラムがその配列をどこでも変えないときは渡せる
 - `createStore({ n: 1 }, { add: (s, k: number) => ... })` の 2 つ目の型引数が `A extends Record<string, (s: S, ...args: any[]) => S>` のとき、`s` の型はこの制約から決まる
 - `MailJob | ReportJob` の `job.tries++` のように、共用体のプロパティに書き込むときは、オブジェクトがどれなのかを調べて書く。どれにもそのプロパティが要る
-- `(o as Record<string, unknown>)[k] = v` は、`k` が指す `o` のフィールドに書く。そのフィールドが無いときと、`v` がそのフィールドの値にならないときはトラップする。`const r = o as Record<string, unknown>` のように変数に入れた `Record` は写しになる
+- `(o as Record<string, unknown>)[k] = v` は、`k` が指す `o` のフィールドに書く。そのフィールドが無いときと、`v` がそのフィールドの値にならないときはトラップする。`const r = o as Record<string, unknown>` のように変数に入れたときも、`r` への書き込みで `o` が変わる（`aliases.rs`）。`r["extra"] = 1` のように、`o` のフィールドにない名前がプログラムに書いてあると、`r` は写しになる
+- `unknown` の `u as Point` は、別の型のオブジェクトでも `Point` のフィールドを持っていればそのまま使うので、どちらの名前も同じオブジェクトを指す。その型のフィールドがどれも省略できるとき、そのオブジェクトにないフィールドにプログラムが書き込むとき、写しにしないとコンパイルできないときは、写しになる
+- `x is Record<string, unknown>` と宣言した `isObject` で `if (isObject(u))` と調べたあとも、`u` は `unknown` のままで、`u[k] = v` は元のオブジェクトに書く。フィールドを持つオブジェクトに新しいプロパティを足すと `TypeError` になる
+- `Record` の `r as { limit?: number }` は、その中身を持つ新しいオブジェクトになる
 - 上のクラスにメソッド `area()` があるときの `area = () => ...` は、メソッドとフィールドの両方になる。呼び出しはメソッドを使い、`xs.map(c.area)` はフィールドを読む。その名前のフィールドに書き込む所があれば、フィールドだけになる
 - インターフェースの `transform?(m: M): S` に対して、メソッド `transform` を持つクラスは、そのインスタンスで呼び出す関数を返す。JavaScript の `const f = s.transform` は `this` を失うが、ここでは失わない
 - `providers.get(key) as Provider<T>` のような、`any` のインスタンスから別のインスタンスへの型変換も写しになる。条件は `Handler<any>` と同じ

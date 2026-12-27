@@ -72,6 +72,12 @@ impl<'a> Compiler<'a> {
         let mut func = Func::new(&format!("take_{n}"), Kind::Plain, ty);
         func.scopes[0].insert(VALUE.into(), ("$p_v".into(), unknown, Slot::Param(0)));
         func.scopes.push(HashMap::new());
+        let wants = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+        for t in wants {
+            if let Ty::Obj(c) = t {
+                self.flow_unknown(c);
+            }
+        }
         match ty {
             Ty::Union(u) => self.take_union(&mut func, u)?,
             _ => {
