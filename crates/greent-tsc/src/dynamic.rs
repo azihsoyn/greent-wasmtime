@@ -805,6 +805,8 @@ impl<'a> Compiler<'a> {
                 // method with this name, which is for other values.
                 (None, None) if builtin && !in_table && !super::infer::OF_ALL.contains(&name) && self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v)) => held.push(c),
                 (None, None) if builtin && matches!(self.field(c, name), Some((_, t)) if self.is_unknown(t)) => held.push(c),
+                // `P.prototype[k] = f` can have given it one.
+                (None, None) if builtin && self.field(c, super::grown::MORE).is_some() && self.decls.contains_key("__protoPut") => held.push(c),
                 _ => {}
             }
         }

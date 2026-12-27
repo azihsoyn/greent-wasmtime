@@ -512,6 +512,23 @@ struct Values {
     used: Vec<String>,
     /// Whether there is an `x.constructor`.
     constructor: bool,
+    /// The classes that get properties with computed names, with the static
+    /// members that they declare.
+    open: HashMap<String, HashSet<String>>,
+}
+
+/// The classes in `C[k] = v`.
+struct Opened(HashSet<String>);
+
+impl Visit for Opened {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            if let (ast::Expr::Ident(i), true) = (strip(&m.obj), m.prop.is_computed()) {
+                self.0.extend(i.sym.strip_suffix(MARK).map(str::to_string));
+            }
+        }
+        a.visit_children_with(self);
+    }
 }
 
 impl Values {
@@ -589,6 +606,8 @@ impl VisitMut for Values {
 
     fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
         match &m.prop {
+            // It can be one of those with computed names.
+            ast::MemberProp::Ident(p) if &*p.sym != "prototype" && self.class(&m.obj).and_then(|c| self.open.get(&c)).is_some_and(|s| !s.contains(&*p.sym)) => m.obj.visit_mut_with(self),
             // What a class has as a value is asked of the value.
             ast::MemberProp::Ident(p) if !matches!(&*p.sym, "name" | "length") => self.named(&mut m.obj),
             ast::MemberProp::PrivateName(_) => self.named(&mut m.obj),
@@ -720,7 +739,10 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     }
     let mut bound = Makers::default();
     files.iter().for_each(|f| f.visit_with(&mut bound));
-    let mut values = Values { fixed, declared: declared.0, used: Vec::new(), constructor: false };
+    let mut opened = Opened(HashSet::new());
+    files.iter().for_each(|f| f.visit_with(&mut opened));
+    let open = all.iter().filter(|c| opened.0.contains(&*c.ident.sym)).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(is_static).collect())).collect();
+    let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
     if values.constructor {

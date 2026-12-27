@@ -2949,6 +2949,8 @@ class __Record<V> {
   //%b __bare: boolean = false;
   // Whether there are properties of `Object.defineProperty` (`reflect.ts`).
   //%p __special: boolean = false;
+  // Where to look for what is not here: methods with computed names.
+  //%w __behind: __Record<V> | null = null;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
   //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
   //%p __read(key: string, of: unknown): unknown { const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []); }
@@ -2962,6 +2964,7 @@ class __Record<V> {
     return -1;
   }
   __get(key: string): V | undefined {
+    //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
     if (map !== null) return map.get(key);
@@ -2970,6 +2973,7 @@ class __Record<V> {
   }
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
+    //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
     if (map === null) {
@@ -3177,6 +3181,26 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
   return to;
 }
 
+// `new Function(text)`: there is no compiler in the program.
+function __noFunction(...a: unknown[]): any { throw new Error("a function cannot be made from a text here"); }
+// `Object.prototype` as a value, to compare what it has with what others
+// have. Its methods cannot be called, as they do not get their object.
+let __objectMethods: any = undefined;
+function __objectProto(): any {
+  if (__objectMethods === undefined) {
+    const t: Record<string, any> = {};
+    for (const k of ["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"])
+      t[k] = () => { throw new TypeError("Object.prototype." + k + " cannot be called as a value yet"); };
+    __objectMethods = t;
+  }
+  return __objectMethods;
+}
+// `x[Symbol.iterator]` for an array or a string.
+function __listIterator(x: unknown): unknown {
+  if (typeof x === "string") return () => __array_values<string>([...x]);
+  if (__kind(x) === 6) return () => __array_values<unknown>(__itemsOf(x));
+  return undefined;
+}
 // The iterator that an `any` that is no array gives.
 function __iteratorOf(x: any): any {
   const make = __kind(x) < 7 ? undefined : x[Symbol.iterator];
@@ -3498,6 +3522,8 @@ function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
 //%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
+//%d // `x[i]` for an `i` below 0, which programs can store in.
+//%d function __belowList(x: unknown, i: number): unknown { return __onList(x, __text(i)); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%r if (__kind(x) === 6) { __putOnList(x, key, a[0]); return undefined; }
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
@@ -3523,6 +3549,11 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 }
 //%g // The properties that an object has besides those of its class.
 //%g function __moreOf(x: unknown): Record<string, unknown> | undefined { const more = __tableOf(x); return more === undefined ? undefined : more as Record<string, unknown>; }
+//%w // The methods that `P.prototype[k] = f` gave the class with each name.
+//%w const __protos: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
+//%w function __protoTable(name: string): Record<string, unknown> { let t = __protos.get(name); if (t === undefined) { t = {}; __protos.set(name, t); } return t; }
+//%w function __protoPut(name: string, key: unknown, v: any): any { __protoTable(name).__put(__keyText(key), v); return v; }
+//%w function __moreOn(name: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoTable(name); return t; }
 //%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
 //%g // A method of an object that a program replaces in some.
 //%g function __methodNow(x: unknown, key: string): unknown { return __tableGet(__moreOf(x), key); }
@@ -3550,6 +3581,7 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   throw new TypeError("cannot delete " + key + ": the object always has it");
 }
 function __indexed(x: unknown, k: unknown): unknown {
+  //%d if (typeof k === "number" && k < 0 && __kind(x) === 6) return __belowList(x, k);
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;

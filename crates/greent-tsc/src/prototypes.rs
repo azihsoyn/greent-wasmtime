@@ -305,10 +305,23 @@ fn guard(s: &ast::Stmt, p: &str) -> bool {
         && matches!(back, ast::Stmt::Return(r) if matches!(r.arg.as_deref(), Some(ast::Expr::New(_))))
 }
 
+/// `if (x instanceof P) return x`
+fn gives_back(s: &ast::Stmt, p: &str) -> bool {
+    let ast::Stmt::If(i) = s else { return false };
+    let ast::Expr::Bin(b) = &*i.test else { return false };
+    let back = match &*i.cons {
+        ast::Stmt::Block(b) if b.stmts.len() == 1 => &b.stmts[0],
+        s => s,
+    };
+    let given = name(&b.left);
+    b.op == ast::BinaryOp::InstanceOf && name(&b.right) == Some(p) && given.is_some() && i.alt.is_none() && matches!(back, ast::Stmt::Return(r) if r.arg.as_deref().and_then(name) == given)
+}
+
 /// Whether function `f` starts with `if (!(this instanceof P)) return new
 /// P(a, b)`, with its own parameters: then `P(a, b)` is `new P(a, b)`.
 fn without_new(f: &ast::Function, p: &str) -> bool {
-    let Some(s) = f.body.as_ref().and_then(|b| b.stmts.first()).filter(|s| guard(s, p)) else { return false };
+    // `if (x instanceof P) return x;` can come first. It stays.
+    let Some(s) = f.body.as_ref().and_then(|b| b.stmts.iter().find(|s| !gives_back(s, p))).filter(|s| guard(s, p)) else { return false };
     let ast::Stmt::If(i) = s else { return false };
     let back = match &*i.cons {
         ast::Stmt::Block(b) => &b.stmts[0],
@@ -499,8 +512,8 @@ pub(super) fn is_error(name: &str) -> bool {
 /// The class of function `f`, or nothing if it cannot be one.
 fn class(p: &str, f: &ast::Function, extends: Option<&str>, span: Span) -> Option<ast::Class> {
     let mut body = f.body.clone()?;
-    if body.stmts.first().is_some_and(|s| guard(s, p)) {
-        body.stmts.remove(0);
+    if let Some(at) = body.stmts.iter().position(|s| !gives_back(s, p)).filter(|&at| guard(&body.stmts[at], p)) {
+        body.stmts.remove(at);
     }
     if let Some(parent) = extends {
         if let [ast::Stmt::Return(r)] = &body.stmts[..] {

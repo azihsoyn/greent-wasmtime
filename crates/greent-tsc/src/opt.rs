@@ -161,12 +161,30 @@ impl Compiler<'_> {
         use super::records::Missing;
         let v = func.temp(Ty::Arr(k));
         func.emit(&format!("local.set {v}"));
-        let Some((i, _)) = self.element_index(func, e)? else {
+        let Some((i, key)) = self.element_index(func, e)? else {
             func.emit(&format!("local.get {v}"));
             return Ok(None);
         };
+        let below = self.decls.contains_key("__belowList");
+        let missing = if below { Missing::Undefined } else { missing };
         let missing = if missing == Missing::False && matches!(self.elem(k), Ty::Bool | Ty::Str) { missing } else { Missing::Undefined };
         let ty = self.element_or(func, k, &v, &i, missing);
+        if below {
+            let r = func.temp(ty);
+            func.emit(&format!("local.set {r}"));
+            func.code.push_str(&key);
+            func.emit(&format!("f64.const 0\nf64.lt\nif (result {})", self.wt(ty)));
+            func.scopes.push(Default::default());
+            func.code.push_str(&key);
+            let at = format!("%below{}", func.label_ids);
+            func.label_ids += 1;
+            self.bind_local(func, &at, Ty::Num);
+            func.emit(&format!("local.get {v}"));
+            let got = self.library_call(func, e.span(), "__belowList", Ty::Arr(k), vec![super::records::arg(super::records::ident(&at, e.span()))], None)?;
+            self.coerce(func, e.span(), ty, got)?;
+            func.scopes.pop();
+            func.emit(&format!("else\nlocal.get {r}\nend"));
+        }
         // An object or array that may be missing keeps its type.
         if missing == Missing::False || ty == Ty::Opt || matches!(self.non_nullish(ty), Ty::Obj(_) | Ty::Arr(_)) {
             return Ok(Some(ty));

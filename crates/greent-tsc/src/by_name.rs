@@ -224,7 +224,43 @@ fn of_date(e: &mut ast::Expr) {
     }
 }
 
+/// `Symbol.iterator`, also as the name that `symbols.rs` gives it.
+fn is_iterator(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Lit(ast::Lit::Str(s)) => s.value == *"@iterator",
+        e => member_of(e) == Some(("Symbol", "iterator", false)),
+    }
+}
+
+/// `x` in `x[Symbol.iterator]`
+fn iterator_of(m: &ast::MemberExpr) -> Option<&ast::Expr> {
+    let is = match &m.prop {
+        ast::MemberProp::Computed(k) => is_iterator(&k.expr),
+        ast::MemberProp::Ident(p) => &*p.sym == "@iterator",
+        _ => false,
+    };
+    is.then_some(&*m.obj)
+}
+
+/// `own`, which is `x[Symbol.iterator]`, or the one of an array or string.
+fn iterator(x: ast::Expr, own: ast::Expr, span: Span) -> ast::Expr {
+    let of_list = super::this::call("__listIterator", vec![x], span);
+    let either = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: Box::new(of_list), right: Box::new(own) });
+    ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(either) })
+}
+
 /// `Function("return this")()`
+/// The arguments of `new Function(a, text)` and `Function(a, text)`.
+fn made_function(e: &ast::Expr) -> Option<&[ast::ExprOrSpread]> {
+    let is = |f: &ast::Expr| matches!(f, ast::Expr::Ident(i) if &*i.sym == "Function");
+    let args = match super::strip(e) {
+        ast::Expr::New(n) if is(&n.callee) => n.args.as_deref().unwrap_or_default(),
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if is(f) => args,
+        _ => return None,
+    };
+    args.iter().all(|a| a.spread.is_none()).then_some(args)
+}
+
 fn all_globals(e: &ast::Expr) -> bool {
     let ast::Expr::Call(c) = super::strip(e) else { return false };
     let ast::Callee::Expr(f) = &c.callee else { return false };
@@ -413,6 +449,10 @@ impl VisitMut for Looked<'_> {
             *e = ident("globalThis", e.span());
             return;
         }
+        if let Some(args) = made_function(e).filter(|_| !self.own.contains("Function")) {
+            let args = args.iter().map(|a| (*a.expr).clone()).collect();
+            *e = super::this::call("__noFunction", args, e.span());
+        }
         if !self.own.contains("Date") {
             of_date(e);
             // A text of now, whatever its arguments are.
@@ -446,6 +486,26 @@ impl VisitMut for Looked<'_> {
                 return;
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, &there),
+            // `x[Symbol.iterator]`, which arrays and strings have too.
+            ast::Expr::Member(m) if iterator_of(m).is_some_and(super::untyped::plain) => {
+                let x = (*m.obj).clone();
+                *e = iterator(x, std::mem::replace(e, ident("undefined", span)), span);
+                return;
+            }
+            // `Symbol.iterator in x` and `Symbol.iterator in Object(x)`
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && is_iterator(&b.left) && super::untyped::plain(self.made_object(&b.right).unwrap_or(&b.right)) => {
+                let made = self.made_object(&b.right).cloned();
+                let any = made.is_some();
+                let x = made.unwrap_or_else(|| (*b.right).clone());
+                let key = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: b.left.clone() });
+                let own = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x.clone()), prop: key });
+                let is = |op, l: ast::Expr, r: ast::Expr| ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(l), right: Box::new(r) });
+                let null = || ast::Expr::Lit(ast::Lit::Null(ast::Null { span }));
+                let has = is(ast::BinaryOp::NotEq, iterator(x.clone(), own, span), null());
+                let has = if any { is(ast::BinaryOp::LogicalAnd, is(ast::BinaryOp::NotEq, x, null()), has) } else { has };
+                *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(has) });
+                return;
+            }
             // `x.toString === Object.prototype.toString`
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq | ast::BinaryOp::EqEq | ast::BinaryOp::NotEq) && self.inherits(&b.left, &b.right).is_some() => {
                 let (x, name) = self.inherits(&b.left, &b.right).expect("it was there");
