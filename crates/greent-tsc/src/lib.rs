@@ -47,6 +47,7 @@ mod counters;
 mod cycles;
 mod desugar;
 mod exports;
+mod factories;
 mod accessors;
 mod known;
 mod lazy;

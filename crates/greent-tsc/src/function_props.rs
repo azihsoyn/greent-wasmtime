@@ -220,6 +220,33 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
     let mut declared = Declared::default();
     files.iter().for_each(|f| f.visit_with(&mut declared));
     called.0.extend(declared.functions);
+    // `Big = make(); new Big(1)`: a variable that holds a class.
+    struct Made<'c>(&'c mut HashSet<String>, HashSet<String>);
+    impl Visit for Made<'_> {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            self.1.insert(c.ident.sym.to_string());
+            c.class.visit_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let (ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)), ast::Expr::Ident(c)) = (&a.left, super::strip(&a.right)) {
+                if self.1.contains(&*c.sym) {
+                    self.0.insert(i.id.sym.to_string());
+                }
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(ast::Expr::Ident(c))) = (&d.name, d.init.as_deref().map(super::strip)) {
+                if self.1.contains(&*c.sym) {
+                    self.0.insert(i.id.sym.to_string());
+                }
+            }
+            d.visit_children_with(self);
+        }
+    }
+    let mut made = Made(&mut called.0, HashSet::new());
+    // The second time all classes are known.
+    (0..2).for_each(|_| files.iter().for_each(|f| f.visit_with(&mut made)));
     /// `C[k] = v` for a class `C` stores in a function, too.
     #[derive(Default)]
     struct Classes(HashSet<String>);

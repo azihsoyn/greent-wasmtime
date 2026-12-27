@@ -5,8 +5,10 @@ export function randomFillSync<T extends Uint8Array>(to: T, from: number = 0, n?
   randomInto(to, from, n ?? to.length - from);
   return to;
 }
-export function getRandomValues<T extends Uint8Array>(to: T): T {
-  randomInto(to, 0, to.length);
+// Not generic, so that it can be a value.
+export function getRandomValues(to: any): any {
+  const bytes = new Uint8Array(to.buffer, to.byteOffset, to.byteLength);
+  randomInto(bytes, 0, bytes.length);
   return to;
 }
 export function randomBytes(n: number): Buffer {

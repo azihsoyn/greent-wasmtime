@@ -1558,3 +1558,10 @@ fn js_below_zero_matches_node() {
 fn commonjs_methods_match_node() {
     run_file("commonjs/methods", "js");
 }
+
+/// Classes from functions that name themselves, properties of regular
+/// expressions, and the global `crypto`.
+#[test]
+fn js_factories_match_node() {
+    run_file("js-factories", "js");
+}

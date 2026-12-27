@@ -18,6 +18,36 @@ use super::{desugar, resume, R};
 const LIBRARY: &str = include_str!("library.ts");
 
 /// The name of `export default` with a value or with an unnamed declaration.
+/// The global `crypto`, if the file uses it, as an import of `node:crypto`.
+fn global_crypto(m: &mut ast::Module) {
+    let mut free = super::nested::Free::default();
+    m.visit_with(&mut free);
+    let mut declared_here = HashSet::new();
+    for i in &m.body {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => declared(d, &mut declared_here),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) => declared_here.extend(i.specifiers.iter().map(|s| s.local().sym.to_string())),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => declared(&e.decl, &mut declared_here),
+            _ => {}
+        }
+    }
+    if !free.names.contains("crypto") || declared_here.contains("crypto") {
+        return;
+    }
+    let span = m.span;
+    let local = ast::Ident::new_no_ctxt("crypto".into(), span);
+    let from = ast::Str { span, value: "node:crypto".into(), raw: None };
+    let item = if m.body.iter().any(|i| i.is_module_decl()) {
+        let specifiers = vec![ast::ImportSpecifier::Namespace(ast::ImportStarAsSpecifier { span, local })];
+        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { span, specifiers, src: Box::new(from), type_only: false, with: None, phase: Default::default() }))
+    } else {
+        let require = super::this::call("require", vec![ast::Expr::Lit(ast::Lit::Str(from))], span);
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(local.into()), init: Some(Box::new(require)), definite: false };
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))))
+    };
+    m.body.insert(0, item);
+}
+
 const DEFAULT: &str = "default";
 
 /// Reads the file at a path, or says that there is none.
@@ -317,6 +347,8 @@ impl Joiner<'_> {
         if name != "library.ts" && !name.starts_with("node:") {
             super::by_name::instances(&mut module);
             if javascript {
+                let names = super::factories::rewrite(&mut module);
+                self.lifted.borrow_mut().extend(names);
                 super::globals::aliases_in(&mut module);
                 super::by_name::looked(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
@@ -351,7 +383,11 @@ impl Joiner<'_> {
         let id = self.files.len();
         self.files.push(File::default());
         self.ids.insert((self.of, path.to_path_buf()), id);
+        let uses_crypto = source.contains("crypto") && !name.starts_with("node:");
         let mut module = self.parse(name, source)?;
+        if uses_crypto {
+            global_crypto(&mut module);
+        }
         let mut made = None;
         if super::untyped::is_javascript(name) {
             let entry = id == 0;
@@ -1772,6 +1808,19 @@ impl VisitMut for Rename<'_> {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // A namespace is an object, so it is there: `typeof ns !==
+        // "undefined" && ns && ns.f`.
+        let is = |e: &ast::Expr| e.is_ident() && self.namespace(e).is_some();
+        match e {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && is(super::strip(&u.arg)) => {
+                *e = super::records::text("object", u.span);
+                return;
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => super::commonjs::settle(&mut u.arg, &is),
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => super::commonjs::settle(&mut b.left, &is),
+            ast::Expr::Cond(c) => super::commonjs::settle(&mut c.test, &is),
+            _ => {}
+        }
         if let ast::Expr::Member(m) = e {
             if self.namespace(&m.obj).is_some_and(|f| self.joiner.files[f].exports.contains_key(super::commonjs::OWN_DEFAULT)) {
                 super::commonjs::dot_default(m);

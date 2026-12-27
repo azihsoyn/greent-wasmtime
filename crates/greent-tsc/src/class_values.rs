@@ -512,23 +512,31 @@ struct Values {
     used: Vec<String>,
     /// Whether there is an `x.constructor`.
     constructor: bool,
-    /// The classes that get properties with computed names, with the static
-    /// members that they declare.
+    /// The static members that each class has, if all that it extends is
+    /// known. Others are asked of its value: they can have been stored with a
+    /// computed name, or are `undefined`.
     open: HashMap<String, HashSet<String>>,
 }
 
-/// The classes in `C[k] = v`.
-struct Opened(HashSet<String>);
-
-impl Visit for Opened {
-    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
-        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
-            if let (ast::Expr::Ident(i), true) = (strip(&m.obj), m.prop.is_computed()) {
-                self.0.extend(i.sym.strip_suffix(MARK).map(str::to_string));
+/// The static members of `all`, for `open`.
+fn members_of(all: &[ast::ClassDecl]) -> HashMap<String, HashSet<String>> {
+    let by_name: HashMap<&str, &ast::ClassDecl> = all.iter().map(|c| (&*c.ident.sym, c)).collect();
+    let line = |c: &ast::ClassDecl| {
+        let (mut found, mut at) = (HashSet::new(), c);
+        for _ in 0..=all.len() {
+            found.extend(at.class.body.iter().filter_map(|m| match m {
+                ast::ClassMember::PrivateMethod(_) | ast::ClassMember::PrivateProp(_) => None,
+                m => is_static(m),
+            }));
+            match at.class.super_class.as_deref().map(strip) {
+                None => return Some((c.ident.sym.to_string(), found)),
+                Some(ast::Expr::Ident(p)) => at = by_name.get(&*p.sym)?,
+                _ => return None,
             }
         }
-        a.visit_children_with(self);
-    }
+        None
+    };
+    all.iter().filter_map(line).collect()
 }
 
 impl Values {
@@ -607,7 +615,7 @@ impl VisitMut for Values {
     fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
         match &m.prop {
             // It can be one of those with computed names.
-            ast::MemberProp::Ident(p) if &*p.sym != "prototype" && self.class(&m.obj).and_then(|c| self.open.get(&c)).is_some_and(|s| !s.contains(&*p.sym)) => m.obj.visit_mut_with(self),
+            ast::MemberProp::Ident(p) if !super::function_props::OF_ALL.contains(&&*p.sym) && self.class(&m.obj).and_then(|c| self.open.get(&c)).is_some_and(|s| !s.contains(&*p.sym)) => m.obj.visit_mut_with(self),
             // What a class has as a value is asked of the value.
             ast::MemberProp::Ident(p) if !matches!(&*p.sym, "name" | "length") => self.named(&mut m.obj),
             ast::MemberProp::PrivateName(_) => self.named(&mut m.obj),
@@ -739,9 +747,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     }
     let mut bound = Makers::default();
     files.iter().for_each(|f| f.visit_with(&mut bound));
-    let mut opened = Opened(HashSet::new());
-    files.iter().for_each(|f| f.visit_with(&mut opened));
-    let open = all.iter().filter(|c| opened.0.contains(&*c.ident.sym)).map(|c| (c.ident.sym.to_string(), c.class.body.iter().filter_map(is_static).collect())).collect();
+    let open = members_of(&all);
     let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
