@@ -1687,9 +1687,55 @@ impl<'a> Compiler<'a> {
         Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
     }
 
+    /// The classes of union `u`, if it has only objects with fields, and maybe
+    /// `null` and `undefined`.
+    fn objects_in(&self, u: usize) -> Option<Vec<usize>> {
+        let all = self.members(u).into_iter().filter(|m| !m.nullish());
+        let all: Option<Vec<usize>> = all.map(|m| if let Ty::Obj(c) = m { Some(c).filter(|_| self.record_value(m).is_none()) } else { None }).collect();
+        all.filter(|a| !a.is_empty())
+    }
+
+    /// The fields of the objects of a union in one type: those that not all of
+    /// them have can be left out. In TypeScript, `Omit<A | B, K>` has only the
+    /// fields that `A` and `B` share, but the object there keeps the others,
+    /// and `Omit<Extract<E, { type: K }>, "type">` is one of them once `K` is
+    /// known.
+    fn members_of_all(&self, all: &[usize], span: Span) -> R<Vec<Member>> {
+        let mut out: Vec<(Member, usize)> = Vec::new();
+        for c in all {
+            for m in self.members_of(*c, span)? {
+                match out.iter_mut().find(|(o, _)| o.name == m.name) {
+                    Some((o, n)) => {
+                        if o.ty != m.ty {
+                            o.ty = self.union_of(vec![o.ty, m.ty]);
+                        }
+                        let both = !o.literals.is_empty() && !m.literals.is_empty();
+                        let more: Vec<_> = m.literals.into_iter().filter(|l| !o.literals.contains(l)).collect();
+                        o.literals.extend(more);
+                        if !both {
+                            o.literals.clear();
+                        }
+                        o.strings.retain(|s| m.strings.contains(s));
+                        o.given &= m.given;
+                        *n += 1;
+                    }
+                    None => out.push((m, 1)),
+                }
+            }
+        }
+        let part = |(mut m, n): (Member, usize)| {
+            if n < all.len() {
+                (m.ty, m.literals, m.given) = (self.optional(m.ty), Vec::new(), false);
+            }
+            m
+        };
+        Ok(out.into_iter().map(part).collect())
+    }
+
     pub(super) fn made_type(&self, span: Span, name: &str, args: &[Box<ast::TsType>]) -> R<Ty> {
         let fields = |t: &ast::TsType| match self.ty(t)? {
             Ty::Obj(c) if self.record_value(Ty::Obj(c)).is_none() => self.members_of(c, span),
+            Ty::Union(u) if !self.in_javascript && self.objects_in(u).is_some() => self.members_of_all(&self.objects_in(u).unwrap_or_default(), span),
             t => self.err(span, format!("`{name}` of {} is not supported yet", self.tn(t))),
         };
         match (name, args) {

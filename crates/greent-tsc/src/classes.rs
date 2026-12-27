@@ -1490,7 +1490,20 @@ impl<'a> Compiler<'a> {
         }
         let mut all: Option<Ty> = None;
         let mut seen = Vec::new();
-        for el in a.elems.iter().flatten() {
+        // `[{ tags: [] }, { tags: ["x"] }]`: what is in the first `tags` is
+        // seen in the second.
+        let mut elems: Vec<&ast::ExprOrSpread> = a.elems.iter().flatten().collect();
+        let empty = |el: &ast::ExprOrSpread| el.spread.is_none() && super::filled::has_empty(&el.expr);
+        let some_empty = !self.in_javascript && elems.len() > 1 && !func.name.starts_with("__") && elems.iter().any(|e| empty(e));
+        if some_empty {
+            elems.sort_by_key(|e| (empty(e), std::cmp::Reverse(e.span().hi.0 - e.span().lo.0)));
+        }
+        for el in elems {
+            if let (true, Some(t @ (Ty::Obj(_) | Ty::Arr(_)))) = (some_empty && empty(el), all) {
+                if matches!(self.aside_hint(func, &el.expr, Some(t)), Ok((got, _)) if got == t) {
+                    continue;
+                }
+            }
             let ty = match (super::strip(&el.expr), el.spread) {
                 (ast::Expr::Lit(ast::Lit::Num(_)), None) => Ty::Num,
                 (ast::Expr::Lit(ast::Lit::Str(_)), None) => Ty::Str,

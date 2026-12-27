@@ -1,0 +1,17 @@
+{
+  id: 'AL001',
+  owner: 'alice',
+  balance: 20,
+  open: true,
+  history: [ '+100', '-30 (rent)', '-50 (to BO002)' ]
+} [ '+20', '+50' ] { opened: 2, deposited: 3, withdrawn: 2 }
+Insufficient 480
+DomainError E_TRANSFER cannot move 500 480
+RangeError: bad amount 1.5
+DomainError E_NONE no account x undefined
+DomainError E_CLOSED BO002 is closed undefined
+true false 8
+withdrawn 5 30
+withdrawn 6 50
+closed 8 -
+2 [ 20 ]

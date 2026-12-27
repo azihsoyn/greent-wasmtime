@@ -63,6 +63,7 @@ mod makers;
 mod packages;
 mod error_fields;
 mod exceptions;
+mod filled;
 mod flow;
 mod function_props;
 mod generic_members;
@@ -332,6 +333,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
+            filled: filled::Filled::default(),
             split: HashSet::new(),
             unsure: Vec::new(),
             postponed: None,
@@ -424,10 +426,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
                 let key = c.ty_key(c.unknown());
                 c.spec.guesses.insert(name, key);
             }
+            let key = c.ty_key(Ty::Num);
+            c.spec.guesses.extend(c.filled.never_filled().into_iter().map(|name| (name, key.clone())));
         }
         if c.spec.guesses != spec.guesses {
             // These only grow (`learn`), so this ends.
             relearn = c.spec.guesses.iter().any(|(k, t)| k.starts_with(resume::GUESS) && spec.guesses.get(k) != Some(t));
+            if c.filled.changed() {
+                c.spec.guesses.retain(|k, _| !k.starts_with(resume::GUESS));
+            }
             // Return types may have been found with the old ones.
             spec.guesses = c.spec.guesses;
             spec.returns.clear();
@@ -751,6 +758,7 @@ struct Compiler<'a> {
     /// The variables of TypeScript that have neither a type nor a value, by
     /// function (or "") and key, with the name of the guess of their type.
     evolving: HashMap<(String, String), String>,
+    filled: filled::Filled,
     /// The guesses of those that were `const`: one value says what they are.
     split: HashSet<String>,
     /// The guesses of them that were asked for and that nothing is known of.
@@ -1228,7 +1236,7 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
-                        let ann = ann.or_else(|| self.record_var(&name, d));
+                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d));
                         let ty = match &d.init {
                             Some(init) => {
                                 let mut missing = start.tested.missing(&name);
@@ -1280,6 +1288,14 @@ impl<'a> Compiler<'a> {
                             return self.err(d.span, format!("`{name}` needs a type"));
                         }
                         if self.named_guess(&name).is_some_and(|t| t != ty) {
+                            // What it gives may have been found too early,
+                            // once: `const f = async () => ...`.
+                            let again = format!("{name} again");
+                            if !self.in_javascript && !self.spec.guesses.contains_key(&again) {
+                                let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+                                self.spec.guesses.insert(again, key.clone());
+                                self.spec.guesses.insert(name.clone(), key);
+                            }
                             return self.err(d.span, format!("`{name}` is used before it is declared, and needs a type"));
                         }
                         let _ = writeln!(
@@ -1296,7 +1312,8 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         start.emit(&format!("global.set $g_{name}"));
-                        self.globals.insert(name, ty);
+                        self.globals.insert(name.clone(), ty);
+                        self.note_filled(&start, &name, d, true);
                     }
                 }
                 s => self.stmt(&mut start, s)?,
@@ -2030,9 +2047,12 @@ impl<'a> Compiler<'a> {
         func.dead = false;
         let mut r = self.stmt_in(func, s);
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
-        if let (Err(e), false, false) = (&r, self.unsure.is_empty(), self.in_javascript) {
+        if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             func.scopes.truncate(scopes);
+            if self.may_be_filled() {
+                self.fill_inside(func, s);
+            }
             r = Ok(());
         }
         self.in_javascript = before;
@@ -2060,7 +2080,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let ann = ann.or_else(|| self.record_var(&name, d));
+                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -2137,6 +2157,7 @@ impl<'a> Compiler<'a> {
                             self.evolving.insert((func.name.clone(), key), evolving_name(&func.name, d.span));
                         }
                     }
+                    self.note_filled(func, &name, d, false);
                     self.note_variable(func, &name, d);
                     self.note_link(func, &name, v.kind, d);
                     if d.init.is_some() {
@@ -2649,6 +2670,7 @@ impl<'a> Compiler<'a> {
 
     fn assign(&mut self, func: &mut Func, a: &ast::AssignExpr, keep: bool) -> R<Ty> {
         use ast::AssignOp as A;
+        self.fill_by_store(func, a);
         match a.op {
             A::AndAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalAnd, keep),
             A::OrAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalOr, keep),
@@ -4386,6 +4408,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        self.fill_by_call(func, c);
         let got = self.call_one(func, c)?;
         if !narrow::keeps_elements(c) {
             narrow::forget_elements(func);
