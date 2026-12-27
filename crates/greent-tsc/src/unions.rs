@@ -181,6 +181,16 @@ impl<'a> Compiler<'a> {
         if self.undeclared(func, e) {
             return Ok(self.string_units(func, "undefined".encode_utf16().collect()));
         }
+        // A method with types of its own is no value, but its kind is known.
+        if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
+            if let Ok(Ty::Obj(c)) = self.type_aside(func, obj) {
+                if self.field(c, &p.sym).is_none() && self.classes[c].generic_methods.contains_key(&*p.sym) {
+                    self.expr(func, obj)?;
+                    func.emit("drop");
+                    return Ok(self.string_units(func, "function".encode_utf16().collect()));
+                }
+            }
+        }
         let ty = self.expr(func, e)?;
         let Ty::Union(u) = ty else {
             if ty != Ty::Void {

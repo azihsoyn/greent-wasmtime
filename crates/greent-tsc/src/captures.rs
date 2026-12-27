@@ -98,6 +98,11 @@ impl Visit for Assigned {
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => _ = self.0.insert(i.id.sym.to_string()),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Paren(p)) => {
+                if let ast::Expr::Ident(i) = super::strip(&p.expr) {
+                    self.0.insert(i.sym.to_string());
+                }
+            }
             ast::AssignTarget::Pat(p) => self.0.extend(heads(p)),
             _ => {}
         }
@@ -117,7 +122,7 @@ impl Visit for Assigned {
     }
 }
 
-pub(super) fn assigned(n: &impl VisitWith<Assigned>) -> HashSet<String> {
+pub(super) fn assigned<N: VisitWith<Assigned> + ?Sized>(n: &N) -> HashSet<String> {
     let mut a = Assigned::default();
     n.visit_with(&mut a);
     a.0

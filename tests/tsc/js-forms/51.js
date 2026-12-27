@@ -1,0 +1,1 @@
+const f = (a = 1, ...r) => a + r.length; console.log(f(), f(5, 7)); class A { m(a = 1, ...r) { return a + r.length; } constructor(z = 3, ...q) { this.z = z + q.length; } } console.log(new A().m(), new A().m(4, 5), new A().z, new A(1, 2, 3).z);

@@ -509,9 +509,14 @@ impl<'a> Compiler<'a> {
         if self.open(c) { self.call_access(Access::Set(c, idx)) } else { format!("struct.set ${} {idx}", self.cname(c)) }
     }
 
+    /// Whether nothing extends class `c`.
+    pub(super) fn last(&self, c: usize) -> bool {
+        self.classes.iter().all(|k| k.parent != Some(c))
+    }
+
     /// Whether the `anyref` on the stack is a value of class `c`.
     pub(super) fn is_class(&self, c: usize) -> String {
-        if self.open(c) { self.call_access(Access::Is(c)) } else { format!("ref.test (ref ${})", self.cname(c)) }
+        if self.open(c) || !self.last(c) { self.call_access(Access::Is(c)) } else { format!("ref.test (ref ${})", self.cname(c)) }
     }
 
     /// `obj.method(args)` on an open type whose field `idx`, of type `f`, is
@@ -594,6 +599,27 @@ impl<'a> Compiler<'a> {
                 let _ = write!(out, " (result {})", self.wt(result));
             }
             out.push_str("\n(local $id i32)\n");
+            if let (Access::Is(_), false) = (a, self.open(c)) {
+                // Whether a value is of a class that others extend can be a
+                // call into the runtime. Of one that has none, it is a
+                // comparison of two numbers, so these go first, and those that
+                // are no objects.
+                const MOST: usize = 8;
+                let mut last: Vec<usize> = (0..self.classes.len()).filter(|&k| k != c && self.subclass(k, c) && self.last(k)).collect();
+                self.likely_first(&mut last);
+                let case = |out: &mut String, t: &str, is: u32| {
+                    let _ = writeln!(out, "(if (ref.test (ref {t}) (local.get $o)) (then (return (i32.const {is}))))");
+                };
+                last.iter().take(MOST).for_each(|&k| case(&mut out, &format!("${}", self.cname(k)), 1));
+                if !self.unions.borrow().is_empty() {
+                    ["$Num", "$S", "$Und"].iter().for_each(|t| case(&mut out, t, 0));
+                }
+                if self.has_closures() {
+                    case(&mut out, "$CL", 0);
+                }
+                let _ = writeln!(out, "(ref.test (ref ${}) (local.get $o)))", self.cname(c));
+                continue;
+            }
             let ids = self.implementers(c);
             if let Access::Is(_) = a {
                 out.push_str("block $is (result (ref $O))\nlocal.get $o\nbr_on_cast $is anyref (ref $O)\ndrop\ni32.const 0\nreturn\nend\nstruct.get $O 0");

@@ -14,6 +14,9 @@
 //! all of them see its writes. What a closure captures is that cell if it is
 //! the only one, and otherwise a struct `$C{n}`, one for each place that makes
 //! closures, with a field per variable, and `this` last if it uses it.
+//!
+//! A variable that nothing assigns after its declaration needs no cell: the
+//! closure has its value.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -85,6 +88,27 @@ pub(super) fn own_this(o: &ast::ObjectLit) -> bool {
         }
         nested.this
     })
+}
+
+/// The names of the variables that get a value after they are declared, or
+/// are declared more than once.
+#[derive(Default)]
+pub(super) struct Changed(HashSet<String>);
+
+impl Visit for Changed {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        if v.kind == ast::VarDeclKind::Var {
+            let mut all = OwnVars::default();
+            v.visit_with(&mut all);
+            self.0.extend(all.0);
+        }
+        v.visit_children_with(self);
+    }
+
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.0.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
 }
 
 /// Everything a closure body uses, at any depth.
@@ -387,20 +411,25 @@ impl<'a> Compiler<'a> {
 
     /// Before compiling a body: records which of its variables closures in it
     /// capture, and moves those of the parameters into cells.
-    pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + VisitWith<super::records::Tested> + ?Sized>(&self, func: &mut Func, body: &N) {
+    pub(super) fn begin_body<N: VisitWith<Nested> + VisitWith<AssignedInside> + VisitWith<super::records::Tested> + VisitWith<Changed> + VisitWith<super::captures::Assigned> + ?Sized>(&self, func: &mut Func, body: &N) {
         let mut nested = Nested::default();
         body.visit_with(&mut nested);
         func.captured = nested.names;
+        if !func.captured.is_empty() {
+            let mut changed = Changed(super::captures::assigned(body));
+            body.visit_with(&mut changed);
+            func.fixed = func.captured.difference(&changed.0).cloned().collect();
+        }
         let mut inside = AssignedInside::default();
         body.visit_with(&mut inside);
         func.assigned_inside = inside.vars;
-        let mut typed: Vec<(String, Ty)> = func.scopes[0].iter().filter(|(n, l)| matches!(l.2, Slot::Param(_)) && !func.captured.contains(*n)).map(|(_, l)| (l.0.clone(), l.1)).collect();
+        let mut typed: Vec<(String, Ty)> = func.scopes[0].iter().filter(|(n, l)| matches!(l.2, Slot::Param(_)) && !func.in_cell(n)).map(|(_, l)| (l.0.clone(), l.1)).collect();
         typed.sort_by(|a, b| a.0.cmp(&b.0));
         typed.iter().for_each(|(var, ty)| self.typed_mark(func, var, *ty));
         body.visit_with(&mut func.tested);
         let mut params: Vec<(String, String, Ty)> = func.scopes[0]
             .iter()
-            .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.captured.contains(*n))
+            .filter(|(n, (_, _, slot))| matches!(slot, Slot::Param(_)) && func.in_cell(n))
             .map(|(n, (w, t, _))| (n.clone(), w.clone(), *t))
             .collect();
         // The same program must give the same module every time.
@@ -424,7 +453,7 @@ impl<'a> Compiler<'a> {
     /// Declares a local and stores the value on the stack in it: in a cell
     /// if a closure captures it.
     pub(super) fn bind_local(&self, func: &mut Func, name: &str, ty: Ty) {
-        if !func.captured.contains(name) {
+        if !func.in_cell(name) {
             let wasm = func.declare(name, ty);
             func.emit(&format!("local.set {wasm}"));
             self.typed_mark(func, &wasm, ty);
@@ -590,8 +619,10 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if let Some((wasm, ty, slot)) = func.binding(name) {
-                let Slot::Boxed(b) = slot else {
-                    return self.err(span, format!("`{name}` cannot be captured here"));
+                let b = match slot {
+                    Slot::Boxed(b) => Some(b),
+                    _ if func.fixed.contains(name) => None,
+                    _ => return self.err(span, format!("`{name}` cannot be captured here")),
                 };
                 caps.push((name.clone(), wasm, ty, b));
             }
@@ -615,8 +646,11 @@ impl<'a> Compiler<'a> {
         let n = self.closure_types.len();
         self.closure_types.push(String::new());
         let name = format!("cl{n}");
-        // One captured variable and nothing else, or nothing at all.
-        let alone = caps.len() == 1 && this.is_none() && !resumable;
+        // One captured cell or object and nothing else, or nothing at all.
+        let object = |c: &(String, String, Ty, Option<usize>)| c.3.is_some() || matches!(c.2, Ty::Obj(_) | Ty::Str | Ty::Union(_));
+        let alone = caps.len() == 1 && object(&caps[0]) && this.is_none() && !resumable;
+        // The type of what it has of each.
+        let held: Vec<String> = caps.iter().map(|(_, _, ty, b)| b.map_or_else(|| self.wt(*ty), |b| format!("(ref null $B{b})"))).collect();
         let bare = caps.is_empty() && this.is_none() && !resumable;
         let build = |this_: &Self, ret: Ty| {
             let mut inner = Func::new(&name, Kind::Plain, ret);
@@ -632,14 +666,16 @@ impl<'a> Compiler<'a> {
             }
             for (k, (cname, outer, ty, b)) in caps.iter().enumerate() {
                 let cell = format!("$x{}_{cname}", inner.raw_locals.len());
-                inner.raw_locals.push((cell.clone(), format!("(ref null $B{b})")));
+                inner.raw_locals.push((cell.clone(), held[k].clone()));
                 if alone {
-                    inner.code.push_str(&format!("local.get $env\nstruct.get $CL 2\nref.cast (ref $B{b})\nlocal.set {cell}\n"));
+                    let cast = if held[k] == "anyref" { String::new() } else { format!("ref.cast {}\n", held[k]) };
+                    inner.code.push_str(&format!("local.get $env\nstruct.get $CL 2\n{cast}local.set {cell}\n"));
                 } else {
                     inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
                 }
                 inner.narrow.extend(this_.captured_narrowing(func, outer, &cell));
-                inner.scopes[0].insert(cname.clone(), (cell, *ty, Slot::Boxed(*b)));
+                // Nothing assigns one that is not in a cell.
+                inner.scopes[0].insert(cname.clone(), (cell, *ty, b.map_or(Slot::Param(usize::MAX), Slot::Boxed)));
             }
             if let Some(c) = this {
                 inner.raw_locals.push(("$this".into(), this_.wt(Ty::Obj(c))));
@@ -718,8 +754,8 @@ impl<'a> Compiler<'a> {
         self.lifted.push(self.render(&format!("(type $FT{f})"), &name, &wasm_params, &inner));
 
         let mut fields = format!("(type $C{n} (struct");
-        for (_, _, _, b) in &caps {
-            let _ = write!(fields, " (field (ref null $B{b}))");
+        for t in &held {
+            let _ = write!(fields, " (field {t})");
         }
         if let Some(c) = this {
             let _ = write!(fields, " (field {})", self.wt(Ty::Obj(c)));

@@ -45,7 +45,7 @@ function described(errno: number): [string, string] {
 export function taken(from: number, n: number): __I8 {
   const out = __I8((n + 7) & ~7);
   const at = from | 0;
-  for (let i = 0; i < n; i++) out[i] = __load8(at + i);
+  __loadBytes(out, 0, at, n | 0);
   return out;
 }
 
@@ -54,7 +54,7 @@ export function textAt(from: number, n: number): string { return __utf8(taken(fr
 // Puts `n` bytes in memory at `to`.
 export function put(a: __I8, n: number, to: number): void {
   const at = to | 0;
-  for (let i = 0; i < n; i++) __store8(at + i, a[i]);
+  __storeBytes(a, 0, at, n | 0);
 }
 
 // The strings that `args_get` or `environ_get` gives.
@@ -81,24 +81,53 @@ export function strings(environ: boolean): string[] {
   }
 }
 
+// The most that is in memory at once.
+const PART = 1048576;
+
+// Writes the `n` bytes that are in memory.
+function send(fd: number, n: number, path: string): void {
+  let sent = 0;
+  while (sent < n) {
+    __store32(BASE, BASE + 16 + sent);
+    __store32(BASE + 4, n - sent);
+    const e = __wasi_fd_write(fd, BASE, 1, BASE + 8);
+    if (e !== 0) throw new SystemError(e, "write", path);
+    sent += __load32(BASE + 8);
+  }
+}
+
+export function writeText(fd: number, s: string): void {
+  const n = s.length, u = __units(s);
+  let done = 0;
+  __enter();
+  try {
+    __flush();
+    __room(16 + Math.min(n, PART));
+    while (done < n) {
+      const part = Math.min(n - done, PART), got = __storeAscii(u, done | 0, BASE + 16, part | 0);
+      send(fd, got, "");
+      done += got;
+      if (got < part) break;
+    }
+  } finally {
+    __leave();
+  }
+  if (done === n) return;
+  const rest = done === 0 ? s : s.slice(done);
+  writeAll(fd, __bytes(rest), __size8(rest), "");
+}
+
 export function writeAll(fd: number, a: __I8, n: number, path: string): void {
   __enter();
   try {
     // What `console.log` has printed comes first.
     __flush();
-    __room(16 + 65536);
+    __room(16 + Math.min(n, PART));
     let done = 0;
     while (done < n) {
-      const part = Math.min(n - done, 65536);
-      for (let i = 0; i < part; i++) __store8(BASE + 16 + i, a[done + i]);
-      let sent = 0;
-      while (sent < part) {
-        __store32(BASE, BASE + 16 + sent);
-        __store32(BASE + 4, part - sent);
-        const e = __wasi_fd_write(fd, BASE, 1, BASE + 8);
-        if (e !== 0) throw new SystemError(e, "write", path);
-        sent += __load32(BASE + 8);
-      }
+      const part = Math.min(n - done, PART);
+      __storeBytes(a, done | 0, BASE + 16, part | 0);
+      send(fd, part, path);
       done += part;
     }
   } finally {
@@ -110,24 +139,39 @@ export function writeAll(fd: number, a: __I8, n: number, path: string): void {
 export class Contents {
   bytes: __I8 = __I8(0);
   size: number = 0;
-  constructor(fd: number, room: number, path: string) {
-    const part = 1048576;
+  // All of it, if that is asked for and simple.
+  text: string | null = null;
+  constructor(fd: number, room: number, path: string, text: boolean) {
+    const part = text && room >= PART && room < 16 * PART ? room + 1 : PART;
     __room(16 + part);
-    let all = __I8((room + 8) & ~7), n = 0, have = (room + 8) & ~7;
-    while (true) {
-      __store32(BASE, BASE + 16);
-      __store32(BASE + 4, part);
-      const e = __wasi_fd_read(fd, BASE, 1, BASE + 8);
-      if (e !== 0) throw new SystemError(e, "read", path);
-      const got = __load32(BASE + 8);
-      if (got === 0) break;
+    let all = __I8(0), n = 0, have = 0, end = false;
+    while (!end) {
+      let got = 0;
+      while (got < part) {
+        __store32(BASE, BASE + 16 + got);
+        __store32(BASE + 4, part - got);
+        const e = __wasi_fd_read(fd, BASE, 1, BASE + 8);
+        if (e !== 0) throw new SystemError(e, "read", path);
+        const more = __load32(BASE + 8);
+        if (more === 0) { end = true; break; }
+        got += more;
+      }
+      if (text && end && n === 0) {
+        // Text goes into a string at once, if it is all ASCII.
+        const units = __I16(got);
+        if (__loadAscii(units, 0, BASE + 16, got | 0) === got) { this.text = __ofUnits(units); return; }
+      }
+      if (n === 0) {
+        have = (Math.max(room, got) + 7) & ~7;
+        all = __I8(have);
+      }
       if (n + got > have) {
         const larger = Math.max(have * 2, (n + got + 7) & ~7), more = __I8(larger);
         __copy(more, 0, all, 0, n);
         all = more;
         have = larger;
       }
-      for (let i = 0; i < got; i++) all[n + i] = __load8(BASE + 16 + i);
+      __loadBytes(all, n | 0, BASE + 16, got | 0);
       n += got;
     }
     this.bytes = all;

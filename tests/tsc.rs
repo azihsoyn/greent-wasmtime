@@ -1603,3 +1603,35 @@ fn js_json_values_match_node() {
 fn js_decimals_match_node() {
     run_file("js-decimals", "js");
 }
+
+/// Async functions with and without `await`, and variables that closures use,
+/// assigned or not.
+#[test]
+fn js_async_forms_match_node() {
+    run_file("js-async-forms", "js");
+}
+
+/// `split` with limits, and short parts of strings.
+#[test]
+fn js_split_matches_node() {
+    run_file("js-split", "js");
+}
+
+/// Default values of parameters before a rest parameter.
+#[test]
+fn rest_defaults_match_node() {
+    run("rest-defaults");
+}
+
+/// Files of many lengths, as text and as bytes, with characters that are not
+/// ASCII at the start, in the middle and at the end.
+#[test]
+fn file_texts_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/texts.js");
+    let dir = std::env::temp_dir().join(format!("greent-node-texts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(file.with_extension("out")).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

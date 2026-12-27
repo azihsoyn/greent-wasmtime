@@ -584,6 +584,8 @@ struct Func {
     /// The names that closures in the body use: its variables of these
     /// names live in cells.
     captured: HashSet<String>,
+    /// Those of them that never get another value: closures copy these.
+    fixed: HashSet<String>,
     /// While a closure's body is compiled only to learn its return type:
     /// the type of its first `return`, once seen.
     infer_ret: Option<Option<Ty>>,
@@ -643,6 +645,7 @@ impl Func {
             raw_locals: Vec::new(),
             string_reads: 0,
             captured: HashSet::new(),
+            fixed: HashSet::new(),
             infer_ret: None,
             narrow: Vec::new(),
             literal_this: None,
@@ -687,6 +690,11 @@ impl Func {
     /// A variable held in a local itself (not in a cell).
     fn local(&self, name: &str) -> Option<(String, Ty, Slot)> {
         self.binding(name).filter(|(_, _, slot)| !matches!(slot, Slot::Boxed(_)))
+    }
+
+    /// Whether a variable of this name lives in a cell.
+    fn in_cell(&self, name: &str) -> bool {
+        self.captured.contains(name) && !self.fixed.contains(name)
     }
 
     fn binding(&self, name: &str) -> Option<(String, Ty, Slot)> {
@@ -3383,6 +3391,7 @@ impl<'a> Compiler<'a> {
             self.signed(name.span, &name.sym)?;
             return self.err(name.span, format!("`{}` is not a function", name.sym));
         };
+        let given = if c.args.iter().any(|a| a.spread.is_some()) { usize::MAX } else { c.args.len() };
         let args = self.arguments(func, &c.args, &sig.params, sig.rest)?;
         let args = &args[..];
         let (params, ret) = (sig.params, sig.ret);
@@ -3423,7 +3432,9 @@ impl<'a> Compiler<'a> {
         // f64 versions; anything else goes through the wrapper.
         let int = func.kind == Kind::Int && self.int_version(&callee);
         for (i, want) in params.into_iter().enumerate() {
-            let a: &ast::Expr = match args.get(i) {
+            // One that is left out before a rest parameter.
+            let left_out = sig.rest && i >= given && i + 1 < args.len() && defaults[i].is_some();
+            let a: &ast::Expr = match args.get(i).filter(|_| !left_out) {
                 Some(a) => &a.expr,
                 None => match defaults[i] {
                     Some(value) => value,

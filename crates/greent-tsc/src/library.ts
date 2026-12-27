@@ -2592,7 +2592,7 @@ class __Inspector {
     if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
     if (name === "Generator") return "Object [Generator] {}";
     if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
-    if (name === "Promise" || name === "__Async") {
+    if (name === "Promise") {
       const state = __valueAt(x, 0);
       if (state === 0) return "Promise { <pending> }";
       this.seen.push(x);
@@ -3465,7 +3465,7 @@ function __any_toLocaleString(x: unknown, a: unknown[]): unknown { if (typeof x 
 function __any_localeCompare(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "localeCompare"); return s.localeCompare(__textAt(a, 0)); }
 function __splitAny(s: string, by: unknown, n?: unknown): string[] { return __any_split(s, n === undefined ? [by] : [by, n]) as string[]; }
 function __searchAny(s: string, of: unknown): number { return __re_search(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of))); }
-function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295); let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
+function __any_split(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "split"); const by = __argument(a, 0), n = __numberAt(a, 1, 4294967295) >>> 0; let out: string[] = [s]; if (by instanceof RegExp) out = s.split(by); else if (by !== undefined) out = s.split(__text(by)); return n < out.length ? out.slice(0, n) : out; }
 function __any_replace(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replace"), __argument(a, 0), __argument(a, 1), false); }
 function __any_replaceAll(x: unknown, a: unknown[]): unknown { return __replaceAny(__stringOf(x, "replaceAll"), __argument(a, 0), __argument(a, 1), true); }
 function __replaceAny(s: string, of: unknown, by: unknown, all: boolean): string {
@@ -4337,6 +4337,9 @@ class __Awaited {
 
 class Promise<T> extends __Awaited {
   value!: T;
+  __body: (() => boolean) | null = null;
+  __go: (() => void) | null = null;
+  __result: unknown = undefined;
 
   constructor(run?: (resolve: (value?: T | Promise<T>) => void, reject: (reason?: unknown) => void) => void) {
     super();
@@ -4404,6 +4407,26 @@ class Promise<T> extends __Awaited {
     });
     return p;
   }
+  // Of an async function: its body is a closure that returns true when it has
+  // got to an `await` (resume.rs).
+  __start(body: () => boolean): void { this.__body = body; this.__step(); }
+  __returned(v: T | Promise<T>): void { this.__result = v; }
+  __wait(p: __Awaited): void {
+    if (this.__go === null) this.__go = () => this.__step();
+    p.__on(this.__go);
+  }
+  __step(): void {
+    const body = this.__body;
+    if (body === null) return;
+    try {
+      if (body()) return;
+      this.__body = null;
+      this.__resolve(this.__result);
+    } catch (e) {
+      this.__body = null;
+      this.__reject(e);
+    }
+  }
   finally(f?: (() => unknown) | null): Promise<T> {
     const p = new Promise<T>();
     this.__on(() => {
@@ -4424,34 +4447,7 @@ class Promise<T> extends __Awaited {
 }
 type PromiseLike<T> = Promise<T>;
 
-// The promise of an async function. Its body is a closure that returns true
-// when it has got to an `await` (resume.rs).
-class __Async<T> extends Promise<T> {
-  body: (() => boolean) | null = null;
-  go: (() => void) | null = null;
-  result: unknown = undefined;
-
-  __start(body: () => boolean): void { this.body = body; this.__step(); }
-  __promise(): Promise<T> { return this; }
-  __returned(v: T | Promise<T>): void { this.result = v; }
-  __wait(p: __Awaited): void {
-    if (this.go === null) this.go = () => this.__step();
-    p.__on(this.go);
-  }
-  __step(): void {
-    const body = this.body;
-    if (body === null) return;
-    try {
-      if (body()) return;
-      this.body = null;
-      this.__resolve(this.result);
-    } catch (e) {
-      this.body = null;
-      this.__reject(e);
-    }
-  }
-}
-
+function __async_new<T>(): Promise<T> { return new Promise<T>(); }
 function __same(a: unknown, b: unknown): boolean { return a === b; }
 function __promise_new<T>(v: T): Promise<T> {
   const p = new Promise<T>();
