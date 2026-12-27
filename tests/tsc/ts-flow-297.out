@@ -1,0 +1,7 @@
+Boom boom 5 true
+[ 'a echo', '2' ] Echo
+[ 1, 2 ]
+1 Inner { x: 1 }
+2 a
+[ [ 1, 'a' ], [ 2, 'b' ] ]
+2 empty true

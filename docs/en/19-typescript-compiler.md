@@ -108,6 +108,9 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - The `k` of `const { [k]: _, ...rest } = x` has the type of a string literal, or names one of the fields. If only the running program knows which, there is one case for each field (`records.rs`). For types with more than 16 fields this is still an error.
 - The `this` of `function (this: unknown, ...a: A) { return f.apply(this, a); }` can be used if it is only handed on to `f`. A function value has no `this`, so this makes no difference (`hands_on` in `applied.rs`). Any other use of that `this` is still an error.
 - `typeof xs[i] === "function"` tests `undefined` if `i` is past the end of the array. For elements of a union type it used to trap.
+- In `const ts: Token[] = words.map(w => c ? { t: "num", v: 1 } : { t: "op", v: w })`, where the result has to be a union of objects that string literals tell apart, each object that the function gives is made as one of those (`generics.rs`).
+- A class that is a value, as in `new (class extends A { … })()`, is declared before the statement that it is in (`nested.rs`). A class in a function still cannot use the variables of that function.
+- `x[i]` of an `x: number[] | string[]` looks at which array it is and reads from that. Its type is `number | string`.
 - While the type of a variable that begins as `{}` is looked for, guesses of what `yield` and `await` give can be taken back. Doing so in a compile that only lacked a class would never end (`Filled::missing`).
 - A function can use a `const` that is declared after it, as in `const f = () => g(); const g = () => 1;`. Such a constant is declared first, without its value (`desugar.rs`, `early`), and its type is guessed as that of a variable without a type
 - Strings have no `null` in the types, but `x as string` can hold one. Only a program with such a cast pays for the tests (`Spec::null_strings`)

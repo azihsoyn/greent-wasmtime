@@ -639,8 +639,8 @@ impl Lift {
                 }
             }
         }
+        self.expressions(stmts);
         if self.javascript {
-            self.expressions(stmts);
             super::prototypes::classes(stmts);
             later(stmts);
         }
@@ -708,7 +708,7 @@ impl VisitMut for Lift {
         self.within(bound(f), f);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
-        if let (true, ast::ArrowFunctionBody::Expr(e)) = (self.javascript, &mut *f.body) {
+        if let ast::ArrowFunctionBody::Expr(e) = &mut *f.body {
             // `() => class { ... }`
             let mut found = Expressions::default();
             e.visit_mut_with(&mut found);
@@ -1278,6 +1278,18 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
         let mut capture = super::captures::Capture::default();
         m.visit_mut_with(&mut capture);
         lift.names.append(&mut capture.names);
+    }
+    if !javascript {
+        // Those at the top level; `Lift` finds the others.
+        let mut body = Vec::new();
+        for mut i in std::mem::take(&mut m.body) {
+            let mut found = Expressions::default();
+            i.visit_mut_with(&mut found);
+            body.extend(found.classes.into_iter().map(|c| ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c)))));
+            body.push(i);
+            lift.names.append(&mut found.names);
+        }
+        m.body = body;
     }
     m.visit_mut_with(&mut lift);
     take_apart(m, &lift.lifted, javascript.then_some(&bare.0), &mut lift.names);

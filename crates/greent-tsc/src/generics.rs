@@ -416,11 +416,17 @@ impl<'a> Compiler<'a> {
             if !self.in_javascript {
                 self.bind_tables(func, (&f.type_params, &pats), &c.args, &mut env);
             }
-            // A tuple that is expected says that `[a, b]` is one.
+            // A tuple that is expected says that `[a, b]` is one, and a
+            // `{ t: "n"; v: number } | { t: "s"; v: string }` that an object
+            // is one of those.
             if let (Some(h), Some(ret), false) = (hint, &f.return_type, self.in_javascript) {
                 let mut wide = HashMap::new();
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
-                env.extend(wide.into_iter().filter(|(_, t)| matches!(t, Ty::Obj(c) if self.is_tuple(*c) || self.has_tuple(*c))));
+                env.extend(wide.into_iter().filter(|(_, t)| match *t {
+                    Ty::Obj(c) => self.is_tuple(c) || self.has_tuple(c),
+                    Ty::Union(u) => self.members(u).iter().any(|t| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some() && !self.classes[*c].literals.is_empty())),
+                    _ => false,
+                }));
             }
             // What a generic function that returns a function gives, as far as
             // its parameters show it.

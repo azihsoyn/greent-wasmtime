@@ -1973,6 +1973,15 @@ impl<'a> Compiler<'a> {
                     None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
                 }
             }
+            // `x[i]` of a `number[] | string[]`.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_))) => {
+                let all = self.members(u);
+                // What tells whether it was there would be that of one array.
+                let missing = if missing == Missing::Flag { Missing::Undefined } else { missing };
+                self.each_member(func, m.span, obj, all, |this, func, one, _| {
+                    this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(one), ..m.clone() }), missing)
+                })
+            }
             (Ty::Union(u), ast::MemberProp::Computed(_)) if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
@@ -2341,7 +2350,10 @@ local.set $x
         }
         let start = func.code.len();
         func.receiver = super::opt::receiver(&m.obj);
+        // Calls in the object have a type of their own that is expected.
+        let expected = func.expected;
         let obj = self.expr_hint(func, &m.obj, hint)?;
+        func.expected = expected;
         let named;
         let mut p = p;
         if let Ty::Obj(cid) = obj {
