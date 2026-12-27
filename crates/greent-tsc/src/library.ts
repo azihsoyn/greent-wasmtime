@@ -3490,7 +3490,7 @@ function __property(x: unknown, key: string): unknown {
   //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   const kind = __kind(x);
-  if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + key + "')");
+  if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + (key.startsWith("@") && key.endsWith("terator") ? "Symbol(Symbol." + key.slice(1) + ")" : key) + "')");
   if (key === "length") {
     if (typeof x === "string") return x.length;
     if (kind === 6) return __size(x);
@@ -4423,6 +4423,9 @@ type AsyncIterable<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 type AsyncIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 
+// The end of something that is not async takes one more job, as its values do.
+function __asyncDone<T>(out: Promise<IteratorResult<T>>): void { __loop.add(() => out.__fulfill({ value: undefined, done: true })); }
+
 // `for await` over things that are not async.
 class __AsyncFrom<E, T> {
   from: __Iterator<E>;
@@ -4430,7 +4433,7 @@ class __AsyncFrom<E, T> {
   constructor(from: __Iterator<E>, make: (x: E) => Promise<T>) { this.from = from; this.make = make; }
   next(): Promise<IteratorResult<T>> {
     const out = new Promise<IteratorResult<T>>();
-    if (!this.from.__more()) { out.__fulfill({ value: undefined, done: true }); return out; }
+    if (!this.from.__more()) { __asyncDone<T>(out); return out; }
     const make = this.make;
     const p = make(this.from.__value());
     p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: false }); else out.__reject(p.reason); });
@@ -4438,6 +4441,45 @@ class __AsyncFrom<E, T> {
   }
   return(): Promise<undefined> { this.from.__close(); return __promise_new<undefined>(undefined); }
 }
+// `for await` over an `any`.
+class __EachAsync {
+  from: any = undefined;
+  each: __Each | null = null;
+  constructor(x: any) {
+    const make = __kind(x) < 7 && x !== null && x !== undefined ? undefined : x[Symbol.asyncIterator];
+    if (typeof make === "function") this.from = x[Symbol.asyncIterator]();
+    else this.each = new __Each(x);
+  }
+  next(): Promise<IteratorResult<unknown>> {
+    const out = new Promise<IteratorResult<unknown>>(), each = this.each;
+    if (each === null) {
+      const got = __promise_from<unknown>(this.from.next()), more = got.same;
+      const settle = () => {
+        if (more !== null) more();
+        if (got.state !== 1) { out.__reject(got.reason); return; }
+        const r: any = got.value;
+        if (__truthy(r.done)) out.__fulfill({ value: undefined, done: true }); else out.__fulfill({ value: r.value, done: false });
+      };
+      // `out` is `got` with another type: it settles at the same time.
+      got.handled = true;
+      if (got.state !== 0) settle(); else got.same = settle;
+      return out;
+    }
+    if (!each.__more()) { __asyncDone<unknown>(out); return out; }
+    const p = __promise_from<unknown>(each.__value());
+    p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: false }); else out.__reject(p.reason); });
+    return out;
+  }
+  return(): Promise<unknown> {
+    if (this.each === null) return __asyncReturn(this.from);
+    this.each.__close();
+    return __promise_new<unknown>(undefined);
+  }
+}
+function __asyncReturn(from: any): Promise<unknown> {
+  return typeof from.return === "function" ? __promise_from<unknown>(from.return()) : __promise_new<unknown>(undefined);
+}
+function __async_each(x: unknown): __EachAsync { return new __EachAsync(x); }
 function __async_from<E, T>(xs: Iterable<E>, make: (x: E) => Promise<T>): __AsyncFrom<E, T> { return new __AsyncFrom<E, T>(xs[Symbol.iterator](), make); }
 
 // --- Typed arrays. `typed_array.ts` has the class of each, and `typed.rs`

@@ -210,6 +210,18 @@ impl<'a> Compiler<'a> {
                 if next {
                     return Ok(Some(ty));
                 }
+                let array = matches!(self.non_nullish(ty), Ty::Arr(_)) && !matches!(strip(e), ast::Expr::Array(_));
+                let ty = if array && self.loose_arrays(func) {
+                    // It can be null.
+                    let unknown = self.unknown();
+                    self.coerce(func, span, unknown, ty)?;
+                    unknown
+                } else {
+                    self.iterable(func, e, ty)?
+                };
+                if self.is_unknown(ty) && self.loose_arrays(func) {
+                    return self.library_call(func, span, "__async_each", ty, Vec::new(), None).map(Some);
+                }
                 let item = match ty {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
@@ -226,6 +238,9 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &c.args[0].expr)?;
                 if matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("return") || matches!(self.field(k, "return"), Some((_, Ty::Fn(_))))) {
                     return self.accessor(func, span, ty, "return", Vec::new()).map(Some);
+                }
+                if self.is_unknown(ty) && self.loose_arrays(func) {
+                    return self.library_call(func, span, "__asyncReturn", ty, Vec::new(), None).map(Some);
                 }
                 func.emit("drop\nglobal.get $undef");
                 Ok(Some(Ty::Undef))

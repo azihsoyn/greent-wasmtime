@@ -1,0 +1,34 @@
+2
+5
+1
+2
+0
+1
+2
+2
+1
+2
+[ 3 ]
+[ 'a', 'b' ]
+[ 1, 2 ]
+1
+2
+closed
+fin
+caught Cannot read properties of null (reading 'Symbol(Symbol.asyncIterator)')
+caught no
+2
+4
+1
+ret
+stop
+true
+true
+true
+0
+1
+2
+c1 a1 b1 c2 d1 e1 cend a2 b2 d2 e2 bend aend dend eend
+1
+bad
+0

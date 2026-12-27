@@ -1287,3 +1287,9 @@ fn js_regexp_must_matches_node() {
 fn js_object_methods_match_node() {
     run_file("js-object-methods", "js");
 }
+
+/// `for await` over values whose type is not known.
+#[test]
+fn js_for_await_matches_node() {
+    run_file("js-for-await", "js");
+}
