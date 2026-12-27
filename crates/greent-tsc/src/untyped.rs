@@ -255,7 +255,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     super::assigns::rewrite(files);
-    super::by_name::rewrite(files, &own.0);
+    super::by_name::rewrite(files, &super::undeclared::declared(files));
     files.iter_mut().for_each(super::prototypes::classes);
     super::lists::rewrite(files);
     let reflects = super::reflect::rewrite(files);
@@ -265,7 +265,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::function_props::rewrite(files);
     let names = super::class_values::methods(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
-    let mut plainer = Plainer { own: own.0, extended: extended.0, this: super::this::take(files) };
+    let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
     let infer = loop {
@@ -1215,6 +1215,8 @@ impl VisitMut for Types {
 /// `Math.max.apply(null, xs)` as
 /// `Math.max(...xs)`.
 struct Plainer {
+    /// The names of variables, functions and classes.
+    declared: HashSet<String>,
     /// The names that the program itself declares, also those of members.
     own: HashSet<String>,
     /// The names of the classes that others extend.
@@ -1433,13 +1435,13 @@ impl Plainer {
     /// here, 0 for any number.
     fn takes(&self, e: &ast::Expr) -> Option<usize> {
         match e {
-            ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => match &*i.sym {
+            ast::Expr::Ident(i) if !self.declared.contains(&*i.sym) => match &*i.sym {
                 "parseInt" => Some(2),
                 "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" | "atob" | "btoa" => Some(1),
                 _ => None,
             },
             ast::Expr::Member(m) => match &*m.obj {
-                ast::Expr::Ident(o) if !self.own.contains(&*o.sym) => match (&*o.sym, member_prop(m)) {
+                ast::Expr::Ident(o) if !self.declared.contains(&*o.sym) => match (&*o.sym, member_prop(m)) {
                     ("Math", "max" | "min" | "hypot") | ("String", "fromCharCode") => Some(0),
                     ("Math", "atan2" | "pow" | "imul") | ("Number", "parseInt") => Some(2),
                     ("Math", "random") => None,
@@ -1475,7 +1477,7 @@ impl Plainer {
                 ast::Expr::Array(a) if a.elems.is_empty() => "Array",
                 ast::Expr::Object(o) if o.props.is_empty() => "Object",
                 ast::Expr::Member(p) if member_prop(p) == "prototype" => match &*p.obj {
-                    ast::Expr::Ident(i) if !self.own.contains(&*i.sym) => &*i.sym,
+                    ast::Expr::Ident(i) if !self.declared.contains(&*i.sym) => &*i.sym,
                     _ => "",
                 },
                 _ => "",
@@ -1734,7 +1736,7 @@ impl VisitMut for Plainer {
             }
             if let ast::Expr::Ident(i) = &**arg {
                 let what = match &*i.sym {
-                    n if self.own.contains(n) => None,
+                    n if self.declared.contains(n) => None,
                     "globalThis" | "process" | "Intl" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
                     "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
                     | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "Buffer" | "URL" | "URLSearchParams"

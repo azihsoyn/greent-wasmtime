@@ -160,5 +160,14 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     m.visit_mut_with(&mut Functions);
     let mut stmts: Vec<_> = std::mem::take(&mut m.body).into_iter().filter_map(|i| i.stmt()).collect();
     body(&mut stmts, &HashSet::new());
+    // `x = 1` makes a variable if there is none.
+    let Some(span) = stmts.first().map(|s| s.span()) else { return };
+    let decls: Vec<_> = super::undeclared::only_stored(&stmts).into_iter().map(|n| {
+        let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(n.into(), span).into());
+        ast::VarDeclarator { span, name, init: None, definite: false }
+    }).collect();
+    if !decls.is_empty() {
+        stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls, ..Default::default() }))));
+    }
     m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
 }
