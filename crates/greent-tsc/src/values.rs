@@ -66,6 +66,16 @@ impl<'a> Compiler<'a> {
 
     /// The type of `c ? a : b` for `a` and `b` of these types.
     pub(super) fn joined(&self, a: Ty, b: Ty) -> Ty {
+        let ty = self.joined_of(a, b);
+        if matches!(ty, Ty::Union(_)) && (a == Ty::Bool || b == Ty::Bool) && !self.in_javascript {
+            self.note_booleans(ty, true);
+        }
+        ty
+    }
+
+    /// `joined`, where the caller knows whether a boolean is only `false`
+    /// (`note_boolean`).
+    pub(super) fn joined_of(&self, a: Ty, b: Ty) -> Ty {
         let ty = if a.numeric() && b.numeric() {
             if a == b { a } else { Ty::Num }
         } else if self.same_code(a, b) && self.assignable(a, b) {
@@ -195,6 +205,7 @@ impl<'a> Compiler<'a> {
                 Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ty::Null,
                 _ => l,
             },
+            B::LogicalOr => self.non_nullish(self.without_false(now)),
             _ => self.non_nullish(now),
         };
         let x = func.temp(l);
@@ -250,7 +261,10 @@ impl<'a> Compiler<'a> {
         };
         // `{}` is not taken as what `p` is too: its properties are read later.
         let bare = beside.is_some_and(|b| b == r && b != left && matches!(b, Ty::Obj(c) if self.classes[c].fields.is_empty()));
-        let ty = one.unwrap_or_else(|| if bare { self.union_of(vec![left, r]) } else { self.joined(left, r) });
+        let ty = one.unwrap_or_else(|| if bare { self.union_of(vec![left, r]) } else { self.joined_of(left, r) });
+        // The left side of `a && b` is only a result if it is `false`.
+        let parts = [(left, &*b.left), (r, &*b.right)];
+        self.note_boolean(ty, &parts[usize::from(b.op == B::LogicalAnd)..]);
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");
@@ -490,7 +504,9 @@ impl<'a> Compiler<'a> {
             return self.err(e.span(), format!("{} has no properties", self.tn(ty)));
         }
         let rest = if now.is_some_and(|t| t.nullish()) { ty } else { self.non_nullish(now.unwrap_or(ty)) };
-        if optional && (rest != ty || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
+        // `null as unknown as string` is one of its own.
+        let null_string = ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__");
+        if optional && (rest != ty || null_string || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
             let x = func.temp(ty);
             func.emit(&format!("local.tee {x}"));
             self.test_nullish(func, ty, true, true);

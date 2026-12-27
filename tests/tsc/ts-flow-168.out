@@ -1,0 +1,19 @@
+true true x 2 null
+null empty a
+name is null
+n
+{ s: null } [ null ] {"s":null}
+null anull nullb null
+{"s":null,"n":1} [null,"a"] {
+ "m": {
+  "s": null
+ }
+}
+null
+{"name":null} U { name: null }
+[ false, 'string' ] [ true, 'object' ]
+[ 1, 'A', 1 ] [ undefined, undefined, -1 ]
+other
+false false true true false -1
+object false true
+none d e

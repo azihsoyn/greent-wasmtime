@@ -197,6 +197,22 @@ impl<'a> Compiler<'a> {
         if t.elem_types.is_empty() {
             return self.tuple_of(t.span, &[]);
         }
+        // `[T, ...T[]]`, with one element or more, is a `T[]`.
+        if let [first @ .., last] = &t.elem_types[..] {
+            if let (ast::TsType::TsRestType(r), false) = (&*last.ty, first.is_empty()) {
+                let plain = |e: &ast::TsTupleElement| !matches!(&*e.ty, ast::TsType::TsRestType(_) | ast::TsType::TsOptionalType(_));
+                if let (all @ Ty::Arr(k), true) = (self.ty(&r.type_ann)?, first.iter().all(plain)) {
+                    let elem = self.elem(k);
+                    let mut same = !self.is_unknown(elem);
+                    for e in first {
+                        same &= self.ty(&e.ty)? == elem;
+                    }
+                    if same {
+                        return Ok(all);
+                    }
+                }
+            }
+        }
         let mut members = Vec::new();
         for e in &t.elem_types {
             let (ty, optional) = match &*e.ty {

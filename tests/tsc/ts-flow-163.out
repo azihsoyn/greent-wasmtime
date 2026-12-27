@@ -1,0 +1,19 @@
+[ { id: 2, text: 'cup', done: false, due: '2027-01-05' } ] 1 1
+true true true false [ { id: 1, text: 'tea', done: false } ]
+true true [
+  { id: 1, text: 'tea', done: true },
+  { id: 2, text: 'cup', done: false, due: '2027-01-05' }
+] 2
+false {
+  items: [ { id: 3, text: 'x', done: false } ],
+  filter: 'all',
+  nextId: 4
+} [
+  'add:1',    'add:2',
+  'toggle:2', 'filter:2',
+  'undo:2',   'undo:2',
+  'undo:1',   'redo:2',
+  'redo:2',   'edit:2',
+  'clear:0'
+]
+[ 72, 38 ]

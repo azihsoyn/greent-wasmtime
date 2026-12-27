@@ -211,6 +211,11 @@ impl<'a> Compiler<'a> {
         }
         let ty = self.expr(func, e)?;
         let Ty::Union(u) = ty else {
+            if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
+                let [null, string] = ["object", "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
+                func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{string}\nend"));
+                return Ok(Ty::Str);
+            }
             if ty != Ty::Void {
                 func.emit("drop");
             }

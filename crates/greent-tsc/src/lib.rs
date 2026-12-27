@@ -313,9 +313,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             mixed_strings: RefCell::default(),
             left_out: RefCell::default(),
             promise_casts: RefCell::default(),
+            booleans: RefCell::default(),
             nullable: RefCell::default(),
             new_merged: RefCell::new(Vec::new()),
             evolving: HashMap::new(),
+            split: HashSet::new(),
             unsure: Vec::new(),
             postponed: None,
             new_methods: RefCell::new(Vec::new()),
@@ -376,6 +378,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         c.spec.left_out.extend(c.left_out.take());
         let casts: Vec<TyKey> = c.promise_casts.take().into_iter().map(|t| c.ty_key(t)).collect();
         c.spec.promise_casts.extend(casts);
+        let booleans: Vec<(TyKey, bool)> = c.booleans.take().into_iter().map(|(t, can)| (c.ty_key(t), can)).collect();
+        // Where nothing is only `false`, the others do not matter.
+        if booleans.iter().chain(&c.spec.booleans).any(|b| !b.1) {
+            c.spec.booleans.extend(booleans);
+        }
         c.spec.no_char |= c.char_reads.get() == (true, true);
         if c.spec.holes {
             c.spec.nullable.extend(c.nullable.take());
@@ -417,6 +424,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // The error may be that the type of an object is not there yet.
         if out.is_err() && c.spec.made != spec.made {
             spec.made = c.spec.made;
+            continue;
+        }
+        // Or that `false` was taken for a boolean.
+        if out.is_err() && c.spec.booleans != spec.booleans {
+            spec.booleans = c.spec.booleans;
             continue;
         }
         // The error may be that `undefined` was taken for a value.
@@ -518,6 +530,10 @@ struct Spec {
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
     promise_casts: HashSet<TyKey>,
+    /// The unions that the program writes with `false` and no other boolean,
+    /// as in `Plugin | false`, and those with a boolean that can be `true`
+    /// (`Compiler::only_false`).
+    booleans: HashSet<(TyKey, bool)>,
     /// With `holes`, the object, array and function types that the program
     /// joins with `null`, which have the same `Ty` without it.
     nullable: BTreeSet<String>,
@@ -642,6 +658,8 @@ struct Compiler<'a> {
     left_out: RefCell<HashSet<(String, String)>>,
     /// See `Spec::promise_casts`.
     promise_casts: RefCell<Vec<Ty>>,
+    /// See `Spec::booleans`.
+    booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
     nullable: RefCell<BTreeSet<String>>,
     /// Object types that have to be one, for `Spec::merged`.
@@ -649,6 +667,8 @@ struct Compiler<'a> {
     /// The variables of TypeScript that have neither a type nor a value, by
     /// function (or "") and key, with the name of the guess of their type.
     evolving: HashMap<(String, String), String>,
+    /// The guesses of those that were `const`: one value says what they are.
+    split: HashSet<String>,
     /// The guesses of them that were asked for and that nothing is known of.
     unsure: Vec<String>,
     /// The first error after one of them was met: the next compile, which
@@ -1290,6 +1310,9 @@ impl<'a> Compiler<'a> {
         }
         let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&self.strings));
         out.push_str(")\n");
+        if self.spec.null_strings {
+            out = strings::with_nulls(out);
+        }
         Ok(out)
     }
 
@@ -1594,6 +1617,9 @@ impl<'a> Compiler<'a> {
             return Some(self.unknown());
         }
         let guess = evolving_name(&func.name, d.span);
+        if d.definite {
+            self.split.insert(guess.clone());
+        }
         match self.spec.guesses.get(&guess).cloned() {
             Some(key) => {
                 let ty = self.key_ty(&key);
@@ -1615,6 +1641,15 @@ impl<'a> Compiler<'a> {
         self.evolving.get(&(of, key)).is_some_and(|g| self.unsure.contains(g))
     }
 
+    /// Whether variable `target` was a `const` without a type that is given
+    /// its value here: nothing else says what the value should be.
+    fn is_split(&self, func: &Func, target: &ast::Expr) -> bool {
+        let ast::Expr::Ident(i) = strip(target) else { return false };
+        let Some((key, _)) = self.var_key(func, &i.sym) else { return false };
+        let of = if func.binding(&i.sym).is_some() { func.name.clone() } else { String::new() };
+        self.evolving.get(&(of, key)).is_some_and(|g| self.split.contains(g))
+    }
+
     /// Notes that such a variable is given a `got`.
     fn evolve(&mut self, func: &Func, target: &ast::Expr, got: Ty) {
         let ast::Expr::Ident(i) = strip(target) else { return };
@@ -1627,6 +1662,8 @@ impl<'a> Compiler<'a> {
             t => t,
         };
         let known = self.spec.guesses.get(&guess).cloned().map(|k| self.key_ty(&k));
+        // What an async function gives is known one compile later.
+        let known = known.filter(|k| !(self.relearn && self.split.contains(&guess) && *k != got && matches!((k, got), (Ty::Fn(_), Ty::Fn(_)))));
         // It may be unknown only because the variable is.
         if self.unsure.contains(&guess) && self.is_unknown(got) || known.is_some_and(|k| self.assignable(self.union_of(vec![Ty::Undef, k]), got)) {
             return;
@@ -2535,7 +2572,8 @@ impl<'a> Compiler<'a> {
             None => {
                 // What a variable without a type is given says its type.
                 let open = !self.in_javascript && !self.unsure.is_empty() && self.is_unknown(ty) && matches!(strip(&a.right), ast::Expr::Object(_));
-                let hint = Some(ty).filter(|_| !(open && self.evolves(func, &assign_target(a))));
+                let function = !self.split.is_empty() && matches!(strip(&a.right), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+                let hint = Some(ty).filter(|_| !(open && self.evolves(func, &assign_target(a)) || function && self.is_split(func, &assign_target(a))));
                 self.init(func, &a.right, hint, records::Missing::Trap)?
             }
             Some(op) => {
@@ -3166,7 +3204,8 @@ impl<'a> Compiler<'a> {
                 (cons_ty, alt_ty) = (want, want);
             }
         }
-        let ty = if hint == Some(Ty::Opt) && optional(cons_ty) && optional(alt_ty) { Ty::Opt } else { self.joined(cons_ty, alt_ty) };
+        let ty = if hint == Some(Ty::Opt) && optional(cons_ty) && optional(alt_ty) { Ty::Opt } else { self.joined_of(cons_ty, alt_ty) };
+        self.note_boolean(ty, &[(cons_ty, &c.cons), (alt_ty, &c.alt)]);
         cons.push_str(Self::join_code(cons_ty, ty));
         alt.push_str(Self::join_code(alt_ty, ty));
         func.emit(&format!("if (result {})", self.wt(ty)));
@@ -3224,6 +3263,12 @@ impl<'a> Compiler<'a> {
             // of another type.
             (Ty::Fn(_), Ty::Union(u)) if self.members(u).iter().any(|m| matches!(m, Ty::Fn(_)) && *m != want) => {
                 self.take(func, want);
+                Ok(want)
+            }
+            // `name as string` of a `string | null` may still be `null`.
+            (Ty::Str, Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.members(u).contains(&Ty::Null) && self.assignable(got, Ty::Str) => {
+                self.spec.null_strings = true;
+                func.emit("ref.cast (ref null $S)");
                 Ok(want)
             }
             // `(props ?? {}) as Record<string, unknown>`: what is no record yet

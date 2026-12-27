@@ -100,6 +100,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `k === "amount" ? f(e[k]) : ...` の `e[k]` は `e["amount"]` に置き換える（`known_keys.rs`）。`w[kind](v)` は、引数の合うメソッドごとの呼び出しに分け、実行時に名前で選ぶ
 - `{ ... } as const` の表を `Record` を取る関数に渡すと、その場で `Record` を作って渡す。表に書き込む関数を呼んでも、元の表は変わらない（TypeScript の型では、書き込みは普通できない）
 - `{ [k: string]: V; a: A }` や `Record<string, V> & { a: A }`、それと同じ形の interface は、一部のプロパティの型を知っている `Record` になる（`__Named`、`records.rs`）。wasm では `Record<string, V>` と同じ struct なので、どちらがどちらの場所に来ても写さずに渡せる。型の分かっているプロパティは、読むときに変換する
+- 関数は、後ろで宣言する `const` を使える（`const f = () => g(); const g = () => 1;`）。その定数を値なしで先に宣言し（`desugar.rs` の `early`）、型は、型を書いていない変数と同じように推測する
+- 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
+- `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
+- `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

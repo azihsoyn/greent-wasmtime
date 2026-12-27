@@ -69,6 +69,16 @@ pub(super) fn assigns(code: &str, name: &str) -> bool {
     false
 }
 
+/// The module, where strings may be `null` (`Spec::null_strings`): the
+/// functions that compare them look for it.
+pub(super) fn with_nulls(module: String) -> String {
+    const SAME: &str = "  (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))\n";
+    const ONE: &str = "(func $str_is (param $s (ref null $S)) (param $c i32) (result i32)\n";
+    let same = format!("{SAME}  (if (i32.or (ref.is_null (local.get $a)) (ref.is_null (local.get $b))) (then (return (i32.const 0))))\n");
+    let one = format!("{ONE}  (if (ref.is_null (local.get $s)) (then (return (i32.const 0))))\n");
+    module.replacen(SAME, &same, 1).replacen(ONE, &one, 1)
+}
+
 impl Compiler<'_> {
     /// The string types, inside the module's recursive group. A string has
     /// its length, its units, and before these are joined its two parts. A
@@ -187,6 +197,10 @@ impl Compiler<'_> {
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, ty)?;
                 self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
+            }
+            Ty::Str if self.spec.null_strings && !func.name.starts_with("__") => {
+                let (x, lit) = (func.temp(Ty::Str), self.lit_index("null".encode_utf16().collect()));
+                func.emit(&format!("local.tee {x}\nref.is_null\nif (result (ref null $S))\ncall $lit{lit}\nelse\nlocal.get {x}\nend"));
             }
             Ty::Str => {}
             Ty::Int => {

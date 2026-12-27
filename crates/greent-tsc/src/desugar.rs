@@ -361,6 +361,22 @@ pub(super) struct File {
     temps: usize,
     /// The first pattern that cannot be rewritten, and why.
     pub(super) error: Option<(Span, String)>,
+    /// Whether this is TypeScript, where a variable without a type can get
+    /// one from what is stored in it (`Compiler::evolving_type`).
+    pub(super) typed: bool,
+    /// The classes of the file with type parameters.
+    generic: HashSet<String>,
+}
+
+struct Generic<'s>(&'s mut HashSet<String>);
+
+impl Visit for Generic<'_> {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        if c.class.type_params.is_some() {
+            self.0.insert(c.ident.sym.to_string());
+        }
+        c.visit_children_with(self);
+    }
 }
 
 impl File {
@@ -627,15 +643,23 @@ impl File {
 
     /// Variables that functions made before their declaration use are
     /// declared there, and get their value where they were declared.
-    fn early(stmts: &mut Vec<ast::Stmt>) {
+    fn early(&self, stmts: &mut Vec<ast::Stmt>) {
         let mut i = 1;
         while i < stmts.len() {
             let found = match &stmts[i] {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
                     [ast::VarDeclarator { name: ast::Pat::Ident(b), init, .. }] => {
                         let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
-                        let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).map(ann));
-                        first.zip(t).map(|(at, t)| (at, t, b.id.clone(), init.as_deref().cloned()))
+                        // `new Map([["a", 1]])` does not show its type.
+                        let made = matches!(init.as_deref().map(super::strip), Some(ast::Expr::New(n)) if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty())
+                            && matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(&*c.sym)));
+                        let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).filter(|_| !made).map(ann));
+                        let empty = init.as_deref().is_none_or(|e| matches!(super::strip(e), ast::Expr::Array(a) if a.elems.is_empty()));
+                        let found = || stmts[..i].iter().position(|s| super::own_name::used_inside(s, &b.id.sym));
+                        match t {
+                            None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
+                            t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),
+                        }
                     }
                     _ => None,
                 },
@@ -646,7 +670,12 @@ impl File {
                     Some(init) => assign(ast::Expr::Ident(id.clone()), init).map(stmt).expect("a name"),
                     None => ast::Stmt::Empty(ast::EmptyStmt { span: id.span }),
                 };
-                stmts.insert(at, var(ast::VarDeclKind::Let, id, Some(t), None));
+                let definite = t.is_none();
+                let mut first = var(ast::VarDeclKind::Let, id, t, None);
+                if let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut first {
+                    v.decls[0].definite = definite;
+                }
+                stmts.insert(at, first);
                 i += 1;
             }
             i += 1;
@@ -757,6 +786,7 @@ impl VisitMut for File {
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
+        m.visit_with(&mut Generic(&mut self.generic));
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
             let v = match item {
@@ -836,7 +866,7 @@ impl VisitMut for File {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         self.functions(stmts);
         Self::recursive(stmts);
-        Self::early(stmts);
+        self.early(stmts);
         stmts.visit_mut_children_with(self);
     }
 

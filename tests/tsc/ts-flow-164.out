@@ -1,0 +1,12 @@
+[ 'types', 'define', 'report', 'more', 'minify' ] {
+  root: '/src',
+  minify: true,
+  define: { MODE: '"prod"', DEBUG: '0' },
+  ext: [ '.ts', '.js' ]
+}
+done 2 [ [ '.ts', 1 ], [ '.js', 1 ] ]
+{
+  out: { 'a.js': 'if (DEBUG) run( )', 'b.js': 'let x = "prod";//b.ts.map' },
+  stats: { files: 2, bytes: 32, by: Map(2) { '.ts' => 1, '.js' => 1 } }
+}
+5 [ 'types(b.ts)' ] { total: 2 }

@@ -259,6 +259,16 @@ impl<'a> Compiler<'a> {
                 }
                 let null = members.contains(&Ty::Null);
                 let ty = if members.is_empty() { Ty::Void } else { self.union_of(members) };
+                if matches!(ty, Ty::Union(_)) && !self.in_javascript && !(self.at)(u.span).starts_with("library.ts:") {
+                    let no = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Bool(b), .. }) if !b.value);
+                    // `T` can be a boolean too. A union in it has its own note.
+                    let is = |t: &ast::TsType| self.ty(t) == Ok(Ty::Bool);
+                    if u.types.iter().any(|t| is(t) && !no(t)) {
+                        self.note_booleans(ty, true);
+                    } else if u.types.iter().any(|t| no(t)) {
+                        self.note_booleans(ty, false);
+                    }
+                }
                 if null {
                     self.with_null_too(ty);
                 }

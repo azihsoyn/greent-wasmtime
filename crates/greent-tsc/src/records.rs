@@ -772,6 +772,12 @@ impl<'a> Compiler<'a> {
         Ok(r?.0)
     }
 
+    /// The type of the record in a `Record<string, V> | undefined`.
+    fn maybe_record(&self, ty: Ty) -> Option<Ty> {
+        let rest = self.non_nullish(ty);
+        (matches!(ty, Ty::Union(_)) && rest != ty && self.record_value(rest).is_some()).then_some(rest)
+    }
+
     /// Whether a value of this type is one of several objects.
     fn several(&self, ty: Ty) -> bool {
         let Ty::Union(u) = ty else { return false };
@@ -792,6 +798,7 @@ impl<'a> Compiler<'a> {
             for p in &o.props {
                 if let ast::PropOrSpread::Spread(s) = p {
                     let ty = self.type_aside(func, &s.expr)?;
+                    let ty = self.maybe_record(ty).unwrap_or(ty);
                     is |= self.record_value(ty).is_some() || self.is_unknown(ty) || self.has_elements(ty) || self.several(ty);
                 }
             }
@@ -804,6 +811,7 @@ impl<'a> Compiler<'a> {
             let ty = match p {
                 ast::PropOrSpread::Spread(s) => {
                     let ty = self.type_aside(func, &s.expr)?;
+                    let ty = self.maybe_record(ty).unwrap_or(ty);
                     match (self.record_value(ty), ty) {
                         (Some(v), _) => v,
                         (_, t) if self.is_unknown(t) => t,
@@ -857,6 +865,18 @@ impl<'a> Compiler<'a> {
                     let from = format!("%r{}", func.label_ids);
                     func.label_ids += 1;
                     self.bind_local(func, &from, got);
+                    // `...options.define`, which may be `undefined`: nothing.
+                    let maybe = self.maybe_record(got);
+                    let got = maybe.unwrap_or(got);
+                    if maybe.is_some() {
+                        let all = self.expr(func, &ident(&from, span))?;
+                        let x = func.temp(all);
+                        func.emit(&format!("local.tee {x}"));
+                        self.test_nullish(func, all, true, true);
+                        func.emit(&format!("i32.eqz\nif\nlocal.get {x}"));
+                        self.from_union(func, got);
+                        self.bind_local(func, &from, got);
+                    }
                     if let (Some(of), Some(value)) = (self.record_value(got), self.record_value(ty)) {
                         if of != value && self.assignable(value, of) {
                             let wide = self.library_of(func, span, "__recordAs", vec![ident(&from, span)], &[value, of])?;
@@ -864,6 +884,9 @@ impl<'a> Compiler<'a> {
                         }
                         self.expr(func, &this(span))?;
                         self.accessor(func, span, ty, "__copy", vec![arg(ident(&from, span))])?;
+                        if maybe.is_some() {
+                            func.emit("end");
+                        }
                         continue;
                     }
                     let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));

@@ -67,6 +67,13 @@ impl Visit for Later<'_> {
     fn visit_ts_type(&mut self, _: &ast::TsType) {}
 }
 
+/// Whether a function in `s` uses the variable `name` around it.
+pub(super) fn used_inside(s: &ast::Stmt, name: &str) -> bool {
+    let mut later = Later { name, inside: false, found: false };
+    s.visit_with(&mut later);
+    later.found
+}
+
 /// The statement that stores the object, if `v` is to be split.
 fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
     let [d] = v.decls.as_mut_slice() else { return None };

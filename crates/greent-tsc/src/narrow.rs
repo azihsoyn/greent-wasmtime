@@ -444,6 +444,8 @@ impl<'a> Compiler<'a> {
             t if self.discriminated(func, t, negate, so_far).is_some() => {
                 self.discriminated(func, t, negate, so_far).into_iter().collect()
             }
+            // `x !== false`
+            ast::Expr::Bin(b) if self.not_false(func, b, negate, so_far).is_some() => self.not_false(func, b, negate, so_far).into_iter().collect(),
             ast::Expr::Bin(b) => {
                 // `typeof x === "name"`, `x === null` and `x instanceof C`.
                 let (x, keep): (&ast::Expr, Box<dyn Fn(Ty) -> bool>) = if let Some((arg, name, neg)) = typeof_test(b) {
@@ -492,14 +494,73 @@ impl<'a> Compiler<'a> {
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
                 let never_true = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&key));
+                let only_false = !negate && self.known_path(func, so_far, x).is_some_and(|(_, t)| self.only_false(t));
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
-                    Ty::Bool if never_true => false,
+                    Ty::Bool if never_true || only_false => false,
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
             }
+        }
+    }
+
+    /// `x` without its `false`, for a test that says that it is not.
+    fn not_false(&self, func: &Func, b: &ast::BinExpr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        use ast::BinaryOp as B;
+        let differs = if negate { b.op == B::EqEqEq } else { b.op == B::NotEqEq };
+        if !differs || !matches!(strip(&b.right), ast::Expr::Lit(ast::Lit::Bool(l)) if !l.value) {
+            return None;
+        }
+        let (key, now) = self.known_path(func, so_far, &b.left)?;
+        self.only_false(now).then(|| (key, self.without_false(now)))
+    }
+
+    /// Whether a boolean in union `ty` can only be `false`: the program has
+    /// written the type, or one with more members, with `false`, and none of
+    /// these with another boolean.
+    pub(super) fn only_false(&self, ty: Ty) -> bool {
+        let Ty::Union(u) = ty else { return false };
+        if self.in_javascript || self.spec.booleans.is_empty() || self.is_unknown(ty) {
+            return false;
+        }
+        let own = self.members(u);
+        if !own.contains(&Ty::Bool) {
+            return false;
+        }
+        // A value can come from a union with more members, or go into one.
+        let of = |can: bool| {
+            self.spec.booleans.iter().filter(|b| b.1 == can).any(|(k, _)| matches!(self.key_ty(k), Ty::Union(w) if {
+                let all = self.members(w);
+                own.iter().all(|m| all.contains(m)) || can && all.iter().all(|m| own.contains(m))
+            }))
+        };
+        of(false) && !of(true)
+    }
+
+    pub(super) fn without_false(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Union(u) if self.only_false(ty) => self.union_of(self.members(u).into_iter().filter(|m| *m != Ty::Bool).collect()),
+            _ => ty,
+        }
+    }
+
+    /// Notes that `ty` was made of these, of which a boolean may be `true`.
+    pub(super) fn note_boolean(&self, ty: Ty, of: &[(Ty, &ast::Expr)]) {
+        let can = |t: Ty, e: &ast::Expr| match t {
+            Ty::Bool => !matches!(strip(e), ast::Expr::Lit(ast::Lit::Bool(l)) if !l.value),
+            _ => false,
+        };
+        if matches!(ty, Ty::Union(_)) && !self.in_javascript && of.iter().any(|(t, e)| can(*t, e)) {
+            self.note_booleans(ty, true);
+        }
+    }
+
+    pub(super) fn note_booleans(&self, ty: Ty, can: bool) {
+        let mut all = self.booleans.borrow_mut();
+        if !all.contains(&(ty, can)) {
+            all.push((ty, can));
         }
     }
 
