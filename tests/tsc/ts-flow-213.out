@@ -1,0 +1,9 @@
+200 hello 1 [ '/1 200 30ms' ] 2
+403 { error: 'forbidden', need: 'admin', has: [ 'dev' ] } [ '/2 403 30ms' ] 1
+404 { error: 'no user 9' } [ '/9 404 30ms' ] undefined
+400 { error: 'bad id', path: '/x' } [ '/x 400 0ms' ] undefined
+[ 10, 20, 10, 20, 10, 20 ] 9 5 Token(clock)
+cycle: A > B > A
+nothing provides clock
+nothing provides B (for A)
+next() called twice

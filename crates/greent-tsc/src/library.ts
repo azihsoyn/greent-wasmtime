@@ -2675,8 +2675,9 @@ class __Inspector {
       if (state === 0) return "Promise { <pending> }";
       this.seen.push(x);
       this.indent += 2;
-      let at = 6;
-      //%4 at = 9;
+      // `value`, after the fields of `__Awaited`.
+      let at = 7;
+      //%4 at = 10;
       const s = state === 1 ? this.value(__valueAt(x, at), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
       this.indent -= 2;
       this.seen.pop();
@@ -2824,7 +2825,7 @@ class __Inspector {
   key(s: string): string {
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
-      if (!(c === 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && c >= 48 && c <= 57))) return this.escaped(s, "'");
+      if (!(c === 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && c >= 48 && c <= 57))) return this.escaped(s, __quoteOf(s));
     }
     return s === "" ? "''" : s;
   }
@@ -4413,7 +4414,7 @@ class __Loop {
     if (this.rejected.length > 0) {
       const all = this.rejected;
       this.rejected = [];
-      for (const p of all) if (!p.handled) throw p.reason;
+      for (const p of all) if (!(p.root ?? p).handled) throw p.reason;
     }
     if (this.round.length > 0) {
       const t = this.round.shift() as __Timer;
@@ -4572,6 +4573,8 @@ class __Awaited {
   state: number = 0;
   reason: unknown = undefined;
   handled: boolean = false;
+  // The one that this is with another type: `handled` is that one's.
+  root: __Awaited | null = null;
   // Whether it has got its value, perhaps another promise that is pending.
   locked: boolean = false;
   waits: (() => void)[] | null = null;
@@ -4588,7 +4591,7 @@ class __Awaited {
   __any(): unknown { return undefined; }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
-    this.handled = true;
+    (this.root ?? this).handled = true;
     //%4 if (this.made) { __loop.add(job); return; }
     //%4 __lock(this.home.at + 236);
     //%4 const settled = this.state !== 0;
@@ -4646,7 +4649,7 @@ class __Awaited {
     this.locked = true;
     this.state = 2;
     this.reason = e;
-    if (!this.handled) __loop.rejected.push(this);
+    if (!(this.root ?? this).handled) __loop.rejected.push(this);
     this.__settled();
   }
 }
@@ -4813,7 +4816,7 @@ function __setAs<K, A>(from: Set<A> | null): Set<K> | null {
 // `p` with another type for its value.
 function __promise_as<T>(p: __Awaited): Promise<T> {
   const out = new Promise<T>();
-  p.handled = true;
+  out.root = p.root ?? p;
   //%4 if (!p.__first()) { out.__adopt(p); return out; }
   if (p.state !== 0) { out.__adopt(p); return out; }
   const more = p.same;
@@ -4892,6 +4895,16 @@ function __Promise_allSettled<T>(ps: __Awaited[]): Promise<PromiseSettledResult<
   if (left === 0) finish();
   for (const p of ps) p.__on(() => { if (--left === 0) finish(); });
   return out;
+}
+// Of promises of different types: `make` gives the tuple.
+function __settled_tuple<T>(ps: __Awaited[], make: (ps: __Awaited[]) => T): Promise<T> {
+  const out = new Promise<T>();
+  let left = ps.length;
+  for (const p of ps) p.__on(() => { if (--left === 0) out.__fulfill(make(ps)); });
+  return out;
+}
+function __settled_one<T>(p: __Awaited): PromiseSettledResult<T> {
+  return p.state === 1 ? { status: "fulfilled", value: p.__any() as T } : { status: "rejected", reason: p.reason };
 }
 class AggregateError extends Error {
   errors: unknown[];
@@ -5055,7 +5068,7 @@ class __EachAsync {
         if (__truthy(r.done)) out.__fulfill({ value: undefined, done: true }); else out.__fulfill({ value: r.value, done: false });
       };
       // `out` is `got` with another type: it settles at the same time.
-      got.handled = true;
+      out.root = got.root ?? got;
       //%4 if (!got.__first()) { settle(); return out; }
       if (got.state !== 0) settle(); else got.same = settle;
       //%4 __unlock(got.home.at + 236);

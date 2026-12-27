@@ -212,6 +212,11 @@ pub(super) fn types(body: &mut [ast::ModuleItem]) {
     body.iter_mut().for_each(|i| i.visit_mut_with(&mut Signatures));
 }
 
+/// The type that is written for a plain parameter.
+pub(super) fn annotation(p: &ast::Pat) -> Option<&ast::TsType> {
+    p.as_ident()?.type_ann.as_ref().map(|t| &*t.type_ann)
+}
+
 /// The names of variables and parameters.
 #[derive(Default)]
 struct Bound(HashSet<String>);

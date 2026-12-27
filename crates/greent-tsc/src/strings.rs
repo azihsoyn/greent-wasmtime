@@ -439,7 +439,7 @@ impl Compiler<'_> {
     /// A number; `absent` where the argument is `undefined`.
     fn num_arg(&mut self, func: &mut Func, a: &ast::ExprOrSpread, absent: &str) -> R<()> {
         match self.expr(func, &a.expr)? {
-            t if self.is_unknown(t) => {
+            t if self.is_unknown(t) || !self.in_javascript && (t == Ty::Opt || t == self.optional(Ty::Num)) => {
                 let x = match absent {
                     "inf" => f64::INFINITY,
                     n => n.parse().expect("it is a number"),

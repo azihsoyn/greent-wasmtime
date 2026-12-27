@@ -1047,6 +1047,12 @@ impl<'a> Compiler<'a> {
         if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
             return self.expr_hint(func, &a.expr, hint);
         }
+        // `(r.next(), { kind: "hr" })`
+        if let (Some(_), ast::Expr::Seq(s), false) = (hint, super::strip(e), self.in_javascript) {
+            let (last, rest) = s.exprs.split_last().expect("a sequence has expressions");
+            rest.iter().try_for_each(|e| self.effect(func, e))?;
+            return self.expr_hint(func, last, hint);
+        }
         // `if (x === undefined) add(y);` after `const x = xs[i], y = ys[i];`
         if let (Some(h), ast::Expr::Ident(i), false) = (hint, super::strip(e), self.in_javascript) {
             if func.past_end.contains(&*i.sym) && !self.takes_undefined(h) {
@@ -1599,6 +1605,22 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        // `xs[0].text` after `xs[0].kind === "text"`.
+        let element = match &m.prop {
+            ast::MemberProp::Computed(_) if !func.raw && !func.narrow.is_empty() => self.member_path(func, m).filter(|(k, _)| k.ends_with(']')),
+            _ => None,
+        };
+        let got = self.member_as_it_is(func, m)?;
+        match element.map(|(k, ty)| (func.narrowed(&k), ty)) {
+            Some((Some(t), ty)) if ty == got => {
+                self.from_union(func, t);
+                Ok(t)
+            }
+            _ => Ok(got),
+        }
+    }
+
+    fn member_as_it_is(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
         let raw = std::mem::take(&mut func.raw);
         let missing = std::mem::take(&mut func.missing);
         // `C.name`, where `C` has no such member of its own.

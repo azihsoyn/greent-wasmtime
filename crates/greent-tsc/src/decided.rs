@@ -40,6 +40,12 @@ impl Compiler<'_> {
                     None => self.decided(func, &b.right).filter(|r| *r == ends && quiet(&b.left)),
                 }
             }
+            // `o.short` where this `T extends { short?: string }` has none.
+            ast::Expr::Member(m) => self.lacks(func, m).then_some(false),
+            ast::Expr::Bin(b) if matches!(b.op, B::EqEqEq | B::NotEqEq) && matches!(strip(&b.right), ast::Expr::Ident(i) if i.sym == *"undefined") && matches!(strip(&b.left), ast::Expr::Member(_)) => {
+                let ast::Expr::Member(m) = strip(&b.left) else { unreachable!("looked at above") };
+                self.lacks(func, m).then_some(b.op == B::EqEqEq)
+            }
             ast::Expr::Bin(b) if b.op == B::InstanceOf => {
                 let ast::Expr::Ident(name) = &*b.right else { return None };
                 let never = match self.type_of_path(func, &b.left)? {
@@ -112,6 +118,13 @@ impl Compiler<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the type of `x` in `x.a` has no `a`.
+    fn lacks(&mut self, func: &mut Func, m: &ast::MemberExpr) -> bool {
+        let Some(name) = super::objects::field_name(&m.prop) else { return false };
+        let Some(Ty::Obj(c)) = self.type_of_path(func, &m.obj) else { return false };
+        matches!(self.classes[c].object, Some(Object::Shape(_))) && !self.is_tuple(c) && self.field(c, &name).is_none() && matches!(self.type_aside(func, &ast::Expr::Member(m.clone())), Ok(Ty::Undef))
     }
 
     /// The type of `x` or `x.a`, which nothing happens in reading. `None` if

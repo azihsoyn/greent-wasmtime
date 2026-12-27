@@ -225,6 +225,34 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `{ port: ... }` of `command({ name: "x", options: { port: ... } })` for
+    /// a `c: Command<O>` with `options: O`.
+    fn held_table<'e>(&self, param: &ast::Pat, arg: &'e ast::ExprOrSpread, of: &str) -> Option<&'e ast::Expr> {
+        let (ast::Pat::Ident(b), None, ast::Expr::Object(o)) = (param, arg.spread, super::strip(&arg.expr)) else { return None };
+        let (name, args) = named(&b.type_ann.as_ref()?.type_ann)?;
+        let at = args.iter().position(|a| is_name(a, of))?;
+        let (types, members) = match (self.generic_objects.get(name), self.aliases.get(name)) {
+            (Some(g), _) => (g.type_params, g.members),
+            (None, Some(a)) => match strip_ts(&a.type_ann) {
+                ast::TsType::TsTypeLit(l) => (&a.type_params, &l.members[..]),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let own = types.iter().flat_map(|t| &t.params).nth(at)?;
+        let key = members.iter().find_map(|m| match m {
+            ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &own.name.sym)) => p.key.as_ident(),
+            _ => None,
+        })?;
+        o.props.iter().find_map(|p| match p {
+            ast::PropOrSpread::Prop(p) => match &**p {
+                ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some(&*key.sym) => Some(&*kv.value),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// The type of `{ port: { type: "number" } }` for a `T extends
     /// Record<string, { type: "number" | "string" }>` or a `const T`: its
     /// literals keep their types.
@@ -234,8 +262,16 @@ impl<'a> Compiler<'a> {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
             };
-            let Some(i) = params.iter().position(of) else { continue };
-            let Some(ast::ExprOrSpread { spread: None, expr }) = args.get(i) else { continue };
+            let expr = match params.iter().position(of) {
+                Some(i) => match args.get(i) {
+                    Some(ast::ExprOrSpread { spread: None, expr }) => &**expr,
+                    _ => continue,
+                },
+                None => match params.iter().zip(args).find_map(|(q, a)| self.held_table(q, a, &p.name.sym)) {
+                    Some(expr) => expr,
+                    None => continue,
+                },
+            };
             let ast::Expr::Object(o) = super::strip(expr) else { continue };
             // `emit({ op: "char", test: (c) => ... })` for an `O extends Op`:
             // the one of `Op` that it is, if that has all of the fields.
@@ -674,6 +710,17 @@ impl<'a> Compiler<'a> {
                 return Ok(!literals.is_empty());
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
+            // `{ required: true } | { default: unknown }`
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))
+                if matches!(ty, Ty::Obj(_)) && u.types.iter().all(|t| matches!(strip_ts(t), ast::TsType::TsTypeLit(_))) =>
+            {
+                for t in &u.types {
+                    if self.extends(ty, literals, t, found)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             ast::TsType::TsArrayType(a) => return elem(&a.elem_type, found),
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => return self.extends(ty, literals, &o.type_ann, found),
             ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) => {
@@ -873,8 +920,9 @@ impl<'a> Compiler<'a> {
         let got = self.members_of(g, Span::default())?;
         Ok(self.members_of(w, Span::default())?.iter().all(|m| match got.iter().find(|o| o.name == m.name) {
             Some(o) => m.literals.is_empty() || !o.literals.is_empty() && o.literals.iter().all(|l| m.literals.contains(l)),
-            None => self.takes_undefined(m.ty),
-        }))
+            // `{ default: unknown }` needs the field, whatever it holds.
+            None => self.takes_undefined(m.ty) && !self.always_there(w, &m.name),
+        }) && !self.members_of(w, Span::default())?.iter().any(|m| self.is_unknown(m.ty) && self.always_there(w, &m.name) && got.iter().any(|o| o.name == m.name && self.takes_undefined(o.ty) && !self.is_unknown(o.ty) && !self.always_there(g, &m.name))))
     }
 
     /// The tuple type `[A, B]`.

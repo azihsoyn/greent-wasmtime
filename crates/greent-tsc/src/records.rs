@@ -1208,6 +1208,22 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &x.expr)?;
                 return self.library_call(func, c.span, "__fromNumbered", ty, Vec::new(), None).map(Some);
             }
+            // `[string, number][]` where a `Record<string, number | string>` is
+            // expected: a record of numbers first.
+            let want = func.expected.filter(|(at, _)| *at == c.span && !self.in_javascript).and_then(|(_, h)| self.record_value(h));
+            let value = match ty {
+                Ty::Arr(k) => match self.elem(k) {
+                    Ty::Obj(t) if self.is_tuple(t) && matches!(self.field(t, "0"), Some((_, Ty::Str))) => self.field(t, "1").map(|f| f.1),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(to), Some(from)) = (want, value.map(|t| if t == Ty::Int { Ty::Num } else { t })) {
+                if to != from && !self.is_unknown(from) && !matches!(strip(&x.expr), ast::Expr::Array(_)) && self.assignable(to, from) {
+                    let made = self.library_of(func, c.span, "__Object_fromEntries", vec![(*x.expr).clone()], &[from])?;
+                    return self.with_value(func, c.span, made, |this, func, r| this.library_of(func, c.span, "__recordAs", vec![r], &[to, from])).map(Some);
+                }
+            }
             if !matches!(ty, Ty::Arr(_)) && self.iterated(ty).is_some() {
                 let all = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
                 let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: vec![Some(all)] });

@@ -334,6 +334,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             consts: HashMap::new(),
             assigned_inside: HashSet::new(),
             top_groups: Vec::new(),
+            steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
             stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
             no_class: &no_class,
             generic_objects: HashMap::new(),
@@ -634,6 +635,8 @@ struct Compiler<'a> {
     /// Names that functions assign, for top-level variables (`narrow.rs`).
     /// The constants at the top that hold a group of a match (`patterns.rs`).
     top_groups: Vec<String>,
+    /// Arguments that are arrays which never change (`read_only.rs`).
+    steady: HashSet<u32>,
     /// The fields that the program stores into (`instances.rs`).
     stored_fields: HashSet<String>,
     assigned_inside: HashSet<String>,
@@ -3161,6 +3164,16 @@ impl<'a> Compiler<'a> {
                         got = self.fresh_as(func, &a.expr, true, want, got)?;
                     }
                 }
+                // `Object.fromEntries(all) as Record<string, number>`: nothing
+                // else has the record, so it can become another one.
+                if let (Some(to), Some(from), false) = (self.record_value(want), self.record_value(got), self.in_javascript) {
+                    let made = matches!(strip(&a.expr), E::Call(c) if is_member(&c.callee, "Object", "fromEntries"));
+                    if made && want != got && self.is_unknown(from) && !self.is_unknown(to) && !func.name.starts_with("__") {
+                        let from = [to, from];
+                        self.with_value(func, a.span, got, |this, func, x| this.library_of(func, a.span, "__recordAs", vec![x], &from))?;
+                        return Ok(want);
+                    }
+                }
                 self.cast(func, a.span, want, got)
             }
             E::TsConstAssertion(a) => {
@@ -3376,6 +3389,14 @@ impl<'a> Compiler<'a> {
                 Ok(want)
             }
             _ if self.other_function(want, got) => {
+                self.take(func, want);
+                Ok(want)
+            }
+            // `providers.get(key) as Provider<T> | undefined` of a
+            // `Provider<any>` (`instances.rs`).
+            _ if !self.in_javascript && self.copied_instance(self.non_nullish(got), self.non_nullish(want)) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
                 self.take(func, want);
                 Ok(want)
             }
@@ -4271,6 +4292,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let got = self.call_one(func, c)?;
+        if !narrow::keeps_elements(c) {
+            narrow::forget_elements(func);
+        }
         self.picked(func, c, got)
     }
 
@@ -4566,7 +4590,7 @@ impl<'a> Compiler<'a> {
                 self.spec.num_params.insert((callee.clone(), i));
             }
             // A default, which is a constant, takes the place of `undefined`.
-            if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
+            if let (Some(value), false) = (defaults[i].filter(|_| args.get(i).is_some()), int || callee.starts_with("__") && func.name.starts_with("__") || self.is_unknown(got) || self.in_javascript) {
                 if self.takes_undefined(got) && !self.takes_undefined(want) && !matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null)) {
                     self.or_constant(func, a.span(), (want, got), value)?;
                     continue;

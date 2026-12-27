@@ -1,0 +1,19 @@
+ANN 31 guest [2,1] 1994 string
+{
+  name: 'Ann',
+  age: 30,
+  role: 'guest',
+  tags: [ 'ab', 'c' ],
+  born: 1994-02-03T00:00:00.000Z,
+  id: 'x1'
+}
+BO 2 guest [] ? number
+5 name: "A" is too short; age: must not be negative; role: expected one of admin|guest; id: expected number, got null; id: expected string, got null
+4 age: expected number, got string; tags[1]: expected string, got number; tags[2]: expected string, got null; extra: unknown key
+1 value: expected object, got null
+1 value: expected object, got array
+{ ok: true, value: [ 2, 4, 6 ] } 12
+{
+  ok: false,
+  issues: [ { path: [], message: 'expected string, got number' } ]
+} { ok: true, value: true }

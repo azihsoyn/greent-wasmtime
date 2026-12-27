@@ -274,7 +274,8 @@ impl<'a> Compiler<'a> {
         // It takes the others in its rest parameter.
         let gathers = got.rest && !want.rest;
         let gathered = |i: usize, t: &Ty| gathers && i + 1 == got.params.len() && matches!(t, Ty::Arr(k) if want.params.iter().skip(i).all(|w| self.assignable(self.elem(*k), *w)));
-        let params = got.params.iter().enumerate().all(|(i, t)| gathered(i, t) || match &given(i) {
+        let both = |i: usize, t: &Ty| want.rest && got.rest && i + 1 == got.params.len() && want.params.get(i).is_some_and(|w| self.other_rest(*w, *t));
+        let params = got.params.iter().enumerate().all(|(i, t)| gathered(i, t) || both(i, t) || match &given(i) {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
             None => self.takes_undefined(*t),
         });
@@ -313,10 +314,17 @@ impl<'a> Compiler<'a> {
         for (from, to) in pairs {
             match (from, to) {
                 (Ty::Fn(g), Ty::Fn(w)) if g != w => self.adapt(w, g),
-                _ if self.is_unknown(from) && !self.is_unknown(to) && to != Ty::Void || self.copied_instance(from, to) => _ = self.take_number(to),
+                _ if self.is_unknown(from) && !self.is_unknown(to) && to != Ty::Void || self.copied_instance(from, to) || self.other_rest(from, to) => _ = self.take_number(to),
                 _ => {}
             }
         }
+    }
+
+    /// `(...ns: number[]) => ...` where a `(...args: any[]) => ...` is wanted:
+    /// each call makes a new array, so it can become another one.
+    fn other_rest(&self, want: Ty, got: Ty) -> bool {
+        let (Ty::Arr(w), Ty::Arr(g)) = (want, got) else { return false };
+        !self.in_javascript && w != g && self.is_unknown(self.elem(w)) && !self.is_unknown(self.elem(g))
     }
 
     /// `convert` in an adapter, where an `unknown` can hold something of
@@ -326,6 +334,9 @@ impl<'a> Compiler<'a> {
             let mut f = Func::new("", Kind::Plain, Ty::Void);
             self.take(&mut f, to);
             return f.code;
+        }
+        if self.other_rest(from, to) && self.takes.borrow().contains(&to) {
+            return format!("{}{}", self.convert(from, self.unknown()), self.given(self.unknown(), to));
         }
         self.convert(from, to)
     }

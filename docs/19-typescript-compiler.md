@@ -123,6 +123,15 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `` S extends `${string}:${infer N}` `` の `S` の中身をコンパイラーが覚えていないとき、`N` はどんな文字列でもよいとみなす。`{ [K in N]: string }` は `Record<string, string>` になる
 - `Handler<any>[]` に入れた `(e: Event<User>) => …` を呼ぶと、`Event<any>` は `Event<User>` の写しになる（`instances.rs`）。書き込みが失われないように、プログラムがその型のフィールドのどれかに書き込むときは写さず、これまでどおりトラップする
 - `T[]` は `any[]` として使えない。写しになり、`push` や `sort` が元に届かないから。`(rows: Order[]) => …` を `(rows: any[]) => any[]` として使うこともできない。`any` なら使える
+- 例外は、`deps: readonly Target<any>[]` のように `readonly` と書かれた引数に、プログラムがどこでも変えない配列の変数を渡すとき。写しができるが、変わらないので違いは見えない（`read_only.rs`）。`Target<number>` の要素は、`Target<any>` として代入できて、そのフィールドに書き込む所がないときだけ
+- `providers.get(key) as Provider<T>` のような、`any` のインスタンスから別のインスタンスへの型変換も写しになる。条件は `Handler<any>` と同じ
+- `(...ns: number[]) => …` は `(...args: any[]) => …` として使える。残余引数の配列は呼び出しごとに新しいので、写してよい
+- `xs[0].kind === "text"` のあと、`xs[0]` はその種類として読める。配列を変えるかもしれない呼び出しや、`xs[i] = …` のあとは忘れる
+- `T` が `Token<T>` のような総称クラスの引数から決まるとき、期待される型が広くても `T` は変えない
+- `Promise<number>` を `Promise<unknown>` として `Map` などに入れると別の Promise になるが、受け手が付いているかは 2 つで 1 つと数える。以前は、処理した拒否が「処理されていない」としてプログラムを止めていた
+- 型の違う Promise の `Promise.allSettled([a, b])` は、`Promise.all` と同じく組（タプル）を返す
+- `T extends { default: unknown }` は、`T` に `default` が必ずあるときだけ成り立つ。`command({ options: { port: { kind: "number" } } })` の `options: O` のように、引数の型の中にある `O` でもリテラルの型が残る
+- `o.short ? a : b` で、`o` の型引数に `short` が無ければ、`a` はコンパイルしない（`decided.rs`）
 - `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
 - `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
 - 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）

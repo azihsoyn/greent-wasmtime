@@ -1,0 +1,17 @@
+<h1 id="guide-to-greent">Guide to <i>greent</i></h1>
+<p>Some <b>bold and *nested</b>* text with <code>a &lt; b</code> and a <a href="https://x.org/?a=1&amp;b=2">link</a>.</p>
+<h2 id="use">Use</h2>
+<ol><li>one</li><li><p>two</p>
+<ul><li>deep</li><li><code>er</code></li></ul></li></ol>
+<h2 id="use-1">Use</h2>
+<hr>
+<pre><code class="ts">const x = &quot;&lt;b&gt;&quot;;</code></pre>
+<table><tr><th align=left>n</th><th align=right>v</th></tr><tr><td align=left>a</td><td align=right>1</td></tr><tr><td align=left><b>b</b></td><td align=right>2</td></tr></table>
+<h3 id="end">End</h3>
+[{"id":"guide-to-greent","title":"Guide to greent","kids":[{"id":"use","title":"Use","kids":[]},{"id":"use-1","title":"Use","kids":[{"id":"end","title":"End","kids":[]}]}]}]
+h,p,h,list,h,hr,code,table,h {
+  kind: 'h',
+  level: 1,
+  text: [ 'Guide to ', { tag: 'i', kids: [Array] } ],
+  id: 'guide-to-greent'
+} [ 'left', 'right' ]

@@ -124,6 +124,15 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - If the compiler does not keep the text of `S` in `` S extends `${string}:${infer N}` ``, `N` can be any string, and `{ [K in N]: string }` is a `Record<string, string>`
 - A call of an `(e: Event<User>) => …` that is stored in a `Handler<any>[]` gets a copy of the `Event<any>` as an `Event<User>` (`instances.rs`). So that no store is lost, there is no copy if the program stores into any of the fields of that type. The call traps then, as it did before
 - A `T[]` cannot be used as an `any[]`: it would be a copy, and `push` or `sort` would not reach the original. For the same reason, an `(rows: Order[]) => …` cannot be used as a `(rows: any[]) => any[]`. An `any` works
+- The exception is a parameter that is written as `readonly`, such as `deps: readonly Target<any>[]`, for a variable with an array that the program changes nowhere. It gets a copy, but nobody can see a difference (`read_only.rs`). Elements of type `Target<number>` must be assignable to `Target<any>`, and the program must not store into the fields of that type
+- A cast from an instance of `any` to another one, such as `providers.get(key) as Provider<T>`, also makes a copy, under the same condition as for a `Handler<any>`
+- An `(...ns: number[]) => …` can be used as an `(...args: any[]) => …`. Each call makes a new array for the rest parameter, so it can be copied
+- After `xs[0].kind === "text"`, `xs[0]` can be read as that kind. This is forgotten after a call that may change an array, and after `xs[i] = …`
+- If `T` is known from an argument of a generic class such as `Token<T>`, a wider type that is expected does not change it
+- A `Promise<number>` that is put into a `Map` as a `Promise<unknown>` becomes another promise, but the two count as one when the runtime looks for a handler. Before, a rejection that was handled could end the program as an unhandled one
+- `Promise.allSettled([a, b])` of promises of different types gives a tuple, as `Promise.all` does
+- `T extends { default: unknown }` holds only if `T` always has a `default`. The literals of a table keep their types also where `O` is inside of the type of the parameter, such as `options: O` in `command({ options: { port: { kind: "number" } } })`
+- In `o.short ? a : b`, `a` is not compiled if the type argument of `o` has no `short` (`decided.rs`)
 - A `() => Promise<number>` can be a `() => Promise<unknown>`: the promise is converted when the function returns it (`promise_as`, `promises.rs`). `Spec` remembers which conversions a program needs. A `Promise<number>[]` cannot be a `Promise<unknown>[]` yet
 - `const api = { a() { api.b(); } }` without a type gets it from the literal, and what its functions say of `api` follows in the next compile (`own_name.rs`)
 - `(p ?? {}) as Record<string, unknown>` of an object that is no record is a copy, so a store into it does not change `p`

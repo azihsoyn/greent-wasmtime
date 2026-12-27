@@ -1,0 +1,6 @@
+// Records made by `Object.fromEntries`.
+{ type V = number | string | null; const f = <T extends { [K in keyof T]: V }>(o: T) => Object.fromEntries(Object.entries(o)) as Record<string, V>; console.log(f({ a: 1, b: "x", c: null })); }
+{ const o: object = { a: 1, b: 2 }; const r = Object.fromEntries(Object.entries(o)) as Record<string, number>; console.log(r, r.a + r.b); }
+{ const m = new Map<string, unknown>([["a", 1]]); const r = Object.fromEntries(m) as Record<string, number>; r.b = 2; console.log(r, r.a + r.b); const s: Record<string, number> = Object.fromEntries(m) as any; console.log(s); }
+{ type V = number | string; const r = Object.fromEntries(Object.entries({ a: 1, b: 2 })) as Record<string, V>; r.c = "x"; console.log(r); const s: Record<string, V> = Object.fromEntries(Object.entries({ a: 1 })); console.log(s); const m = new Map([["k", 1]]); const t: Record<string, V> = Object.fromEntries(m); console.log(t); const u: Record<string, V> = Object.fromEntries([["q", 1] as [string, number]]); console.log(u); }
+{ type V = number | string; const f = (rows: { id: number }[]) => rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => ["t." + k, v])) as Record<string, V>); console.log(f([{ id: 1 }])); }

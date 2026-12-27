@@ -1,0 +1,8 @@
+1 link,part0,part1,part2,part3,part4,part5,size,src,tokens | lint | docs,site
+0 rejected skipped because of lint { tokens: 2800, hash: '10e30278' }
+RangeError: line 33 is too long
+true true
+2 link,part0,part1,part2,part3,part4,part5,size,src,tokens | lint | docs,site
+10 rejected skipped because of lint { tokens: 2800, hash: '10e30278' }
+RangeError: line 33 is too long
+true true
