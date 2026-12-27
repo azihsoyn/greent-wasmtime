@@ -39,6 +39,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 1000;
 /// Tables of all instances: a component's core instances have one each or none,
 /// often two or three in all, for `MAX_CONCURRENT_REQUESTS` instances.
 const POOL_TABLES: u32 = 4000;
+/// Bytes of a memory and of a table that stay resident for the next request.
+const KEEP_MEMORY: usize = 64 << 10;
+const KEEP_TABLE: usize = 16 << 10;
 const LISTEN_BACKLOG: u32 = 4096;
 /// Every instance yields to the other requests on its thread this often
 /// (greent's preemption tick).
@@ -496,6 +499,14 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     let mut pool = wasmtime::PoolingAllocationConfig::default();
     // Core instances are only counted, not preallocated.
     pool.total_core_instances(u32::MAX).total_tables(POOL_TABLES);
+    // Giving a request's pages back to the OS interrupts every core that runs
+    // greent, so the pages it wrote are restored in place instead. Only where
+    // the kernel can list those pages (Linux 6.7).
+    if wasmtime::PoolingAllocationConfig::is_pagemap_scan_available() {
+        pool.linear_memory_keep_resident(KEEP_MEMORY)
+            .table_keep_resident(KEEP_TABLE)
+            .pagemap_scan(wasmtime::Enabled::Auto);
+    }
     config.allocation_strategy(pool.clone());
     // A long request would otherwise keep its thread until it finishes, and
     // the requests queued behind it wait (Wasmtime serve does this only with
