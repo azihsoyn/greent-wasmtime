@@ -18,7 +18,7 @@ const SHARED: &str = "__sharedState";
 const RUNTIME: &str = "
 ;; The block of this thread: 0 to 8191 of the memory for the main thread.
 ;; 200 the lock of its inbox, 204 whether something was posted to it,
-;; 212 the next free block, 228 whether `Atomics.notify` woke it, 224 (of the main thread's) the lock for memory
+;; 212 the next free block, 236 the lock of the promises that it made, 228 whether `Atomics.notify` woke it, 224 (of the main thread's) the lock for memory
 ;; from 65536 on, 256 to 511 what threads that wait for a `Mutex` wait on. Of the main thread's block also: 208 the first
 ;; free block, 216 how many were made, 220 a lock for these and for
 ;; `__sharedState`.

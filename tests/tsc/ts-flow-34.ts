@@ -1,0 +1,1 @@
+const xs = [1, 2], ss = ["a"], os = [{ a: 1 }], s = "ab"; console.log(xs[0], xs[7], xs[-1], ss[3], os[1], s[5], s[1], os[0]); console.log(`${xs[9]} ${ss[0]} ${ss[1]} ${s[3]} ${xs[1]}`); const f = (i: number) => `${xs[i]}`; console.log(f(0), f(5)); const e: number[] = []; console.log(e[0], e.length);

@@ -1,0 +1,3 @@
+Promise { <pending> } Promise { 5 }
+Promise { { a: 1 } } 1 f 1
+3

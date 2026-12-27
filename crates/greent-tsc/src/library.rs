@@ -112,6 +112,42 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// What `flat(depth)` of an array of `elem` has in it.
+    fn flat_elem(&mut self, elem: Ty, depth: f64) -> Option<Ty> {
+        let members = |me: &Self, t: Ty| if let Ty::Union(u) = t { me.members(u) } else { vec![t] };
+        let mut now = members(self, elem);
+        let (mut seen, mut left) = (Vec::new(), depth);
+        while left > 0.0 && now.iter().any(|t| matches!(t, Ty::Arr(_))) {
+            let mut next = Vec::new();
+            for t in now {
+                match t {
+                    // An array of itself has nothing new.
+                    Ty::Arr(_) if depth.is_infinite() && seen.contains(&t) => {}
+                    Ty::Arr(k) => {
+                        seen.push(t);
+                        next.extend(members(self, self.elem(k)));
+                    }
+                    t => next.push(t),
+                }
+            }
+            next.dedup();
+            now = next;
+            left -= 1.0;
+        }
+        (!now.is_empty()).then(|| self.union_of(now))
+    }
+
+    /// The call of a library function that makes an array of `to`.
+    pub(super) fn library_call_as(&mut self, func: &mut Func, span: Span, name: &str, first: Ty, args: Vec<ast::ExprOrSpread>, to: Ty) -> R<Ty> {
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        env.insert("%to".into(), to);
+        self.type_env.borrow_mut().push(env);
+        let to = ast::TsTypeParamInstantiation { span, params: vec![Box::new(type_named("%to", span))] };
+        let r = self.library_call(func, span, name, first, args, Some(&to));
+        self.type_env.borrow_mut().pop();
+        r
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
@@ -178,18 +214,37 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+        if let ("flat", false, Some(depth)) = (method, spread || self.loose_arrays(func), flat_depth(args)) {
+            if depth < 1.0 {
+                return self.library_call(func, c.span, "__array_slice", ty, Vec::new(), None);
+            }
+            let to = self.flat_elem(elem, depth);
+            if depth > 1.0 || !matches!(elem, Ty::Arr(_)) {
+                let Some(to) = to else { return self.err(c.span, "the type of this `flat` is not known") };
+                let args = vec![arg(number(depth, c.span))];
+                return self.library_call_as(func, c.span, "__array_flatAs", ty, args, to);
+            }
+        }
+        if let ("flatMap", [f], false, false) = (method, &args[..], spread, self.in_javascript) {
+            let (code, scopes) = (func.code.len(), func.scopes.len());
+            let e = match self.library_call(func, c.span, "__array_flatMap", ty, args.clone(), None) {
+                Ok(ty) => return Ok(ty),
+                Err(e) => e,
+            };
+            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
+            func.code.truncate(code);
+            func.scopes.truncate(scopes);
+            let call = |obj: ast::Expr, name: &str, args: Vec<ast::ExprOrSpread>| {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span));
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(obj), prop })));
+                ast::Expr::Call(ast::CallExpr { span: c.span, callee, args, ..Default::default() })
+            };
+            return self.with_value(func, c.span, ty, |this, func, x| this.expr(func, &call(call(x, "map", vec![f.clone()]), "flat", Vec::new()))).map_err(|_| e);
+        }
         if let ("filter", [f]) = (method, &args[..]) {
             if let Some(to) = self.filtered(func, &f.expr, elem)? {
                 self.library_call(func, c.span, "__array_filter", ty, args.clone(), None)?;
-                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
-                env.insert("%to".into(), to);
-                self.type_env.borrow_mut().push(env);
-                let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("%to".into(), c.span));
-                let to = ast::TsType::TsTypeRef(ast::TsTypeRef { span: c.span, type_name: name, type_params: None });
-                let to = ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(to)] };
-                let r = self.library_call(func, c.span, "__array_filterAs", ty, Vec::new(), Some(&to));
-                self.type_env.borrow_mut().pop();
-                return r;
+                return self.library_call_as(func, c.span, "__array_filterAs", ty, Vec::new(), to);
             }
         }
         if let ("find" | "findLast", [f], false) = (method, &args[..], spread) {
@@ -207,7 +262,15 @@ impl<'a> Compiler<'a> {
         }
         // `sort(f)` for an `f` that may be `undefined`.
         if let ("sort" | "toSorted", [f]) = (method, &args[..]) {
-            let ty_f = if spread || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) { Ty::Num } else { self.type_aside(func, &f.expr)? };
+            let ty_f = if spread || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+                Ty::Num
+            } else {
+                match self.type_aside(func, &f.expr) {
+                    // `sort(by((x) => x.v))` takes its types from the array.
+                    Err(_) if !self.in_javascript && matches!(strip(&f.expr), ast::Expr::Call(_)) => Ty::Num,
+                    t => t?,
+                }
+            };
             if ty_f == Ty::Undef || self.is_unknown(ty_f) {
                 return self.library_call(func, c.span, &format!("__array_{method}By"), ty, args.clone(), None);
             }
@@ -232,7 +295,7 @@ impl<'a> Compiler<'a> {
             ("toSorted", 0) => "__array_toSorted0".to_string(),
             _ => format!("__array_{method}"),
         };
-        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "reduceRight1" | "reduceRightAs" | "sort0" | "toSorted0" | "filterAs") {
+        if !self.generics.contains_key(&name) || matches!(method, "make" | "setLength" | "reduce1" | "reduceAs" | "reduceRight1" | "reduceRightAs" | "sort0" | "toSorted0" | "filterAs" | "flatAs") {
             return self.err(c.span, format!("{} has no method `{method}` yet", self.tn(ty)));
         }
         // What a function that takes anything gives back need not be of the
@@ -300,11 +363,26 @@ impl<'a> Compiler<'a> {
             func.emit("end");
             return Ok(());
         }
+        // `...(c ? xs : [{ a: 1 }])`: the literal is one of what `to` holds.
+        if let (ast::Expr::Cond(c), Some((_, want @ Ty::Arr(_), _)), false) = (super::strip(from), func.binding(to), self.in_javascript) {
+            let literal = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Array(a) if !a.elems.is_empty());
+            if (literal(&c.cons) || literal(&c.alt)) && matches!(self.aside_hint(func, from, Some(want)), Ok((t, _)) if t == want) {
+                let got = self.expr_hint(func, from, Some(want))?;
+                func.scopes.push(HashMap::new());
+                let there = format!("%there{}", func.label_ids);
+                func.label_ids += 1;
+                self.bind_local(func, &there, got);
+                let r = self.push_all(func, span, to, &ident(&there, span));
+                func.scopes.pop();
+                return r;
+            }
+        }
         let unknown = self.unknown();
         let anything = matches!(func.binding(to), Some((_, Ty::Arr(k), _)) if self.elem(k) == unknown);
         if anything && !Self::suspending(func, from) {
             let ty = self.type_aside(func, from)?;
-            if self.is_unknown(ty) {
+            let lists = |t: &Ty| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c));
+            if self.is_unknown(ty) || matches!(ty, Ty::Union(u) if !self.in_javascript && self.members(u).iter().all(lists)) {
                 let list = self.expr(func, &ident(to, span))?;
                 self.library_call(func, span, "__append", list, vec![arg(from.clone())], None)?;
                 return Ok(());
@@ -488,7 +566,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether it is an array for `Array.isArray`: also a match is one.
     pub(super) fn like_array(&self, t: Ty) -> bool {
-        matches!(t, Ty::Arr(_)) || self.library_class(t, "RegExpMatchArray").is_some()
+        matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(c)) || self.library_class(t, "RegExpMatchArray").is_some()
     }
 
     /// `Array.from(...)` and `Array.isArray(x)`; `None` for anything else.
@@ -691,3 +769,22 @@ const HASH_ANY: &str = r#"
   ARRAYS
   (i32.const 1))
 "#;
+
+/// The depth of `xs.flat()`, `xs.flat(2)` and `xs.flat(Infinity)`.
+fn flat_depth(args: &[ast::ExprOrSpread]) -> Option<f64> {
+    match args {
+        [] => Some(1.0),
+        [a] => match strip(&a.expr) {
+            ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value.trunc()),
+            ast::Expr::Ident(i) if &*i.sym == "Infinity" => Some(f64::INFINITY),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type `name`, a name that no program can write.
+pub(super) fn type_named(name: &str, span: Span) -> ast::TsType {
+    let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
+    ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None })
+}

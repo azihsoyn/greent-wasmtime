@@ -1,0 +1,1 @@
+const a: null[] = [null, null]; a.push(null); console.log(a.slice(1), a.length, a[0], a.map((x) => x === null)); class Q<T> { items: T[] = []; add(x: T) { this.items.push(x); return this; } take(): T | undefined { return this.items.shift(); } } const q = new Q<null>().add(null); console.log(q.take(), q.take(), q);

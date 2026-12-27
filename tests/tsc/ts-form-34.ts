@@ -1,0 +1,2 @@
+type A = { x: number; y: string }; interface B { x: number; y: string } const as: A[] = [{ x: 1, y: "a" }]; const f = (bs: B[]) => bs[0].y; console.log(f(as)); const load = async () => [{ x: 2, y: "b" }]; const g = async (p: Promise<B[]>) => (await p)[0].x; g(load()).then((n) => console.log(n));
+const o = { list: [{ x: 3, y: "c" }], n: 1 }; const h = (s: { list: A[]; n: number }) => s.list.length + s.n; console.log(h(o));

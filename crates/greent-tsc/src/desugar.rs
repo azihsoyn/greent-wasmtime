@@ -198,6 +198,7 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             ast::UnaryOp::Bang => Some(keyword(K::TsBooleanKeyword, span)),
             _ => None,
         },
+        ast::Expr::Ident(i) if matches!(&*i.sym, "Infinity" | "NaN") => Some(keyword(K::TsNumberKeyword, span)),
         ast::Expr::Paren(p) => shown_type(&p.expr),
         ast::Expr::Bin(b) => shown_binary(b),
         ast::Expr::Cond(c) => shown_type(&c.cons).filter(|t| shown_type(&c.alt).is_some_and(|u| u.eq_ignore_span(t))),
@@ -229,6 +230,24 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             }
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The type of `function (a: A): R { .. }`.
+fn shown_function(e: &ast::Expr) -> Option<ast::TsType> {
+    let ast::Expr::Fn(f) = e else { return None };
+    let ret = f.function.return_type.as_ref()?;
+    fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span)
+}
+
+/// The type of a value that a function in it can use by its own name.
+pub(super) fn shown_itself(e: &ast::Expr) -> Option<ast::TsType> {
+    match e {
+        ast::Expr::Paren(p) => shown_itself(&p.expr),
+        ast::Expr::Fn(f) if f.function.type_params.is_none() => shown_function(e),
+        ast::Expr::Arrow(a) if a.type_params.is_none() => shown_type(e),
+        ast::Expr::TsAs(_) => shown_type(e),
         _ => None,
     }
 }
@@ -532,7 +551,7 @@ impl File {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
-            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) && uses(init, &b.id.sym)
+            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_)) && uses(init, &b.id.sym)
         };
         let mut i = 0;
         while i < stmts.len() {
@@ -540,10 +559,7 @@ impl File {
                 let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut stmts[i] else { unreachable!() };
                 let ast::Pat::Ident(b) = v.decls[0].name.clone() else { unreachable!() };
                 let init = *v.decls[0].init.clone().expect("checked above");
-                let shown = match &init {
-                    ast::Expr::Fn(f) => f.function.return_type.as_ref().and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, b.id.span)),
-                    e => shown_type(e),
-                };
+                let shown = shown_function(&init).or_else(|| shown_type(&init));
                 if let Some(t) = b.type_ann.clone().or_else(|| shown.map(ann)) {
                     let id = b.id.clone();
                     let set = assign(ast::Expr::Ident(b.id), init).map(stmt).expect("a name");
@@ -624,8 +640,12 @@ pub(super) fn never(e: &ast::Expr) -> Option<&ast::Expr> {
 struct Never(HashSet<String>);
 
 impl Never {
+    fn is(t: &Option<Box<ast::TsTypeAnn>>) -> bool {
+        matches!(t, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+    }
+
     fn declares(f: &ast::Function) -> bool {
-        matches!(&f.return_type, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+        Self::is(&f.return_type)
     }
 
     /// Whether `e` is a call that never returns.
@@ -649,6 +669,22 @@ impl Visit for Never {
             self.0.insert(f.ident.sym.to_string());
         }
         f.visit_children_with(self);
+    }
+
+    // `const fail = (m: string): never => { ... }`.
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+            let never = match super::strip(init) {
+                ast::Expr::Arrow(a) => !a.is_async && Self::is(&a.return_type),
+                ast::Expr::Fn(f) => !f.function.is_async && Self::declares(&f.function),
+                _ => false,
+            };
+            if never {
+                self.0.insert(b.id.sym.to_string());
+            }
+        }
+        v.visit_children_with(self);
     }
 
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
@@ -682,7 +718,7 @@ impl VisitMut for File {
                 ast::Pat::Rest(r) => r.type_ann.is_some(),
                 _ => true,
             });
-            if b.type_ann.is_some() || !typed || a.is_async {
+            if b.type_ann.is_some() || !typed || (a.is_async && a.type_params.is_none()) {
                 continue;
             }
             let body = match &*a.body {
@@ -701,6 +737,7 @@ impl VisitMut for File {
                 body: Some(body),
                 type_params: a.type_params.clone(),
                 return_type: a.return_type.clone(),
+                is_async: a.is_async,
                 ..Default::default()
             };
             let f = ast::Decl::Fn(ast::FnDecl { ident: b.id.clone(), declare: false, function: Box::new(function) });
@@ -720,6 +757,16 @@ impl VisitMut for File {
                 item => item.visit_mut_with(self),
             }
         }
+    }
+
+    // `x as never` goes where nothing is expected any more.
+    fn visit_mut_ts_as_expr(&mut self, a: &mut ast::TsAsExpr) {
+        if let ast::TsType::TsKeywordType(k) = &mut *a.type_ann {
+            if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword {
+                k.kind = ast::TsKeywordTypeKind::TsUnknownKeyword;
+            }
+        }
+        a.visit_mut_children_with(self);
     }
 
     // `const rest: never = x` holds what no type is left for, if anything.

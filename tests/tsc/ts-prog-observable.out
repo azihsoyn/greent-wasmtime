@@ -1,0 +1,12 @@
+[ 'n2', 'n4', 'done' ]
+[ '1 a', '2 b' ]
+Error: no nope
+ a
++x
+-b
+ c
+ d
++e
+true false
+[ '1', '1+1' ]
+[ '1', '1+1', '5' ]

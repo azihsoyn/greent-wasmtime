@@ -1,0 +1,12 @@
+// Search in parallel: n-queens, a knapsack with a shared bound, and a game tree with a cache.
+import { go, Mutex } from "greent:threads";
+const queens = (n: number, row: number, cols: number, a: number, b: number): number => { if (row === n) return 1; let c = 0; for (let free = ~(cols | a | b) & ((1 << n) - 1); free; free &= free - 1) { const bit = free & -free; c += queens(n, row + 1, cols | bit, ((a | bit) << 1), (b | bit) >> 1); } return c; };
+const q = await Promise.all(Array.from({ length: 8 }, (_, i) => go(() => queens(8, 1, 1 << i, 1 << (i + 1), (1 << i) >> 1)))); console.log(q, q.reduce((a, b) => a + b));
+class Best { #lock = new Mutex(); #v = 0; #items: readonly number[] = []; offer(v: number, items: readonly number[]) { this.#lock.run(() => { if (v > this.#v) { this.#v = v; this.#items = [...items]; } }); } get value() { return this.#lock.run(() => this.#v); } get items() { return this.#items; } }
+const items = [[3, 7], [4, 9], [2, 3], [7, 16], [5, 10], [6, 13]] as const; const best = new Best();
+const pack = (i: number, room: number, v: number, taken: number[]): void => { if (i === items.length) { best.offer(v, taken); return; } const rest = items.slice(i).reduce((s, [, x]) => s + x, 0); if (v + rest <= best.value) return; const [w, x] = items[i]; if (w <= room) pack(i + 1, room - w, v + x, [...taken, i]); pack(i + 1, room, v, taken); };
+await Promise.all([go(() => pack(1, 12, 7, [0])), go(() => pack(1, 15, 0, []))]); console.log(best.value, best.items.reduce((s, i) => s + items[i][0], 0) <= 15);
+type Cell = "X" | "O" | null; type Board = Cell[]; const WINS = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+const winner = (b: Board): Cell => { for (const [x, y, z] of WINS) if (b[x] && b[x] === b[y] && b[y] === b[z]) return b[x]; return null; };
+const score = (b: Board, turn: "X" | "O", memo: Map<string, number>): number => { const k = b.map((c) => c ?? ".").join("") + turn; const old = memo.get(k); if (old !== undefined) return old; const w = winner(b); let r: number; if (w) r = w === "X" ? 1 : -1; else if (b.every((c) => c !== null)) r = 0; else { const s = b.flatMap((c, i) => (c === null ? [score(b.with(i, turn), turn === "X" ? "O" : "X", memo)] : [])); r = turn === "X" ? Math.max(...s) : Math.min(...s); } memo.set(k, r); return r; };
+console.log(await Promise.all(Array.from({ length: 9 }, (_, i) => go(() => { const b: Board = Array(9).fill(null); b[i] = "X"; return score(b, "O", new Map()); }))));

@@ -1,0 +1,1 @@
+const m = new Map([["a", 1], ["b", 2]]); const g: number | Promise<number> = [...m.values()].reduce((x, y) => x + y, 0); console.log(g); const h = (): number | Promise<number> => [1, 2].reduce((x, y) => x + y, 0); console.log(h());

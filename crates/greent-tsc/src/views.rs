@@ -281,7 +281,9 @@ impl<'a> Compiler<'a> {
         out.push_str("(local.set $id (call $v_length (local.get $v)))\n(if (i32.ge_s (local.get $id) (i32.const 0)) (then (return (local.get $id))))\n");
         out.push_str(id);
         out.push_str(OBJECT);
-        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| format!("(return (i32.const {}))", self.classes[c].fields.len()));
+        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| {
+            if self.is_tuple(c) { self.tuple_length(c, "local.get $v", &|n| format!("i32.const {n}\nreturn")) } else { format!("(return (i32.const {}))", self.classes[c].fields.len()) }
+        });
         out.push_str("))\n(i32.const 0))\n");
 
         let tables: Vec<Option<usize>> = (0..count).map(|c| self.field(c, super::grown::MORE).map(|f| f.0)).collect();

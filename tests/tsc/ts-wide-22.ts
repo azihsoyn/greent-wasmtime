@@ -1,0 +1,3 @@
+const a = Symbol("two words"), b = Symbol(), c = Symbol.for("shared"); const o = { [a]: { x: 1 }, [b]: 2, [c]: "s", z: 0 }; console.log(o); const it = { n: 2, *[Symbol.iterator]() { yield 1; } }; console.log(it, [...it]);
+class R { [Symbol.toStringTag] = "Rr"; v = 1; *[Symbol.iterator]() { yield 1; } } console.log(new R(), String(new R())); const e: { [a]?: number } = {}; console.log(e, [o]); const dyn: Record<symbol, number> = {}; const k = [1, 2].map((n) => Symbol("k" + n)); dyn[k[0]] = 1; dyn[k[1]] = 2; console.log(dyn);
+const m = new Map([[a, 1]]); console.log(m, [a, b], { s: c }); class E2 extends Error { [a] = 1; } console.log(new E2("x").message);

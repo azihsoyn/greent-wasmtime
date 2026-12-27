@@ -1,0 +1,6 @@
+[ 'dev' ] [ 'Ann', 'Bob' ] NotFound: zed not found 1
+INFO users.create
+INFO users.create
+INFO users.create
+INFO users.find
+WARN users.find {"error":"NotFound"}

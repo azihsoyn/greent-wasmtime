@@ -1,0 +1,1 @@
+const range = (n: number, k: number) => Array.from({ length: k }, (_, i) => ({ from: i * n, to: i })); const each = async <R,>(n: number, k: number, f: (from: number, to: number, i: number) => R): Promise<R[]> => Promise.all(range(n, k).map(({ from, to }, i) => f(from, to, i))); each(2, 3, (a, b) => a + b).then((x) => console.log(x));

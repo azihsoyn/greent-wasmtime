@@ -1,0 +1,1 @@
+const run = async <T,>(f: () => Promise<T>): Promise<T> => { const r = await f(); console.log("after"); return r; }; run(async () => { throw new Error("x"); }).catch((e) => console.log(e.message)); run(async () => {}).then((x) => console.log(x));

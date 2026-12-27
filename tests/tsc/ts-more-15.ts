@@ -1,0 +1,1 @@
+const r: Record<string, number> = Object.create(null); r.a = 1; console.log(r.a, "b" in r, Object.keys(r), r); class E { v: Record<string, number> = Object.create(null); } const e = new E(); e.v.x = 2; console.log(e.v.x);

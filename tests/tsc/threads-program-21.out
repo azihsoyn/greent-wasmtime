@@ -1,0 +1,13 @@
+[
+  { 'u.name': 'n7', 'u.team': 1 },
+  { 'u.name': 'n4', 'u.team': 1 },
+  { 'u.name': 'n1', 'u.team': 1 }
+]
+[
+  { name: 'n3', total: 136, n: 4 },
+  { name: 'n9', total: 98, n: 4 },
+  { name: 'n8', total: 96, n: 4 }
+]
+[ { n: 23, m: 40 } ]
+ReferenceError: no table nope
+SyntaxError: unexpected from

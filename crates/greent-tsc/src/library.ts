@@ -228,6 +228,14 @@ function __array_filterAs<T, U>(a: T[]): U[] {
   return out;
 }
 
+// `Object.values(a)` and `Object.entries(a)`.
+function __array_valuesList<T>(a: T[]): T[] { return __array_slice(a); }
+function __array_entriesList<T>(a: T[]): [string, T][] {
+  const n = a.length, out: [string, T][] = [];
+  for (let i = 0; i < n; i = (i + 1) | 0) out.push(__pair(String(i), a[i]));
+  return out;
+}
+
 function __array_sortBy<T>(a: T[], cmp: unknown): T[] {
   if (cmp === undefined) return __array_sort0(a);
   if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined [" + __text(cmp) + "]");
@@ -295,6 +303,28 @@ function __array_flat<T>(a: T[][]): T[] {
   const out: T[] = [];
   for (const xs of a) for (const x of xs) out.push(x);
   return out;
+}
+
+// The elements of a tuple without those at its end that were left out.
+function __trimmed<T>(a: T[], least: number): T[] {
+  let n = a.length;
+  while (n > least && a[n - 1] === undefined) n--;
+  return n === a.length ? a : a.slice(0, n);
+}
+
+// `xs.flat(depth)`, and that of arrays with other values between them.
+function __array_flatAs<T, U>(a: T[], depth: number): U[] {
+  const out: U[] = [];
+  for (const x of a) __flatInto<U>(x, depth - 1, out);
+  return out;
+}
+
+function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
+  if (depth >= 0 && Array.isArray(v)) {
+    for (const x of v) __flatInto<U>(x, depth - 1, out);
+  } else {
+    out.push(v as U);
+  }
 }
 
 function __array_flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[] {
@@ -2639,7 +2669,9 @@ class __Inspector {
       if (state === 0) return "Promise { <pending> }";
       this.seen.push(x);
       this.indent += 2;
-      const s = state === 1 ? this.value(__valueAt(x, 6), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
+      let at = 6;
+      //%4 at = 9;
+      const s = state === 1 ? this.value(__valueAt(x, at), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1);
       this.indent -= 2;
       this.seen.pop();
       return this.joined([s], 1, "Promise", "{", "}", level);
@@ -2667,7 +2699,10 @@ class __Inspector {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
     //%2 if (kind === 7 && __slotAt(x, 0) === "%call") base = this.value(__valueAt(x, 0), level);
-    //%t const tag = kind === 7 && base === "" ? __tagOf(x) : ""; if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
+    //%3 const symbols: [string, unknown][] = kind === 7 && collection === "" && base === "" ? __symbolSlots(x) : [];
+    //%t let tag = kind === 7 && base === "" ? __tagOf(x) : "";
+    //%t //%3 if (symbols.some((p) => p[0] === "@@:Symbol.toStringTag")) tag = "";
+    //%t if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
       for (let i = 0; i < size; i++) {
@@ -2676,6 +2711,7 @@ class __Inspector {
       }
     //%g const table_ = __moreOf(x); let grown: [string, unknown][] = []; if (table_ !== undefined) grown = __pairs(table_);
     //%g for (let i = 0; i < grown.length; i++) if (__isIndex(grown[i][0])) pairs.push(grown[i]); else fields.push(-1 - i);
+    //%3 if (symbols.length === 0)
     if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
     if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
@@ -2708,6 +2744,7 @@ class __Inspector {
         const how = __accessorAt(x, i);
         out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : "[Getter/Setter]"));
       }
+      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
     }
     this.indent -= 2;
     this.seen.pop();
@@ -3269,6 +3306,12 @@ function __pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 function __Object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
   const out: Record<string, V> = {};
   for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function __fromNumbered<V>(entries: [number, V][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const [k, v] of entries) out[String(k)] = v;
   return out;
 }
 
@@ -4471,9 +4514,11 @@ function __go<T>(f: () => T | Promise<T>): Promise<T> {
     __lock(220);
     __sharedState.starting.push(() => {
       const run = async (): Promise<T> => f();
+      // The thread stays until `f` is done.
+      __loop.waiting++;
       run().then(
-        (x) => home.post(() => { __loop.waiting--; resolve(x); }),
-        (e) => home.post(() => { __loop.waiting--; reject(e); }),
+        (x) => { __loop.waiting--; home.post(() => { __loop.waiting--; resolve(x); }); },
+        (e) => { __loop.waiting--; home.post(() => { __loop.waiting--; reject(e); }); },
       );
     });
     __unlock(220);
@@ -4509,22 +4554,71 @@ class __Awaited {
   waits: (() => void)[] | null = null;
   // Promises that are this one with another type.
   same: (() => void) | null = null;
+  // With threads: the one that made it, and those that wait where it is
+  // another one, at the same places as in `waits`. A lock of that thread is
+  // held for changes of `state`, `waits` and `same`.
+  //%4 home: __Inbox = __here();
+  //%4 others: (__Inbox | null)[] | null = null;
+  // Whether it had its value before anybody could see it: no lock is needed.
+  //%4 made: boolean = false;
 
   __any(): unknown { return undefined; }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
     this.handled = true;
+    //%4 if (this.made) { __loop.add(job); return; }
+    //%4 __lock(this.home.at + 236);
+    //%4 const settled = this.state !== 0;
+    //%4 if (!settled) this.__wait_here(job);
+    //%4 __unlock(this.home.at + 236);
+    //%4 if (settled) __loop.add(job);
+    //%4 if (this.home.at >= 0) return;
     if (this.state !== 0) { __loop.add(job); return; }
     if (this.waits === null) this.waits = [job]; else this.waits.push(job);
   }
+  // The thread stays for what another one settles.
+  //%4 __wait_here(job: () => void): void {
+  //%4   const me = __here(), away = me !== this.home;
+  //%4   let waits = this.waits;
+  //%4   if (waits === null) this.waits = waits = [];
+  //%4   waits.push(away ? () => { __loop.waiting--; job(); } : job);
+  //%4   if (!away) return;
+  //%4   __loop.waiting++;
+  //%4   let others = this.others;
+  //%4   if (others === null) this.others = others = [];
+  //%4   while (others.length < waits.length - 1) others.push(null);
+  //%4   others.push(me);
+  //%4 }
+  // Gives each job to the thread that waits.
+  //%4 __tell(waits: (() => void)[], others: (__Inbox | null)[] | null): void {
+  //%4   const me = __here();
+  //%4   for (let i = 0; i < waits.length; i++) {
+  //%4     const at = (others !== null && i < others.length ? others[i] : null) ?? this.home;
+  //%4     if (at === me) __loop.add(waits[i]); else at.post(waits[i]);
+  //%4   }
+  //%4 }
+  // Whether this one settles it. If so, it has the lock.
+  //%4 __first(): boolean {
+  //%4   __lock(this.home.at + 236);
+  //%4   if (this.state === 0) return true;
+  //%4   __unlock(this.home.at + 236);
+  //%4   return false;
+  //%4 }
   __settled(): void {
     const same = this.same, waits = this.waits;
     this.same = null;
     this.waits = null;
+    //%4 const others = this.others;
+    //%4 this.others = null;
+    //%4 __unlock(this.home.at + 236);
+    //%4 if (same !== null) same();
+    //%4 if (waits !== null) this.__tell(waits, others);
+    //%4 if (this.home.at >= 0) return;
     if (same !== null) same();
     if (waits !== null) for (const job of waits) __loop.add(job);
   }
   __reject(e: unknown): void {
+    //%4 if (!this.__first()) return;
     if (this.state !== 0) return;
     this.locked = true;
     this.state = 2;
@@ -4552,6 +4646,7 @@ class Promise<T> extends __Awaited {
   }
   __any(): unknown { return this.value; }
   __fulfill(v: T): void {
+    //%4 if (!this.__first()) return;
     if (this.state !== 0) return;
     this.locked = true;
     this.state = 1;
@@ -4645,12 +4740,16 @@ class Promise<T> extends __Awaited {
   }
 }
 type PromiseLike<T> = Promise<T>;
+type PromiseWithResolvers<T> = { promise: Promise<T>; resolve: (value?: T | Promise<T>) => void; reject: (reason?: unknown) => void };
 
 function __async_new<T>(): Promise<T> { return new Promise<T>(); }
 function __same(a: unknown, b: unknown): boolean { return a === b; }
 function __promise_new<T>(v: T): Promise<T> {
   const p = new Promise<T>();
-  p.__fulfill(v);
+  //%4 p.made = true;
+  p.locked = true;
+  p.state = 1;
+  p.value = v;
   return p;
 }
 function __promise_rejected<T>(e?: unknown): Promise<T> {
@@ -4658,13 +4757,23 @@ function __promise_rejected<T>(e?: unknown): Promise<T> {
   p.__reject(e);
   return p;
 }
+function __promise_resolvers<T>(): PromiseWithResolvers<T> {
+  const promise = new Promise<T>();
+  return {
+    promise,
+    resolve: (v?: T | Promise<T>) => { if (!promise.locked) promise.__resolve(v); },
+    reject: (e?: unknown) => { if (!promise.locked) promise.__reject(e); },
+  };
+}
 // `p` with another type for its value.
 function __promise_as<T>(p: __Awaited): Promise<T> {
   const out = new Promise<T>();
   p.handled = true;
+  //%4 if (!p.__first()) { out.__adopt(p); return out; }
   if (p.state !== 0) { out.__adopt(p); return out; }
   const more = p.same;
   p.same = () => { if (more !== null) more(); out.__adopt(p); };
+  //%4 __unlock(p.home.at + 236);
   return out;
 }
 //%h function __thenable(v: any): boolean { return v !== null && typeof v === "object" && !(v instanceof __Awaited) && typeof v.then === "function"; }
@@ -4843,8 +4952,24 @@ class AsyncGenerator<T, R = any, N = any> {
   throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
   [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
 }
-type AsyncIterable<T, R = any, N = any> = AsyncGenerator<T, R, N>;
-type AsyncIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
+// An `AsyncGenerator<T, number, undefined>` where the types of the last value
+// and of what `next` takes are not given, as in `AsyncIterable<T>`.
+class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
+  from: AsyncGenerator<T, R, N>;
+  constructor(from: AsyncGenerator<T, R, N>) { super(); this.from = from; }
+  __ask(how: number, input: any, extra: unknown): Promise<IteratorResult<T, any>> {
+    const p = this.from.__ask(how, input as N | undefined, extra), out = new Promise<IteratorResult<T, any>>();
+    p.__on(() => {
+      if (p.state !== 1) { out.__reject(p.reason); return; }
+      const r = p.value;
+      if (r.done) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
+    });
+    return out;
+  }
+}
+function __async_any<T, R, N>(from: AsyncGenerator<T, R, N>): AsyncGenerator<T> { return new __AsyncAny<T, R, N>(from); }
+interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; }
+interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIterator<T, R, N>; }
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 
 // The end of something that is not async takes one more job, as its values do.
@@ -4886,7 +5011,9 @@ class __EachAsync {
       };
       // `out` is `got` with another type: it settles at the same time.
       got.handled = true;
+      //%4 if (!got.__first()) { settle(); return out; }
       if (got.state !== 0) settle(); else got.same = settle;
+      //%4 __unlock(got.home.at + 236);
       return out;
     }
     if (!each.__more()) { __asyncDone<unknown>(out); return out; }
@@ -5459,6 +5586,9 @@ class TextDecoder {
 // the ranges of those above.
 class __Pattern {
   source: string;
+  // The thread that uses it, by its `__patterns`.
+  //%4 home: Map<string, __Pattern> = __patterns;
+  //%4 flags: string;
   code: __I32 | null = null;
   size: number = 0;
   // Two slots for each group, and those of loops.
@@ -5490,6 +5620,7 @@ class __Pattern {
 
   constructor(source: string, flags: string) {
     this.source = source;
+    //%4 this.flags = flags;
     this.ignoreCase = flags.includes("i");
     this.multiline = flags.includes("m");
     this.dotAll = flags.includes("s");
@@ -6237,6 +6368,25 @@ function __withCases(r: number[]): number[] {
 }
 
 const __patterns: Map<string, __Pattern> = new Map<string, __Pattern>();
+// A `RegExp` that several threads use has the pattern of the one that made it,
+// which holds the state of a search. Each thread searches with its own: in
+// programs with threads the compiler writes this for `re.pattern/*own*/`.
+//%4 let __theirPattern: __Pattern | null = null;
+//%4 let __samePattern: __Pattern | null = null;
+//%4 function __ownPattern(re: RegExp): __Pattern {
+//%4   const p = re.pattern;
+//%4   if (p.home === __patterns) return p;
+//%4   if (p === __theirPattern && __samePattern !== null) return __samePattern;
+//%4   const key = p.flags + "/" + p.source;
+//%4   let own = __patterns.get(key);
+//%4   if (own === undefined) {
+//%4     own = new __Pattern(p.source, p.flags);
+//%4     __patterns.set(key, own);
+//%4   }
+//%4   __theirPattern = p;
+//%4   __samePattern = own;
+//%4   return own;
+//%4 }
 // Those that are written out in the program, by their numbers.
 const __literals: (RegExp | null)[] = [];
 
@@ -6281,7 +6431,8 @@ let __symbolCount = 0;
 const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {
   // Two threads can read the same count.
-  const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random(), description === undefined ? undefined : __text(description));
+  const text = description === undefined ? undefined : __text(description);
+  const s = new __Symbol(key ?? "@@:" + ++__symbolCount + "." + Math.random() + ":" + (text ?? ""), text);
   //%o __lock(220);
   //%e __sharedStateOfMade.set(s.__key, s);
   //%o __unlock(220);
@@ -6309,22 +6460,37 @@ function __symbolNamed(key: string): __Symbol {
   //%e if (made !== undefined) return made;
   return new __Symbol(key, undefined);
 }
+// The properties of `x` that have symbols as names, by the keys of those.
+function __symbolSlots(x: unknown): [string, unknown][] {
+  const out: [string, unknown][] = [];
+  if (__isRecord(x)) {
+    const r = x as Record<string, unknown>;
+    for (const k of r.__all()) if (__isSymbolKey(k)) out.push([k, r.__get(k)]);
+  } else if (__typeName(x) === "__Record") {
+    const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0), items = map === null ? __valueAt(x, 1) : __valueAt(map, 1);
+    const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
+    for (let i = 0, n = __size(names); i < n; i++) {
+      const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
+      if (typeof k === "string" && !(typeof hash === "number" && hash < 0) && __isSymbolKey(k)) out.push([k, __valueAt(items, i)]);
+    }
+  } else for (let i = 0, n = __size(x); i < n; i++) {
+    const k = __slotAt(x, i);
+    if (__isSymbolKey(k) && !(__optionalAt(x, i) && __valueAt(x, i) === undefined)) out.push([k, __valueAt(x, i)]);
+  }
+  return out;
+}
+// As `Symbol(name)`, for the key of a symbol.
+function __symbolText(key: string): string {
+  if (!key.startsWith("@@:")) return "Symbol(Symbol." + key.slice(1) + ")";
+  if (key.startsWith("@@:for:")) return "Symbol(" + key.slice(7) + ")";
+  if (key.startsWith("@@:Symbol.")) return "Symbol(" + key.slice(3) + ")";
+  return "Symbol(" + key.slice(key.indexOf(":", 3) + 1) + ")";
+}
 // The symbols that are names of properties of `x`.
 function __symbolsOf(x: unknown): any {
   const out: any[] = [];
   if (__kind(x) === 7) {
-    const keys: string[] = [];
-    if (__isRecord(x)) keys.push(...(x as Record<string, unknown>).__all());
-    else if (__typeName(x) === "__Record") {
-      const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0);
-      const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
-      for (let i = 0, n = __size(names); i < n; i++) {
-        const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
-        if (typeof k === "string" && !(typeof hash === "number" && hash < 0)) keys.push(k);
-      }
-    }
-    else for (let i = 0, n = __size(x); i < n; i++) keys.push(__slotAt(x, i));
-    for (const k of keys) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
+    for (const [k] of __symbolSlots(x)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   }
   return out;
 }
@@ -6388,7 +6554,7 @@ class RegExp {
   get hasIndices(): boolean { return this.flags.includes("d"); }
   toString(): string { return "/" + this.source + "/" + this.flags; }
   __find(s: string): boolean {
-    const p = this.pattern, moves = this.global || this.sticky;
+    const p = this.pattern/*own*/, moves = this.global || this.sticky;
     const from = moves ? this.lastIndex : 0;
     if (from > s.length || !p.find(s, from, this.sticky)) {
       if (moves) this.lastIndex = 0;
@@ -6398,7 +6564,7 @@ class RegExp {
     return true;
   }
   test(s: string): boolean { return this.__find(s); }
-  exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern, s) : null; }
+  exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern/*own*/, s) : null; }
 }
 // The pattern with number `i` of those that are written out in the program.
 function __shared(source: string, flags: string, i: number): RegExp {
@@ -6533,10 +6699,21 @@ function __after(re: RegExp, s: string, i: number): number {
   }
   return i + 1;
 }
-function __re_match(s: string, re: RegExp): RegExpMatchArray | null { return re.exec(s); }
+function __re_match(s: string, re: RegExp): RegExpMatchArray | null {
+  if (!re.global) return re.exec(s);
+  // The compiler did not see the flag `g`. All matches, without an index.
+  const all = __re_matches(s, re);
+  if (all === null) return null;
+  const m = new RegExpMatchArray(re.pattern/*own*/, s);
+  m.items = new Array<string | undefined>(all.length);
+  for (let i = 0; i < all.length; i++) m.items[i] = all[i];
+  m.index = -1;
+  m.groups = undefined;
+  return m;
+}
 // `s.match(re)` with the flag `g`.
 function __re_matches(s: string, re: RegExp): string[] | null {
-  const out: string[] = [], p = re.pattern;
+  const out: string[] = [], p = re.pattern/*own*/;
   let at = 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {
     const from = p.caps[0], to = p.caps[1];
@@ -6550,9 +6727,9 @@ function __re_matchAll(s: string, re: RegExp): __Iterator<RegExpMatchArray> {
   if (!re.global) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument");
   return new __Matches(re, s);
 }
-function __re_search(s: string, re: RegExp): number { return re.pattern.find(s, 0, re.sticky) ? re.pattern.caps[0] : -1; }
+function __re_search(s: string, re: RegExp): number { return re.pattern/*own*/.find(s, 0, re.sticky) ? re.pattern/*own*/.caps[0] : -1; }
 function __re_split(s: string, re: RegExp, limit?: number): string[] {
-  const out: string[] = [], p = re.pattern, max = limit ?? 4294967295;
+  const out: string[] = [], p = re.pattern/*own*/, max = limit ?? 4294967295;
   if (max === 0) return out;
   if (s === "") return p.find(s, 0, true) ? out : [""];
   let from = 0, at = 0;
@@ -6576,7 +6753,7 @@ function __re_split(s: string, re: RegExp, limit?: number): string[] {
 }
 function __re_replace(s: string, re: RegExp, all: boolean, by: string | ((m: RegExpMatchArray) => string)): string {
   if (all && !re.global) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp argument");
-  const p = re.pattern, marks = typeof by === "string" && by.includes("$");
+  const p = re.pattern/*own*/, marks = typeof by === "string" && by.includes("$");
   const parts: string[] = [];
   let from = 0, at = re.sticky && !re.global ? re.lastIndex : 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {

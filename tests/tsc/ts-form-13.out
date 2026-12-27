@@ -1,0 +1,9 @@
+at 2
+3 true
+true true false
+false
+[ 'rect 2.00', 'circle 3.14', 'square 4.00!' ] Square { kind: 'square', w: 3, h: 3 }
+4 2
+5
+[ 'setup' ]
+{ 'a.ts': 'let x', 'b.js': 'y: z' }

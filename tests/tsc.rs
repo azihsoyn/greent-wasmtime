@@ -1964,3 +1964,94 @@ fn ts_apps_match_node() {
         run(&format!("ts-app-{name}"));
     }
 }
+
+/// Programs with a heap, a router, a validator, observables and a small VM,
+/// and the parts of them that did not compile or were wrong at first.
+#[test]
+fn ts_programs_match_node() {
+    for name in [
+        "heap", "router", "schema", "observable", "vm", "past-end", "and-match", "and-object", "sort-by", "returned", "returned-generic", "flat",
+        "flat-depth", "pipe", "overloads", "spread-choice", "spread-fields", "spread-more",
+    ] {
+        run(&format!("ts-prog-{name}"));
+    }
+}
+
+/// Programs with events, a Pratt parser, signals, text and computed types,
+/// and the parts of them that did not compile or were wrong at first.
+#[test]
+fn ts_uses_match_node() {
+    for name in [
+        "events", "pratt", "async", "classes", "signals", "text", "types", "never", "default-map", "promise-or", "object-of-functions", "entries",
+        "entries-mixed", "pick", "pick-loop", "tuples", "is-array",
+    ] {
+        run(&format!("ts-use-{name}"));
+    }
+}
+
+/// `{ ...o }` of a value with more fields than its type says, `call`, `apply`
+/// and `bind`, and arrays given to functions that take wider ones.
+#[test]
+fn ts_copies_match_node() {
+    for i in 1..=16 {
+        run(&format!("ts-copy-{i}"));
+    }
+}
+
+/// An interpreter, a store, reports, helpers for promises and more, with
+/// recursive types of functions, async methods called through fields, literals
+/// `as const` in fields and async iterables made by hand.
+#[test]
+fn ts_more_programs_match_node() {
+    for i in 1..=24 {
+        run(&format!("ts-more-{i}"));
+    }
+}
+
+/// Observables, routers, containers with typed tokens, patches of JSON and
+/// more: classes of `any`, recursive types narrowed by functions, records
+/// returned as objects, and properties with symbols as names.
+#[test]
+fn ts_wide_programs_match_node() {
+    for i in 1..=24 {
+        run(&format!("ts-wide-{i}"));
+    }
+}
+
+/// Caches, breakers, graphs, plugins, parsers and tables: parameters whose
+/// types only their defaults tell, function expressions that name themselves,
+/// arrays of a recursive type and keys picked by the types of fields.
+#[test]
+fn ts_form_programs_match_node() {
+    for i in 1..=35 {
+        run(&format!("ts-form-{i}"));
+    }
+}
+
+/// Pools, pipelines, actors, graphs of tasks, searches and tables on green
+/// threads. The output is Node's with `greent:threads` written there for
+/// one thread.
+#[test]
+fn threads_programs_match_one_thread() {
+    for i in 1..=28 {
+        run(&format!("threads-program-{i}"));
+    }
+}
+
+/// Threads that use one pattern, format, date, encoder, map or string at once.
+#[test]
+fn threads_share_objects_of_the_library() {
+    for i in 1..=8 {
+        run(&format!("threads-share-{i}"));
+    }
+}
+
+/// Lists of what functions without a value give, `null[]`, `return []` in
+/// functions without a return type, functions out of unions, and `match` with
+/// patterns whose flags only the running program knows.
+#[test]
+fn ts_flow_programs_match_node() {
+    for i in 1..=47 {
+        run(&format!("ts-flow-{i}"));
+    }
+}

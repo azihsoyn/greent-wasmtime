@@ -1,0 +1,2 @@
+type Item = { kind: "a" | "b"; n: number }; const items = [{ kind: "a" as const, n: 1 }, { kind: "a" as const, n: 2 }]; const f = (xs: readonly Item[]) => xs.filter((x) => x.kind === "a").reduce((s, x) => s + x.n, 0); console.log(f(items), items[0].kind);
+type Cell = { v: string | number }; const cells = [{ v: 1 }, { v: 2 }]; const g = (cs: Cell[]) => cs.map((c) => typeof c.v === "string" ? c.v : c.v + 1); console.log(g(cells));

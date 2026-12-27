@@ -26,6 +26,19 @@ pub(super) fn is_key(name: &str) -> bool {
     name.starts_with(KEY) || matches!(name, "@iterator" | "@asyncIterator")
 }
 
+/// The description of the symbol with this key; `__symbolText` in
+/// `library.ts` does the same.
+pub(super) fn description(key: &str) -> String {
+    if let Some(name) = key.strip_prefix(FOR) {
+        return name.into();
+    }
+    match key.strip_prefix(KEY) {
+        Some(k) if k.starts_with("Symbol.") => k.into(),
+        Some(k) => k.split_once(':').map_or("", |k| k.1).into(),
+        None => format!("Symbol.{}", key.trim_start_matches('@')),
+    }
+}
+
 fn call(f: &str, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args, ..Default::default() })
 }
@@ -245,7 +258,15 @@ pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
             let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) else { continue };
             let shared = known(init).map(|k| k.0).filter(|k| k.starts_with(FOR));
             if i.id.sym.is_ascii() && (makes(init) || shared.is_some()) {
-                consts.push((i.id.sym.to_string(), shared.unwrap_or_else(|| format!("{KEY}{}.{}", i.id.sym, i.id.span.lo.0))));
+                // Its description is in the key, for `console.log`.
+                let description = match strip(init) {
+                    ast::Expr::Call(c) => match c.args.first().map(|a| &*a.expr) {
+                        Some(ast::Expr::Lit(ast::Lit::Str(s))) => s.value.as_str().unwrap_or_default().to_string(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                consts.push((i.id.sym.to_string(), shared.unwrap_or_else(|| format!("{KEY}{}.{}:{description}", i.id.sym, i.id.span.lo.0))));
             }
         }
     }

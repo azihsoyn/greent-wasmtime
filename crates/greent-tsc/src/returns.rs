@@ -418,6 +418,18 @@ impl<'a> Compiler<'a> {
         if !self.fns.contains_key(&name) && !self.generics.contains_key(&name) {
             return Ok(None);
         }
+        // They go through any iterable.
+        let mut listed = None;
+        if let ("__Map_groupBy" | "__Object_groupBy", false, [xs, _]) = (&*name, self.in_javascript, &c.args[..]) {
+            let ty = self.type_aside(func, &xs.expr)?;
+            if xs.spread.is_none() && !matches!(ty, Ty::Arr(_)) && !self.is_unknown(ty) {
+                let mut c = c.clone();
+                let of = ast::ExprOrSpread { spread: Some(c.span), expr: xs.expr.clone() };
+                c.args[0].expr = Box::new(super::library::array_lit(&[of], c.span));
+                listed = Some(c);
+            }
+        }
+        let c = listed.as_ref().unwrap_or(c);
         let mut args = c.args.clone();
         // JavaScript gives these any value.
         if self.loose_arrays(func) && (name.starts_with("__Math_") || matches!(&*name, "__isNaN" | "__isFinite")) {

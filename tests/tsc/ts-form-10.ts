@@ -1,0 +1,1 @@
+const now: () => number = Date.now; console.log(now() > 0, now.name); const f = (n = Date.now) => n() > 1; console.log(f()); const p = [Date.parse].map((g) => g("2020-01-01")); console.log(p); const perf = performance.now; console.log(typeof perf);

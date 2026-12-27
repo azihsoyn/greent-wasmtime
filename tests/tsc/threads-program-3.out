@@ -1,0 +1,11 @@
+50 [
+  '5 ParseError: bad number at 1',
+  '16 ParseError: bad number at 1',
+  '27 ParseError: bad number at 1',
+  '38 ParseError: bad number at 1',
+  '49 ParseError: bad number at 1'
+] 3405
+50 3950 8 1
+fulfilled 1n
+rejected 2
+fulfilled 2503155504993241601315571986085849n

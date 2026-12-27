@@ -1,0 +1,8 @@
+2 6 7
+2 true Big {
+  n: 2,
+  label: 'big',
+  click: [Function: bound click],
+  add: [Function: bound add],
+  size: 3
+}

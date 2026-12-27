@@ -1,0 +1,1 @@
+const f = (k: string | [string, "asc" | "desc"]) => { const [a, d] = Array.isArray(k) ? k : [k, "asc"] as const; const e = typeof k === "string" ? [k, "desc"] : k; return `${a} ${d} ${e[1]}`; }; console.log(f("x"), f(["y", "desc"])); const g = (c: boolean, p: [number, number]) => c ? p : [0, 1]; console.log(g(true, [2, 3]), g(false, [2, 3]));

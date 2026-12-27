@@ -58,6 +58,22 @@ fn give(p: &mut ast::Pat, ty: Option<&ast::TsType>) {
 struct Setters;
 
 impl VisitMut for Setters {
+    // `get x(): T; set x(v: T)` in an object type says what `x: T` does.
+    fn visit_mut_ts_type_elements(&mut self, all: &mut Vec<ast::TsTypeElement>) {
+        all.visit_mut_children_with(self);
+        let name = |k: &ast::Expr| if let ast::Expr::Ident(k) = k { Some(k.sym.clone()) } else { None };
+        let getters: Vec<_> = all.iter().filter_map(|m| if let ast::TsTypeElement::TsGetterSignature(g) = m { name(&g.key) } else { None }).collect();
+        all.retain(|m| !matches!(m, ast::TsTypeElement::TsSetterSignature(s) if name(&s.key).is_some_and(|n| getters.contains(&n))));
+        for m in all {
+            let (span, key, computed, type_ann) = match m {
+                ast::TsTypeElement::TsGetterSignature(g) => (g.span, g.key.clone(), g.computed, g.type_ann.clone()),
+                ast::TsTypeElement::TsSetterSignature(ast::TsSetterSignature { span, key, computed, param: ast::TsFnParam::Ident(p) }) => (*span, key.clone(), *computed, p.type_ann.clone()),
+                _ => continue,
+            };
+            *m = ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { span, readonly: false, key, computed, optional: false, type_ann });
+        }
+    }
+
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         c.visit_mut_children_with(self);
         let typed = |t: &Option<Box<ast::TsTypeAnn>>, value: &Option<Box<ast::Expr>>| t.as_ref().map(|t| (*t.type_ann).clone()).or_else(|| shown_type(value.as_ref()?));

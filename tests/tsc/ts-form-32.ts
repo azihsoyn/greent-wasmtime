@@ -1,0 +1,1 @@
+type Pt = { x: number; y: number }; const f = (ps: Pt[], k: number, rounds = 5): Pt[] => { let cs = ps.slice(0, k); for (let i = 0; i < rounds; i++) { cs = cs.map((c, i) => { const n = i; return n ? { x: 1 / n, y: 2 / n } : c; }); } return cs; }; const pts = Array.from({ length: 5 }, (_, i) => ({ x: i, y: i % 5 })); console.log(f(pts, 2));

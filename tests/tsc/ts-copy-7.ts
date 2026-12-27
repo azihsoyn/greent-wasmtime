@@ -1,0 +1,1 @@
+const g = Map.groupBy([1, 2, 3], (n) => n % 2); console.log(g); function* r(n: number) { for (let i = 0; i < n; i++) yield i; } const h = Map.groupBy(r(4), (n) => n % 2); console.log(h); console.log(Object.groupBy(r(3), (n) => n > 0 ? "a" : "b"));

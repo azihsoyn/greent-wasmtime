@@ -1,0 +1,5 @@
+100 10 23
+true RangeError: users: no row 1000
+0
+[ 37, 35, 28 ] 100
+eve [ 'admin', 'age', 'id' ]

@@ -1,0 +1,1 @@
+type A = { kind: "o"; id: string }; type C = { kind: "m"; n: number }; type E = A | C; interface G { f: { [K in "o"]: (e: Extract<E, { kind: K }>) => string } } const f = (g: G) => g.f.o({ kind: "o", id: "i" }); const h: G["f"] = { o: (e) => e.id }; console.log(f({ f: h }));

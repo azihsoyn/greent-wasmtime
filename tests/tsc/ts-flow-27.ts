@@ -1,0 +1,1 @@
+const f = (v: string | unknown[]) => v.length; const g = (v: unknown) => (Array.isArray(v) || typeof v === "string" ? v.length : 0); const h = (v: string | number[]) => v.length + v.slice(1).length; console.log(f("ab"), f([1]), g("abc"), g([1, 2]), g(3), h("ab"), h([1,2,3]));

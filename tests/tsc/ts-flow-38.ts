@@ -1,0 +1,1 @@
+const xs: { n?: string; m: number[] }[] = [{ n: "a", m: [1] }, { m: [2, 3] }]; console.log(xs.flatMap((x) => x.n ?? []), xs.flatMap((x) => x.m), xs.flatMap((x, i) => (i ? x.m : x.m[0])), [1, 2].flatMap((x) => x > 1 ? [x, x] : []), ["a b", "c"].flatMap((s) => s.split(" ")), [1, 2].flatMap((x) => x * 2));

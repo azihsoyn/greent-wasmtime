@@ -196,7 +196,8 @@ impl<'a> Compiler<'a> {
         if b.op != B::NullishCoalescing {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
-        let r = self.arm(func, &b.right, hint.or(Some(left)));
+        let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
+        let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, &b.right);
         let (mut r, right) = r?;
@@ -206,7 +207,16 @@ impl<'a> Compiler<'a> {
         if r == Ty::Void {
             return self.err(b.right.span(), "a void value has no result");
         }
-        let ty = self.joined(left, r);
+        // `keep ?? (() => true)`: two functions, of which one can stand for
+        // the other.
+        let one = match (left, r) {
+            (Ty::Fn(_), Ty::Fn(_)) if left != r && !self.loose_arrays(func) => {
+                let fits = |want: &Ty| self.assignable(*want, left) && self.assignable(*want, r);
+                hint.filter(|h| matches!(h, Ty::Fn(_))).into_iter().chain([left, r]).find(fits)
+            }
+            _ => None,
+        };
+        let ty = one.unwrap_or_else(|| self.joined(left, r));
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");
@@ -215,13 +225,22 @@ impl<'a> Compiler<'a> {
             if l != left {
                 self.from_union(func, left);
             }
-            func.code.push_str(Self::join_code(left, ty));
+            func.code.push_str(&one.map_or_else(|| Self::join_code(left, ty).to_string(), |to| self.convert(left, to)));
         }
         func.emit("else");
         func.code.push_str(&right);
-        func.code.push_str(Self::join_code(r, ty));
+        func.code.push_str(&one.map_or_else(|| Self::join_code(r, ty).to_string(), |to| self.convert(r, to)));
         func.emit("end");
         Ok(ty)
+    }
+
+    /// The type of `[]` in `x ?? []`, where `x` is a `beside` that is no
+    /// array: `xs.flatMap((x) => x.name ?? [])`.
+    pub(super) fn empty_beside(&self, e: &ast::Expr, beside: Ty) -> Option<Ty> {
+        let empty = matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
+        let plain = |t: &Ty| matches!(t, Ty::Num | Ty::Int | Ty::Str | Ty::Bool) || matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some());
+        let all = if let Ty::Union(u) = beside { self.members(u) } else { vec![beside] };
+        (empty && !self.in_javascript && all.iter().all(plain)).then(|| self.array(if beside == Ty::Int { Ty::Num } else { beside }))
     }
 
     /// `left && right;` and the like, for the right side's effect.
@@ -261,7 +280,15 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
         }
-        self.assign_op(func, a.span, &super::assign_target(a), op, &a.right, keep)
+        // `x ??= [] as any`: the type of `x` says what the array is.
+        let right = match strip(&a.right) {
+            ast::Expr::TsAs(e) if !self.in_javascript && matches!(&*e.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword) => match strip(&e.expr) {
+                ast::Expr::Array(l) if l.elems.is_empty() => &e.expr,
+                _ => &a.right,
+            },
+            _ => &a.right,
+        };
+        self.assign_op(func, a.span, &super::assign_target(a), op, right, keep)
     }
 
     /// `target op= right`, as `target = target op right`.

@@ -1,0 +1,1 @@
+interface L { log(s: string): number } class T<X> { declare _: X; n = 1; } const LT = new T<L>(); class C { p<X>(t: T<X>, f: () => X): X { return f(); } } console.log(new C().p(LT, () => ({ log: (s) => s.length })).log("abc"));

@@ -424,10 +424,10 @@ impl<'a> Compiler<'a> {
                 }
                 out
             }
-            t if unchained(t, negate).is_some() => {
+            t if unchained(t, negate, self.equals_there(func, t, negate, so_far)).is_some() => {
                 // What holds of `x?.a` where it is not undefined holds of
                 // `x.a`, and `x` is there.
-                let (objects, plain) = unchained(t, negate).expect("just checked");
+                let (objects, plain) = unchained(t, negate, true).expect("just checked");
                 let mut all = so_far.to_vec();
                 for o in objects {
                     let there = not_null(o);
@@ -486,13 +486,34 @@ impl<'a> Compiler<'a> {
             }
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
+                let never_true = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&key));
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
+                    Ty::Bool if never_true => false,
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
                 self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
             }
+        }
+    }
+
+    /// Notes the constant `key` as one that is never `true`, if `init` is an
+    /// `a && b` where `b` is no boolean: a boolean is then a false `a`.
+    pub(super) fn note_never_true(&mut self, func: &mut Func, key: String, ty: Ty, init: &ast::Expr) {
+        func.never_true.remove(&key);
+        let ast::Expr::Bin(b) = super::strip(init) else { return };
+        let boolean = |me: &Self, t: Ty| t == Ty::Bool || matches!(t, Ty::Union(u) if me.members(u).contains(&Ty::Bool));
+        if b.op != ast::BinaryOp::LogicalAnd || !matches!(ty, Ty::Union(_)) || self.is_unknown(ty) || !boolean(self, ty) {
+            return;
+        }
+        let before = func.narrow.clone();
+        let known = self.narrowings(func, &b.left, false);
+        func.narrow_to(known);
+        let right = self.type_aside(func, &b.right);
+        func.narrow = before;
+        if right.is_ok_and(|t| !self.is_unknown(t) && !boolean(self, t)) {
+            func.never_true.insert(key);
         }
     }
 
@@ -524,7 +545,9 @@ impl<'a> Compiler<'a> {
             }
         }
         if found.is_empty() {
-            return None;
+            // `const v: unknown = 1`: nothing runs where `v` is a `C`.
+            let never = self.is_unknown(declared) && matches!(now, Ty::Int | Ty::Num | Ty::Str | Ty::Bool);
+            return classes.first().filter(|_| never && !self.in_javascript).map(|c| (key, *c));
         }
         // A class stands for its subclasses.
         let all = found.clone();
@@ -533,11 +556,22 @@ impl<'a> Compiler<'a> {
         (ty != now).then_some((key, ty))
     }
 
+    /// Whether `test` says that `x?.a` is the same as a variable or field that
+    /// cannot be undefined.
+    fn equals_there(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> bool {
+        use ast::BinaryOp as B;
+        let ast::Expr::Bin(b) = strip(test) else { return false };
+        let same = if negate { matches!(b.op, B::NotEq | B::NotEqEq) } else { matches!(b.op, B::EqEq | B::EqEqEq) };
+        let chain = |e: &ast::Expr| matches!(strip(e), ast::Expr::OptChain(_));
+        let there = |e: &ast::Expr| self.known_path(func, so_far, e).is_some_and(|(_, t)| !self.is_unknown(t) && !t.nullish() && self.non_nullish(t) == t && t != Ty::Any);
+        same && (chain(&b.left) && there(&b.right) || chain(&b.right) && there(&b.left))
+    }
+
     /// `x.kind === "a"`, where only some members of the union `x` have that
     /// literal in the field.
     fn discriminated(&self, func: &Func, test: &ast::Expr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
         let (x, field, literal, equal) = Self::field_test(test)?;
-        let (key, kept) = self.kept(func, x, so_far, &|m| self.may_hold(m, field, &literal, equal != negate))?;
+        let (key, kept) = self.kept(func, x, so_far, &|m| self.may_hold(m, &field, &literal, equal != negate))?;
         Some((key, self.union_of(kept)))
     }
 
@@ -558,11 +592,22 @@ fn not_null(e: ast::Expr) -> ast::Expr {
 
 /// For a test that `a?.b.c` can only pass (or, with `negate`, fail) if it is
 /// not undefined: the objects before `?.`, and the test with `a.b.c`.
-fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Expr)> {
+/// With `equal`, it is known that it passes only so.
+fn unchained(test: &ast::Expr, negate: bool, equal: bool) -> Option<(Vec<ast::Expr>, ast::Expr)> {
     fn plain(e: &ast::Expr, objects: &mut Vec<ast::Expr>) -> Option<ast::Expr> {
         Some(match strip(e) {
             ast::Expr::OptChain(o) => {
-                let ast::OptChainBase::Member(m) = &*o.base else { return None };
+                let m = match &*o.base {
+                    ast::OptChainBase::Member(m) => m,
+                    // `a?.b.test(s)`
+                    ast::OptChainBase::Call(c) => {
+                        let f = plain(&c.callee, objects)?;
+                        if o.optional {
+                            objects.push(f.clone());
+                        }
+                        return Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(Box::new(f)), args: c.args.clone(), type_args: c.type_args.clone() }));
+                    }
+                };
                 let obj = plain(&m.obj, objects)?;
                 if o.optional {
                     objects.push(obj.clone());
@@ -586,7 +631,7 @@ fn unchained(test: &ast::Expr, negate: bool) -> Option<(Vec<ast::Expr>, ast::Exp
     } else if let Some((_, neg, _, undefined)) = super::values::nullish_test(b) {
         undefined && neg != negate
     } else {
-        b.op == ast::BinaryOp::InstanceOf && !negate || literal_test(b, negate).is_some()
+        equal || b.op == ast::BinaryOp::InstanceOf && !negate || literal_test(b, negate).is_some()
     };
     if !there {
         return None;

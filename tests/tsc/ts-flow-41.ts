@@ -1,0 +1,1 @@
+type C = ["move", number, number] | ["say", string] | [number, string?]; const f = (c: C) => c.length; console.log(f(["move", 1, 2]), f(["say", "x"]), f([1]), f([2, "b"])); const cs: C[] = [["say", "a"], ["move", 1, 2]]; for (const c of cs) { if (c[0] === "say") console.log(c[1].toUpperCase()); else if (c[0] === "move") console.log(c[1] + c[2]); }

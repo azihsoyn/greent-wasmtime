@@ -1,0 +1,7 @@
+[ [ 'a', 1 ], [ 'c', 3 ] ] undefined 2
+undefined 1
+ok 3
+gave up 404 HttpError: nope
+TypeError t0 closed
+TypeError t1 open
+HttpError status 503 open

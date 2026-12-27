@@ -187,8 +187,8 @@ impl File {
 
 /// Names of the language that the library uses. A program that declares one
 /// gets another name for its own.
-const LANGUAGE: [&str; 27] = [
-    "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "Proxy", "RangeError", "Readonly", "Record",
+const LANGUAGE: [&str; 28] = [
+    "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "PromiseWithResolvers", "Proxy", "RangeError", "Readonly", "Record",
     "ReferenceError", "RegExp", "Set", "SyntaxError", "TypeError", "WeakMap", "WeakRef", "WeakSet", "DataView",
 ];
 
@@ -395,6 +395,9 @@ impl Joiner<'_> {
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
                 super::setters::typed(&mut module);
+                module.visit_mut_with(&mut super::defaults::Defaults);
+                super::defaults::iterators(&mut module);
+                super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);
             }
         }
@@ -425,6 +428,7 @@ impl Joiner<'_> {
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
             super::intl::rewrite(&mut module);
             super::symbols::rewrite(&mut module).or_else(|(span, why)| self.err(span, why))?;
+            module.visit_with(&mut super::names::UnderSymbols(&mut self.functions.borrow_mut()));
         } else if name == "library.ts" {
             super::symbols::interfaces(&mut module);
         }
@@ -1342,6 +1346,15 @@ impl Joiner<'_> {
         }
         let mut keys = Keys::default();
         body.iter().for_each(|i| i.visit_with(&mut keys));
+        // `console.log` shows the properties that have symbols as names.
+        if ["__symbol", "__symbolAt", "__symbolFor"].iter().any(|f| wanted.contains(*f)) || keys.0.iter().any(|k| super::symbols::is_key(k)) {
+            library_text = library_text.replace("//%3 ", "");
+        }
+        // Threads can share a `RegExp`.
+        if ["__go", "__startWorker", "Worker"].iter().any(|f| wanted.contains(*f)) {
+            let own = |text: String, re: &str| text.replace(&format!("{re}.pattern/*own*/"), &format!("__ownPattern({re})"));
+            library_text = own(own(library_text.replace("//%4 ", ""), "re"), "this");
+        }
         if keys.0.contains("then") {
             library_text = library_text.replace("//%h ", "");
         }

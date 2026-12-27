@@ -1,0 +1,16 @@
+ANN 31 [ 'x' ]
+[
+  'name: shorter than 2',
+  'mail: does not match /^[^@\\s]+@[^@\\s]+$/',
+  'age: expected a number from 0 to 150',
+  'tags.0: expected string, got number',
+  'tags.2: expected string, got null'
+]
+CY 6 []
+[
+  'name: expected string, got undefined',
+  'mail: expected string, got undefined',
+  'age: expected a number from 0 to 150',
+  'tags: expected array'
+]
+[ '.: expected object' ]

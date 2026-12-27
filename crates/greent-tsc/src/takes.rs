@@ -41,20 +41,27 @@ impl<'a> Compiler<'a> {
 
     /// Turns the `unknown` on the stack into a `want`.
     pub(super) fn take(&self, func: &mut Func, want: Ty) {
+        match self.take_number(want) {
+            Some(n) => func.emit(&format!("call $take_{n}")),
+            None => self.from_union(func, if want == Ty::Int { Ty::Num } else { want }),
+        }
+    }
+
+    /// The number of the function that takes a `want`, if it needs one.
+    pub(super) fn take_number(&self, want: Ty) -> Option<usize> {
         let convert = match want {
             Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => true,
             Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))),
             _ => false,
         };
         if !convert {
-            return self.from_union(func, if want == Ty::Int { Ty::Num } else { want });
+            return None;
         }
         let mut takes = self.takes.borrow_mut();
-        let n = takes.iter().position(|t| *t == want).unwrap_or_else(|| {
+        Some(takes.iter().position(|t| *t == want).unwrap_or_else(|| {
             takes.push(want);
             takes.len() - 1
-        });
-        func.emit(&format!("call $take_{n}"));
+        }))
     }
 
     /// The function `$take_<n>`.

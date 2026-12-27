@@ -1,0 +1,1 @@
+type Json = null | number | Json[] | { [k: string]: Json }; const isObj = (x: Json): x is { [k: string]: Json } => typeof x === "object" && x !== null && !Array.isArray(x); const f = (a: Json) => { if (isObj(a)) { const g = (k: string) => a[k]; return g('a'); } return 0; }; console.log(f({ a: 1 }));

@@ -1,0 +1,3 @@
+const pick = (n: number) => { if (n === 0) return []; if (n === 1) return ["a"]; return []; }; console.log(pick(0), pick(1).map((s) => s.toUpperCase()), pick(2)); const only = () => { return []; }; console.log(only());
+const total = (xs: number[]): number | string => xs.reduce((a, b) => a + b, 0); console.log(total([1, 2])); const opt = (xs: string[]): string | undefined => xs.reduce((a, b) => a + b, ""); console.log(opt(["x", "y"]));
+type At = { at: [number, string]; n?: number }; const ats: At[] = [1, 2].map((i) => ({ at: [i, `${i}`] })); console.log(ats); const f = (v: number | Error) => { if (v instanceof Error) return v.message; return v + 1; }; console.log(f(1), f(new Error("e")));

@@ -1,0 +1,5 @@
+7
+3628800
+TypeError: not a function
+ReferenceError: y is unbound
+SyntaxError: unexpected end

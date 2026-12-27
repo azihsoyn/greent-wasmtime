@@ -278,6 +278,19 @@ impl<'a> Compiler<'a> {
     /// Makes an `Iterable` or `Iterator`, whichever `want` is, of the value
     /// on the stack if it is something else that can be iterated.
     pub(super) fn to_iteration(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        // `AsyncIterable<T> | Iterable<T>`, for what is only the second.
+        let want = match want {
+            Ty::Union(u) if !self.in_javascript && !matches!(got, Ty::Union(_)) && !self.assignable(want, got) => {
+                match self.members(u).into_iter().find(|m| self.iteration(*m).is_some()) {
+                    Some(m) => m,
+                    None => return Ok(None),
+                }
+            }
+            t => t,
+        };
+        if let Some(types) = self.last_unknown(want, got) {
+            return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__async_any", vec![x], &types)).map(Some);
+        }
         let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
         if self.assignable(want, got) {
             return Ok(None);
@@ -298,6 +311,16 @@ impl<'a> Compiler<'a> {
         let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// The types `T`, `R` and `N` of an `AsyncGenerator<T, R, N>` that is
+    /// given where an `AsyncIterable<T>` or the like is wanted.
+    fn last_unknown(&self, want: Ty, got: Ty) -> Option<Vec<Ty>> {
+        let (Ty::Obj(w), Ty::Obj(g)) = (want, got) else { return None };
+        let (Some((name, wants)), Some((given, types))) = (&self.classes[w].generic, &self.classes[g].generic) else { return None };
+        let ours = matches!(&**name, "AsyncGenerator" | "AsyncIterable" | "AsyncIterator") && given == "AsyncGenerator" && !self.in_javascript;
+        let last = ours && wants.len() == 3 && types.len() == 3 && wants[0] == types[0] && wants[1..] != types[1..] && wants[1..].iter().all(|t| self.is_unknown(*t));
+        last.then(|| types.clone())
     }
 
     /// `__firsts(x, n)`: `x` itself, or an array of the first `n` of what it
@@ -464,7 +487,7 @@ impl<'a> Compiler<'a> {
                 func.scopes.push(Default::default());
                 self.bind_local(func, "%tuple", ty);
                 let items = self.tuple_items("%tuple", c, f.right.span());
-                ty = self.expr(func, &ast::Expr::Array(items))?;
+                ty = self.expr(func, &items)?;
                 func.scopes.pop();
             }
         }

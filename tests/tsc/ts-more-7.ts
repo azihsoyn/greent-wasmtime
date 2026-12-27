@@ -1,0 +1,1 @@
+class R { async all() { return [1, 2]; } async save(n: number) { return n; } } class S { r = new R(); put = async (k: string) => { return this.r.save(3); }; } new S().put('a').then((x) => console.log(x));

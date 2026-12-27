@@ -1,0 +1,1 @@
+interface Shape { kind: string } const cs = [{ kind: "c" as const, r: 1 }, { kind: "c" as const, r: 2 }]; type S = { kind: "c"; r: number } | { kind: "s"; w: number }; const all: S[] = [...cs, { kind: "s", w: 3 }]; console.log(all.map((s) => s.kind === "c" ? s.r : s.w));

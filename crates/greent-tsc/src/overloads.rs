@@ -2,7 +2,7 @@
 //! has the result type of the first one that takes its arguments; the
 //! function itself, whose result is often a union, is compiled once.
 
-use swc_common::Span;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
 use super::{strip, Compiler, Func, Ty, R};
@@ -19,29 +19,52 @@ impl<'a> Compiler<'a> {
         self.classes[c].decl.body.iter().filter_map(of).collect()
     }
 
-    /// The result type of the first of `all` that takes `args`; for methods,
-    /// of the class of `this`.
-    pub(super) fn overload(&mut self, func: &mut Func, span: Span, name: &str, all: &[&'a ast::Function], this: Option<usize>, args: &[ast::ExprOrSpread]) -> R<Ty> {
+    /// The result type of the first of `all` that takes the arguments of `c`;
+    /// for methods, of the class of `this`. For one with type parameters, also
+    /// what each argument is to be.
+    pub(super) fn overload(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, all: &[&'a ast::Function], this: Option<usize>) -> R<(Ty, Vec<Ty>)> {
+        let (span, args) = (c.span, &c.args[..]);
         if let Some(a) = args.iter().find(|a| a.spread.is_some()) {
             return self.err(a.spread.unwrap_or(span), "an overloaded function does not take a spread yet");
         }
+        let generic = all.iter().any(|f| f.type_params.is_some());
         let mut given = Vec::new();
         for a in args {
             // The type of a function or literal may come from the parameter it
             // is for.
             let open = matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_));
-            given.push(if open { None } else { Some(self.aside(func, &a.expr)?.0) });
+            given.push(if open {
+                None
+            } else {
+                match self.aside(func, &a.expr) {
+                    // `map((x) => x + 1)` in `pipe(map(...))`.
+                    Err(_) if generic && matches!(strip(&a.expr), ast::Expr::Call(_)) => None,
+                    got => Some(got?.0),
+                }
+            });
         }
+        let mut first = None;
         for f in all {
-            if f.type_params.is_some() {
-                return self.err(f.span, "an overload with type parameters is not supported yet");
-            }
-            let env = this.map(|c| {
+            let mut env = this.map_or_else(Default::default, |c| {
                 let mut env = self.classes[c].env.clone();
                 env.insert("this".into(), Ty::Obj(c));
                 env
             });
-            self.type_env.borrow_mut().push(env.unwrap_or_default());
+            let tps = Self::type_params(f);
+            if !tps.is_empty() {
+                let rest = f.params.last().is_some_and(|p| matches!(p.pat, ast::Pat::Rest(_)));
+                if args.len() > f.params.len() && !rest {
+                    continue;
+                }
+                match self.type_args(func, c, f, name, span, env.clone()) {
+                    Ok(got) => env.extend(tps.into_iter().zip(got)),
+                    Err(e) => {
+                        first.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
+            self.type_env.borrow_mut().push(env);
             let sig = self.signature(f);
             self.type_env.borrow_mut().pop();
             let sig = sig?;
@@ -50,12 +73,14 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let mut fits = true;
+            let mut wants = Vec::new();
             for (i, got) in given.iter().enumerate() {
                 let last = sig.params.len() - 1;
                 let want = match sig.params[i.min(last)] {
                     Ty::Arr(k) if sig.rest && i >= last => self.elem(k),
                     t => t,
                 };
+                wants.push(want);
                 fits = fits
                     && match got {
                         Some(got) => self.assignable(want, *got) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
@@ -63,8 +88,11 @@ impl<'a> Compiler<'a> {
                     };
             }
             if fits {
-                return Ok(sig.ret);
+                return Ok((sig.ret, if f.type_params.is_some() { wants } else { Vec::new() }));
             }
+        }
+        if let Some(e) = first {
+            return Err(e);
         }
         self.err(span, format!("no overload of `{name}` takes these arguments"))
     }
@@ -72,7 +100,7 @@ impl<'a> Compiler<'a> {
     /// Whether `e`, a function, an object or an array written out, can be a
     /// `want`.
     fn literal_is(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
-        if matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+        if matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) {
             return matches!(want, Ty::Fn(_) | Ty::Union(_) | Ty::Any);
         }
         // Compiling it for another type would make a type for it.
@@ -84,6 +112,29 @@ impl<'a> Compiler<'a> {
         let got = self.expr_hint(func, e, Some(want));
         func.code = before;
         got.is_ok_and(|got| self.assignable(want, got))
+    }
+
+    /// The arguments of `c` as what an overload with type parameters takes,
+    /// so that `call` compiles them for that and not for the function's own
+    /// parameters, which are often `any`.
+    pub(super) fn with_overload<T>(&mut self, c: &ast::CallExpr, wants: Vec<Ty>, call: impl FnOnce(&mut Self, &ast::CallExpr) -> R<T>) -> R<T> {
+        if wants.is_empty() {
+            return call(self, c);
+        }
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        let mut c = c.clone();
+        c.type_args = None;
+        for (i, (a, want)) in c.args.iter_mut().zip(wants).enumerate() {
+            let name = format!("%want{i}");
+            let span = a.expr.span();
+            env.insert(name.clone(), want);
+            let type_ann = Box::new(super::library::type_named(&name, span));
+            a.expr = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span, expr: a.expr.clone(), type_ann }));
+        }
+        self.type_env.borrow_mut().push(env);
+        let r = call(self, &c);
+        self.type_env.borrow_mut().pop();
+        r
     }
 
     /// Makes the result `got` on the stack that of the overload, `want`.

@@ -1,0 +1,1 @@
+const a = { kind: "c" as const, r: 1 }; const f = (x: { kind: "c"; r: number }) => x.r; console.log(f(a)); type S = { kind: "c"; r: number } | { kind: "s"; w: number }; const s: S = a; console.log(s.kind);

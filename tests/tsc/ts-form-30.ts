@@ -1,0 +1,1 @@
+const f = <K, V>(g: (x: number) => Iterable<readonly [K, V]>, r: (a: V) => V): [K, V][] => [...g(3)].map(([k, v]): [K, V] => [k, r(v)]); console.log(f(function* (n) { yield [n % 2 ? "odd" : "even", n] as const; }, (a) => a + 1));

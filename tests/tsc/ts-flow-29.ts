@@ -1,0 +1,1 @@
+let c; const xs = [1, 2]; while ((c = xs.pop())) console.log(c + 1); for (let d; (d = xs.shift()); ) console.log(d); let e; if (xs.length) e = "a"; else e = "b"; console.log(e.length); let m; for (const x of ["p", "q"]) { m = x; } console.log(m);

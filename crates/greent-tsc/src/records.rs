@@ -100,9 +100,15 @@ pub(super) fn index_signature(members: &[ast::TsTypeElement]) -> Option<&ast::Ts
 pub(super) struct Tested {
     nullish: HashSet<String>,
     truthy: HashSet<String>,
+    /// Those that are returned.
+    returned: HashSet<String>,
 }
 
 impl Tested {
+    pub(super) fn returned(&self, name: &str) -> bool {
+        self.returned.contains(name)
+    }
+
     pub(super) fn missing(&self, name: &str) -> Missing {
         if self.nullish.contains(name) || self.truthy.contains(name) {
             Missing::Undefined
@@ -150,6 +156,13 @@ impl Visit for Tested {
             self.test(&b.left);
         }
         b.visit_children_with(self);
+    }
+
+    fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+        if let Some(ast::Expr::Ident(i)) = r.arg.as_deref().map(strip) {
+            self.returned.insert(i.sym.to_string());
+        }
+        r.visit_children_with(self);
     }
 
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
@@ -590,7 +603,7 @@ impl<'a> Compiler<'a> {
                         continue;
                     }
                     let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1)));
-                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got))) {
+                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got) || matches!(got, Ty::Obj(g) if !self.in_javascript && !self.wider(g).is_empty()))) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;
@@ -846,6 +859,12 @@ impl<'a> Compiler<'a> {
         // Of a `Map`, an array of its entries.
         if let ([x], true, None) = (c.args.as_slice(), super::is_member(&c.callee, "Object", "fromEntries"), func.binding("Object")) {
             let ty = self.aside(func, &x.expr)?.0;
+            // `[[1, "a"]]`: numbers become the names that they are written as.
+            let numbers = |k: usize| matches!(self.elem(k), Ty::Obj(c) if self.is_tuple(c) && matches!(self.field(c, "0"), Some((_, Ty::Num | Ty::Int))));
+            if matches!(ty, Ty::Arr(k) if numbers(k)) {
+                let ty = self.expr(func, &x.expr)?;
+                return self.library_call(func, c.span, "__fromNumbered", ty, Vec::new(), None).map(Some);
+            }
             if !matches!(ty, Ty::Arr(_)) && self.iterated(ty).is_some() {
                 let all = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
                 let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: vec![Some(all)] });
@@ -876,6 +895,13 @@ impl<'a> Compiler<'a> {
         }
         let what = ["keys", "values", "entries"].into_iter().find(|n| super::is_member(&c.callee, "Object", n));
         let (Some(what), [x], true) = (what, c.args.as_slice(), func.binding("Object").is_none()) else { return Ok(None) };
+        // Those of a tuple are its items.
+        let mut items = None;
+        if !self.in_javascript && matches!(self.type_aside(func, &x.expr), Ok(Ty::Obj(k)) if self.is_tuple(k)) {
+            let of = ast::ExprOrSpread { spread: Some(c.span), expr: x.expr.clone() };
+            items = Some(arg(super::library::array_lit(&[of], c.span)));
+        }
+        let x = items.as_ref().unwrap_or(x);
         let mut ty = self.expr(func, &x.expr)?;
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
@@ -887,6 +913,9 @@ impl<'a> Compiler<'a> {
         }
         if ty == Ty::Str {
             return self.library_call(func, c.span, &format!("__{what}OfText"), ty, Vec::new(), None).map(Some);
+        }
+        if let (Ty::Arr(_), "values" | "entries", false) = (ty, what, self.in_javascript) {
+            return self.library_call(func, c.span, &format!("__array_{what}List"), ty, Vec::new(), None).map(Some);
         }
         // The items of a typed array are not its fields.
         let typed = self.has_elements(ty);
@@ -1095,15 +1124,43 @@ impl<'a> Compiler<'a> {
         let of = format!("%r{}", func.label_ids);
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
-        let props = self.classes[id].fields.iter().filter(|f| !taken.contains(&f.0)).map(|(name, _)| {
-            let key = ast::PropName::Str(ast::Str { span: c.span, value: name.as_str().into(), raw: None });
-            let value = Box::new(dot(ident(&of, c.span), name, c.span));
-            ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
-        });
-        let rest = ast::ObjectLit { span: c.span, props: props.collect() };
-        let r = self.object_lit(func, &rest, None);
+        let rest = |me: &Self, id: usize, from: ast::Expr| {
+            let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
+            let props = me.classes[id].fields.iter().filter(|f| there(&f.0)).map(|(name, _)| {
+                let key = ast::PropName::Str(ast::Str { span: c.span, value: name.as_str().into(), raw: None });
+                let value = Box::new(dot(from.clone(), name, c.span));
+                ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
+            });
+            ast::Expr::Object(ast::ObjectLit { span: c.span, props: props.collect() })
+        };
+        let base = self.aside_hint(func, &rest(self, id, ident(&of, c.span)), None);
+        // One of a type with more fields has them in the rest.
+        let wider = if self.in_javascript || func.name.starts_with("__") { Vec::new() } else { self.wider(id) };
+        let (to, mut code) = match base {
+            Ok(b) => b,
+            Err(e) => {
+                func.scopes.pop();
+                return Err(e);
+            }
+        };
+        let x = func.binding(&of).expect("bound above").0;
+        for k in wider.into_iter().rev() {
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert("%kind".into(), Ty::Obj(k));
+            self.type_env.borrow_mut().push(env);
+            let from = ast::Expr::TsAs(ast::TsAsExpr { span: c.span, expr: Box::new(ident(&of, c.span)), type_ann: Box::new(super::library::type_named("%kind", c.span)) });
+            let from = ast::Expr::Paren(ast::ParenExpr { span: c.span, expr: Box::new(from) });
+            let r = self.aside_hint(func, &rest(self, k, from), None);
+            self.type_env.borrow_mut().pop();
+            let (got, arm) = r?;
+            let before = std::mem::replace(&mut func.code, arm);
+            self.coerce(func, c.span, to, got)?;
+            let arm = std::mem::replace(&mut func.code, before);
+            code = format!("local.get {x}\nref.test (ref ${})\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.cname(k), self.wt(to));
+        }
         func.scopes.pop();
-        r
+        func.code.push_str(&code);
+        Ok(to)
     }
 
     /// `Record<K, V>`, `Partial<T>`, `Required<T>`, `Pick<T, K>`,
@@ -1221,9 +1278,13 @@ impl<'a> Compiler<'a> {
         }
         let Ty::Obj(c) = of else { return self.err(t.span, "this type is not supported yet") };
         let fields = self.members_of(c, t.span)?;
-        let picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
+        let mut picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
+        }
+        // `never` adds nothing: `{ [K in keyof T]: T[K] extends V ? K : never }[keyof T]`.
+        if picked.iter().any(|t| *t != Ty::Void) {
+            picked.retain(|t| *t != Ty::Void);
         }
         Ok(self.union_of(picked))
     }

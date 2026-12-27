@@ -1,0 +1,1 @@
+class B { n = 0; add(by: number) { return this.n += by; } start() { return [1, 2].map(this.add.bind(this)); } } const b = new B(); console.log(b.start()); const f = b.add.bind(b); f(3); const g = b.add.bind(b, 4); console.log(g(), f.name);

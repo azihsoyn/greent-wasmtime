@@ -389,6 +389,36 @@ impl<'a> Compiler<'a> {
         self.shape(t.span, out)
     }
 
+    /// The literals of `A extends B ? K : never`, if it has nothing else.
+    pub(super) fn conditional_literals(&self, t: &ast::TsConditionalType, depth: usize) -> Vec<String> {
+        let Ok(ty) = self.ty(&t.check_type) else { return Vec::new() };
+        let literals = self.literals(&t.check_type, depth);
+        let param = named(&t.check_type).filter(|(n, args)| args.is_empty() && self.env().contains_key(*n)).map(|(n, _)| n);
+        let parts: Vec<Vec<String>> = match param {
+            Some(_) if literals.len() > 1 => literals.into_iter().map(|l| vec![l]).collect(),
+            _ => vec![literals],
+        };
+        let mut out = Vec::new();
+        for literals in parts {
+            let one = || {
+                let mut found = Env::new();
+                let yes = self.extends(ty, &literals, &t.extends_type, &mut found).ok()?;
+                let of = if yes { &t.true_type } else { &t.false_type };
+                if is_never(of) {
+                    return Some(Vec::new());
+                }
+                Some(self.literals(of, depth)).filter(|all| found.is_empty() && !all.is_empty())
+            };
+            let all = match param {
+                Some(p) => self.with_type(p, ty, literals.clone(), one),
+                None => one(),
+            };
+            let Some(all) = all else { return Vec::new() };
+            out.extend(all);
+        }
+        out
+    }
+
     /// `A extends B ? X : Y`; for a type parameter `A`, that of each member of
     /// the union that it stands for.
     pub(super) fn conditional_type(&self, t: &ast::TsConditionalType) -> R<Ty> {
@@ -483,10 +513,32 @@ impl<'a> Compiler<'a> {
             }
             ast::TsType::TsTupleType(p) if infers(want) => {
                 let Ty::Obj(c) = ty else { return Ok(false) };
-                if !self.is_tuple(c) || self.classes[c].fields.len() != p.elem_types.len() {
+                if !self.is_tuple(c) {
                     return Ok(false);
                 }
-                for (e, f) in p.elem_types.iter().zip(self.classes[c].fields.clone()) {
+                let fields = self.classes[c].fields.clone();
+                // `[infer H, ...infer T]`, `[...any, infer L]`
+                if let Some(at) = p.elem_types.iter().position(|e| matches!(&*e.ty, ast::TsType::TsRestType(_))) {
+                    let after = p.elem_types.len() - at - 1;
+                    let Some(end) = fields.len().checked_sub(after).filter(|end| *end >= at) else { return Ok(false) };
+                    let ast::TsType::TsRestType(r) = &*p.elem_types[at].ty else { unreachable!("found above") };
+                    let any = matches!(strip_ts(&r.type_ann), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+                    let rest: Vec<Ty> = fields[at..end].iter().map(|f| f.1).collect();
+                    if !any && !self.extends(self.tuple_of(p.span, &rest)?, &[], &r.type_ann, found)? {
+                        return Ok(false);
+                    }
+                    let ends = p.elem_types[..at].iter().zip(&fields[..at]).chain(p.elem_types[at + 1..].iter().zip(&fields[end..]));
+                    for (e, f) in ends {
+                        if !self.extends(f.1, &[], &e.ty, found)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                if fields.len() != p.elem_types.len() {
+                    return Ok(false);
+                }
+                for (e, f) in p.elem_types.iter().zip(fields) {
                     if !self.extends(f.1, &[], &e.ty, found)? {
                         return Ok(false);
                     }
@@ -539,8 +591,22 @@ impl<'a> Compiler<'a> {
             (Ty::Any, _) => matches!(ty, Ty::Any | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)),
             (_, Ty::Null) => want == Ty::Null || matches!(want, Ty::Union(u) if self.members(u).contains(&Ty::Null)),
             (Ty::Void, _) => matches!(ty, Ty::Void | Ty::Undef),
+            (Ty::Obj(w), Ty::Obj(g)) if w != g && !self.may_extend(w, g)? => false,
             _ => self.assignable(want, ty),
         })
+    }
+
+    /// Whether object type `g` has the members of `w`, by their names and
+    /// literals. While types are declared, `assignable` sees no fields yet.
+    fn may_extend(&self, w: usize, g: usize) -> R<bool> {
+        if [w, g].iter().any(|c| self.classes[*c].object.is_none() || self.record_value(Ty::Obj(*c)).is_some()) {
+            return Ok(true);
+        }
+        let got = self.members_of(g, Span::default())?;
+        Ok(self.members_of(w, Span::default())?.iter().all(|m| match got.iter().find(|o| o.name == m.name) {
+            Some(o) => m.literals.is_empty() || !o.literals.is_empty() && o.literals.iter().all(|l| m.literals.contains(l)),
+            None => self.takes_undefined(m.ty),
+        }))
     }
 
     /// The tuple type `[A, B]`.

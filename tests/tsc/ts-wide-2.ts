@@ -1,0 +1,7 @@
+// Validation with a small schema library and inferred types.
+interface Schema<T> { parse(x: unknown): T; optional(): Schema<T | undefined> } type Infer<S> = S extends Schema<infer T> ? T : never;
+const schema = <T,>(parse: (x: unknown) => T): Schema<T> => ({ parse, optional: () => schema((x) => x === undefined ? undefined : parse(x)) }); const fail = (want: string, x: unknown): never => { throw new TypeError(`expected ${want}, got ${x === null ? "null" : typeof x}`); };
+const str = schema((x) => typeof x === "string" ? x : fail("string", x)); const num = schema((x) => typeof x === "number" ? x : fail("number", x)); const arr = <T,>(s: Schema<T>) => schema((x) => Array.isArray(x) ? x.map((e) => s.parse(e)) : fail("array", x));
+const obj = <S extends Record<string, Schema<any>>>(shape: S) => schema((x) => { if (typeof x !== "object" || x === null) return fail("object", x); const out: Record<string, unknown> = {}; for (const k in shape) out[k] = shape[k].parse((x as Record<string, unknown>)[k]); return out as { [K in keyof S]: Infer<S[K]> }; });
+const user = obj({ name: str, age: num, tags: arr(str), nick: str.optional() }); type User = Infer<typeof user>; const u: User = user.parse(JSON.parse('{"name":"a","age":3,"tags":["x","y"]}')); console.log(u.name.length, u.age + 1, u.tags.join(), u.nick);
+for (const bad of ['{"name":1}', "null", '{"name":"a","age":1,"tags":[1]}']) try { user.parse(JSON.parse(bad)); } catch (e) { console.log((e as TypeError).message); }
