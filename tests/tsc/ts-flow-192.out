@@ -1,0 +1,7 @@
+{ next: { a: { next: [Object], end: false } }, end: false }
+{ a: [ 1, 2 ] }
+{ n: 4, a: { x: 2 }, b: 'q' } 1 5
+3 4 abc 3
+true undefined true
+1 q! null { x: 'q', y: null }
+2 8 { x: 4 }

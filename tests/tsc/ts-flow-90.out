@@ -1,0 +1,9 @@
+[
+  { name: 'Lee, Ann', city: 'Oslo', amount: '12.50' },
+  { name: 'Bo', city: 'New "York"', amount: '3' },
+  { name: 'Cy', city: 'Oslo', amount: '-1.25' }
+]
+city       | n | sum
+-----------+---+------
+Oslo       | 2 | 11.25
+New "York" | 1 |  3.00

@@ -119,6 +119,67 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `B`, if `got` is a `Promise<A>` that has to become a `Promise<B>` to
+    /// be a `want`, as an `A` can be a `B`.
+    pub(super) fn promise_goes(&self, want: Ty, got: Ty) -> Option<Ty> {
+        let item = |t: Ty| match t {
+            Ty::Obj(c) => self.classes[c].generic.as_ref().filter(|(g, _)| g == "Promise").map(|(_, args)| args[0]),
+            _ => None,
+        };
+        let a = item(got)?;
+        match want {
+            Ty::Union(u) => {
+                let all = self.members(u);
+                if all.iter().any(|m| *m == got || *m == Ty::Any) {
+                    return None;
+                }
+                all.into_iter().find_map(|m| self.promise_goes(m, got))
+            }
+            _ => item(want).filter(|b| *b != a && self.assignable(*b, a)),
+        }
+    }
+
+    /// Turns a promise into a `Promise<to>`. The function that it calls is in
+    /// the next compile, if this is the first time.
+    pub(super) fn promise_as(&self, to: Ty) -> String {
+        self.wanted.borrow_mut().insert("__promise_as".into());
+        let mut all = self.promise_casts.borrow_mut();
+        let i = all.iter().position(|t| *t == to).unwrap_or_else(|| {
+            all.push(to);
+            all.len() - 1
+        });
+        format!("call $promise_as_{i}\n")
+    }
+
+    /// Asks for what the functions of `promise_as` call.
+    pub(super) fn promise_instances(&mut self) -> R<()> {
+        if self.generics.contains_key("__promise_as") {
+            let all: Vec<Ty> = self.spec.promise_casts.iter().map(|k| self.key_ty(k)).collect();
+            for to in all {
+                self.instance_for("__promise_as", vec![to])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn promise_funcs(&mut self) -> R<String> {
+        let mut out = String::new();
+        let all = self.promise_casts.borrow().clone();
+        for (i, to) in all.into_iter().enumerate() {
+            if !self.spec.promise_casts.contains(&self.ty_key(to)) || !self.generics.contains_key("__promise_as") {
+                continue;
+            }
+            let f = self.instance_for("__promise_as", vec![to])?;
+            let sig = self.fns[&f].clone();
+            out.push_str(&format!(
+                "(func $promise_as_{i} (param $p {}) (result {})\nlocal.get $p\nref.is_null\nif\nref.null none\nreturn\nend\nlocal.get $p\ncall $f_{f})\n",
+                self.wt(sig.params[0]),
+                self.wt(sig.ret)
+            ));
+        }
+        Ok(out)
+    }
+
     /// Turns the `Promise<A>` on the stack into a `Promise<B>` if that is
     /// what `want` asks for and an `A` can be a `B`.
     pub(super) fn to_promise(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
@@ -329,7 +390,7 @@ impl<'a> Compiler<'a> {
             let to = match tuple {
                 Some(t) => t,
                 None => {
-                    let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new() });
+                    let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new(), strings: Vec::new(), given: false });
                     self.shape(span, members.collect())?
                 }
             };

@@ -1,0 +1,4 @@
+a=1002 b=2002 c=2990 d=4006 10000 100,101,99,100
+true
+ok after 2
+failed 2 times [ 'Insufficient', true ]

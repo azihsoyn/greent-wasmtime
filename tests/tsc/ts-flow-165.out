@@ -1,0 +1,12 @@
+{
+  USD: Money { amount: -124655n, currency: 'USD' },
+  JPY: Money { amount: -3200n, currency: 'JPY' }
+} ($1,246.55) ¥3,200 none
+2026-02-01 lunch.....       ($12.05)
+2026-03-02 rent......    ($1,234.50)
+2026-03-05 sushi.....       (¥3,200)
+3 [ '$33.34', '$33.33', '$33.33' ] ($0.03) ($0.02) KD 1,234,567.891
+RangeError: bad account "Cash"
+RangeError: USD has 2 digits
+SyntaxError: not money: x
+[ 'Unbalanced', Map(2) { 'USD' => 100n, 'JPY' => 1n } ]

@@ -1,0 +1,13 @@
+[
+  'a=[1,2,3] (30)',
+  'b="ok" (5)',
+  'c?waiting',
+  'd!nope x1',
+  'e?waiting'
+]
+   5 b: retry 1: flaky
+  15 d: failed: nope
+  20 b: retry 2: flaky
+  30 a: done
+  45 b: done
+RangeError: duplicate task a

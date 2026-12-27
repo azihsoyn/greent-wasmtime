@@ -66,6 +66,16 @@ impl<'a> Compiler<'a> {
 
     /// The type of `c ? a : b` for `a` and `b` of these types.
     pub(super) fn joined(&self, a: Ty, b: Ty) -> Ty {
+        let ty = self.joined_of(a, b);
+        if matches!(ty, Ty::Union(_)) && (a == Ty::Bool || b == Ty::Bool) && !self.in_javascript {
+            self.note_booleans(ty, true);
+        }
+        ty
+    }
+
+    /// `joined`, where the caller knows whether a boolean is only `false`
+    /// (`note_boolean`).
+    pub(super) fn joined_of(&self, a: Ty, b: Ty) -> Ty {
         let ty = if a.numeric() && b.numeric() {
             if a == b { a } else { Ty::Num }
         } else if self.same_code(a, b) && self.assignable(a, b) {
@@ -75,9 +85,19 @@ impl<'a> Compiler<'a> {
         } else {
             self.union_of(vec![a, b])
         };
+        if a == Ty::Null || b == Ty::Null {
+            self.with_null_too(ty);
+        }
         self.flow(ty, a);
         self.flow(ty, b);
         ty
+    }
+
+    /// Notes that the program has values that are a `ty` or `null`.
+    pub(super) fn with_null_too(&self, ty: Ty) {
+        if matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) {
+            self.nullable.borrow_mut().insert(self.tn(ty));
+        }
     }
 
     /// The code that turns a `from` into the `to` it was joined into.
@@ -101,6 +121,18 @@ impl<'a> Compiler<'a> {
             }
             Ty::Null | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) if null => func.emit("ref.is_null"),
             Ty::Undef if undef => func.emit("drop\ni32.const 1"),
+            Ty::Str if null && self.spec.null_strings && !func.name.starts_with("__") => {
+                if undef && self.spec.no_char {
+                    let t = func.temp(Ty::Str);
+                    func.emit(&format!("local.tee {t}\nref.is_null\nlocal.get {t}\nglobal.get $no_char\nref.eq\ni32.or"));
+                } else {
+                    func.emit("ref.is_null");
+                }
+            }
+            Ty::Str if undef && !self.in_javascript => {
+                self.char_reads.set((self.char_reads.get().0, true));
+                func.emit(if self.spec.no_char { "global.get $no_char\nref.eq" } else { "drop\ni32.const 0" });
+            }
             Ty::Opt if undef => func.emit("i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.eq"),
             _ => func.emit("drop\ni32.const 0"),
         }
@@ -162,7 +194,7 @@ impl<'a> Compiler<'a> {
 
     /// `left || right`, `left && right` or `left ?? right`, with `left` (of
     /// type `l`, narrowed to `now`) on the stack, as the value of one of them.
-    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, (l, now): (Ty, Ty), hint: Option<Ty>) -> R<Ty> {
+    pub(super) fn logical_value(&mut self, func: &mut Func, b: &ast::BinExpr, (l, now): (Ty, Ty), hint: Option<Ty>, missing: super::records::Missing) -> R<Ty> {
         use ast::BinaryOp as B;
         if l == Ty::Void {
             return self.err(b.left.span(), "a void value has no result");
@@ -173,6 +205,7 @@ impl<'a> Compiler<'a> {
                 Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ty::Null,
                 _ => l,
             },
+            B::LogicalOr => self.non_nullish(self.without_false(now)),
             _ => self.non_nullish(now),
         };
         let x = func.temp(l);
@@ -197,6 +230,16 @@ impl<'a> Compiler<'a> {
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
         }
         let beside = if hint.is_none() { self.empty_beside(&b.right, left) } else { None };
+        // `p ?? {}`, where a `p` has properties that `{}` has not.
+        let beside = match (beside, left, strip(&b.right)) {
+            (None, Ty::Obj(c), ast::Expr::Object(o)) if o.props.is_empty() && !self.in_javascript && hint.is_none_or(|h| h == left) => {
+                let needs = self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(left).is_none() && self.classes[c].fields.iter().any(|f| !self.takes_undefined(f.1));
+                if needs { Some(self.shape(o.span, Vec::new())?) } else { None }
+            }
+            (beside, ..) => beside,
+        };
+        let hint = hint.filter(|h| beside.is_none() || *h != left);
+        self.missing_in(func, &b.right, missing);
         let r = self.arm(func, &b.right, hint.or(beside).or(Some(left)));
         func.narrow = state;
         self.forget_assigned(func, &b.right);
@@ -216,7 +259,12 @@ impl<'a> Compiler<'a> {
             }
             _ => None,
         };
-        let ty = one.unwrap_or_else(|| self.joined(left, r));
+        // `{}` is not taken as what `p` is too: its properties are read later.
+        let bare = beside.is_some_and(|b| b == r && b != left && matches!(b, Ty::Obj(c) if self.classes[c].fields.is_empty()));
+        let ty = one.unwrap_or_else(|| if bare { self.union_of(vec![left, r]) } else { self.joined_of(left, r) });
+        // The left side of `a && b` is only a result if it is `false`.
+        let parts = [(left, &*b.left), (r, &*b.right)];
+        self.note_boolean(ty, &parts[usize::from(b.op == B::LogicalAnd)..]);
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");
@@ -456,7 +504,9 @@ impl<'a> Compiler<'a> {
             return self.err(e.span(), format!("{} has no properties", self.tn(ty)));
         }
         let rest = if now.is_some_and(|t| t.nullish()) { ty } else { self.non_nullish(now.unwrap_or(ty)) };
-        if optional && (rest != ty || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
+        // `null as unknown as string` is one of its own.
+        let null_string = ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__");
+        if optional && (rest != ty || null_string || matches!(ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) {
             let x = func.temp(ty);
             func.emit(&format!("local.tee {x}"));
             self.test_nullish(func, ty, true, true);

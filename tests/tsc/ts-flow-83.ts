@@ -1,0 +1,1 @@
+type Col<T, N extends string = string> = { readonly name: N; readonly parse: (raw: string) => T }; const users = { id: { name: "id", parse: (r: string) => 1 } as Col<number, "id"> }; type RowOf<C extends Record<string, Col<unknown>>> = { [K in keyof C]: C[K] extends Col<infer T, string> ? T : never }; type U = RowOf<typeof users>; const u: U = { id: 4 }; console.log(u);

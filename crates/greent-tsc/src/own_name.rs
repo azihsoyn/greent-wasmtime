@@ -1,0 +1,120 @@
+//! `const api = { a() { ... api.b() ... }, b() { ... } }`: an object whose
+//! methods use the variable that it is stored in. The variable is declared
+//! first, and gets the type of what is stored in it
+//! (`Compiler::evolving_type`). One with a type is split in `desugar.rs`.
+
+use swc_common::DUMMY_SP;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+/// Looks for uses of a name in functions, but not in those that have a
+/// variable of that name.
+struct Later<'n> {
+    name: &'n str,
+    inside: bool,
+    found: bool,
+}
+
+struct Binds<'n>(&'n str, bool);
+
+impl Visit for Binds<'_> {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.1 |= *b.id.sym == *self.0;
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.1 |= *p.key.id.sym == *self.0;
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.1 |= *f.ident.sym == *self.0;
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.1 |= *c.ident.sym == *self.0;
+    }
+    // Those of other functions.
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_ts_type(&mut self, _: &ast::TsType) {}
+}
+
+impl Later<'_> {
+    fn function<N: for<'v> VisitWith<Binds<'v>> + VisitWith<Self>>(&mut self, f: &N) {
+        let mut own = Binds(self.name, false);
+        f.visit_children_with(&mut own);
+        if !own.1 {
+            let before = std::mem::replace(&mut self.inside, true);
+            f.visit_children_with(self);
+            self.inside = before;
+        }
+    }
+}
+
+impl Visit for Later<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.found |= self.inside && *i.sym == *self.name;
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.function(f);
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        self.function(f);
+    }
+    fn visit_getter_prop(&mut self, g: &ast::GetterProp) {
+        self.function(g);
+    }
+    fn visit_setter_prop(&mut self, s: &ast::SetterProp) {
+        self.function(s);
+    }
+    fn visit_ts_type(&mut self, _: &ast::TsType) {}
+}
+
+/// Whether a function in `s` uses the variable `name` around it.
+pub(super) fn used_inside(s: &ast::Stmt, name: &str) -> bool {
+    let mut later = Later { name, inside: false, found: false };
+    s.visit_with(&mut later);
+    later.found
+}
+
+/// The statement that stores the object, if `v` is to be split.
+fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
+    let [d] = v.decls.as_mut_slice() else { return None };
+    let ast::Pat::Ident(b) = &d.name else { return None };
+    if v.kind != ast::VarDeclKind::Const || b.type_ann.is_some() || !matches!(d.init.as_deref(), Some(ast::Expr::Object(_))) {
+        return None;
+    }
+    let mut later = Later { name: &b.id.sym, inside: false, found: false };
+    d.init.visit_with(&mut later);
+    if !later.found {
+        return None;
+    }
+    let (left, right) = (ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b.id.clone().into())), d.init.take()?);
+    d.definite = true;
+    v.kind = ast::VarDeclKind::Let;
+    let set = ast::Expr::Assign(ast::AssignExpr { span: d.span, op: ast::AssignOp::Assign, left, right });
+    Some(ast::Stmt::Expr(ast::ExprStmt { span: DUMMY_SP, expr: Box::new(set) }))
+}
+
+pub(super) struct OwnName;
+
+impl VisitMut for OwnName {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        for i in (0..stmts.len()).rev() {
+            let set = match &mut stmts[i] {
+                ast::Stmt::Decl(ast::Decl::Var(v)) => split(v),
+                _ => None,
+            };
+            stmts.splice(i + 1..i + 1, set);
+        }
+        stmts.visit_mut_children_with(self);
+    }
+    fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
+        for i in (0..items.len()).rev() {
+            let set = match &mut items[i] {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => split(v),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => split(v),
+                _ => None,
+            };
+            items.splice(i + 1..i + 1, set.map(ast::ModuleItem::Stmt));
+        }
+        items.visit_mut_children_with(self);
+    }
+}

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use swc_common::Spanned;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
@@ -55,6 +56,19 @@ fn give(p: &mut ast::Pat, ty: Option<&ast::TsType>) {
     }
 }
 
+/// `get name() { return "NotFound"; }` of an error as `name = "NotFound"`:
+/// `name` is a field here, which `toString` reads.
+fn named_error(m: &mut ast::ClassMember) {
+    let ast::ClassMember::Method(g) = m else { return };
+    if g.kind != ast::MethodKind::Getter || g.is_static || super::objects::prop_name(&g.key).as_deref() != Some("name") {
+        return;
+    }
+    let Some([ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })]) = g.function.body.as_ref().map(|b| &b.stmts[..]) else { return };
+    if matches!(&**e, ast::Expr::Lit(ast::Lit::Str(_))) {
+        *m = ast::ClassMember::ClassProp(ast::ClassProp { span: g.span, key: g.key.clone(), value: Some(e.clone()), ..Default::default() });
+    }
+}
+
 struct Setters;
 
 impl VisitMut for Setters {
@@ -74,8 +88,37 @@ impl VisitMut for Setters {
         }
     }
 
+    // `Promise.try(f, x)` as `(async () => f(x))()`, and `Iterator.from(x)` as
+    // `x[Symbol.iterator]()`.
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = e else { return };
+        if super::is_member(&c.callee, "Iterator", "from") {
+            if let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] {
+                let symbol = ast::Expr::Ident(ast::Ident::new_no_ctxt("Symbol".into(), c.span));
+                let key = ast::MemberExpr { span: c.span, obj: Box::new(symbol), prop: ast::MemberProp::Ident(ast::IdentName::new("iterator".into(), c.span)) };
+                let prop = ast::MemberProp::Computed(ast::ComputedPropName { span: c.span, expr: Box::new(ast::Expr::Member(key)) });
+                let of = Box::new(ast::Expr::Paren(ast::ParenExpr { span: expr.span(), expr: expr.clone() }));
+                c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: of, prop })));
+                c.args.clear();
+            }
+            return;
+        }
+        if !super::is_member(&c.callee, "Promise", "try") || c.args.first().is_none_or(|a| a.spread.is_some()) {
+            return;
+        }
+        let f = c.args.remove(0).expr;
+        let call = |callee: Box<ast::Expr>, args| ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
+        let body = Box::new(call(Box::new(ast::Expr::Paren(ast::ParenExpr { span: f.span(), expr: f })), std::mem::take(&mut c.args)));
+        let arrow = ast::ArrowExpr { span: c.span, is_async: true, body: Box::new(ast::ArrowFunctionBody::Expr(body)), ..Default::default() };
+        *e = call(Box::new(ast::Expr::Paren(ast::ParenExpr { span: c.span, expr: Box::new(ast::Expr::Arrow(arrow)) })), Vec::new());
+    }
+
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         c.visit_mut_children_with(self);
+        if matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if i.sym.ends_with("Error")) {
+            c.body.iter_mut().for_each(named_error);
+        }
         let typed = |t: &Option<Box<ast::TsTypeAnn>>, value: &Option<Box<ast::Expr>>| t.as_ref().map(|t| (*t.type_ann).clone()).or_else(|| shown_type(value.as_ref()?));
         let mut fields = HashMap::new();
         for m in &c.body {

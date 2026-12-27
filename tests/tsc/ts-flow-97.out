@@ -1,0 +1,6 @@
+the the heap keeps first smallest
+{ cost: 6, via: [ 'a', 'c', 'b', 'd' ] } { cost: 5, via: [ 'e', 'a', 'c', 'b' ] } null
+ready Range
+0 2 [ 3, 4, 5 ] 8 [ 0, 1, 4 ]
+0 0
+1 1

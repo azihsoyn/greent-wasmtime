@@ -1,0 +1,5 @@
+// The member of a union that the type of a value picks.
+{ type N = { k: "c"; v: string } | { k: "cat" | "alt"; of: N[] } | { k: "star" | "opt"; of: N }; const marks = { "*": "star", "?": "opt" } as const; const f = (s: string, n: N): N => { const m = marks[s as keyof typeof marks]; return { k: m, of: n }; }; console.log(f("*", { k: "c", v: "x" })); }
+{ type N = { k: "c"; v: string } | { k: "cat" | "alt"; of: N[] } | { k: "star" | "opt"; of: N }; const g = (m: "star" | "opt", n: N): N => ({ k: m, of: n }); console.log(g("opt", { k: "c", v: "x" })); }
+{ type N = { k: "c"; v: string } | { k: "cat" | "alt"; of: N[] } | { k: "star" | "opt"; of: N }; const g = (m: "cat" | "alt", n: N[]): N => ({ k: m, of: n }); console.log(g("alt", [{ k: "c", v: "x" }])); }
+{ type N = { k: "a"; of: string } | { k: "b"; of: number } | { k: "c" | "d"; of: number }; const g = (k: "b" | "c" | "d", of: number): N => ({ k, of }); const show = (n: N) => (n.k === "a" ? n.of.length : n.of + 1); console.log(show(g("b", 1)), show(g("c", 2)), g("d", 3)); }

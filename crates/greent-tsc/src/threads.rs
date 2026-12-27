@@ -374,6 +374,10 @@ pub(super) fn share(types: &str, body: &str, all: bool, detect: bool) -> (String
             lines.push_str("(global $undef (shared (ref $Und)) (struct.new $Und))\n");
             continue;
         }
+        if l == super::NO_CHAR {
+            lines.push_str(&l.replacen("(ref $S)", "(shared (ref $S))", 1));
+            continue;
+        }
         if let Some((name, rest)) = l.strip_prefix("(global $fo_").and_then(|r| r.split_once(" (ref ")) {
             lines.push_str(&format!("(global $fo_{name} (shared (ref {}", rest.replacen(')', "))", 1)));
             continue;

@@ -1,0 +1,4 @@
+A { x: undefined, y: 1 } [ 'x', 'y' ]
+{ a: 1, b: undefined } [ 'a', 'b' ] true {"a":1}
+{ a: 1 } [ 'a' ]
+{ x: undefined, n: 1 } { x: 's', n: 1 } { x: undefined, n: 1 }

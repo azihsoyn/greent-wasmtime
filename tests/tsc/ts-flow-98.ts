@@ -1,0 +1,1 @@
+type J<T = unknown> = { readonly id: number; readonly run: () => T }; const w = (n: number) => n * 2; const js: J[] = Array.from({ length: 3 }, (_, id) => ({ id, run: id === 1 ? () => ({ id }) : () => w(id) })); console.log(js.map((j) => j.run()));

@@ -1,0 +1,4 @@
+[ 1, {} ] [ undefined, {} ]
+[ 2, { n: 1 } ] [ undefined, {} ] [ undefined, { s: 'a' } ] [ undefined, {} ]
+[ 'n', 'key' ] [] [ 's' ] []
+21 0undefined

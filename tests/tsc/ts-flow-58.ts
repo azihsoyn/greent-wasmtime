@@ -1,0 +1,1 @@
+type M = { a: number; b: string; c?: string[] }; const m: M = { a: 1, b: "x" }; const p = (m: M, k: "a", v: number): M => ({ ...m, [k]: v }); console.log(p(m, "a", 3)); const q = (k: keyof M, v: M[keyof M]): M => ({ ...m, [k]: v }); console.log(q("b", "zz"), q("a", 7), q("c", ["1"])); 

@@ -323,6 +323,9 @@ impl<'a> Compiler<'a> {
     /// `c`, and whether it is the first of them, which stands for them all
     /// where the fields are listed.
     pub(super) fn version<'n>(&'n self, c: usize, field: &'n str) -> Option<(&'n str, bool)> {
+        if let Some(name) = field.strip_suffix(super::heirs::STORED) {
+            return Some((name, true));
+        }
         self.classes[c].object.as_ref()?;
         let base = self.method_base(field);
         (base != field).then(|| (base, self.classes[c].fields.iter().find(|f| self.method_base(&f.0) == base).is_some_and(|f| f.0 == field)))
@@ -371,6 +374,16 @@ impl<'a> Compiler<'a> {
             let ours = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.fns.contains_key(&*i.sym);
             if matches!(&*i.sym, "Number" | "String" | "Boolean") && !ours {
                 return self.closure(func, &super::desugar::passing(e), hint).map(Some);
+            }
+        }
+        // `same: (a: T, b: T) => boolean = Object.is`
+        if let (ast::Expr::Member(m), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
+            if let (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
+                let ours = func.binding(&of.sym).is_some() || self.globals.contains_key(&*of.sym) || self.class_ids.contains_key(&*of.sym);
+                if let (Some(takes), false) = (super::desugar::built_in(&of.sym, &p.sym), ours) {
+                    let given = self.sig_of(f).params.len();
+                    return self.closure(func, &super::desugar::passing_all(e, takes.min(given)), hint).map(Some);
+                }
             }
         }
         if let (ast::Expr::Ident(i), Some(Ty::Fn(f))) = (e, hint) {

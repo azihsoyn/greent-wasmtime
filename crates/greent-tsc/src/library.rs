@@ -44,8 +44,10 @@ impl<'a> Compiler<'a> {
         all.extend(args);
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         let type_args = given.map(|g| {
-            if let Ty::Arr(k) = ty {
-                env.insert(ELEMENT.into(), self.elem(k));
+            match ty {
+                Ty::Arr(k) => _ = env.insert(ELEMENT.into(), self.elem(k)),
+                ty if self.is_unknown(ty) => _ = env.insert(ELEMENT.into(), ty),
+                _ => {}
             }
             let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(ELEMENT.into(), span));
             let elem = ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: name, type_params: None });
@@ -148,12 +150,49 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether `e` is an `xs[i]`, which can be past the end; with `plain`, of
+    /// strings or numbers.
+    pub(super) fn may_be_past_end(&mut self, func: &mut Func, e: &ast::Expr, plain: bool) -> bool {
+        let ast::Expr::Member(m @ ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = super::strip(e) else { return false };
+        !self.in_javascript && !super::records::in_loop(func, m) && !func.name.starts_with("__") && matches!(self.type_aside(func, obj), Ok(Ty::Arr(k)) if !self.takes_undefined(self.elem(k)) && (!plain || self.elem(k) == Ty::Str || self.elem(k).numeric()))
+    }
+
+    /// `xs.includes(ys[i])`, with `xs`, a map or a set on the stack: nothing is found if there
+    /// is nothing at `i`.
+    pub(super) fn search_missing(&mut self, func: &mut Func, ty: Ty, name: &ast::IdentName, e: &ast::Expr) -> R<Ty> {
+        let span = name.span;
+        self.with_value(func, span, ty, |this, func, xs| {
+            let got = this.expr_missing(func, e, super::records::Missing::Undefined)?;
+            this.with_value(func, span, got, |this, func, x| {
+                let callee = ast::MemberExpr { span, obj: Box::new(xs), prop: ast::MemberProp::Ident(name.clone()) };
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(callee)));
+                let call = ast::Expr::Call(ast::CallExpr { span, callee, args: vec![arg(x.clone())], ..Default::default() });
+                if !this.takes_undefined(got) {
+                    return this.expr(func, &call);
+                }
+                let none = match &*name.sym {
+                    "get" => ident("undefined", span),
+                    "indexOf" | "lastIndexOf" => number(-1.0, span),
+                    _ => ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: false })),
+                };
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(x), right: Box::new(ident("undefined", span)) };
+                let all = ast::CondExpr { span, test: Box::new(ast::Expr::Bin(test)), cons: Box::new(none), alt: Box::new(call) };
+                this.expr(func, &ast::Expr::Cond(all))
+            })
+        })
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
         let args = &c.args;
         let spread = args.iter().any(|a| a.spread.is_some());
         let method = &*name.sym;
+        if let ("includes" | "indexOf" | "lastIndexOf", [a], false) = (method, &args[..], spread) {
+            if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) {
+                return self.search_missing(func, ty, name, &a.expr);
+            }
+        }
         match (method, args.len()) {
             ("push", 1) if !spread => return self.push(func, k, &args[0].expr),
             ("push", _) => {
@@ -311,7 +350,32 @@ impl<'a> Compiler<'a> {
                 type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(any)] }));
             }
         }
-        let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref())?;
+        // `reduce((a, b) => { ...; return a; }, {})` of records: one of them.
+        let empty = |e: &ast::Expr| match strip(e) {
+            ast::Expr::Object(o) => o.props.is_empty(),
+            ast::Expr::Array(a) => a.elems.is_empty(),
+            _ => false,
+        };
+        let same = match (method, &args[..], &type_args) {
+            ("reduce" | "reduceRight", [f, first], None) if !self.in_javascript && !spread && empty(&first.expr) => {
+                let open = matches!(strip(&f.expr), ast::Expr::Arrow(a) if matches!(a.params.first(), Some(ast::Pat::Ident(p)) if p.type_ann.is_none()));
+                let list = matches!(strip(&first.expr), ast::Expr::Array(_));
+                open && if list { matches!(elem, Ty::Arr(_)) } else { self.record_value(elem).is_some() }
+            }
+            _ => false,
+        };
+        if same {
+            const ELEM: &str = "%elem";
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(ELEM.to_string(), elem);
+            self.type_env.borrow_mut().push(env);
+            type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params: vec![Box::new(type_named(ELEM, c.span))] }));
+        }
+        let ret = self.library_call(func, c.span, &name, ty, args.clone(), type_args.as_deref());
+        if same {
+            self.type_env.borrow_mut().pop();
+        }
+        let ret = ret?;
         if non_null {
             return Ok(self.non_null(func, ret));
         }
@@ -375,6 +439,16 @@ impl<'a> Compiler<'a> {
                 let r = self.push_all(func, span, to, &ident(&there, span));
                 func.scopes.pop();
                 return r;
+            }
+        }
+        if !self.in_javascript && !func.name.starts_with("__") {
+            let ty = self.type_aside(func, from)?;
+            if let Some(item) = self.any_item(ty) {
+                let (got, unknown) = (self.expr(func, from)?, self.unknown());
+                self.coerce(func, span, unknown, got)?;
+                let list = self.library_call_as(func, span, "__itemsAs", unknown, Vec::new(), item)?;
+                self.with_value(func, span, list, |this, func, x| this.push_all(func, span, to, &x).map(|()| Ty::Void))?;
+                return Ok(());
             }
         }
         let unknown = self.unknown();
@@ -494,7 +568,7 @@ impl<'a> Compiler<'a> {
                 // Whether a value is of a class that nothing extends compares
                 // two numbers; whether it is a `$O` is a call into the runtime.
                 const MOST: usize = 12;
-                let last = (0..self.classes.len()).filter(|&c| self.classes.iter().all(|k| k.parent != Some(c)));
+                let last = (0..self.classes.len()).filter(|&c| self.leaf(c));
                 for c in last.filter(|&c| !self.classes[c].name.starts_with("__") && Some(c) != self.bigint_class()).take(MOST) {
                     let c = self.cname(c);
                     let _ = writeln!(objects, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $hash_obj (ref.cast (ref ${c}) (local.get $v))))))");

@@ -1,0 +1,1 @@
+const f = <R,>(g: () => R): R => { for (let i = 0; ; i++) { const r = g(); try { if (i < 1) throw new Error("x"); return r; } catch (e) { if (i > 3) throw e; } } }; f(() => { console.log("v"); }); console.log(f(() => 3)); class S { t<R>(g: (s: S) => R): R { const r = g(this); return r; } } new S().t((s) => { console.log("m"); });

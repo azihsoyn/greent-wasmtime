@@ -1,0 +1,8 @@
+a(b|c)*d abcbd true true a(b|c){0,}d
+[a-c]+x? abcab true true [a-c]{1,}x{0,1}
+[^0-9]+ ab1 false false [^0-9]{1,}
+(ab|a)(bc)? abc true true (ab|a)bc{0,1}
+\.+ ... true true .{1,}
+  true true 
+SyntaxError expected ) at 2, got end
+SyntaxError unexpected ) at 1

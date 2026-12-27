@@ -1,0 +1,6 @@
+o
+o c
+15
+2
+{ s: 'o', b: 0 } undefined
+{ s: 'o', b: 2 } { s: 'c' }

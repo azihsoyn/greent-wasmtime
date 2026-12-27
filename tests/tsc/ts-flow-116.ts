@@ -1,0 +1,1 @@
+class A { x?: number; y = 1 } console.log(new A(), Object.keys(new A())); const o = { a: 1, b: undefined as string | undefined }; console.log(o, Object.keys(o), "b" in o, JSON.stringify(o)); type T = { a: number; b?: string }; const t: T = { a: 1 }; console.log(t, Object.keys(t)); const f = (x?: string) => ({ x, n: 1 }); console.log(f(), f("s"), { ...f() });

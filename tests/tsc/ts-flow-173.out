@@ -1,0 +1,10 @@
+a(b|c)*d 7 [ true, true, false ] agrees
+[a-c]+\d? 5 [ true, false, true ] agrees
+(ab|a)(bc)? 8 [ true, true, true ] agrees
+.*x 4 [ true, false, false ] agrees
+[^0-9 ]+ 3 [ true, false ] agrees
+[ '0:well-known', '14:facts', '21:re-use', '28:it' ] 24
+missing ) at 3 3
+nothing to repeat at 0 0
+missing ] at 2 2
+unexpected ) at 1 1

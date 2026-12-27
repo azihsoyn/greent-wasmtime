@@ -1,0 +1,1 @@
+class P { ts = ["a"]; i = 0; q() { const from = this.ts[this.i++]; const where = this.i > 5 ? 1 : undefined; let g: string | undefined, o: { by: string; d: boolean } | undefined; if (this.i > 7) g = "x"; return { from, where, g, o }; } } const p = new P(); console.log(p.q());

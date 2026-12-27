@@ -1,0 +1,4 @@
+{ k: 'star', of: { k: 'c', v: 'x' } }
+{ k: 'opt', of: { k: 'c', v: 'x' } }
+{ k: 'alt', of: [ { k: 'c', v: 'x' } ] }
+2 3 { k: 'd', of: 3 }

@@ -1,0 +1,8 @@
+[ '/src/a.txt', '/src/lib/b.txt' ] [ '/src/a.txt', '/src/c.md' ]
+/out/all.txt=built; /out/doc.html=built; /out/bundle=built
+/out/bundle|HELLO WORLD|<h1>doc</h1>
+/out/all.txt=cached; /out/doc.html=cached; /out/bundle=cached
+/out/all.txt=built; /out/doc.html=cached; /out/bundle=built /out/bundle|BYE WORLD|<h1>doc</h1>
+/out/bad=failed ([ENOENT] ENOENT: /nope); /out/worse=failed (needs /out/bad)
+cycle: /c1 -> /c2 -> /c1
+18

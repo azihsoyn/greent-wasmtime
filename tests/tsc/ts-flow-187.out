@@ -1,0 +1,3 @@
+{ name: 'ann', tags: [ 'A', 'B' ], at: { zip: '123' } } 3 A+B no age
+name: shorter than 2; age: expected a number; tags.1: expected a string, got number; tags.2: expected a string, got null; at: expected an object
+6

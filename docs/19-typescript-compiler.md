@@ -53,9 +53,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型としての `typeof x` は、そのファイルの定数や関数の宣言から分かる型に置き換わる（`queries.rs`）。`as const` の中は、リテラルの型になる。`(typeof NAMES)[number]` や `(typeof Level)[keyof typeof Level]` も、同じところで union に書き換える。import した定数の `typeof` は、まだできない
 - enum のメンバーは定数になり、`Object.values(E)` や `for (const k in E)` のように enum そのものを値として使うと、メンバーを持つオブジェクトを 1 つ作る（`desugar.rs`）。値の数から名前への項目も入る
 - `(...a: A) => R` の `A` は、関数の引数を並べたタプルに推論する。`f(k: K, ...a: E[K])` のように、文字列の引数が残りの引数の型を決めるときは、`K` がその文字列そのものを表すインスタンスを作る（`Ty::Lit`）
-- TypeScript の配列は、`push` で伸びるか `[]` から始まる型なら、終わりのすぐ次への代入で要素が増える。それより先への代入はトラップする（穴のある配列は作らない）
+- TypeScript の配列は、`push` で伸びるか `[]` から始まる型なら、終わりのすぐ次への代入で要素が増える。それより先への代入は、間を埋めてから入れる。間の要素は、代入するまで `xs[i] === undefined`・`xs[i] ?? d` では `undefined` になる。ただし穴ではなく要素なので、`forEach` や `map` は飛ばさず、`console.log` は数なら `NaN`、オブジェクトなら `null` と出す。`T | null` の配列では、間の要素は `null` になる。真偽値の配列だけは、`false` と見分けられないので、すぐ次より先への代入でトラップする
 - TypeScript の、`break` も `continue` も無いループは、本体で代入する変数でも、毎回の終わりに絞り込んだ型になっているなら、その型を保つ（`keep_narrow`）。まずそうだと決めてコンパイルし、違っていたら `Spec` に記録してもう一度コンパイルする
-- 無いかもしれない要素を読むと、範囲の外ではトラップする。ただし、無いかもしれないとプログラムから分かる所（`xs[i] ?? d`、`a?.[i]`、`xs[i] === "x"` などのリテラルとの比較）では `undefined` になる。-1 のような、添字にならない数でも同じ。`console.log(xs[i])` と `` `${xs[i]}` `` も `undefined` になる。文字列の終わりより後の `s[i]` は、同じ所では `undefined`、ほかの所では `""` になり、トラップはしない
+- 無いかもしれない要素を読むと、範囲の外ではトラップする。ただし、無いかもしれないとプログラムから分かる所（`xs[i] ?? d`、`a?.[i]`、`xs[i] === "x"` などのリテラルとの比較）では `undefined` になる。-1 のような、添字にならない数でも同じ。`console.log(xs[i])` と `` `${xs[i]}` `` も `undefined` になる。文字列の終わりより後の `s[i]` は、同じ所では `undefined`、ほかの所では `""` になり、トラップはしない。`peek() { return s[i]; }` のように返した先で `undefined` と比べるプログラムでは、この `""` を専用の文字列（`$no_char`）にして、`=== undefined` と `??` で見分ける。`console.log(peek())` と `typeof peek()` は見分けない
 - 値の型は1つなので、関数の中で宣言したジェネリック関数は、まわりの関数のものを使っていなければトップレベルへ移す（`nested.rs`）。使っていればエラーにする
 - `o` がレコードでないときの `o[k] = v` と `o[k] += v` は、フィールドごとにコンパイルし、実行時に `k` の名前で選ぶ（`store_by_key`）。代入すると型エラーになるフィールドではトラップする。`k` がその名前でないことは TypeScript が確かめているため
 - 自分のフィールドを持つ関数の型（`{ (x: number): number; label: string }` や `F & { cache: C }`）は、関数そのものを隠しフィールド `%call` に持つオブジェクトにする。普通の関数の型が要る所では、そのフィールドの値を渡す。`f as Named` と `Object.assign(f, { ... })` は、このオブジェクトを新しく作る。そのため、元の `f` にはフィールドが付かず、結果と `f` を `===` で比べると違うものになる。関数の宣言や `const` の関数への `f.n = 0` は、関数を値として使っていても `n` をほかで使っていなければ、変数 `f%n` にする（`function_props.rs`）
@@ -89,7 +89,36 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `const s = { list: <T>(x: T) => [x] }` のジェネリック関数は、`s` を `s.list(...)` の形でしか使っていなければ、関数 `s%list` にする（`generic_props.rs`）。`export` した `s` ではまだしない
 - `AbortController`・`AbortSignal`・`EventTarget`・`Event` は `events.ts` にあり、使うプログラムにだけ入る。イベントの伝播（capture や bubble）は無い
 - タプルの `length`・メソッド・`for...of`・スプレッドは、要素を並べた配列を作って処理する。そのため、タプルを変えるメソッド（`push` や `sort` など）はエラーにする。`Object.assign(o, ...)` は、`o` の型が分かっていれば、フィールドを1つずつ代入する。`Partial<C>` は、クラス `C` の宣言の中でも使える
-- 型から計算する型（`type_maps.rs`）は、型引数が決まった実体ごとに計算する。`{ [K in keyof T]: ... }`（`as` での改名、`?`・`-?`）、`A extends B ? X : Y` と `infer`、`Exclude`・`Extract`・`Parameters`・`InstanceType`・`Uppercase` などが使える。文字列の型はリテラルを覚えていないので、型引数が表すリテラルは別に持つ。ジェネリックな関数の型引数のリテラルは、まだ伝わらない
+- 型から計算する型（`type_maps.rs`）は、型引数が決まった実体ごとに計算する。`{ [K in keyof T]: ... }`（`as` での改名、`?`・`-?`）、`A extends B ? X : Y` と `infer`、`Exclude`・`Extract`・`Parameters`・`InstanceType`・`Uppercase` などが使える。文字列の型はリテラルを覚えていないので、型引数が表すリテラルは別に持つ。ジェネリックな関数の型引数のリテラルは、まだ伝わらない。`` `${infer A}/${infer R}` `` は文字列のリテラルから取り出し、`[H, ...T]` はタプルをつなぐ
+- ジェネリックな関数の中の `typeof x === "string"`・`x instanceof C`・`Array.isArray(x)` は、その実体の型だけで決まるなら、実行されない側を訳さない（`decided.rs`）。`T` が数値の実体では `x.toUpperCase()` を訳せないため
+- `class Schema<T> { array(): Schema<T[]> }` のように自分のクラスを包んで返すメソッドは、呼ばれた分だけ訳す（`growing.rs`）。全部を訳すと `Schema<T[][]>` … と終わらない
+- `number | "auto"` のように、文字列がリテラルだけの型は、その文字列を型の横に覚えておく。`x === "auto"` でない側では数になる（`auto_or.rs`）。同じ形のオブジェクトの型が、別の所で `number | string` と書かれていれば、絞り込まない
+- `peek() { return this.ts[this.i]; }` のように、要素を 1 つ読むだけのメソッドや関数の呼び出しは、その読み取りに置き換える（`peeks.rs`）。無いときに `undefined` でよいかは、呼んだ側の使い方で決まる。サブクラスがあるクラスでは、`#peek` と `private` のものだけ。オブジェクトの外からの呼び出し（`p.peek()`）は置き換えない
+- `{ x: undefined }` の `x` は、キーにも表示にも出る。同じ形のオブジェクトの型に `x` が無いものが 1 つでもあれば（`x?: T` や `Partial`）、区別できないので出ない（`Spec::left_out`）
+- `const { value, done } = x` のように 1 つのオブジェクトから取り出した変数は、`done` を調べると `value` も絞り込まれる（`linked.rs`）。調べる式を `x.done` に読み替えて `x` の型を絞り、残った型の `value` を使う。どちらかに代入するプログラムでは絞り込まない
+- `type Token<T> = symbol & { [brand]: T }` のような印付きの型は、値としては symbol や文字列のまま。`T` は変数ごとに覚えておき、`get<T>(t: Token<T>): T` を呼ぶときに使う（`phantom.rs`）
+- `k === "amount" ? f(e[k]) : ...` の `e[k]` は `e["amount"]` に置き換える（`known_keys.rs`）。`w[kind](v)` は、引数の合うメソッドごとの呼び出しに分け、実行時に名前で選ぶ
+- `{ ... } as const` の表を `Record` を取る関数に渡すと、その場で `Record` を作って渡す。表に書き込む関数を呼んでも、元の表は変わらない（TypeScript の型では、書き込みは普通できない）
+- `{ [k: string]: V; a: A }` や `Record<string, V> & { a: A }`、それと同じ形の interface は、一部のプロパティの型を知っている `Record` になる（`__Named`、`records.rs`）。wasm では `Record<string, V>` と同じ struct なので、どちらがどちらの場所に来ても写さずに渡せる。型の分かっているプロパティは、読むときに変換する
+- 関数は、後ろで宣言する `const` を使える（`const f = () => g(); const g = () => 1;`）。その定数を値なしで先に宣言し（`desugar.rs` の `early`）、型は、型を書いていない変数と同じように推測する
+- 型の上では文字列に `null` はないが、`x as string` は `null` を持ちうる。その検査をするのは、そういう cast のあるプログラムだけ（`Spec::null_strings`）
+- `P | false` は、真偽値との union として持つ。`p ? p.x : 0` や `p !== false` で真偽値を除くのは、プログラムがその union を `false` で書いていて、同じ型の union で真偽値が `true` になりうるものを、書きも作りもしないときだけ（`narrow.rs` の `only_false`）
+- `[T, ...T[]]` は `T[]` になる。配列の rest を持つほかのタプルは、まだ使えない
+- クラスは、型引数 `S extends string` がどの文字列かを知らない。そのため `{ [P in S]: V }` は、クラスの中では `Record`、外ではオブジェクトになる。それが理由でコンパイルできないときは、その型をどこでも `Record` にする（`Spec::wide_maps`）
+- `new Machine(table)` の型引数がフィールドから決まらないときは、`const table: Table<S, E>` の別名の引数から取る（`alias_args`）
+- `table[xs[i]]`・`xs[i] in table`・`map.get(xs[i])`・`set.has(xs[i])`・`list.includes(xs[i])` は、`i` が終わりを越えていれば `undefined` を探す。`table[x] > 0` は、`Record` に `x` がなければ false になる。配列の `xs[i] > 0` は、まだ trap する
+- `v` に型のない `(v = start()) => ...` は、既定値を返すだけの関数を作り、その戻り値の型を使う（`defaults.rs` の `computed`）。その関数は呼ばれない。既定値が名前で使えるのは、ファイルの一番外で 1 回だけ宣言したものに限る
+- `Record` や添字シグネチャのある型を継承する `interface` は、名前の付いた項目を持つ `Record` になる。`interface C<T> extends Iterable<T>` は `[Symbol.iterator]` を持つ（`heirs.rs`）
+- 上のクラスのフィールド（抽象も含む）を下のクラスが getter で実装するとき、またはその逆のとき、その一族は全部 getter で読む。下のクラスのフィールドは `size%stored` という名前で持ち、表示や JSON では `size` に戻る。以前は、上のクラスから読むと違う値が出ていた
+- `Object.values(o)`・`Object.entries(o)` は、省略できるフィールドがある型や、もっと多くのフィールドを持つかもしれない型では、そのオブジェクトが実際に持つものだけを返す
+- `Object.assign(new Error(m), { code, path })` は、そのフィールドを持つ `Error` の子クラスのインスタンスを作る（`error_fields.rs`）。`Error & { code?: string }` と `NodeJS.ErrnoException` は、`name`・`message`・`stack`・`cause` とそのフィールドを持つオブジェクト型になる
+- `catch (e)` の `e` は、`unknown` と同じ変換でオブジェクト型になる。クラスのインスタンスから `e as { code: string }` にすると写しができるので、そこへの書き込みは元に届かない
+- `unknown` の `Set`・`Map` は、`Set<string>` などとして使うと新しいものになる（配列や `Record` と同じ）。`Object.assign(new Game(), JSON.parse(s))` は、`Game` が持つフィールドだけを写す
+- `string[] | Set<string>` のように、どれも反復できる型の union は、`for...of` と `[...xs]` に使える
+- `number` を入れる `Record`・`Map`・`Set` は、`unknown` を入れるものと持ち方が違う。引数を読むだけの関数には、配列と同じように写しを渡す（`read_only.rs`）。関数がそれを書き換えるか、取っておくか、返すなら、その呼び出しはエラーになる。`xs.map(f)` のように作ったばかりでほかに持ち主のない配列は、いつでも広い型の配列にできる
+- `() => Promise<number>` は `() => Promise<unknown>` として使える。関数が返すときに Promise を変換する（`promises.rs` の `promise_as`）。どの変換が要るかは `Spec` が覚える。`Promise<number>[]` を `Promise<unknown>[]` にすることはまだできない
+- 型を書かない `const api = { a() { api.b(); } }` は、型をリテラルから決める。中の関数が使う `api` の型は、次のコンパイルで決まる（`own_name.rs`）
+- `Record` でないオブジェクトの `(p ?? {}) as Record<string, unknown>` は写しになる。そこへ書き込んでも `p` は変わらない
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない
@@ -169,7 +198,7 @@ Apple M5 Pro（高性能コア 6 個）で、それぞれ 3 回測った。
 
 ### `Mutex` と `Channel`
 
-2 つのスレッドが同時に `count++` や `Map` への書き込みをすると、値が壊れることがある。そのために `greent:threads` には次の 2 つがある。
+2 つのスレッドが同時に `count++` や `Map` への書き込みをすると、値が壊れることがある。配列の終わりより後への `out[i] = v` と `push` も同じで、書いた値が消えることがある（長さを決めた配列の別々の要素に書くのは安全）。そのために `greent:threads` には次の 2 つがある。
 
 ```ts
 const m = new Mutex();

@@ -1,0 +1,21 @@
+{
+  name: 'Ann',
+  age: 31,
+  email: 'a@b',
+  tags: [ 'a', 'b' ],
+  active: true
+} {}
+{
+  name: 'x',
+  age: 1.5,
+  email: 'nope',
+  tags: [ 'a', 'a' ],
+  active: false
+} {
+  name: 'Name: too short',
+  age: 'Age: not an age',
+  email: 'Email: no @',
+  tags: 'Tags: twice'
+}
+32 [] 31
+Name|Age|Email|Tags|Active

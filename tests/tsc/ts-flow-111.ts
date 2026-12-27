@@ -1,0 +1,1 @@
+const f = <T,>(x: T, g: (x: T) => T) => g(x); f<void>(undefined, () => {}); class B<T> { on?: (v: T) => void; tell(v: T) { this.on?.(v); } } const b = new B<void>(); b.on = () => console.log("on"); b.tell(); b.tell(undefined); const s = async (r: (v: string | Error) => void) => r("x"); await s((r) => (r instanceof Error ? console.log(1) : console.log(r)));

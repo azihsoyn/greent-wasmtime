@@ -1,0 +1,1 @@
+let k = 0; const next = () => ++k; let a = 0, b = 0; const big = 3 > 2; [a, b] = big ? [next(), next()] : [0, 1]; console.log(a, b, k); let on = true; const flip = () => { on = false; return 7; }; const [p, q] = on ? [flip(), 1] : [2, 3]; console.log(p, q, on);

@@ -1,0 +1,8 @@
+{ port: 8080, host: 'h', verbose: true, name: 'x' } [ 'a', '--b' ] 8081 X 1
+    --port <number>  port to use (80)
+    --host <string>
+-v, --verbose        say more
+    --name <string>  (x)
+UsageError: unknown option --zip
+UsageError: --port: q is no number
+UsageError: --host needs a value

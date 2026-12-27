@@ -1,0 +1,5 @@
+[ '12.50 EUR', '3.00 EUR', '-0.07 EUR' ] 15.43 EUR 12.5 {"xs":["12.50 EUR","3.00 EUR","-0.07 EUR"]}
+3.34 EUR | 3.33 EUR | 3.33 EUR [ -34n, -33n, -33n ]
+TypeError: EUR + USD
+Al,Bo,Cy
+[ 1, 61, 60 ] [ 'Feb 29, 2024', 'Dec 31, 2023', 'Jan 01, 2024' ]

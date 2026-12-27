@@ -1,0 +1,21 @@
+2
+2
+8
+2 3 { n: 2, inc: [Function: inc], both: [Function: both] }
+[
+  3,
+  [
+    'a', 'b', 'a',
+    'b', 'a', 'b',
+    'a'
+  ]
+]
+4
+3
+3
+c:1 [ 'v', 'next', 'name', 'show' ] {"v":1,"name":"c"}
+1
+1
+1
+1
+3

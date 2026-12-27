@@ -1,0 +1,6 @@
+1 1 0
+0 [ 'ann@5', 'tick' ]
+[ 'c', 'b' ] 1 Lru { max: 2, hits: 1 }
+[ 16, 49, 100, 169 ] 10 true [ 1, 2, 3 ]
+said y 2
+end

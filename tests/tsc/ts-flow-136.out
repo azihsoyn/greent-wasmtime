@@ -1,0 +1,12 @@
+a(b|c)*d [ 'abcbd', 'b' ] true
+(a+)(a*) [ 'aaa', 'aaa', '' ] true
+[a-c]{2,3}x? [ 'abc' ] true
+(x)|(y) [ 'y', undefined, 'y' ] true
+[^0-9]+ [ 'ab' ] true
+\*\. [ '*.' ] true
+q null true
+ [ '' ] true
+SyntaxError: missing ) at 2
+SyntaxError: nothing to repeat at 1
+SyntaxError: missing ] at 3
+SyntaxError: bad count at 2

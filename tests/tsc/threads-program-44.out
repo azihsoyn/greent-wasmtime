@@ -1,0 +1,5 @@
+[ [ 'lib', 'src' ], [ 'bad', 'parse' ], [ 'check' ], [ 'emit' ] ]
+AST(LET X)+LIB lib:run src:run bad!RangeError:oops parse:run check:run emit:run
+AST(LET X)+LIB lib:run src:run bad!RangeError:oops parse:run check:hit emit:hit
+AST(LET Y)+LIB lib:run src:run bad!RangeError:oops parse:run check:run emit:run
+Error: cycle: a b

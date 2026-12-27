@@ -1,0 +1,1 @@
+type T = { k: "v"; id: number; to?: T } | { k: "c"; name: string; args: T[] }; const u1: T = { k: "c", name: "f", args: [{ k: "v", id: 7 }] }; const p = (t: T): T => t; function f(a: T, b: T): void { [a, b] = [p(a), p(b)]; if (a.k === "v") return; a.args.forEach((x, i) => console.log((b as typeof a).args[i])); } f(u1, u1);

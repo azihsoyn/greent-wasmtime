@@ -1,0 +1,18 @@
+first [
+  '+ <main>',
+  '+ <div>',
+  '  div.class="app"',
+  '+ <h1>',
+  '+ "List"',
+  '+ " "',
+  '+ "1"',
+  '+ <ul>',
+  '+ <li>',
+  '  li.id=1',
+  '+ "one"',
+  'mount 1'
+]
+add [ '~ "1" -> "2"', '+ <li>', '  li.id=2', '+ "two"', 'mount 2' ]
+drop [ '~ "2" -> "1"', '- #text', '- li', 'unmount 1', '- Item' ]
+empty [ '~ "1" -> "0"', '- #text', '- li', 'unmount 2', '- Item', '- ul' ]
+nothing []

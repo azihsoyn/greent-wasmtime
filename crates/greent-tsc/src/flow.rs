@@ -461,6 +461,51 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// What a `string[] | Set<string>` gives, if all that it can be are
+    /// iterated.
+    pub(super) fn any_item(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Union(u) = ty else { return None };
+        if self.in_javascript || self.is_unknown(ty) {
+            return None;
+        }
+        let item = |t: Ty| match t {
+            Ty::Arr(k) => Some(self.elem(k)),
+            Ty::Str => Some(Ty::Str),
+            Ty::Obj(c) if self.is_tuple(c) => self.tuple_elem(c),
+            t => self.iterated(t),
+        };
+        let items: Vec<Ty> = self.members(u).into_iter().map(item).collect::<Option<_>>()?;
+        if items.iter().any(|t| self.is_unknown(*t)) {
+            return Some(self.unknown());
+        }
+        Some(self.union_of(items.into_iter().map(|t| if t == Ty::Int { Ty::Num } else { t }).collect()))
+    }
+
+    /// `for (const x of xs)` with `xs`, one of several that are iterated, on
+    /// the stack: each value is taken as what they all give together.
+    fn for_of_any(&mut self, func: &mut Func, f: &ast::ForOfStmt, ty: Ty, item: Ty) -> R<()> {
+        let span = f.right.span();
+        let unknown = self.unknown();
+        self.coerce(func, span, unknown, ty)?;
+        let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        env.insert("%item".into(), item);
+        self.type_env.borrow_mut().push(env);
+        let r = self.with_value(func, span, unknown, |this, func, x| {
+            let ast::ForHead::VarDecl(v) = &f.left else { unreachable!("checked by for_of") };
+            let raw = ast::Ident::new_no_ctxt("%raw".into(), span);
+            let (mut each, mut own) = (v.clone(), v.clone());
+            each.decls[0].name = ast::Pat::Ident(raw.clone().into());
+            let taken = ast::TsAsExpr { span, expr: Box::new(ast::Expr::Ident(raw)), type_ann: Box::new(super::library::type_named("%item", span)) };
+            own.decls[0].init = Some(Box::new(ast::Expr::TsAs(taken)));
+            let stmts = vec![ast::Stmt::Decl(ast::Decl::Var(own)), (*f.body).clone()];
+            let body = Box::new(ast::Stmt::Block(ast::BlockStmt { span: f.body.span(), stmts, ..Default::default() }));
+            this.for_of(func, &ast::ForOfStmt { left: ast::ForHead::VarDecl(each), right: Box::new(x), body, ..f.clone() })?;
+            Ok(Ty::Void)
+        });
+        self.type_env.borrow_mut().pop();
+        r.map(|_| ())
+    }
+
     /// `for (const x of xs)`.
     pub(super) fn for_of(&mut self, func: &mut Func, f: &ast::ForOfStmt) -> R<()> {
         if f.is_await {
@@ -481,6 +526,9 @@ impl<'a> Compiler<'a> {
             Self::guard(func);
         }
         let mut ty = self.expr(func, &f.right)?;
+        if let (Some(item), false) = (self.any_item(ty), suspending) {
+            return self.for_of_any(func, f, ty, item);
+        }
         ty = self.iterable(func, &f.right, ty)?;
         if let Ty::Obj(c) = ty {
             if self.is_tuple(c) && !self.classes[c].fields.is_empty() {
@@ -526,7 +574,7 @@ impl<'a> Compiler<'a> {
         let kept = if jumps(&f.body) == (false, false) { self.keep_narrow(func, place, entry) } else { Vec::new() };
         let before = func.narrow.clone();
         let at = func.code.len();
-        func.loops.push(LoopReads { at, reads: Vec::new(), counter: None, test: None });
+        func.loops.push(LoopReads::new(at, func.raw_locals.len()));
         let named = func.loop_label.take();
         func.emit("block");
         func.labels.push(Label::Break);
@@ -594,6 +642,7 @@ impl<'a> Compiler<'a> {
         func.labels.pop();
         func.emit("end");
         let reads = func.loops.pop().expect("pushed above");
+        self.spec.assigned_later.extend(reads.assigned_later().map(|n| (func.name.clone(), n.clone())));
         self.hoist_string_reads(func, reads);
         func.narrow = before;
         Ok(())

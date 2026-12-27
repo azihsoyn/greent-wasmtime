@@ -1,0 +1,5 @@
+29 2c010200c3a90000c03f07020009006c6f6e67206e616d65000080beff 1dd35eac
+[
+  { id: 300, name: 'é', score: 1.5, flags: 7 },
+  { id: 2, name: 'long name', score: -0.25, flags: 255 }
+]

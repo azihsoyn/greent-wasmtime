@@ -1,0 +1,9 @@
+Map(2) { 'a' => 70.35999999999999, 'b' => 30.1 } { a: 'Ann', b: 'Bob' }
+[
+  'funds: b has only 30.10',
+  'missing: no account z',
+  'exists: account a exists'
+]
+transferred 0 transferred null 30.1
+[ '2026-01-01T00', '2026-01-01T01', '2026-01-01T02', '2026-01-01T03' ] [ 'deposited' ] {"type":"transferred","from":"a","to":"b","amount":30.1,"at":"2026-01-01T03:00:00.000Z"}
+130.56 $130.56

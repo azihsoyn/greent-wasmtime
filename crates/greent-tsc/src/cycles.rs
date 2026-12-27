@@ -49,7 +49,7 @@ struct Lift<'a> {
 impl VisitMut for Lift<'_> {
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         let ast::TsType::TsTypeLit(l) = t else { return t.visit_mut_children_with(self) };
-        if super::records::index_signature(&l.members).is_some() {
+        if super::records::index_and_others(&l.members).is_some() {
             return t.visit_mut_children_with(self);
         }
         let (span, params) = (l.span, &self.alias.type_params);
@@ -89,6 +89,9 @@ impl VisitMut for Cut<'_> {
         }
         let before = self.inside;
         self.inside |= matches!(t, ast::TsType::TsFnOrConstructorType(_) | ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) | ast::TsType::TsTypeLit(_) | ast::TsType::TsTypeRef(_));
+        // The elements of `B` in `[A, ...B]` are the tuple's own: it ends where
+        // a condition says so.
+        self.inside &= !matches!(t, ast::TsType::TsRestType(_));
         t.visit_mut_children_with(self);
         self.inside = before;
     }
@@ -211,7 +214,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     let mut cut = HashSet::new();
     for t in m.body.iter_mut().filter_map(alias) {
         let name = t.id.sym.to_string();
-        let object = matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(l) if super::records::index_signature(&l.members).is_none());
+        let object = matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(l) if super::records::index_and_others(&l.members).is_none());
         if !object && leads(&names, &name, &name) {
             cut.insert(name.clone());
             t.type_ann.visit_mut_with(&mut Cut { alias: &name, names: &names, inside: false });
@@ -266,7 +269,7 @@ impl VisitMut for Outside<'_> {
         }
         let inside = match t {
             ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) => true,
-            ast::TsType::TsTypeLit(l) => super::records::index_signature(&l.members).is_some(),
+            ast::TsType::TsTypeLit(l) => super::records::index_and_others(&l.members).is_some(),
             ast::TsType::TsTypeRef(r) => matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Array" | "ReadonlyArray" | "Record")),
             ast::TsType::TsFnOrConstructorType(_) => false,
             _ => self.inside,

@@ -1,0 +1,9 @@
+8 1 [ 'db://x: select 1', 'db://x: x' ] 1
+cycle a>b>a
+no zz
+> root
+> ├─ a
+> │  ├─ b
+> │  └─ c
+> │     └─ d
+> └─ e

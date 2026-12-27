@@ -1,0 +1,11 @@
+start b
+done b 1
+start a
+done a 1
+start sum
+done sum 1
+start bad
+fail bad oops
+Map(3) { 'b' => 3, 'a' => 2, 'sum' => 5 } [ 'will fail' ]
+cycle: x -> y
+Error: twice: a

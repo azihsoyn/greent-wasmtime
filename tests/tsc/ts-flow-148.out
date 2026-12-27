@@ -1,0 +1,17 @@
+[
+  1,
+  'h',
+  true,
+  'RangeError: always',
+  'Error: cancelled',
+  'Error: not needed'
+]
++high#1 +long#1 -high +flaky#1 !flaky:queued +flaky#2 -flaky +bad#1 !bad:queued +bad#2 !bad:failed +low#1 !long:cancelled -low
+{
+  low: 'done',
+  high: 'done',
+  flaky: 'done',
+  bad: 'failed',
+  long: 'cancelled',
+  never: 'cancelled'
+}

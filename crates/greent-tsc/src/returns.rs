@@ -93,6 +93,9 @@ impl<'a> Compiler<'a> {
         func.scopes.push(Default::default());
         for s in stmts {
             self.stmt(func, s)?;
+            if func.dead {
+                break;
+            }
         }
         Ok(match func.infer_ret.flatten() {
             None => Ty::Void,
@@ -134,6 +137,7 @@ impl<'a> Compiler<'a> {
             let (pname, _) = self.binding(&p.pat)?;
             let ty = self.fns[name].params[i];
             func.scopes[0].insert(pname.clone(), (format!("$p_{pname}"), ty, Slot::Param(i)));
+            self.note_param(&mut func, &p.pat);
         }
         let ret = self.found(name.to_string(), f.span, &mut func, &self.keyed_body(f, body))?;
         let sig = self.fns.get_mut(name).expect("checked above");
@@ -162,6 +166,7 @@ impl<'a> Compiler<'a> {
                 Ok((pname, _)) => _ = func.scopes[0].insert(pname.clone(), (format!("$p_{pname}"), sig.params[i], Slot::Param(i))),
                 Err(e) => bound = Err(e),
             }
+            self.note_param(&mut func, &p.pat);
         }
         let key = format!("{}.{name}", self.classes[def].name);
         let ret = bound.and_then(|()| {
@@ -214,8 +219,19 @@ impl<'a> Compiler<'a> {
             match strip(&a.expr) {
                 ast::Expr::Array(l) if l.elems.iter().all(|e| e.is_some()) => out.extend(l.elems.iter().flatten().cloned()),
                 e => match self.aside(func, e)?.0 {
-                    Ty::Obj(c) if self.is_tuple(c) && matches!(e, ast::Expr::Ident(_)) => {
+                    // What comes before must not change when `e` runs first.
+                    Ty::Obj(c) if self.is_tuple(c) && (matches!(e, ast::Expr::Ident(_)) || out.iter().all(|a| matches!(strip(&a.expr), ast::Expr::Lit(_)))) => {
                         let span = a.span();
+                        let e = &match e {
+                            ast::Expr::Ident(_) => e.clone(),
+                            _ => {
+                                let of = format!("%spread{}", func.label_ids);
+                                func.label_ids += 1;
+                                let got = self.expr(func, e)?;
+                                self.bind_local(func, &of, got);
+                                super::records::ident(&of, span)
+                            }
+                        };
                         for i in 0..self.classes[c].fields.len() {
                             let index = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }));
                             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(index) });

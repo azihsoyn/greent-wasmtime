@@ -1,0 +1,1 @@
+type O = { t: "s"; d?: string; h?: string } | { t: "b"; h?: string }; const f = (o: O) => { const xs = "d" in o ? ["a"] : [o.h]; return xs.join(" "); }; console.log(f({ t: "s", d: "q", h: "z" }), f({ t: "b" }));

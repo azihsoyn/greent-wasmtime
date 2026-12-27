@@ -1,0 +1,1 @@
+type R = { id: number; d: string }; type Key<T, V> = { [K in keyof T]: T[K] extends V ? K : never }[keyof T]; const f = (x: R, k: Key<R, number>): number => x[k]; const r: R = { id: 2, d: "x" }; console.log(f(r, "id"));

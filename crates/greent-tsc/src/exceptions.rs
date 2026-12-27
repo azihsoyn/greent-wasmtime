@@ -57,7 +57,7 @@ impl<'a> Compiler<'a> {
 
     /// The type of a `catch` variable: anything a program can throw but
     /// arrays and functions.
-    fn caught_type(&self) -> Ty {
+    pub(super) fn caught_type(&self) -> Ty {
         let mut members = vec![Ty::Null, Ty::Undef, Ty::Bool, Ty::Num, Ty::Str];
         members.extend((0..self.classes.len()).map(Ty::Obj));
         self.union_of(members)

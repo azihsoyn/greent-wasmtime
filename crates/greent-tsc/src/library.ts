@@ -477,6 +477,12 @@ function __iter_reduce<T, A>(it: __Iterator<T>, f: (a: A, x: T, i: number) => A,
   for (let i = 0; it.__more(); i++) a = f(a, it.__value(), i);
   return a;
 }
+function __iter_reduce1<T>(it: __Iterator<T>, f: (a: T, x: T, i: number) => T): T {
+  if (!it.__more()) throw new TypeError("Reduce of a done iterator with no initial value");
+  let a: T = it.__value();
+  for (let i = 1; it.__more(); i++) a = f(a, it.__value(), i);
+  return a;
+}
 function __iter_map<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U): __Iterator<U> { return new __Mapped<T, U>(it, f); }
 function __iter_filter<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): __Iterator<T> { return new __Filtered<T, B>(it, f); }
 function __iter_take<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, 0, n); }
@@ -3790,6 +3796,23 @@ function __entriesOf(x: unknown): [string, unknown][] {
   for (const k of __namesOf(x)) out.push([k, __property(x, k)]);
   return out;
 }
+function __valuesAs<X, T>(x: X): T[] { return __namesOf(x).map((k) => __property(x, k) as T); }
+function __takeSet<T>(x: unknown): Set<T> {
+  const out = new Set<T>();
+  for (const v of __itemsOf(x)) out.add(v as T);
+  return out;
+}
+function __takeMap<K, V>(x: unknown): Map<K, V> {
+  const out = new Map<K, V>();
+  for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);
+  return out;
+}
+function __itemsAs<X, T>(x: X): T[] { return __itemsOf(x).map((v) => v as T); }
+function __entriesAs<X, T>(x: X): [string, T][] {
+  const out: [string, T][] = [];
+  for (const k of __namesOf(x)) out.push([k, __property(x, k) as T]);
+  return out;
+}
 // (A `Record` as the type of `to` would put that class in every program.)
 function __fromAny(entries: unknown): unknown {
   const out: any = {};
@@ -4764,6 +4787,28 @@ function __promise_resolvers<T>(): PromiseWithResolvers<T> {
     resolve: (v?: T | Promise<T>) => { if (!promise.locked) promise.__resolve(v); },
     reject: (e?: unknown) => { if (!promise.locked) promise.__reject(e); },
   };
+}
+// Copies whose items have wider types (`read_only.rs`).
+function __mapAs<K, V, A, B>(from: Map<A, B> | null): Map<K, V> | null {
+  if (from === null) return null;
+  const out = new Map<K, V>();
+  from.forEach((v, k) => { out.set(k as unknown as K, v as unknown as V); });
+  return out;
+}
+// A `Record<string, V>` of which some properties have the types that they have
+// in `S`. In the wasm it is a `__Record<V>`.
+class __Named<V, S> extends __Record<V> {}
+function __recordAs<V, A>(from: Record<string, A> | null): Record<string, V> | null {
+  if (from === null) return null;
+  const out: Record<string, V> = {};
+  for (const k of Object.keys(from)) out[k] = from[k] as unknown as V;
+  return out;
+}
+function __setAs<K, A>(from: Set<A> | null): Set<K> | null {
+  if (from === null) return null;
+  const out = new Set<K>();
+  from.forEach((v) => { out.add(v as unknown as K); });
+  return out;
 }
 // `p` with another type for its value.
 function __promise_as<T>(p: __Awaited): Promise<T> {

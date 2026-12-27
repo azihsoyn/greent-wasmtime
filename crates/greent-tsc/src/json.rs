@@ -328,6 +328,7 @@ impl Compiler<'_> {
             Ty::Num => (format!("{get} call $j_num"), true),
             Ty::Int => (format!("{get} f64.convert_i32_s call $out_number"), true),
             Ty::Bool => (format!("{get} call $j_bool"), true),
+            Ty::Str if self.spec.null_strings => (format!("{get} call $out_quoted_or"), true),
             Ty::Str => (format!("{get} call $out_quoted"), true),
             _ => {
                 let to = unions::to_union_code(ty).replace('\n', " ");
@@ -339,7 +340,7 @@ impl Compiler<'_> {
     /// Whether the fields of class `c` are all that JSON shows of it.
     fn json_fields(&self, c: usize) -> bool {
         let k = &self.classes[c];
-        let special = |n: &str| n == "toJSON" || self.method_base(n) == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.");
+        let special = |n: &str| n == "toJSON" || self.method_base(n) == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.") || n.ends_with(super::heirs::STORED);
         if self.is_tuple(c) || k.methods.contains_key("toJSON") || k.fields.iter().any(|f| special(&f.0)) {
             return false;
         }
@@ -360,6 +361,10 @@ impl Compiler<'_> {
         let lit = |s: &mut Self, t: &str| s.lit_index(t.encode_utf16().collect());
         let (yes, no, to_json) = (lit(self, "true"), lit(self, "false"), lit(self, "toJSON"));
         let _ = writeln!(out, "(func $j_bool (param $v i32) (if (local.get $v) (then (call $out_text (call $lit{yes}))) (else (call $out_text (call $lit{no})))))");
+        if self.spec.null_strings {
+            let null = lit(self, "null");
+            let _ = writeln!(out, "(func $out_quoted_or (param $s (ref null $S)) (if (ref.is_null (local.get $s)) (then (call $out_text (call $lit{null}))) (else (call $out_quoted (local.get $s)))))");
+        }
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
 
         for &(a, grows) in arrays {

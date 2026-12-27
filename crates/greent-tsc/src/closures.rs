@@ -216,7 +216,15 @@ impl<'a> Compiler<'a> {
                 ast::TsFnParam::Ident(b) => b,
                 ast::TsFnParam::Rest(r) => {
                     let Some(t) = &r.type_ann else { return self.err(r.span, "a parameter needs a type") };
-                    let ty = self.ty(&t.type_ann)?;
+                    let mut ty = self.ty(&t.type_ann)?;
+                    // `(...args: never[]) => void` is any function.
+                    let elem = match super::strip_ts(&t.type_ann) {
+                        ast::TsType::TsArrayType(a) => Some(super::strip_ts(&a.elem_type)),
+                        _ => None,
+                    };
+                    if matches!(elem, Some(ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword) {
+                        ty = self.array(self.unknown());
+                    }
                     // `...args: [A, B]` are two parameters.
                     if let Ty::Obj(c) = ty {
                         if self.is_tuple(c) {
@@ -235,7 +243,11 @@ impl<'a> Compiler<'a> {
             };
             match &b.type_ann {
                 Some(t) if b.id.optional => params.push(self.optional(self.ty(&t.type_ann)?)),
-                Some(t) => params.push(self.ty(&t.type_ann)?),
+                Some(t) => params.push(match self.ty(&t.type_ann)? {
+                    // `(x: T) => R`, where `T` is `void`.
+                    Ty::Void if !self.in_javascript => Ty::Undef,
+                    t => t,
+                }),
                 None => return self.err(b.span(), "a parameter needs a type"),
             }
         }
@@ -275,6 +287,7 @@ impl<'a> Compiler<'a> {
             (Ty::Fn(w), Ty::Fn(g)) => w == g,
             (Ty::Union(u), Ty::Fn(_)) => self.members(u).contains(&got),
             (Ty::Obj(_), Ty::Union(_)) => false,
+            _ if self.promise_goes(want, got).is_some() => false,
             _ => true,
         }
     }
@@ -801,6 +814,10 @@ impl<'a> Compiler<'a> {
             }
         }
         caps.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, cell, _, _) in &caps {
+            func.captures.insert(cell.clone());
+            func.loops.iter_mut().for_each(|l| l.captures.push(cell.clone()));
+        }
         let mut this_local = "$this".to_string();
         let this = match (used.this, matches!(e, ast::Expr::Arrow(_)), func.this) {
             (true, true, Some(c)) => Some(c),
@@ -825,14 +842,19 @@ impl<'a> Compiler<'a> {
         // The type of what it has of each.
         let held: Vec<String> = caps.iter().map(|(_, _, ty, b)| b.map_or_else(|| self.wt(*ty), |b| format!("(ref null $B{b})"))).collect();
         let bare = caps.is_empty() && this.is_none() && !resumable;
+        let phantoms = func.phantoms.clone();
         let build = |this_: &Self, ret: Ty| {
             let mut inner = Func::new(&name, Kind::Plain, ret);
+            inner.phantoms = phantoms.clone();
             inner.this = this;
             let mut wasm_params = vec![("$env".to_string(), Ty::Void)];
             for (k, (pname, ty)) in params.iter().enumerate() {
                 let wasm = format!("$p_{pname}");
                 inner.scopes[0].insert(pname.clone(), (wasm.clone(), *ty, Slot::Param(k)));
                 wasm_params.push((wasm, *ty));
+            }
+            for p in &pats {
+                this_.note_param(&mut inner, p);
             }
             if !alone && !bare {
                 inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
@@ -846,7 +868,10 @@ impl<'a> Compiler<'a> {
                 } else {
                     inner.code.push_str(&format!("local.get $envc\nstruct.get $C{n} {k}\nlocal.set {cell}\n"));
                 }
-                inner.narrow.extend(this_.captured_narrowing(func, outer, &cell));
+                inner.narrow.extend(this_.captured_narrowing(func, cname, outer, &cell));
+                if let Some(strings) = this_.strings_of(func, cname) {
+                    inner.param_strings.insert(cname.clone(), strings.clone());
+                }
                 // Nothing assigns one that is not in a cell.
                 inner.scopes[0].insert(cname.clone(), (cell, *ty, b.map_or(Slot::Param(usize::MAX), Slot::Boxed)));
             }

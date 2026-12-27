@@ -1,0 +1,6 @@
+{ name: 'Ann', tags: [ 'A', 'B' ] } 3 [ 'A!', 'B!' ] 42
+name: too short
+name: expected string, got number; age: expected number; tags.1: expected string, got number; tags.2: expected string, got null
+(root): expected object
+tags: expected array
+[ { path: [ 1 ], message: 'expected number' } ]

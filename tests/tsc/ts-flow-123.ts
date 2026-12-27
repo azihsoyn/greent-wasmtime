@@ -1,0 +1,1 @@
+type M = readonly [number, number]; const t = (d: 0 | 90): M => ({ 0: [1, 0], 90: [0, 1] } as const)[d]; console.log(t(0), t(90)); const u = (d: "a" | "b"): M => ({ a: [1, 0], b: [0, 1] } as const)[d]; console.log(u("a")); const q = { a: [1, 0], b: [0, 1] } as const; const w = (d: "a" | "b"): M => q[d]; console.log(w("b"));

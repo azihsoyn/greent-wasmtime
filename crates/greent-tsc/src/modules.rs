@@ -390,13 +390,22 @@ impl Joiner<'_> {
                 super::known::typeofs(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
-                module.visit_mut_with(&mut super::pairs::Pairs);
+                if !javascript {
+                    let own = super::undeclared::declared_in(&module);
+                    self.lifted.borrow_mut().extend(super::error_fields::rewrite(&mut module, &own));
+                }
+                module.visit_mut_with(&mut super::pairs::Pairs::new(&module));
+                super::known_keys::rewrite(&mut module);
                 super::class_values::targets(&mut module);
                 super::known::values(&mut module);
                 super::function_props::typed(&mut module);
                 super::setters::typed(&mut module);
+                super::growing::on_call(&mut module);
+                super::peeks::rewrite(&mut module);
                 module.visit_mut_with(&mut super::defaults::Defaults);
+                super::defaults::computed(&mut module);
                 super::defaults::iterators(&mut module);
+                super::heirs::iterables(&mut module);
                 super::applied::rewrite(&mut module);
                 super::deletes::copies(&mut module);
             }
@@ -438,7 +447,12 @@ impl Joiner<'_> {
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
             return Ok(module);
         }
+        let typed = name != "library.ts" && !name.starts_with("node:");
+        if typed {
+            module.visit_mut_with(&mut super::own_name::OwnName);
+        }
         let mut simpler = desugar::File::default();
+        simpler.typed = typed;
         module.visit_mut_with(&mut simpler);
         let mut generators = resume::Rewrite::default();
         module.visit_mut_with(&mut generators);
@@ -1268,6 +1282,9 @@ impl Joiner<'_> {
             }
         }
         super::static_this::rewrite(&mut body);
+        if !self.files.iter().any(|f| f.javascript) {
+            super::taken_out::rewrite(&mut body);
+        }
         super::generic_members::rewrite(&mut body);
         super::ctors::types(&mut body);
         // A program without JavaScript: `typed` has done this for the others.
@@ -1435,6 +1452,8 @@ impl Joiner<'_> {
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }
+        super::heirs::records(&mut body);
+        super::heirs::getters(&mut body);
         let mut own = HashSet::new();
         for item in &body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item {

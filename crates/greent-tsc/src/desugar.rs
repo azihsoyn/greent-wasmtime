@@ -156,6 +156,16 @@ fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
     Some(keyword(kind, b.span))
 }
 
+/// `x` of `x as A as B`.
+pub(super) fn uncast(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => uncast(&p.expr),
+        ast::Expr::TsAs(a) => uncast(&a.expr),
+        ast::Expr::TsNonNull(n) => uncast(&n.expr),
+        e => e,
+    }
+}
+
 /// `(x) => f(x)`
 pub(super) fn passing(f: &ast::Expr) -> ast::Expr {
     let (span, x) = (f.span(), "%x");
@@ -163,6 +173,34 @@ pub(super) fn passing(f: &ast::Expr) -> ast::Expr {
     let body = call(f.clone(), vec![ident(x, span)], span);
     let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
+/// `(x0, x1) => f(x0, x1)`
+pub(super) fn passing_all(f: &ast::Expr, count: usize) -> ast::Expr {
+    let (span, names) = (f.span(), (0..count).map(|i| format!("%x{i}")).collect::<Vec<_>>());
+    let params = names.iter().map(|x| ast::Pat::Ident(name(x, span).into())).collect();
+    let body = call(f.clone(), names.iter().map(|x| ident(x, span)).collect(), span);
+    let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
+/// Whether `m` is one of the functions of `built_in`.
+pub(super) fn names_built_in(m: &ast::MemberExpr) -> bool {
+    matches!((&*m.obj, &m.prop), (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) if built_in(&of.sym, &p.sym).is_some())
+}
+
+/// How many arguments a function of the language takes that can be a value
+/// where the type of a function is expected.
+pub(super) fn built_in(of: &str, name: &str) -> Option<usize> {
+    Some(match (of, name) {
+        ("Math", "max" | "min" | "hypot") => usize::MAX,
+        ("Object", "is") | ("Math", "atan2" | "pow" | "imul") | ("Number", "parseInt") => 2,
+        ("Object", "keys" | "values" | "entries") | ("Array", "isArray") | ("JSON", "parse" | "stringify") => 1,
+        ("Number", "isInteger" | "isSafeInteger" | "isNaN" | "isFinite" | "parseFloat") => 1,
+        ("Date", "now") | ("Math", "random") => 0,
+        ("Math", "abs" | "acos" | "asin" | "atan" | "cbrt" | "ceil" | "cos" | "exp" | "floor" | "fround" | "log" | "log10" | "log2" | "round" | "sign" | "sin" | "sqrt" | "tan" | "tanh" | "trunc") => 1,
+        _ => return None,
+    })
 }
 
 /// The type of what a call of a function of the language gives, by its name.
@@ -180,6 +218,11 @@ fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
             (ast::Expr::Ident(o), _) if &*o.sym == "Math" => Some(K::TsNumberKeyword),
             (ast::Expr::Ident(o), "now") if matches!(&*o.sym, "Date" | "performance") => Some(K::TsNumberKeyword),
             (_, "toUpperCase" | "toLowerCase" | "toFixed") => Some(K::TsStringKeyword),
+            // `reduce(f, 0)`
+            (_, "reduce" | "reduceRight") if c.type_args.is_none() && c.args.len() == 2 => match shown_type(&c.args[1].expr) {
+                Some(ast::TsType::TsKeywordType(k)) => Some(k.kind),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,
@@ -318,6 +361,22 @@ pub(super) struct File {
     temps: usize,
     /// The first pattern that cannot be rewritten, and why.
     pub(super) error: Option<(Span, String)>,
+    /// Whether this is TypeScript, where a variable without a type can get
+    /// one from what is stored in it (`Compiler::evolving_type`).
+    pub(super) typed: bool,
+    /// The classes of the file with type parameters.
+    generic: HashSet<String>,
+}
+
+struct Generic<'s>(&'s mut HashSet<String>);
+
+impl Visit for Generic<'_> {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        if c.class.type_params.is_some() {
+            self.0.insert(c.ident.sym.to_string());
+        }
+        c.visit_children_with(self);
+    }
 }
 
 impl File {
@@ -455,7 +514,12 @@ impl File {
         };
         let t = slot.take().or_else(|| default.as_ref().and_then(shown_type).map(ann));
         // A function as the default gets the types of its parameters from it.
-        if let (Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_)), ast::Pat::Ident(b)) = (&default, &mut pat) {
+        let function = |e: &ast::Expr| match e {
+            ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+            ast::Expr::Member(m) => names_built_in(m),
+            _ => false,
+        };
+        if let (true, ast::Pat::Ident(b)) = (default.as_ref().is_some_and(function), &mut pat) {
             b.type_ann = t.clone();
         }
         let temp = self.temp();
@@ -551,7 +615,13 @@ impl File {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
-            matches!(&**init, ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_)) && uses(init, &b.id.sym)
+            let kind = match &**init {
+                ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_) => true,
+                // `const sub: Sub = { run() { ... sub ... } }`
+                ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Cond(_) => b.type_ann.is_some(),
+                _ => false,
+            };
+            kind && uses(init, &b.id.sym)
         };
         let mut i = 0;
         while i < stmts.len() {
@@ -573,15 +643,23 @@ impl File {
 
     /// Variables that functions made before their declaration use are
     /// declared there, and get their value where they were declared.
-    fn early(stmts: &mut Vec<ast::Stmt>) {
+    fn early(&self, stmts: &mut Vec<ast::Stmt>) {
         let mut i = 1;
         while i < stmts.len() {
             let found = match &stmts[i] {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
                     [ast::VarDeclarator { name: ast::Pat::Ident(b), init, .. }] => {
                         let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
-                        let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).map(ann));
-                        first.zip(t).map(|(at, t)| (at, t, b.id.clone(), init.as_deref().cloned()))
+                        // `new Map([["a", 1]])` does not show its type.
+                        let made = matches!(init.as_deref().map(super::strip), Some(ast::Expr::New(n)) if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty())
+                            && matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(&*c.sym)));
+                        let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).filter(|_| !made).map(ann));
+                        let empty = init.as_deref().is_none_or(|e| matches!(super::strip(e), ast::Expr::Array(a) if a.elems.is_empty()));
+                        let found = || stmts[..i].iter().position(|s| super::own_name::used_inside(s, &b.id.sym));
+                        match t {
+                            None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
+                            t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),
+                        }
                     }
                     _ => None,
                 },
@@ -592,7 +670,12 @@ impl File {
                     Some(init) => assign(ast::Expr::Ident(id.clone()), init).map(stmt).expect("a name"),
                     None => ast::Stmt::Empty(ast::EmptyStmt { span: id.span }),
                 };
-                stmts.insert(at, var(ast::VarDeclKind::Let, id, Some(t), None));
+                let definite = t.is_none();
+                let mut first = var(ast::VarDeclKind::Let, id, t, None);
+                if let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut first {
+                    v.decls[0].definite = definite;
+                }
+                stmts.insert(at, first);
                 i += 1;
             }
             i += 1;
@@ -625,7 +708,7 @@ impl File {
 }
 
 /// `NEVER(f())` is a call that does not return, where a value is needed.
-const NEVER: &str = "__never";
+pub(super) const NEVER: &str = "__never";
 
 /// The call in `NEVER(call)`.
 pub(super) fn never(e: &ast::Expr) -> Option<&ast::Expr> {
@@ -703,6 +786,7 @@ impl VisitMut for File {
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
+        m.visit_with(&mut Generic(&mut self.generic));
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
             let v = match item {
@@ -782,7 +866,7 @@ impl VisitMut for File {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         self.functions(stmts);
         Self::recursive(stmts);
-        Self::early(stmts);
+        self.early(stmts);
         stmts.visit_mut_children_with(self);
     }
 
@@ -824,16 +908,10 @@ impl VisitMut for File {
         }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
             // `interface D { [k: string]: V }` is a record, as with `type`.
-            if i.extends.is_empty() && super::records::index_signature(&i.body.body).is_some() {
-                let members = i.body.body.clone();
-                let type_ann = Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span: i.span, members }));
-                *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl {
-                    span: i.span,
-                    declare: false,
-                    id: i.id.clone(),
-                    type_params: i.type_params.clone(),
-                    type_ann,
-                })));
+            if super::records::index_and_others(&i.body.body).is_some() {
+                if let Some(t) = super::heirs::as_type(i) {
+                    *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(t)));
+                }
             }
         }
         if let ast::Stmt::Expr(e) = s {
@@ -1366,7 +1444,13 @@ impl Program {
         let new = static_name(class, &static_member(m)?);
         match m {
             ast::ClassMember::ClassProp(p) => {
-                Some(vec![var(ast::VarDeclKind::Let, name(&new, p.span), p.type_ann.clone(), p.value.as_deref().cloned())])
+                // A type that was only taken from `new Map([["a", 1]])` lacks
+                // the type arguments, where `Map` is the same text.
+                let made = matches!((p.value.as_deref().map(super::strip), p.type_ann.as_ref().map(|t| &*t.type_ann)), (Some(ast::Expr::New(n)), Some(ast::TsType::TsTypeRef(r)))
+                    if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty()) && r.type_params.is_none()
+                        && matches!((&*n.callee, &r.type_name), (ast::Expr::Ident(c), ast::TsEntityName::Ident(t)) if t.span == c.span));
+                let t = p.type_ann.clone().filter(|_| !made);
+                Some(vec![var(ast::VarDeclKind::Let, name(&new, p.span), t, p.value.as_deref().cloned())])
             }
             ast::ClassMember::Method(f) => {
                 let decl = |n: &str, function| ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: name(n, f.span), declare: false, function }));
@@ -1648,6 +1732,11 @@ impl VisitMut for Program {
                     ast::MemberProp::Ident(p) => {
                         if self.statics.get(&class).is_some_and(|s| s.contains(&*p.sym)) {
                             *e = ident(&static_name(&class, &p.sym), m.span);
+                            return;
+                        }
+                        // `this.name` in a static member
+                        if &*p.sym == "name" && m.obj.is_this() {
+                            m.obj = Box::new(ident(&class, m.span));
                             return;
                         }
                         if let Some((_, v)) = self.enums.get(&class).and_then(|v| v.iter().find(|(n, _)| *n == *p.sym)) {

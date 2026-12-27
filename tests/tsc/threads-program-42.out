@@ -1,0 +1,15 @@
+{ status: 200, body: { name: 'Ann' } }
+{ status: 404, body: { error: 'no user 9' } }
+{ status: 200, body: 6765 }
+{ status: 201, body: { a: [ 1, 'b' ] } }
+{ status: 500, body: { error: 'TypeError' } }
+{ status: 404, body: { error: 'no /a%20b' } }
+[
+  'GET /a%20b 404',
+  'GET /crash 500',
+  'GET /fib/20 200',
+  'GET /users/1 200',
+  'GET /users/9 404',
+  'POST /echo 201'
+]
+12

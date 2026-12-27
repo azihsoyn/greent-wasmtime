@@ -1,0 +1,1 @@
+type T = { k: "v"; to?: T; id: number } | { k: "c"; n: string }; const p = (t: T): T => (t.k === "v" && t.to ? (t.to = p(t.to)) : t); const q = (t: T): T => { if (t.k === "v" && t.to) { t.to = q(t.to); return t.to; } return t; }; const c: T = { k: "c", n: "x" }; console.log(p({ k: "v", id: 1, to: { k: "v", id: 2, to: c } }) === c, q({ k: "v", id: 1, to: c }) === c);

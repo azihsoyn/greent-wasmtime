@@ -30,6 +30,24 @@ pub(super) struct LoopReads {
     pub(super) counter: Option<Counter>,
     /// The test's code, in place of `TEST_MARK`, when the loop may have a counter.
     pub(super) test: Option<String>,
+    /// How many cells there were before the loop, and the variables that it
+    /// assigns and that closures in it capture.
+    cells: usize,
+    pub(super) sets: Vec<String>,
+    pub(super) captures: Vec<String>,
+}
+
+impl LoopReads {
+    pub(super) fn new(at: usize, cells: usize) -> Self {
+        LoopReads { at, reads: Vec::new(), counter: None, test: None, cells, sets: Vec::new(), captures: Vec::new() }
+    }
+
+    /// The variables from before the loop that a later pass assigns after a
+    /// closure captured them.
+    pub(super) fn assigned_later(&self) -> impl Iterator<Item = &String> {
+        let before = |n: &str| n.strip_prefix("$x").and_then(|n| n.split('_').next()?.parse::<usize>().ok()).is_none_or(|i| i < self.cells);
+        self.captures.iter().filter(move |n| before(n) && self.sets.contains(n))
+    }
 }
 
 /// The counter of `for (let i = c; i < s.length; i++)`, with `c` a
@@ -49,6 +67,16 @@ pub(super) fn assigns(code: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// The module, where strings may be `null` (`Spec::null_strings`): the
+/// functions that compare them look for it.
+pub(super) fn with_nulls(module: String) -> String {
+    const SAME: &str = "  (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))\n";
+    const ONE: &str = "(func $str_is (param $s (ref null $S)) (param $c i32) (result i32)\n";
+    let same = format!("{SAME}  (if (i32.or (ref.is_null (local.get $a)) (ref.is_null (local.get $b))) (then (return (i32.const 0))))\n");
+    let one = format!("{ONE}  (if (ref.is_null (local.get $s)) (then (return (i32.const 0))))\n");
+    module.replacen(SAME, &same, 1).replacen(ONE, &one, 1)
 }
 
 impl Compiler<'_> {
@@ -170,6 +198,10 @@ impl Compiler<'_> {
                 self.coerce(func, span, unknown, ty)?;
                 self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
             }
+            Ty::Str if self.spec.null_strings && !func.name.starts_with("__") => {
+                let (x, lit) = (func.temp(Ty::Str), self.lit_index("null".encode_utf16().collect()));
+                func.emit(&format!("local.tee {x}\nref.is_null\nif (result (ref null $S))\ncall $lit{lit}\nelse\nlocal.get {x}\nend"));
+            }
             Ty::Str => {}
             Ty::Int => {
                 func.emit("f64.convert_i32_s");
@@ -216,7 +248,9 @@ impl Compiler<'_> {
                 first = false;
             }
             if let Some(e) = t.exprs.get(i) {
-                let ty = match self.in_javascript || func.name.starts_with("__") || q.raw == super::records::AS_KEY {
+                // `table[xs[i]]` past the end looks for "undefined".
+                let there = q.raw == super::records::AS_KEY && !self.may_be_past_end(func, e, true);
+                let ty = match self.in_javascript || func.name.starts_with("__") || there {
                     true => self.expr(func, e)?,
                     false => self.expr_missing(func, e, super::records::Missing::Undefined)?,
                 };
@@ -1181,12 +1215,35 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
   (array.copy $U $U (local.get $out) (i32.const 0) (local.get $u) (local.get $a) (local.get $n))
   (local.get $out))
 "#),
-    ("$str_sub", &["$u_piece"], r#"
+    ("$str_is", &[], r#"
+;; Whether $s is the one code unit $c.
+(func $str_is (param $s (ref null $S)) (param $c i32) (result i32)
+  (if (i32.ne (struct.get $S 0 (local.get $s)) (i32.const 1)) (then (return (i32.const 0))))
+  (i32.eq (array.get_u $U (call $str_flat (local.get $s)) (i32.const 0)) (local.get $c)))
+"#),
+    ("$char", &[], r#"
+;; The string of code unit $c, which is below 128. Each thread makes it once.
+(global $chars (mut (ref null $SS)) (ref.null none))
+(func $char (param $c i32) (result (ref null $S))
+  (local $s (ref null $S))
+  (if (ref.is_null (global.get $chars)) (then (global.set $chars (array.new_default $SS (i32.const 128)))))
+  (local.set $s (array.get $SS (global.get $chars) (local.get $c)))
+  (if (ref.is_null (local.get $s))
+    (then
+      (local.set $s (struct.new $S (i32.const 1) (array.new $U (local.get $c) (i32.const 1)) (ref.null none) (ref.null none)))
+      (array.set $SS (global.get $chars) (local.get $c) (local.get $s))))
+  (local.get $s))
+"#),
+    ("$str_sub", &["$u_piece", "$char"], r#"
 ;; A string of the code units [$a, $b) of $s; 0 <= $a <= $b <= its length.
 (func $str_sub (param $s (ref null $S)) (param $a i32) (param $b i32) (result (ref null $S))
-  (local $n i32)
+  (local $n i32) (local $c i32)
   (local.set $n (i32.sub (local.get $b) (local.get $a)))
   (if (i32.eq (local.get $n) (struct.get $S 0 (local.get $s))) (then (return (local.get $s))))
+  (if (i32.eq (local.get $n) (i32.const 1))
+    (then
+      (local.set $c (array.get_u $U (call $str_flat (local.get $s)) (local.get $a)))
+      (if (i32.lt_u (local.get $c) (i32.const 128)) (then (return (call $char (local.get $c)))))))
   (struct.new $S (local.get $n) (call $u_piece (call $str_flat (local.get $s)) (local.get $a) (local.get $n)) (ref.null none) (ref.null none)))
 "#),
     ("$str_next", &[], r#"

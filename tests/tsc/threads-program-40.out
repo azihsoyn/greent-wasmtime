@@ -1,0 +1,4 @@
+a { open: true, name: 'Ann Lee', cents: 1026n, moves: 3 }
+b { open: true, name: 'Bo', cents: 1000n, moves: 101 }
+withdrawn on a closed account
+deposited:102 opened:2 withdrawn:3 true

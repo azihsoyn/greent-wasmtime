@@ -6,7 +6,7 @@
 //! whose `[]` has no type of its own, and `Float64Array.from({ length: n }, f)`.
 
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith};
 
 use super::records::ident;
 
@@ -66,7 +66,99 @@ fn mapped(e: &mut ast::Expr) {
     }
 }
 
-pub(super) struct Pairs;
+pub(super) struct Pairs {
+    /// The names that only `const` declares.
+    consts: std::collections::HashSet<String>,
+    /// The names of values that are used as a whole, not only as `x.a` or
+    /// `x[k]`.
+    whole: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+struct Whole(std::collections::HashSet<String>);
+
+impl swc_ecma_visit::Visit for Whole {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Ident(i) = e {
+            self.0.insert(i.sym.to_string());
+        }
+        e.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if !matches!(super::strip(&m.obj), ast::Expr::Ident(_)) {
+            m.obj.visit_with(self);
+        }
+        m.prop.visit_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            self.0.insert(i.sym.to_string());
+        }
+        p.visit_children_with(self);
+    }
+}
+
+/// The names that `const` declares, and those that anything else does.
+#[derive(Default)]
+struct Declared(std::collections::HashSet<String>, std::collections::HashSet<String>, bool);
+
+impl swc_ecma_visit::Visit for Declared {
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in &v.decls {
+            let before = std::mem::replace(&mut self.2, v.kind == ast::VarDeclKind::Const);
+            d.name.visit_with(self);
+            self.2 = before;
+            d.init.visit_with(self);
+        }
+    }
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        if self.2 { &mut self.0 } else { &mut self.1 }.insert(i.id.sym.to_string());
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.visit_binding_ident(&p.key);
+        p.value.visit_with(self);
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        let before = std::mem::replace(&mut self.2, false);
+        e.visit_children_with(self);
+        self.2 = before;
+    }
+}
+
+impl Pairs {
+    pub(super) fn new(m: &ast::Module) -> Pairs {
+        let mut all = Declared::default();
+        m.visit_with(&mut all);
+        let Declared(mut consts, others, _) = all;
+        consts.retain(|n| !others.contains(n));
+        let mut whole = Whole::default();
+        m.visit_with(&mut whole);
+        Pairs { consts, whole: whole.0 }
+    }
+
+    /// `const spec = { ... } as const satisfies Record<string, Opt>`, where a
+    /// call gets `spec`: it has the type of the literal, and no other. One
+    /// that is only used as `spec[k]` can be the record.
+    fn own_type(&self, d: &mut ast::VarDeclarator) {
+        let (ast::Pat::Ident(name), Some(init)) = (&d.name, &mut d.init) else { return };
+        if let ast::Expr::TsSatisfies(s) = &**init {
+            if self.whole.contains(&*name.id.sym) && matches!(super::strip(&s.expr), ast::Expr::TsConstAssertion(a) if super::strip(&a.expr).is_object()) {
+                *init = s.expr.clone();
+            }
+        }
+    }
+
+    /// Whether `e` gives the same each time, whatever happens in between.
+    fn fixed(&self, e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Ident(i) => &*i.sym == "undefined" || self.consts.contains(&*i.sym),
+            ast::Expr::Lit(_) => true,
+            ast::Expr::Unary(u) => self.fixed(&u.arg),
+            ast::Expr::Bin(b) => self.fixed(&b.left) && self.fixed(&b.right),
+            _ => false,
+        }
+    }
+}
 
 /// `for (const x of a ?? []) ...` as `const t = a; if (t != null) for (const x of t) ...`.
 fn if_there(s: &mut ast::Stmt) {
@@ -115,20 +207,56 @@ fn typed_from(c: &mut ast::CallExpr) {
     c.args = vec![super::records::arg(ast::Expr::Call(list))];
 }
 
-/// The variables of `[a, b] = [x, y]`, each with its own value.
-fn one_by_one(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
-    let ast::Pat::Array(names) = &d.name else { return None };
-    let ast::Expr::Array(values) = super::strip(d.init.as_deref()?) else { return None };
-    if names.type_ann.is_some() || names.elems.is_empty() || names.elems.len() != values.elems.len() {
-        return None;
+/// Whether nothing happens when `e` is computed.
+fn plain(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+        ast::Expr::Unary(u) => !matches!(u.op, ast::UnaryOp::Delete) && plain(&u.arg),
+        ast::Expr::Member(m) => plain(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(_)),
+        e => super::decided::quiet(e),
     }
-    let one = |(p, x): (&Option<ast::Pat>, &Option<ast::ExprOrSpread>)| {
-        let (Some(ast::Pat::Ident(p)), Some(ast::ExprOrSpread { spread: None, expr })) = (p, x) else { return None };
-        // These have no type without the others.
-        let bare = matches!(super::strip(expr), ast::Expr::Lit(ast::Lit::Null(_)) | ast::Expr::Array(_) | ast::Expr::Object(_)) || matches!(super::strip(expr), ast::Expr::Ident(i) if &*i.sym == "undefined");
-        (!bare).then(|| ast::VarDeclarator { span: p.id.span, name: ast::Pat::Ident(p.clone()), init: Some(expr.clone()), definite: false })
-    };
-    names.elems.iter().zip(&values.elems).map(one).collect()
+}
+
+impl Pairs {
+    /// `c ? [a, b] : [x, y]` as `[c ? a : x, c ? b : y]`.
+    fn chosen(&self, e: &ast::Expr) -> Option<ast::ArrayLit> {
+        let ast::Expr::Cond(c) = e else { return None };
+        let (ast::Expr::Array(yes), ast::Expr::Array(no)) = (super::strip(&c.cons), super::strip(&c.alt)) else { return None };
+        if yes.elems.len() != no.elems.len() || !super::decided::quiet(&c.test) {
+            return None;
+        }
+        let fixed = self.fixed(&c.test);
+        let one = |(a, b): (&Option<ast::ExprOrSpread>, &Option<ast::ExprOrSpread>)| {
+            let (Some(ast::ExprOrSpread { spread: None, expr: a }), Some(ast::ExprOrSpread { spread: None, expr: b })) = (a, b) else { return None };
+            let cond = ast::CondExpr { span: c.span, test: c.test.clone(), cons: a.clone(), alt: b.clone() };
+            // What the elements do cannot change the test.
+            (fixed || plain(a) && plain(b)).then(|| Some(super::records::arg(ast::Expr::Cond(cond))))
+        };
+        let elems: Option<Vec<_>> = yes.elems.iter().zip(&no.elems).map(one).collect();
+        Some(ast::ArrayLit { span: c.span, elems: elems? })
+    }
+
+    /// The variables of `[a, b] = [x, y]`, each with its own value.
+    fn one_by_one(&self, d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
+        let ast::Pat::Array(names) = &d.name else { return None };
+        let init = super::strip(d.init.as_deref()?);
+        let of_two = self.chosen(init);
+        let values = match (init, &of_two) {
+            (ast::Expr::Array(a), _) => a,
+            (_, Some(a)) => a,
+            _ => return None,
+        };
+        if names.type_ann.is_some() || names.elems.is_empty() || names.elems.len() != values.elems.len() {
+            return None;
+        }
+        let one = |(p, x): (&Option<ast::Pat>, &Option<ast::ExprOrSpread>)| {
+            let (Some(ast::Pat::Ident(p)), Some(ast::ExprOrSpread { spread: None, expr })) = (p, x) else { return None };
+            // These have no type without the others.
+            let bare = matches!(super::strip(expr), ast::Expr::Lit(ast::Lit::Null(_)) | ast::Expr::Array(_) | ast::Expr::Object(_)) || matches!(super::strip(expr), ast::Expr::Ident(i) if &*i.sym == "undefined");
+            (!bare).then(|| ast::VarDeclarator { span: p.id.span, name: ast::Pat::Ident(p.clone()), init: Some(expr.clone()), definite: false })
+        };
+        names.elems.iter().zip(&values.elems).map(one).collect()
+    }
 }
 
 /// `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
@@ -152,6 +280,16 @@ fn counted(e: &mut ast::Expr) {
 }
 
 impl VisitMut for Pairs {
+    /// `[a, b] = c ? [x, y] : [z, w]`
+    fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
+        a.visit_mut_children_with(self);
+        if let (ast::AssignOp::Assign, ast::AssignTarget::Pat(ast::AssignTargetPat::Array(names))) = (a.op, &a.left) {
+            if let Some(of) = self.chosen(super::strip(&a.right)).filter(|of| of.elems.len() == names.elems.len()) {
+                *a.right = ast::Expr::Array(of);
+            }
+        }
+    }
+
     /// `{ ...(a && { b }) }`: what is false has no fields.
     fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
         o.visit_mut_children_with(self);
@@ -182,11 +320,12 @@ impl VisitMut for Pairs {
     // `const [a, b] = [x, y]` as `const a = x, b = y`.
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
         v.visit_mut_children_with(self);
+        v.decls.iter_mut().for_each(|d| self.own_type(d));
         if v.kind == ast::VarDeclKind::Var {
             return;
         }
         for d in std::mem::take(&mut v.decls) {
-            match one_by_one(&d) {
+            match self.one_by_one(&d) {
                 Some(all) => v.decls.extend(all),
                 None => v.decls.push(d),
             }

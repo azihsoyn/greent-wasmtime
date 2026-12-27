@@ -1,0 +1,12 @@
+x => x : a -> a
+f => g => x => g (f x) : (a -> b) -> (b -> c) -> a -> c
+let id = x => x in if id true then id 1 else 2 : num
+cons 1 (cons 2 nil) : list<num>
+x => cons x nil : a -> list<a>
+x => x x ! TypeError: infinite type a = a -> b
+add true ! TypeError: num is not bool
+let f = x => y => x in f 1 : a -> num
+if 1 then 2 else 3 ! TypeError: num is not bool
+(x ! SyntaxError: expected ), got end
+zip ! ReferenceError: zip
+f => f (add 1 2) : (num -> a) -> a

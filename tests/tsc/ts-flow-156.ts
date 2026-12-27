@@ -1,0 +1,12 @@
+interface T1<V = unknown> { n: number; run(x: number): Promise<V>; } const a1: T1<number> = { n: 1, run: async (x) => x + 1 }; const all1: T1[] = [a1, { n: 2, run: async () => "s" }]; for (const t1 of all1) { t1.n++; console.log(t1.n, await t1.run(1)); } console.log(a1.n);
+interface T2<V = unknown> { n: number; run(x: number): V; } const a2: T2<number> = { n: 1, run: (x) => x + 1 }; const all2: T2[] = [a2]; all2[0].n = 5; console.log(all2[0].run(1), a2.n);
+const f3 = async (): Promise<unknown> => g3(); const g3 = async () => 1; const ps3: Promise<unknown>[] = [g3(), Promise.resolve("a")]; console.log(await f3(), await Promise.all(ps3));
+const f4 = <V,>(v: V) => { const p4: Promise<unknown> = Promise.resolve(v); return p4 as Promise<V>; }; console.log((await f4(2)) + 1);
+class B5<T> { v: T; constructor(v: T) { this.v = v; } get() { return this.v; } } const all5: B5<unknown>[] = [new B5(1), new B5("a")]; const x5: B5<number> = new B5(2); all5.push(x5); x5.v = 7; console.log(all5.map((b) => b.get()), all5);
+class B6<T> { v: T; constructor(v: T) { this.v = v; } get() { return this.v; } } const show6 = (b: B6<any>) => `${b.get()}`; console.log(show6(new B6(1)), show6(new B6("a")));
+class B7<T> { fs: ((v: T) => void)[] = []; on(f: (v: T) => void) { this.fs.push(f); return this; } fire(v: T) { this.fs.forEach((f) => f(v)); } } const m7 = new Map<string, B7<any>>(); const get7 = <T,>(k: string): B7<T> => { let b7 = m7.get(k); if (!b7) m7.set(k, (b7 = new B7<T>())); return b7; }; get7<number>("a").on((n) => console.log(n + 1)); get7<number>("a").fire(2);
+const g8: () => Promise<number> = async () => 1; const h8: () => Promise<unknown> = g8; console.log(await h8());
+const g9: { p: Promise<number> } = { p: Promise.resolve(1) }; const h9: { p: Promise<unknown> } = g9; console.log(await h9.p);
+const m10 = new Map<string, () => Promise<string | number>>(); const g10 = async () => 1; m10.set("a", g10); console.log(await m10.get("a")!());
+type Api11 = { get(k: string): Promise<string | undefined> }; const base11 = { get: async (k: string) => k + "!" }; const api11: Api11 = base11; console.log(await api11.get("a"));
+const f12 = (p: number | Promise<number | string>) => p; const g12 = Promise.resolve(2); console.log(await f12(g12), await f12(3)); const bad12 = async (): Promise<number> => { throw new Error("no"); }; const h12: () => Promise<unknown> = bad12; try { await h12(); } catch (e) { console.log((e as Error).message); }
