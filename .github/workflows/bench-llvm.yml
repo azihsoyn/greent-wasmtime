@@ -56,21 +56,15 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
-          git apply ../exp/serve-pool.patch
+          git fetch -q --depth 1 origin wasmtime-1224
+          git checkout -q FETCH_HEAD
+          git submodule update --init --depth 1 vendor/wasmtime-src
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-new"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
-          # Wasmtime's own release profile, from the commit greent is based on.
-          git init -q "$T/upstream"
-          cd "$T/upstream"
-          git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime 03f524e4af2dbef7315d03b09c00793787318bd2
-          git checkout -q FETCH_HEAD
-          git submodule update --init --depth 1
-          cargo build --profile fastest-runtime --locked
-          cp target/fastest-runtime/wasmtime "$T/b-wasmtime"
           cd "$GITHUB_WORKSPACE/greent"
           sudo apt-get install -y -q wrk > /dev/null
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
@@ -81,27 +75,12 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          python3 exp/mem/persist.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
-          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
-          sudo apt-get install -y -q "linux-tools-$(uname -r)" linux-tools-common > /dev/null
-          PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          port=8500
-          for v in "greent $T/b-main serve" "new $T/b-new serve" "tuned $TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"; do
-            port=$((port + 1))
-            taskset -c 0-2 ${v#* } --addr 127.0.0.1:$port "$T/spin.wasm" > /dev/null 2>&1 &
-            P=$!
-            sleep 3
-            taskset -c 3 wrk -t1 -c64 -d6s http://127.0.0.1:$port/ | grep "Requests/sec" | sed "s/^/PROF ${v%% *} /" &
-            sleep 1
-            sudo "$PERF" record -q -e cpu-clock -F 1999 -p $P -o "$T/p.data" -- sleep 4 > /dev/null 2>&1 || true
-            sleep 2
-            for by in dso sym; do
-              sudo "$PERF" report -i "$T/p.data" --sort $by --stdio 2>/dev/null | grep -v '^#' | grep . | cut -c1-140 | awk 'NR <= 70' | sed "s/^/PROF ${v%% *} $by /" || true
-            done
-            kill $P || true
-          done
+          mkdir "$T/start"
+          cp "$T/threads.wasm" "$T/mem.wasm" "$T/module.wasm" "$T/start/"
+          ls -l "$T/b-main" "$T/b-new"
+          python3 exp/mem/start.py "$T/start" "greent=$T/b-main" "new=$T/b-new" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/persist.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "again=$T/b-main serve" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "new=$T/b-new serve" "again=$T/b-main serve" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
@@ -244,16 +223,19 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           git submodule update --init --depth 1 vendor/wasmtime-src
-          # The vendored code on main, then the measurement patch.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin c242a6da145dd5476cd667be1a1be9f99651ea62
-          git -C vendor/wasmtime-src checkout -q c242a6da145dd5476cd667be1a1be9f99651ea62
-          git -C vendor/wasmtime-src apply ../../exp/gap-fit.patch
-          git -C vendor/wasmtime-src apply ../../exp/late-edges.patch
 
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
+          # greent main, then the same patches on Wasmtime of 2026-12-24.
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin db64fc7419b9aae26997c0784a4ab3ebbaa24e6f d5861be10983eeb35e412b1ced3a85acce98a76d
+          git -C vendor/wasmtime-src checkout -q db64fc7419b9aae26997c0784a4ab3ebbaa24e6f
           (cd exp/sg && cargo build --release --locked)
+          cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-old"
+          git -C vendor/wasmtime-src checkout -q d5861be10983eeb35e412b1ced3a85acce98a76d
+          cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
+          (cd exp/sg && cargo build --release --locked)
+          cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-new"
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -262,4 +244,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/late-edges.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$RUNNER_TEMP/sg-old" SGNEW="$RUNNER_TEMP/sg-new" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/base.py | tee -a "$GITHUB_STEP_SUMMARY"
