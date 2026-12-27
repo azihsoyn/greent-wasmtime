@@ -1329,3 +1329,18 @@ fn js_global_values_match_node() {
 fn js_builtin_aliases_match_node() {
     run_file("js-builtin-aliases", "js");
 }
+
+/// `var A = (function (b) { ...; return A; })(c)`, whose classes use its
+/// variables.
+#[test]
+fn js_whole_functions_match_node() {
+    run_file("js-whole-functions", "js");
+}
+
+/// Larger programs: a template engine, a scheduler, and queries over CSV.
+#[test]
+fn js_apps_match_node() {
+    for name in ["js-app-template", "js-app-scheduler", "js-app-csv"] {
+        run_file(name, "js");
+    }
+}

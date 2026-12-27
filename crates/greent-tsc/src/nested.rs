@@ -2,11 +2,12 @@
 //! file, where all classes are, if they use nothing of the functions around
 //! them. Before that `const C = class { ... }` becomes `class C { ... }`.
 //! `(function () { ... })()`, a whole file in a function that is called once,
-//! is taken apart if classes in it use its variables.
+//! is taken apart if classes in it use its variables. So is
+//! `var a = (function (b) { ...; return c; })(d)`.
 
 use std::collections::HashSet;
 
-use swc_common::Spanned;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -666,35 +667,133 @@ impl Visit for Own {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
-/// The body of `(function () { ... })()` that is a statement.
-fn called(s: &mut ast::Stmt) -> Option<&mut ast::FunctionBody> {
-    fn open(e: &mut ast::Expr) -> &mut ast::Expr {
-        if matches!(e, ast::Expr::Paren(_)) || matches!(e, ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::Void)) {
-            return match e {
-                ast::Expr::Paren(p) => open(&mut p.expr),
-                ast::Expr::Unary(u) => open(&mut u.arg),
-                _ => unreachable!(),
-            };
+/// `(function (p) { ...; return x; })(a)`, called on the spot.
+struct Once {
+    span: Span,
+    params: Vec<ast::Pat>,
+    args: Vec<ast::Expr>,
+    stmts: Vec<ast::Stmt>,
+    value: Option<ast::Expr>,
+}
+
+fn open(e: &mut ast::Expr) -> &mut ast::Expr {
+    if matches!(e, ast::Expr::Paren(_)) || matches!(e, ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::Void)) {
+        return match e {
+            ast::Expr::Paren(p) => open(&mut p.expr),
+            ast::Expr::Unary(u) => open(&mut u.arg),
+            _ => unreachable!(),
+        };
+    }
+    e
+}
+
+fn closed(e: &mut ast::Expr) -> &mut ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => closed(&mut p.expr),
+        e => e,
+    }
+}
+
+/// The value of a statement, or what it stores, and whether it stores it.
+fn on_the_spot(s: &mut ast::Stmt) -> Option<(&mut ast::Expr, bool)> {
+    Some(match s {
+        ast::Stmt::Expr(e) => {
+            if matches!(&*e.expr, ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign) {
+                (closed(&mut e.expr.as_mut_assign().expect("just seen").right), true)
+            } else {
+                (open(&mut e.expr), false)
+            }
         }
-        e
+        ast::Stmt::Decl(ast::Decl::Var(v)) => match &mut v.decls[..] {
+            [ast::VarDeclarator { init: Some(init), .. }] => (closed(init), true),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// `(function (a) { ... })(b)` with `b` in the place of `a`, so that a class in
+/// it can extend `b`.
+fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
+    let Some((ast::Expr::Call(c), _)) = on_the_spot(s) else { return };
+    let ast::Callee::Expr(f) = &mut c.callee else { return };
+    let ast::Expr::Fn(f) = open(f) else { return };
+    let Some(body) = &mut f.function.body else { return };
+    let mut names = Used::default();
+    body.visit_with(&mut names);
+    if names.0.contains("arguments") || c.args.iter().any(|a| a.spread.is_some()) {
+        return;
     }
-    let ast::Stmt::Expr(e) = s else { return None };
-    let ast::Expr::Call(c) = open(&mut e.expr) else { return None };
+    let mut at = 0;
+    while at < f.function.params.len().min(c.args.len()) {
+        if let (ast::Pat::Ident(p), ast::Expr::Ident(v)) = (&f.function.params[at].pat, &*c.args[at].expr) {
+            let (p, v) = (p.id.sym.to_string(), v.sym.to_string());
+            if !names.0.contains(&v) && !assigned.contains(&p) && !assigned.contains(&v) {
+                body.visit_mut_with(&mut Global(&p, &v));
+                f.function.params.remove(at);
+                c.args.remove(at);
+                continue;
+            }
+        }
+        at += 1;
+    }
+}
+
+/// The function that is called on the spot as a statement, or whose value a
+/// statement stores, if it has a class and its statements can stand alone.
+/// Leaves its value there, or `undefined`.
+fn called(s: &mut ast::Stmt) -> Option<Once> {
+    let (e, stores) = on_the_spot(s)?;
+    let ast::Expr::Call(c) = &mut *e else { return None };
     let ast::Callee::Expr(f) = &mut c.callee else { return None };
-    if !c.args.is_empty() {
-        return None;
-    }
-    let body = match open(f) {
-        ast::Expr::Fn(f) if f.ident.is_none() && f.function.params.is_empty() && !f.function.is_async && !f.function.is_generator => f.function.body.as_mut()?,
-        ast::Expr::Arrow(a) if a.params.is_empty() && !a.is_async => match &mut *a.body {
-            ast::ArrowFunctionBody::FunctionBody(b) => b,
+    let (params, body): (Vec<&ast::Pat>, _) = match open(f) {
+        ast::Expr::Fn(f) if f.ident.is_none() && !f.function.is_async && !f.function.is_generator => (f.function.params.iter().map(|p| &p.pat).collect(), f.function.body.as_mut()?),
+        ast::Expr::Arrow(a) if !a.is_async => match &mut *a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => (a.params.iter().collect(), b),
             _ => return None,
         },
         _ => return None,
     };
+    if c.args.iter().any(|a| a.spread.is_some()) || params.iter().any(|p| !matches!(p, ast::Pat::Ident(_))) {
+        return None;
+    }
+    let (last, rest) = match body.stmts.split_last() {
+        Some((ast::Stmt::Return(r), rest)) => (r.arg.as_deref(), rest),
+        _ => (None, &body.stmts[..]),
+    };
     let mut own = Own::default();
-    body.visit_with(&mut own);
-    (!own.0).then_some(body)
+    rest.visit_with(&mut own);
+    last.iter().for_each(|e| e.visit_with(&mut own));
+    if own.0 || !rest.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))) {
+        return None;
+    }
+    let once = Once {
+        span: body.span,
+        params: params.into_iter().cloned().collect(),
+        args: c.args.iter().map(|a| (*a.expr).clone()).collect(),
+        stmts: rest.to_vec(),
+        value: last.cloned().filter(|_| stores),
+    };
+    *e = nothing(once.span);
+    Some(once)
+}
+
+fn nothing(span: Span) -> ast::Expr {
+    ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span))
+}
+
+fn variable(name: ast::Pat, value: ast::Expr, span: Span) -> ast::Stmt {
+    let decls = vec![ast::VarDeclarator { span, name, init: Some(Box::new(value)), definite: false }];
+    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls, ..Default::default() })))
+}
+
+/// The variable that `s` declares, if it takes the value of `Once`.
+fn holds(s: &ast::Stmt) -> Option<&ast::Ident> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+    match &v.decls[..] {
+        [ast::VarDeclarator { name: ast::Pat::Ident(i), .. }] => Some(&i.id),
+        _ => None,
+    }
 }
 
 /// Every name that is used.
@@ -710,6 +809,16 @@ impl Visit for Used {
 /// Takes the classes of a file out of its functions. Gives their new names,
 /// each with the old one.
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    let mut bare = super::prototypes::Bare::default();
+    if javascript {
+        m.visit_with(&mut bare);
+        let assigned = super::captures::assigned(m);
+        for i in &mut m.body {
+            if let ast::ModuleItem::Stmt(s) = i {
+                another_name(s, &assigned);
+            }
+        }
+    }
     for i in &mut m.body {
         if let (true, ast::ModuleItem::Stmt(s)) = (javascript, &mut *i) {
             if let Some(new) = super::prototypes::unwrapped(s) {
@@ -748,17 +857,66 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
     while at < m.body.len() {
         let mut item = std::mem::replace(&mut m.body[at], ast::ModuleItem::Stmt(ast::Stmt::Empty(ast::EmptyStmt { span: m.span })));
         if let ast::ModuleItem::Stmt(s) = &mut item {
-            if let Some(body) = called(s).filter(|b| b.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(_))))) {
+            if let Some(mut once) = called(s) {
                 let mut others = Used::default();
                 m.body.visit_with(&mut others);
                 lift.lifted.visit_with(&mut others);
-                let mut own: Vec<String> = bound(body).into_iter().collect();
-                let mut stmts = std::mem::take(&mut body.stmts);
+                once.args.iter().for_each(|a| a.visit_with(&mut others));
+                // `var A = (function () { class A { ... } return A; })()`
+                let class = match &once.value {
+                    Some(ast::Expr::Ident(i)) if once.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if c.ident.sym == i.sym)) => Some(i.sym.to_string()),
+                    _ => None,
+                };
+                let mut inside = Used::default();
+                once.stmts.visit_with(&mut inside);
+                let same = holds(s).map(|i| i.sym.to_string()).filter(|n| {
+                    class.is_some() && (class.as_ref() == Some(n) || !inside.0.contains(n)) && !super::captures::assigned(&m.body).contains(n)
+                });
+                s.visit_with(&mut others);
+                if let (Some(new), Some(old)) = (&same, &class) {
+                    if bare.0.contains(old) {
+                        super::prototypes::with_new(&mut m.body, new);
+                    }
+                }
+                let names = ast::ArrayPat { span: once.span, elems: once.params.iter().cloned().map(Some).collect(), optional: false, type_ann: None };
+                let mut own = bound(&ast::BlockStmt { span: once.span, stmts: once.stmts.clone(), ..Default::default() });
+                own.extend(heads(&names));
+                let mut own: Vec<String> = own.into_iter().collect();
                 own.sort();
-                for name in own.iter().filter(|n| others.0.contains(*n)) {
-                    let new = format!("{name}%{}", body.span.lo.0);
-                    stmts.visit_mut_with(&mut Rename(name, &new));
+                for name in &own {
+                    let new = match &same {
+                        Some(n) if class.as_ref() == Some(name) => n.clone(),
+                        _ if others.0.contains(name) => format!("{name}%{}", once.span.lo.0),
+                        _ => continue,
+                    };
+                    if new == *name {
+                        continue;
+                    }
+                    once.stmts.visit_mut_with(&mut Rename(name, &new));
+                    once.params.visit_mut_with(&mut Rename(name, &new));
+                    once.value.iter_mut().for_each(|v| v.visit_mut_with(&mut Rename(name, &new)));
                     lift.names.push((new, name.clone()));
+                }
+                let mut args = once.args.into_iter();
+                let mut stmts = Vec::new();
+                for p in once.params {
+                    let value = args.next().unwrap_or_else(|| nothing(once.span));
+                    stmts.push(variable(p, value, once.span));
+                }
+                stmts.extend(args.map(|a| ast::Stmt::Expr(ast::ExprStmt { span: once.span, expr: Box::new(a) })));
+                stmts.append(&mut once.stmts);
+                if same.is_none() {
+                    if let Some(value) = once.value {
+                        let place = match s {
+                            ast::Stmt::Expr(e) => e.expr.as_mut_assign().map(|a| &mut a.right),
+                            ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls[0].init.as_mut(),
+                            _ => None,
+                        };
+                        **place.expect("it stores the value") = value;
+                    }
+                    if !matches!(s, ast::Stmt::Expr(e) if !e.expr.is_assign()) {
+                        stmts.push(s.clone());
+                    }
                 }
                 let n = stmts.len();
                 m.body.splice(at..=at, stmts.into_iter().map(ast::ModuleItem::Stmt));
