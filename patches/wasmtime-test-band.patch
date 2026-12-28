@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index f4891ed..4346008 100644
+index 511681d4..7b494fd4 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5587,6 +5587,21 @@
+@@ -5621,6 +5621,21 @@
        (if-let true (sadd_overflow_enabled))
    (sadd_overflow_cond ty a b s))
  
@@ -25,7 +25,7 @@ index f4891ed..4346008 100644
  ;; constant as `cmn` with its negation (the same flags) instead of
  ;; materializing it.
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 9a5bafe..3490751 100644
+index 9a5bafe8..34907517 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -302,6 +302,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
@@ -56,10 +56,10 @@ index 9a5bafe..3490751 100644
 +    true
 +}
 diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
-index 99e810e..7cd3f5d 100644
+index 8138d3b7..a245cf99 100644
 --- a/cranelift/codegen/src/isa/x64/inst.isle
 +++ b/cranelift/codegen/src/isa/x64/inst.isle
-@@ -4121,6 +4121,16 @@
+@@ -4374,6 +4374,16 @@
        (let ((b Gpr (put_in_reg b)))
          (CondResult.CC (x64_test ty b b) (intcc_swap_args cc))))
  
@@ -77,7 +77,7 @@ index 99e810e..7cd3f5d 100644
  ;; kind of condition is tested.
  (rule 4 (emit_cmp cc a @ (value_type $I128) b)
 diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
-index 8dd6798..02ba8e4 100644
+index a1dec4d0..01b9ee17 100644
 --- a/cranelift/codegen/src/isa/x64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
 @@ -297,6 +297,10 @@ fn mask32_enabled() -> bool {
@@ -91,10 +91,10 @@ index 8dd6798..02ba8e4 100644
      isle_lower_prelude_methods!();
      isle_assembler_methods!();
  
-@@ -2136,3 +2140,15 @@ const I8X16_USHR_MASKS: [u8; 128] = [
-     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
-     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
- ];
+@@ -2262,3 +2266,15 @@ fn insertps_imm(lanes: [u8; 4], base: u8) -> Option<u8> {
+ fn byte_from_operand(b: u8, base: u8) -> Option<u8> {
+     b.checked_sub(base).filter(|b| *b < 16)
+ }
 +
 +/// greent patch: whether `icmp cc (band a b), 0` lowers to `test a, b`.
 +#[cfg(feature = "std")]

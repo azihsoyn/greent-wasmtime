@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 30dde80a..0e327d53 100644
+index 1b110950..c0f2dd18 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -402,6 +402,8 @@ impl Context {
+@@ -434,6 +434,8 @@ impl Context {
              ctrl_plane,
              &mut self.cfg,
              fisa.flags.enable_licm(),

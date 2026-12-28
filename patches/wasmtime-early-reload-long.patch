@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
-index 5524ba4..3db85af 100644
+index 5524ba42..3db85aff 100644
 --- a/cranelift/codegen/src/machinst/slot_copies.rs
 +++ b/cranelift/codegen/src/machinst/slot_copies.rs
 @@ -94,14 +94,16 @@ pub fn reload_copy_enabled() -> bool {
@@ -22,7 +22,7 @@ index 5524ba4..3db85af 100644
  pub fn early_reload_enabled() -> bool {
      true
 diff --git a/cranelift/codegen/src/machinst/vcode.rs b/cranelift/codegen/src/machinst/vcode.rs
-index 75c1ef6..f7e618a 100644
+index 75c1ef63..f7e618a9 100644
 --- a/cranelift/codegen/src/machinst/vcode.rs
 +++ b/cranelift/codegen/src/machinst/vcode.rs
 @@ -1096,6 +1096,8 @@ impl<I: VCodeInst> VCode<I> {

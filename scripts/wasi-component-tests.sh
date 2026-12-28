@@ -3,8 +3,9 @@
 # ones its p2 sync and p3 tests run) as components through greent: each one
 # gets a fresh directory preopened as `.` and the argument `.`, as in
 # Wasmtime's tests, and must exit 0. The official wasi-testsuite has no 0.2
-# or 0.3 tests. Needs the wasm32-wasip2 target (Wasmtime's own build of the
-# 0.3 programs uses wasm32-wasip1 and an adapter; they run the same).
+# or 0.3 tests. As Wasmtime does, builds the 0.3 programs for wasm32-wasip3 and
+# the others for wasm32-wasip2; Rust has a std for the first since 1.100 at the
+# latest, not in 1.98 (RUSTUP_TOOLCHAIN chooses the toolchain).
 # usage: scripts/wasi-component-tests.sh   (GREENT_BIN overrides the binary)
 set -u
 cd "$(dirname "$0")/.."
@@ -12,7 +13,7 @@ BIN=$(cd "$(dirname "${GREENT_BIN:-target/release/greent}")" && pwd)/$(basename 
 OUT=$(pwd)/target/wasi-component-tests
 TESTS="
 p2_sleep p2_random p2_big_random_buf p2_stream_pollable_correct
-p2_pollable_correct p2_adapter_badfd p2_file_read_write p2_close_preopen
+p2_pollable_correct p2adapted_adapter_badfd p2_file_read_write p2_close_preopen
 p2_nofollow_errors p2_path_exists p2_path_open_create_existing
 p2_path_open_missing p2_remove_nonempty_directory p2_symlink_create
 p2_fd_advise p2_symlink_filestat p2_remove_directory p2_dangling_symlink
@@ -21,6 +22,10 @@ p2_path_filestat p2_path_link p2_path_open_dirfd_not_dir p2_path_open_preopen
 p2_path_open_read_write p2_path_rename p2_path_symlink_trailing_slashes
 p2_symlink_loop p2_unlink_file_trailing_slashes p2_dangling_fd p2_empty_write
 p2_file_settime_overflow p2_clocks_zero_wait p2_clock_time_get
+p2_file_get_flags p2_file_pread_pwrite p2_file_read_write_interleaved
+p2_file_stream_offsets p2_file_truncation p2_file_unbuffered_write
+p2_path_open_lots p2_poll_files p2_read_directory p2_readlink
+p2_sleep_quickly_but_lots p2_unicode_output
 p3_big_random_buf p3_clocks_sleep p3_file_settime_overflow p3_file_write
 p3_file_write_chunked p3_filesystem_file_read_write p3_random_imports
 p3_readdir
@@ -52,17 +57,37 @@ p3_sockets_udp_states
 #   p3_file_rename_across_perms need a read-only preopen, and
 #   p3_environment_named_imports imports the embedder defines: greent's
 #   command line gives neither.
+# - p3_cli_hello_stdout_post_return exports a function to be called by name
+#   (`wasmtime run --invoke`), which greent's command line has no option for.
 CLI="p2_cli_args p2_cli_env p2_cli_exit_with_code p2_cli_exit_failure
 p3_cli p3_large_stdio_write p3_path_rename_trailing_slashes
-p3_cli_hello_stdout p3_cli_hello_stdout_post_return p3_cli_much_stdout
+p3_cli_hello_stdout p3_cli_much_stdout
 p3_cli_random_limits p3_cli_read_stdin p2_udp_send_too_much
 p3_cli_many_tasks p3_cli_many_stream
 p2_api_proxy p3_api_proxy
 p2_cli_serve_echo_env p2_cli_serve_sleep p3_cli_serve_sleep p3_cli_serve_post_return_spin"
-bins=""
-for t in $TESTS $NET $CLI; do bins="$bins --bin $t"; done
+p2=""
+p3=""
+for t in $TESTS $NET $CLI; do
+  case $t in
+    p3_*) p3="$p3 --bin $t" ;;
+    *) p2="$p2 --bin $t" ;;
+  esac
+done
+# build TARGET --bin NAME...
+build() {
+  target=$1
+  shift
+  (cd vendor/wasmtime-src && CARGO_TARGET_DIR="$OUT" cargo build --quiet --release -p test-programs --target "$target" "$@")
+}
 # shellcheck disable=SC2086
-(cd vendor/wasmtime-src && CARGO_TARGET_DIR="$OUT" cargo build --quiet --release -p test-programs --target wasm32-wasip2 $bins) || exit 1
+build wasm32-wasip2 $p2 || exit 1
+# shellcheck disable=SC2086
+build wasm32-wasip3 $p3 || exit 1
+w="$OUT/programs"
+rm -rf "$w"
+mkdir -p "$w"
+cp "$OUT"/wasm32-wasip2/release/p2*.wasm "$OUT"/wasm32-wasip3/release/p3_*.wasm "$w/"
 pass=0
 fails=0
 net=""
@@ -70,7 +95,7 @@ for t in $TESTS - $NET; do
   [ "$t" = - ] && { net="--inherit-network --allow-ip-name-lookup"; continue; }
   dir=$(mktemp -d)
   # shellcheck disable=SC2086
-  out=$(cd "$dir" && "$BIN" $net --dir .::. "$OUT/wasm32-wasip2/release/$t.wasm" . </dev/null 2>&1)
+  out=$(cd "$dir" && "$BIN" $net --dir .::. "$w/$t.wasm" . </dev/null 2>&1)
   rc=$?
   rm -rf "$dir"
   if [ $rc -eq 0 ]; then
@@ -94,7 +119,6 @@ cli() {
     echo "FAIL $*: exit $rc, want $want"
   fi
 }
-w="$OUT/wasm32-wasip2/release"
 cli 0 "$w/p2_cli_args.wasm" hello this '' 'is an argument' 'with 🚩 emoji'
 cli 0 --env frabjous=day --env callooh=callay "$w/p2_cli_env.wasm"
 cli 42 "$w/p2_cli_exit_with_code.wasm"
@@ -110,8 +134,8 @@ check() {
   fi
 }
 dir=$(mktemp -d)
-cp "$w/p3_cli.wasm" "$dir/p3_cli.component"
-(cd "$dir" && "$BIN" --dir .::. --env A=B p3_cli.component . </dev/null >/dev/null 2>&1)
+cp "$w/p3_cli.wasm" "$dir/p3_cli"
+(cd "$dir" && "$BIN" --dir .::. --env A=B p3_cli . </dev/null >/dev/null 2>&1)
 check $? p3_cli
 (cd "$dir" && "$BIN" "$w/p3_large_stdio_write.wasm" . 2000000 </dev/null >/dev/null 2>&1)
 check $? p3_large_stdio_write
@@ -119,7 +143,7 @@ mkdir "$dir/sandbox" "$dir/outside"
 (cd "$dir" && "$BIN" --dir sandbox::sandbox "$w/p3_path_rename_trailing_slashes.wasm" </dev/null >/dev/null 2>&1)
 check $? p3_path_rename_trailing_slashes
 rm -rf "$dir"
-for t in p3_cli_hello_stdout p3_cli_hello_stdout_post_return; do
+for t in p3_cli_hello_stdout; do
   [ "$("$BIN" "$w/$t.wasm" </dev/null 2>/dev/null)" = "hello, world" ]
   check $? $t
 done

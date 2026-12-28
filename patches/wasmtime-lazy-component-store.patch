@@ -1,5 +1,5 @@
 diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
-index b104239..d033f0b 100644
+index 8c2a72f2..4409417a 100644
 --- a/crates/wasmtime/src/runtime/component/concurrent.rs
 +++ b/crates/wasmtime/src/runtime/component/concurrent.rs
 @@ -1204,8 +1204,7 @@ impl<T> StoreContextMut<'_, T> {
@@ -13,10 +13,10 @@ index b104239..d033f0b 100644
          let state = store.concurrent_state_mut().unwrap();
          assert!(
 diff --git a/crates/wasmtime/src/runtime/component/instance.rs b/crates/wasmtime/src/runtime/component/instance.rs
-index f1991de..fb52a70 100644
+index 456b095a..2bb0a2fa 100644
 --- a/crates/wasmtime/src/runtime/component/instance.rs
 +++ b/crates/wasmtime/src/runtime/component/instance.rs
-@@ -722,7 +722,7 @@ impl<'a> Instantiator<'a> {
+@@ -734,7 +734,7 @@ impl<'a> Instantiator<'a> {
              TryPrimaryMap::with_capacity(env_component.imported_resources.len())?;
  
          let instance = ComponentInstance::new(
@@ -26,7 +26,7 @@ index f1991de..fb52a70 100644
              try_new::<Arc<_>>(imported_resources)?,
              imports,
 diff --git a/crates/wasmtime/src/runtime/component/store.rs b/crates/wasmtime/src/runtime/component/store.rs
-index c8e1db7..c1ab3b7 100644
+index c8e1db75..c1ab3b75 100644
 --- a/crates/wasmtime/src/runtime/component/store.rs
 +++ b/crates/wasmtime/src/runtime/component/store.rs
 @@ -194,7 +194,7 @@ impl ComponentStoreData {
@@ -147,7 +147,7 @@ index c8e1db7..c1ab3b7 100644
              match tables.resource_lift_borrow_lazy(index, lazy_lenders, vm_store_context)? {
                  Some(rep) => return Ok(rep),
 diff --git a/crates/wasmtime/src/runtime/store/data.rs b/crates/wasmtime/src/runtime/store/data.rs
-index c0b28c8..1287688 100644
+index c0b28c88..1287688f 100644
 --- a/crates/wasmtime/src/runtime/store/data.rs
 +++ b/crates/wasmtime/src/runtime/store/data.rs
 @@ -17,8 +17,10 @@ wasmtime_environ::entity_impl!(InstanceId);
@@ -200,10 +200,10 @@ index c0b28c8..1287688 100644
          #[cfg(not(feature = "component-model"))]
          let _ = vm_store_context;
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index eba4261..03ec06c 100644
+index d35d4d8e..5cdc62c4 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -820,6 +820,8 @@ impl StoreOpaque {
+@@ -847,6 +847,8 @@ impl StoreOpaque {
              } = self;
              store_data
                  .components
@@ -211,4 +211,4 @@ index eba4261..03ec06c 100644
 +                .expect("concurrent state needs the component model")
                  .task_state_mut()
                  .concurrent_state_mut()
-                 .trace_fiber_roots(modules, unwind, gc_roots_list);
+                 .trace_fiber_roots(modules, unwind, gc_roots_list)?;

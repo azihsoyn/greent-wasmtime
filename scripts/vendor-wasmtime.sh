@@ -10,8 +10,8 @@
 #   test-suite submodules) and commit each patch.
 set -eu
 cd "$(dirname "$0")/.."
-# wasmtime main, 2026-12-09 ("Refactor some GC compiler internal details (#15637)")
-WASMTIME_REV=03f524e4af2dbef7315d03b09c00793787318bd2
+# wasmtime main, 2026-12-24
+WASMTIME_REV=2984ebe33cde25d67ea118063785fd101690c13b
 PATCHES=$(pwd)/patches
 DEST=${1:-vendor}
 dst="$DEST/wasmtime-src"
@@ -113,9 +113,7 @@ apply . wasmtime-bugpoint-pinned-reg.patch
 apply . wasmtime-cranelift-prefetch.patch
 apply . wasmtime-shareable-thread-globals.patch
 # Cranelift: a jump to a block that only returns becomes the return
-# (GREENT_CRANELIFT_DUP_RETURN=0 turns it off), and x64's epilogue drops the
-# RSP adjustment that `mov %rbp, %rsp` makes redundant
-# (GREENT_CRANELIFT_EPILOGUE_ADD=1 keeps it).
+# (GREENT_CRANELIFT_DUP_RETURN=0 turns it off).
 apply . wasmtime-cranelift-returns.patch
 # Cranelift: on aarch64, a frame of at most 4 KiB checks the stack limit without
 # adding its size (GREENT_CRANELIFT_STACK_SLACK=0 turns it off).
@@ -247,8 +245,8 @@ apply . wasmtime-loop-tail-first.patch
 # arm64 makes a sum whose constant takes two instructions to add from a nearby
 # one in the block (GREENT_CRANELIFT_SHARE_ADDEND=0 turns it off).
 apply . wasmtime-share-addend.patch
-# The low 32 bits of a 64-bit value without a constant from memory on x86_64, and
-# a shift and a mask in one instruction (GREENT_CRANELIFT_MASK32=0 turns it off).
+# A shift and a mask to the low 32 bits in one instruction
+# (GREENT_CRANELIFT_MASK32=0 turns it off).
 apply . wasmtime-mask32.patch
 # Compares with constants, computed again where they are used
 # (GREENT_CRANELIFT_REMAT_CMP=0 turns it off).
@@ -380,8 +378,11 @@ apply . wasmtime-leaf-samples.patch
 # aarch64: `ctz` and `popcnt` are one instruction where the CPU has FEAT_CSSC
 # (GREENT_CRANELIFT_CSSC=0 turns it off).
 apply . cranelift-aarch64-cssc.patch
-# The security fixes of Wasmtime 52.0.1 (f925950f7 on release-52.0.0), adapted
-# to greent's fiber handoffs and shared GC heaps. Goes away when the pinned
-# commit moves past 2026-12-17.
-apply . wasmtime-52.0.1-fixes.patch
+# TLS of wasi:http and wasi:tls uses ring, as before Wasmtime moved to
+# aws-lc-rs: with the latter the executable is larger and every start slower.
+apply . wasmtime-tls-ring.patch
+# x86_64: two code forms that upstream changed and that measured slower stay as
+# they were: selects of floats on a float comparison (a branch), and 16- and
+# 32-bit narrow stores of constants (from a register).
+apply . cranelift-x64-known-forms.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

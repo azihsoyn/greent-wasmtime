@@ -1,5 +1,5 @@
 diff --git a/crates/wasi-http/src/handler.rs b/crates/wasi-http/src/handler.rs
-index be08e99..33ee251 100644
+index be08e995..33ee251e 100644
 --- a/crates/wasi-http/src/handler.rs
 +++ b/crates/wasi-http/src/handler.rs
 @@ -295,6 +295,12 @@ pub trait HandlerState: 'static + Sync + Send + Sized {

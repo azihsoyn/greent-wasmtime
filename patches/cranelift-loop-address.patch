@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index a0a64a0f..d10add87 100644
+index 538f7cda..4f3ec6cd 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -202,6 +202,18 @@ impl Context {
+@@ -210,6 +210,18 @@ impl Context {
  
          if opt_level != OptLevel::None {
              self.egraph_pass(isa, ctrl_plane)?;
@@ -22,7 +22,7 @@ index a0a64a0f..d10add87 100644
              if matches!(
                  isa.triple().architecture,
 diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
-index 134e345c..f977e146 100644
+index bd20beef..f4928cc8 100644
 --- a/cranelift/codegen/src/lib.rs
 +++ b/cranelift/codegen/src/lib.rs
 @@ -89,6 +89,7 @@ mod ctxhash;
@@ -434,7 +434,7 @@ index 00000000..dadda0c2
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-address.clif b/cranelift/filetests/filetests/isa/x64/loop-address.clif
 new file mode 100644
-index 00000000..4ab3bc5a
+index 00000000..06fab06a
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/loop-address.clif
 @@ -0,0 +1,64 @@
@@ -467,23 +467,23 @@ index 00000000..4ab3bc5a
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movl $0xfffff000, %esi
++;   mov esi, 0xfffff000
 +;   jmp     label1
 +; block1:
-+;   movslq %esi, %r8
-+;   movl 0x17000(%rdi, %r8), %r9d
-+;   movl %r9d, 0x15008(%rdi, %r8)
-+;   addl $0x4, %esi
++;   movsxd r8, esi
++;   mov r9d, dword ptr [rdi+r8*1+0x17000]
++;   mov dword ptr [rdi+r8*1+0x15008], r9d
++;   add esi, 0x4
 +;   jnz     label2; j label3
 +; block2:
 +;   jmp     label1
 +; block3:
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

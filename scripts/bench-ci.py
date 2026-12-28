@@ -113,7 +113,7 @@ def variants():
 # greent's Cranelift changes that are on by default, with the value that turns
 # each off, per architecture (the others do not touch its code).
 SWITCHES = {
-    "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN", "EPILOGUE_ADD",
+    "x86_64": ["EDGE_SINK", "SMALL_BR_TABLE", "DUP_RETURN",
                "REGALLOC_FREQ", "REGALLOC_USES", "THREADED", "LOOP_ROTATE", "TAIL_FIRST", "AND_NOT",
                 "ARRAY_ADDR", "INLINE_SELF", "FCMP_NOT", "SPILL_OPERANDS", "RELOAD_COPY", "STATIC_TABLE", "MASK32", "REMAT_CMP", "TEST_BAND",
                 "FULL_TABLE", "BRANCH_VALUES", "WIDE_SUM", "STACK_ARG",
@@ -139,7 +139,7 @@ def switch_variants():
         for n in names:
             env = {"GREENT_LLVM": "false"}
             if n != "default":
-                env[f"GREENT_CRANELIFT_{n}"] = "1" if n == "EPILOGUE_ADD" else "0"
+                env[f"GREENT_CRANELIFT_{n}"] = "0"
             yield bench, n, cmd, env
 
 

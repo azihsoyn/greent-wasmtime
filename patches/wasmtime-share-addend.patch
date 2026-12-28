@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 87dd7217..1e1d1ff2 100644
+index e37c8c70..32d36166 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -202,6 +202,14 @@ impl Context {
+@@ -210,6 +210,14 @@ impl Context {
  
          if opt_level != OptLevel::None {
              self.egraph_pass(isa, ctrl_plane)?;
@@ -18,7 +18,7 @@ index 87dd7217..1e1d1ff2 100644
  
          Ok(())
 diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
-index 11883a68..5c3a47a3 100644
+index 95dd6bd8..c5a875e3 100644
 --- a/cranelift/codegen/src/lib.rs
 +++ b/cranelift/codegen/src/lib.rs
 @@ -89,6 +89,7 @@ mod ctxhash;

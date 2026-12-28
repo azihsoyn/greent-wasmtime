@@ -1,8 +1,8 @@
 diff --git a/cranelift/assembler-x64/meta/src/generate/format.rs b/cranelift/assembler-x64/meta/src/generate/format.rs
-index 6cb6c1c..312f0ee 100644
+index e66dabb0..a66082fe 100644
 --- a/cranelift/assembler-x64/meta/src/generate/format.rs
 +++ b/cranelift/assembler-x64/meta/src/generate/format.rs
-@@ -212,6 +212,7 @@ impl dsl::Format {
+@@ -200,6 +200,7 @@ impl dsl::Format {
              | [Mem(mem), Imm(_)]
              | [RegMem(mem), Imm(_)]
              | [RegMem(mem)]
@@ -11,7 +11,7 @@ index 6cb6c1c..312f0ee 100644
                  let digit = rex.unwrap_digit().unwrap();
                  fmtln!(f, "let digit = 0x{digit:x};");
 diff --git a/cranelift/assembler-x64/meta/src/instructions/misc.rs b/cranelift/assembler-x64/meta/src/instructions/misc.rs
-index 18c8f6d..276eb53 100644
+index ba0688eb..aaca744d 100644
 --- a/cranelift/assembler-x64/meta/src/instructions/misc.rs
 +++ b/cranelift/assembler-x64/meta/src/instructions/misc.rs
 @@ -7,6 +7,7 @@ pub fn list() -> Vec<Inst> {
@@ -23,10 +23,10 @@ index 18c8f6d..276eb53 100644
          inst("hlt", fmt("ZO", []), rex([0xf4]), _64b | compat),
          inst("ud2", fmt("ZO", []), rex([0x0f, 0x0b]), _64b | compat).has_trap(),
 diff --git a/cranelift/codegen/meta/src/shared/instructions.rs b/cranelift/codegen/meta/src/shared/instructions.rs
-index 1fcac42..5039e29 100644
+index f0c8daf7..8c2ac524 100644
 --- a/cranelift/codegen/meta/src/shared/instructions.rs
 +++ b/cranelift/codegen/meta/src/shared/instructions.rs
-@@ -3472,6 +3472,25 @@ pub(crate) fn define(
+@@ -3474,6 +3474,25 @@ pub(crate) fn define(
          .other_side_effects(),
      );
  
@@ -53,10 +53,10 @@ index 1fcac42..5039e29 100644
          Inst::new(
              "fence",
 diff --git a/cranelift/codegen/src/inst_predicates.rs b/cranelift/codegen/src/inst_predicates.rs
-index c18a908..36226b3 100644
+index fa53703b..875e508f 100644
 --- a/cranelift/codegen/src/inst_predicates.rs
 +++ b/cranelift/codegen/src/inst_predicates.rs
-@@ -172,9 +172,12 @@ pub fn is_constant_64bit(func: &Function, inst: Inst) -> Option<u64> {
+@@ -189,9 +189,12 @@ pub fn is_constant_64bit(func: &Function, inst: Inst) -> Option<u64> {
  /// Get the address, offset, and access type from the given instruction, if any.
  pub fn inst_addr_offset_type(func: &Function, inst: Inst) -> Option<(Value, Offset32, Type)> {
      match &func.dfg.insts[inst] {
@@ -72,7 +72,7 @@ index c18a908..36226b3 100644
          InstructionData::LoadNoOffset { arg, .. } => {
              let ty = func.dfg.value_type(func.dfg.inst_results(inst)[0]);
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index 033f187..24c306e 100644
+index 0b13612f..c79bb85d 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
 @@ -126,6 +126,11 @@
@@ -87,7 +87,7 @@ index 033f187..24c306e 100644
         ;; An 8-bit store.
         (Store8
          (rd Reg)
-@@ -5902,6 +5907,10 @@
+@@ -5936,6 +5941,10 @@
          dst))
  
  ;; Helper for creating a `SequencePoint` instruction.
@@ -99,10 +99,10 @@ index 033f187..24c306e 100644
  (rule (a64_sequence_point)
        (SideEffectNoResult.Inst (MInst.SequencePoint)))
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index 0440a9f..7c9e97b 100644
+index e858b782..71cff215 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-@@ -4101,6 +4101,38 @@ impl MachInstEmit for Inst {
+@@ -4105,6 +4105,38 @@ impl MachInstEmit for Inst {
                  // Nothing.
              }
  
@@ -142,7 +142,7 @@ index 0440a9f..7c9e97b 100644
                  // Generate the following code:
                  //         subs  xzr, sp, limit, uxtx
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-index b4cc536..8bc921a 100644
+index 42e69320..b2ef7b68 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 @@ -343,6 +343,7 @@ impl Inst {
@@ -169,7 +169,7 @@ index b4cc536..8bc921a 100644
              | &Inst::LoadP64 { .. }
              | &Inst::FpuLoad16 { .. }
              | &Inst::FpuLoad32 { .. }
-@@ -3208,6 +3211,14 @@ impl Inst {
+@@ -3214,6 +3217,14 @@ impl Inst {
              &Inst::SequencePoint {} => {
                  format!("sequence_point")
              }
@@ -185,10 +185,10 @@ index b4cc536..8bc921a 100644
                  let limit = pretty_print_reg(limit);
                  format!("subs xzr, sp, {limit}, UXTX ; b.hs $ok ; b {handler:?} ; $ok:")
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 96eabd3..e1e2068 100644
+index a62f65dd..93969599 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -2780,6 +2780,11 @@
+@@ -2843,6 +2843,11 @@
         (load $I64 (little_or_native_endian flags) address offset))
        (aarch64_uload64 (amode $I64 address offset) flags))
  
@@ -201,10 +201,10 @@ index 96eabd3..e1e2068 100644
  (attr rule load_i128 (tag vector))
  (rule load_i128 (lower
 diff --git a/cranelift/codegen/src/isa/pulley_shared/lower.isle b/cranelift/codegen/src/isa/pulley_shared/lower.isle
-index 8c8f057..74d544d 100644
+index f348307d..0a81af82 100644
 --- a/cranelift/codegen/src/isa/pulley_shared/lower.isle
 +++ b/cranelift/codegen/src/isa/pulley_shared/lower.isle
-@@ -1983,3 +1983,9 @@
+@@ -2114,3 +2114,9 @@
  (rule (lower (sequence_point))
        (side_effect
         (pulley_sequence_point)))
@@ -215,10 +215,10 @@ index 8c8f057..74d544d 100644
 +(rule (lower (prefetch _flags _address _offset))
 +      (output_none))
 diff --git a/cranelift/codegen/src/isa/riscv64/lower.isle b/cranelift/codegen/src/isa/riscv64/lower.isle
-index 1bdc9ca..9ca357e 100644
+index 88969ea1..85c174ae 100644
 --- a/cranelift/codegen/src/isa/riscv64/lower.isle
 +++ b/cranelift/codegen/src/isa/riscv64/lower.isle
-@@ -3264,3 +3264,9 @@
+@@ -3466,3 +3466,9 @@
  (rule (lower (sequence_point))
        (side_effect
         (rv64_sequence_point)))
@@ -229,10 +229,10 @@ index 1bdc9ca..9ca357e 100644
 +(rule (lower (prefetch _flags _address _offset))
 +      (output_none))
 diff --git a/cranelift/codegen/src/isa/s390x/lower.isle b/cranelift/codegen/src/isa/s390x/lower.isle
-index ebef3b3..8e80d6c 100644
+index 13bac079..8b2fba5b 100644
 --- a/cranelift/codegen/src/isa/s390x/lower.isle
 +++ b/cranelift/codegen/src/isa/s390x/lower.isle
-@@ -4802,3 +4802,9 @@
+@@ -4828,3 +4828,9 @@
  (rule (lower (sequence_point))
        (side_effect
         (s390x_sequence_point)))
@@ -243,12 +243,12 @@ index ebef3b3..8e80d6c 100644
 +(rule (lower (prefetch _flags _address _offset))
 +      (output_none))
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index e4ce460..043f375 100644
+index 37d2e37d..c40cc967 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -3608,6 +3608,11 @@
-         (side_effect
-          (x64_xor_mem ty (to_amode flags addr offset) src2))))
+@@ -3983,6 +3983,11 @@
+ (rule 1 (x64_mem_shift (MemShiftOp.Ror) $I64 addr 1) (x64_ror_m1_64_mem addr))
+ (rule 0 (x64_mem_shift (MemShiftOp.Ror) $I64 addr amt) (x64_ror_mi64_mem addr amt))
  
 +;; Rules for `prefetch` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 +
@@ -260,7 +260,7 @@ index e4ce460..043f375 100644
  (rule (lower (fence))
 diff --git a/cranelift/filetests/filetests/isa/aarch64/prefetch.clif b/cranelift/filetests/filetests/isa/aarch64/prefetch.clif
 new file mode 100644
-index 0000000..81391f0
+index 00000000..81391f0f
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/prefetch.clif
 @@ -0,0 +1,65 @@
@@ -331,7 +331,7 @@ index 0000000..81391f0
 +
 diff --git a/cranelift/filetests/filetests/isa/riscv64/prefetch.clif b/cranelift/filetests/filetests/isa/riscv64/prefetch.clif
 new file mode 100644
-index 0000000..a7e182f
+index 00000000..a7e182fe
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/riscv64/prefetch.clif
 @@ -0,0 +1,51 @@
@@ -388,7 +388,7 @@ index 0000000..a7e182f
 +
 diff --git a/cranelift/filetests/filetests/isa/s390x/prefetch.clif b/cranelift/filetests/filetests/isa/s390x/prefetch.clif
 new file mode 100644
-index 0000000..7550031
+index 00000000..7550031f
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/s390x/prefetch.clif
 @@ -0,0 +1,51 @@
@@ -445,7 +445,7 @@ index 0000000..7550031
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/prefetch.clif b/cranelift/filetests/filetests/isa/x64/prefetch.clif
 new file mode 100644
-index 0000000..838eb52
+index 00000000..f2ada4aa
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/prefetch.clif
 @@ -0,0 +1,92 @@
@@ -460,13 +460,13 @@ index 0000000..838eb52
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   prefetcht0 (%rdi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   prefetcht0 byte ptr [rdi]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -488,16 +488,16 @@ index 0000000..838eb52
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   prefetcht0 8(%rdi)
-+;   prefetcht0 -8(%rdi)
-+;   prefetcht0 3(%rdi)
-+;   prefetcht0 0x10000(%rdi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   prefetcht0 byte ptr [rdi+0x8]
++;   prefetcht0 byte ptr [rdi-0x8]
++;   prefetcht0 byte ptr [rdi+0x3]
++;   prefetcht0 byte ptr [rdi+0x10000]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -521,14 +521,14 @@ index 0000000..838eb52
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movl %esi, %esi
-+;   prefetcht0 (%rdi, %rsi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov esi, esi
++;   prefetcht0 byte ptr [rdi+rsi*1]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -543,7 +543,7 @@ index 0000000..838eb52
 +
 diff --git a/cranelift/filetests/filetests/runtests/prefetch.clif b/cranelift/filetests/filetests/runtests/prefetch.clif
 new file mode 100644
-index 0000000..bddbf46
+index 00000000..bddbf463
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/prefetch.clif
 @@ -0,0 +1,16 @@
@@ -564,10 +564,10 @@ index 0000000..bddbf46
 +; run: %prefetch_anywhere(-1) == 1
 +; run: %prefetch_anywhere(0x7fff_ffff_0000) == 1
 diff --git a/cranelift/interpreter/src/step.rs b/cranelift/interpreter/src/step.rs
-index 1a33da7..0d25437 100644
+index 76d3e5a5..af5414bc 100644
 --- a/cranelift/interpreter/src/step.rs
 +++ b/cranelift/interpreter/src/step.rs
-@@ -1274,6 +1274,8 @@ where
+@@ -1281,6 +1281,8 @@ where
                  Address::try_from(addr).and_then(|addr| state.checked_store(addr, val, mem_flags)),
              )
          }
@@ -577,10 +577,10 @@ index 1a33da7..0d25437 100644
              // The interpreter always runs in a single threaded context, so we don't
              // actually need to emit a fence here.
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 8f12815..fc33690 100644
+index b849911a..9752065b 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -2349,13 +2349,32 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2371,13 +2371,32 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
              .special_param(ArgumentPurpose::VMContext)
              .unwrap();
  

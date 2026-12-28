@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index e9fb83f..f44da47 100644
+index f8e85ae5..7a0f499c 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -4590,6 +4590,39 @@ impl FuncEnvironment<'_> {
+@@ -4616,6 +4616,39 @@ impl FuncEnvironment<'_> {
              }
          }
  
@@ -42,7 +42,7 @@ index e9fb83f..f44da47 100644
          let mut pos = builder.cursor();
          let vmctx = self.vmctx_val(&mut pos);
  
-@@ -5665,6 +5698,76 @@ impl FuncEnvironment<'_> {
+@@ -5709,6 +5742,76 @@ impl FuncEnvironment<'_> {
          }
      }
  
@@ -119,7 +119,7 @@ index e9fb83f..f44da47 100644
      /// For bulk operations (copies, fills, etc) this is an extra check layered
      /// on the spec-defined bounds check that the address is in-bounds.
      ///
-@@ -7553,6 +7656,16 @@ enum DeferredBulkUnits {
+@@ -7597,6 +7700,16 @@ enum DeferredBulkUnits {
  }
  
  /// Operations to [`FuncEnvironment::raw_bulk_memory_operation`].

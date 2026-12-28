@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index 24c306e6..b26e527a 100644
+index c79bb85d..5b44c9f6 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -2444,6 +2444,14 @@
+@@ -2448,6 +2448,14 @@
  (decl pure partial lshl_from_u64 (Type u64) ShiftOpAndAmt)
  (extern constructor lshl_from_u64 lshl_from_u64)
  
@@ -17,7 +17,7 @@ index 24c306e6..b26e527a 100644
  (decl pure partial ashr_from_u64 (Type u64) ShiftOpAndAmt)
  (extern constructor ashr_from_u64 ashr_from_u64)
  
-@@ -4068,9 +4076,19 @@
+@@ -4075,9 +4083,19 @@
  (decl alu_rs_imm_logic_commutative (ALUOp Type Value Value) Reg)
  
  ;; Base case of operating on registers.
@@ -38,7 +38,7 @@ index 24c306e6..b26e527a 100644
  ;; Special cases for when one operand is a constant.
  (rule (alu_rs_imm_logic_commutative op ty x (iconst _ k))
        (if-let imm (imm_logic_from_imm64 ty k))
-@@ -4091,8 +4109,13 @@
+@@ -4098,8 +4116,13 @@
  ;; that the operation is commutative.
  (attr alu_rs_imm_logic (veri chain))
  (decl alu_rs_imm_logic (ALUOp Type Value Value) Reg)

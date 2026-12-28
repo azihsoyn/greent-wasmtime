@@ -1,5 +1,5 @@
 diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
-index 12d8b58a..d8ed45ba 100644
+index 5c196d04..247cddff 100644
 --- a/crates/wasmtime/src/engine.rs
 +++ b/crates/wasmtime/src/engine.rs
 @@ -8,8 +8,12 @@ use crate::runtime::vm::{GcRuntime, ModuleRuntimeInfo};
@@ -36,7 +36,7 @@ index 12d8b58a..d8ed45ba 100644
                  compatible_with_native_host: Default::default(),
                  config,
                  tunables,
-@@ -933,6 +943,22 @@ impl Engine {
+@@ -937,6 +947,22 @@ impl Engine {
          self.inner.epoch.fetch_add(1, Ordering::Relaxed);
      }
  
@@ -60,10 +60,10 @@ index 12d8b58a..d8ed45ba 100644
      ///
      /// The outputs of [`Engine::precompile_module`] and [`Engine::precompile_component`]
 diff --git a/crates/wasmtime/src/runtime/memory.rs b/crates/wasmtime/src/runtime/memory.rs
-index d34e1006..e89afa0d 100644
+index b3a5fff7..f17bd390 100644
 --- a/crates/wasmtime/src/runtime/memory.rs
 +++ b/crates/wasmtime/src/runtime/memory.rs
-@@ -1029,6 +1029,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
+@@ -1091,6 +1091,11 @@ pub unsafe trait LinearMemory: Any + Send + Sync {
          let _ = image;
          Ok(false)
      }
@@ -76,10 +76,10 @@ index d34e1006..e89afa0d 100644
  
  /// A copy-on-write image of the initial contents of a linear memory.
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index 81af9a57..7560c4ed 100644
+index 91cd82db..18f77224 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -91,7 +91,7 @@ impl SharedGcHeap {
+@@ -92,7 +92,7 @@ impl SharedGcHeap {
          );
          Ok(Self {
              engine: engine.clone(),
@@ -106,10 +106,10 @@ index f465d2cf..0037aaec 100644
          // its own (`round_down_heap_capacity`).
          let len = u64::try_from(mmap.len())?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
 diff --git a/crates/wasmtime/src/runtime/vm/memory.rs b/crates/wasmtime/src/runtime/vm/memory.rs
-index cd734716..feaac7c5 100644
+index 9a04540d..44a8bbe8 100644
 --- a/crates/wasmtime/src/runtime/vm/memory.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory.rs
-@@ -171,8 +171,11 @@ impl Memory {
+@@ -172,8 +172,11 @@ impl Memory {
          let tunables = engine.tunables();
          let memory_tunables = MemoryTunables::new(tunables, kind);
          let request = MemoryRequest::new(ty, &memory_tunables, minimum, maximum);
@@ -123,7 +123,7 @@ index cd734716..feaac7c5 100644
          Ok(if ty.shared {
              Memory::Shared(SharedMemory::wrap(engine, ty, memory)?)
 diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
-index 2cf6f460..801a23d6 100644
+index 9a0a5969..ebd404b9 100644
 --- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
 @@ -51,8 +51,15 @@ pub struct MmapMemory {
@@ -150,7 +150,7 @@ index 2cf6f460..801a23d6 100644
          })
      }
  
-@@ -205,6 +213,9 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -228,6 +236,9 @@ unsafe impl LinearMemory for MmapMemory {
                  dst.copy_from_slice(src);
              }
  
@@ -160,7 +160,7 @@ index 2cf6f460..801a23d6 100644
              self.mmap = try_new::<Arc<_>>(new_mmap)?;
          } else {
              // If the new size of this heap fits within the existing allocation
-@@ -231,6 +242,12 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -254,6 +265,12 @@ unsafe impl LinearMemory for MmapMemory {
                          difference,
                      )?;
                  }
@@ -173,7 +173,7 @@ index 2cf6f460..801a23d6 100644
              }
          }
  
-@@ -267,4 +284,9 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -290,4 +307,9 @@ unsafe impl LinearMemory for MmapMemory {
          }
          Ok(true)
      }

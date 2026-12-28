@@ -1,27 +1,27 @@
 diff --git a/crates/wasmtime/src/runtime/externals/global.rs b/crates/wasmtime/src/runtime/externals/global.rs
-index 541a7f4..5c065d5 100644
+index df24b12a..bb222f1c 100644
 --- a/crates/wasmtime/src/runtime/externals/global.rs
 +++ b/crates/wasmtime/src/runtime/externals/global.rs
-@@ -366,6 +366,14 @@ impl Global {
- 
-     #[cfg(feature = "gc")]
-     pub(crate) fn trace_root(&self, store: &mut StoreOpaque, gc_roots_list: &mut vm::GcRootsList) {
+@@ -378,6 +378,14 @@ impl Global {
+         store: &mut StoreOpaque,
+         gc_roots_list: &mut vm::GcRootsList,
+     ) -> Result<(), OutOfMemory> {
 +        // greent patch: a thread global's slot is in the store context, which
 +        // `trace_vmctx_roots` traces itself; tracing it here as well would
 +        // forward the same slot twice.
 +        if let VMGlobalKind::Instance(index) = self.kind
 +            && store.instance(InstanceId::from_u32(self.instance)).is_thread_global(index)
 +        {
-+            return;
++            return Ok(());
 +        }
          if let Some(ref_ty) = self._ty(store).content().as_ref() {
              if !ref_ty.is_vmgcref_type_and_points_to_object() {
-                 return;
+                 return Ok(());
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
-index adaec0d..298063f 100644
+index eeaee18e..7f378f73 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
-@@ -570,6 +570,12 @@ impl Instance {
+@@ -571,6 +571,12 @@ impl Instance {
          unsafe { self.vmctx_plus_offset_raw(self.offsets().globals().at(index)) }
      }
  

@@ -1,5 +1,5 @@
 diff --git a/cranelift/bforest/src/pool.rs b/cranelift/bforest/src/pool.rs
-index 35fc409..547c4db 100644
+index 35fc4090..547c4dbd 100644
 --- a/cranelift/bforest/src/pool.rs
 +++ b/cranelift/bforest/src/pool.rs
 @@ -52,7 +52,12 @@ impl<F: Forest> NodePool<F> {
@@ -17,7 +17,7 @@ index 35fc409..547c4db 100644
              }
          }
 diff --git a/crates/core/src/slab.rs b/crates/core/src/slab.rs
-index b55161b..1d1c35a 100644
+index b55161bd..1d1c35af 100644
 --- a/crates/core/src/slab.rs
 +++ b/crates/core/src/slab.rs
 @@ -300,7 +300,8 @@ impl<T> Slab<T> {

@@ -79,7 +79,7 @@ index 34ba71b2..4ad000c8 100644
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif b/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
 new file mode 100644
-index 00000000..3c90877b
+index 00000000..3d1f7fe5
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
 @@ -0,0 +1,91 @@
@@ -119,34 +119,34 @@ index 00000000..3c90877b
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   uninit  %r8
-+;   xorl %r8d, %r8d
-+;   movq %r8, %rax
++;   uninit  r8
++;   xor r8d, r8d
++;   mov rax, r8
 +;   jmp     label1
 +; block4:
-+;   leal 1(%r8), %r8d
-+;   cmpl %esi, %r8d
++;   lea r8d, ptr [r8+0x1]
++;   cmp r8d, esi
 +;   jb      label5; j label6
 +; block5:
 +;   jmp     label1
 +; block1:
-+;   movl %r8d, %ecx
-+;   movzbq (%rdi, %rcx), %rdx
-+;   testb %dl, %dl
++;   mov ecx, r8d
++;   movzx rdx, byte ptr [rdi+rcx*1]
++;   test dl, dl
 +;   jnz     label3; j label2
 +; block2:
 +;   jmp     label4
 +; block3:
-+;   movb $0x0, (%rdi, %rcx)
-+;   leal 1(%rax), %eax
++;   mov byte ptr [rdi+rcx*1], 0x0
++;   lea eax, ptr [rax+0x1]
 +;   jmp     label4
 +; block6:
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

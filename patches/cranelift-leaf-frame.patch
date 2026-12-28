@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index d9028735..06f71e47 100644
+index 08227e48..25afe1a3 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -798,12 +798,15 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -808,12 +808,15 @@ impl ABIMachineSpec for AArch64MachineDeps {
              });
          }
  
@@ -19,7 +19,7 @@ index d9028735..06f71e47 100644
          _isa_flags: &aarch64_settings::Flags,
          frame_layout: &FrameLayout,
      ) -> SmallInstVec<Inst> {
-@@ -836,6 +839,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -846,6 +849,9 @@ impl ABIMachineSpec for AArch64MachineDeps {
              insts.extend(Self::gen_sp_reg_adjust(callee_pop_size.try_into().unwrap()));
          }
  
@@ -29,7 +29,7 @@ index d9028735..06f71e47 100644
          insts
      }
  
-@@ -1497,7 +1503,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -1507,7 +1513,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
          // Compute clobber size.
          let clobber_size = compute_clobber_size(call_conv, &regs);
  
@@ -42,10 +42,10 @@ index d9028735..06f71e47 100644
                  // relative to the Frame Pointer.
                  || incoming_args_size > 0
 diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
-index ed9e4829..7201a498 100644
+index dafaf273..ad136e2b 100644
 --- a/cranelift/codegen/src/isa/x64/abi.rs
 +++ b/cranelift/codegen/src/isa/x64/abi.rs
-@@ -622,6 +622,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -635,6 +635,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          let r_rbp = Gpr::RBP;
          let w_rbp = Writable::from_reg(r_rbp);
          let mut insts = SmallVec::new();
@@ -56,7 +56,7 @@ index ed9e4829..7201a498 100644
          // `push %rbp`
          // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
          insts.push(Inst::External {
-@@ -649,12 +653,16 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -662,12 +666,16 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          _call_conv: isa::CallConv,
          _flags: &settings::Flags,
          _isa_flags: &x64_settings::Flags,
@@ -64,17 +64,34 @@ index ed9e4829..7201a498 100644
 +        frame_layout: &FrameLayout,
      ) -> SmallInstVec<Self::I> {
          let rbp = Gpr::RBP;
-         let rsp = Gpr::RSP;
  
+         // RSP was already restored from RBP in `gen_clobber_restore`.
          let mut insts = SmallVec::new();
 +        if frame_layout.setup_area_size == 0 {
 +            insts.push(Inst::nop(4));
 +            return insts;
 +        }
-         // `mov %rbp, %rsp`
+         // `pop %rbp`
          insts.push(Inst::External {
-             inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
-@@ -1047,7 +1055,21 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+             inst: asm::inst::pop_o64::new(Writable::from_reg(rbp)).into(),
+@@ -898,9 +906,13 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         // x64 always sets up a frame pointer (see `compute_frame_layout`), so
+         // this is cheaper than adding the frame size back to RSP.
+         // `mov %rbp, %rsp`
+-        insts.push(Inst::External {
+-            inst: asm::inst::mov_mr64::new(Writable::from_reg(Gpr::RSP), Gpr::RBP).into(),
+-        });
++        //
++        // greent patch: except in a function without a frame (`leaf_frame`).
++        if frame_layout.setup_area_size > 0 {
++            insts.push(Inst::External {
++                inst: asm::inst::mov_mr64::new(Writable::from_reg(Gpr::RSP), Gpr::RBP).into(),
++            });
++        }
+ 
+         insts
+     }
+@@ -1052,7 +1064,21 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          let clobber_size = compute_clobber_size(&regs);
  
          // Compute setup area size.
@@ -98,7 +115,7 @@ index ed9e4829..7201a498 100644
          // Return FrameLayout structure.
          FrameLayout {
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index d624aafa..51157de1 100644
+index 0127b91a..a046efe3 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
 @@ -358,6 +358,19 @@ impl<'a> ArgsAccumulator<'a> {
@@ -121,7 +138,7 @@ index d624aafa..51157de1 100644
  /// Trait implemented by machine-specific backend to provide information about
  /// register assignments and to allow generating the specific instructions for
  /// stack loads/saves, prologues/epilogues, etc.
-@@ -1216,6 +1229,8 @@ impl FrameLayout {
+@@ -1226,6 +1239,8 @@ impl FrameLayout {
  
  /// ABI object for a function body.
  pub struct Callee<M: ABIMachineSpec> {
@@ -130,7 +147,7 @@ index d624aafa..51157de1 100644
      /// CLIF-level signature, possibly normalized.
      ir_sig: ir::Signature,
      /// Signature: arg and retval regs.
-@@ -1435,6 +1450,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -1445,6 +1460,7 @@ impl<M: ABIMachineSpec> Callee<M> {
          let tail_args_size = sigs[sig].sized_stack_arg_space;
  
          Ok(Self {
@@ -138,7 +155,7 @@ index d624aafa..51157de1 100644
              ir_sig: ensure_struct_return_ptr_is_returned(&f.signature),
              sig,
              dynamic_stackslots,
-@@ -2461,6 +2477,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -2471,6 +2487,12 @@ impl<M: ABIMachineSpec> Callee<M> {
              // Align the stack.
              .and_then(|size| checked_round_up(size, mask))
              .ok_or(CodegenError::ImplLimitExceeded)?;
@@ -151,7 +168,7 @@ index d624aafa..51157de1 100644
          let frame_layout = M::compute_frame_layout(
              self.call_conv,
              &self.flags,
-@@ -2735,6 +2757,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -2745,6 +2767,12 @@ impl<M: ABIMachineSpec> Callee<M> {
          M::gen_stack_pair(off, lo.1.into(), hi.1.into(), self.frame_layout())
      }
  
@@ -164,7 +181,7 @@ index d624aafa..51157de1 100644
      /// Provide metadata to be emitted alongside machine code.
      ///
      /// This metadata describes the frame layout sufficiently to find
-@@ -2754,6 +2782,8 @@ impl<M: ABIMachineSpec> Callee<M> {
+@@ -2764,6 +2792,8 @@ impl<M: ABIMachineSpec> Callee<M> {
          MachBufferFrameLayout {
              frame_to_fp_offset,
              stackslots,
@@ -510,24 +527,869 @@ index 100209cf..0781dcf3 100644
 +;   nop
  ;   ret
  
+diff --git a/cranelift/filetests/filetests/isa/x64/apx-helpers.clif b/cranelift/filetests/filetests/isa/x64/apx-helpers.clif
+index 55ba617e..53925876 100644
+--- a/cranelift/filetests/filetests/isa/x64/apx-helpers.clif
++++ b/cranelift/filetests/filetests/isa/x64/apx-helpers.clif
+@@ -236,8 +236,7 @@ block0(v0: i128, v1: i128, v2: i128):
+ ;   not r11, rdi
+ ;   not rcx, rsi
+ ;   and rax, r8, r11
+-;   mov rdx, r15
+-;   and rcx, rdx, rcx
++;   and rcx, r15, rcx
+ ;   or rax, rax, r10
+ ;   or rdx, rcx, r9
+ ;   mov r15, qword ptr [rsp]
+@@ -256,11 +255,11 @@ block0(v0: i128, v1: i128, v2: i128):
+ ;   .byte 0x62, 0xf4, 0xac, 0x18, 0x21, 0xfa, 0x62, 0xf4
+ ;   .byte 0xb4, 0x18, 0x21, 0xf1, 0x62, 0xf4, 0xa4, 0x18
+ ;   .byte 0xf7, 0xd7, 0x62, 0xf4, 0xf4, 0x18, 0xf7, 0xd6
+-;   .byte 0x62, 0x54, 0xfc, 0x18, 0x21, 0xd8, 0x4c, 0x89
+-;   .byte 0xfa, 0x62, 0xf4, 0xf4, 0x18, 0x21, 0xca, 0x62
+-;   .byte 0x74, 0xfc, 0x18, 0x09, 0xd0, 0x62, 0x74, 0xec
+-;   .byte 0x18, 0x09, 0xc9, 0x4c, 0x8b, 0x3c, 0x24, 0x48
+-;   .byte 0x89, 0xec, 0x5d, 0xc3
++;   .byte 0x62, 0x54, 0xfc, 0x18, 0x21, 0xd8, 0x62, 0xd4
++;   .byte 0xf4, 0x18, 0x21, 0xcf, 0x62, 0x74, 0xfc, 0x18
++;   .byte 0x09, 0xd0, 0x62, 0x74, 0xec, 0x18, 0x09, 0xc9
++;   .byte 0x4c, 0x8b, 0x3c, 0x24, 0x48, 0x89, 0xec, 0x5d
++;   .byte 0xc3
+ 
+ function %icmp_sge_zero_i32(i32) -> i8 {
+ block0(v0: i32):
+diff --git a/cranelift/filetests/filetests/isa/x64/cold-blocks.clif b/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
+index 193b482a..8edaaeb5 100644
+--- a/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
++++ b/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
+@@ -37,13 +37,13 @@ block2:
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   testl %edi, %edi
+-;   je 0x14
+-; block2: ; offset 0xc
++;   je 0xd
++; block2: ; offset 0x8
+ ;   movq %rdi, %rax
+-;   jmp 0x19
+-; block3: ; offset 0x14
++;   jmp 0x12
++; block3: ; offset 0xd
+ ;   movl $0x61, %eax
+-; block4: ; offset 0x19
++; block4: ; offset 0x12
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -83,16 +83,16 @@ block2 cold:
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   testl %edi, %edi
+-;   je 0x14
+-; block2: ; offset 0xc
++;   je 0x10
++; block2: ; offset 0x8
+ ;   movq %rdi, %rax
+-; block3: ; offset 0xf
++; block3: ; offset 0xb
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block4: ; offset 0x14
++; block4: ; offset 0x10
+ ;   movl $0x61, %eax
+-;   jmp 0xf
++;   jmp 0xb
+ 
+ ;; The edge `block1 -> block3` is a critical edge (`block1` has multiple
+ ;; successors and `block3` has multiple predecessors) so it gets split into its
+@@ -147,21 +147,21 @@ block4 cold:
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   testl %edi, %edi
+-;   jne 0x19
+-; block2: ; offset 0xc
++;   jne 0x15
++; block2: ; offset 0x8
+ ;   movq %rsi, %rax
+ ;   movq %rdx, %rsi
+-; block3: ; offset 0x12
++; block3: ; offset 0xe
+ ;   subl %esi, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block4: ; offset 0x19
++; block4: ; offset 0x15
+ ;   testl %edi, %edi
+-;   je 0x29
+-; block5: ; offset 0x21
++;   je 0x1e
++; block5: ; offset 0x19
+ ;   movq %rdx, %rax
+-;   jmp 0x12
+-; block6: ; offset 0x29
++;   jmp 0xe
++; block6: ; offset 0x1e
+ ;   ud2 ; trap: user1
+ 
+diff --git a/cranelift/filetests/filetests/isa/x64/fcvt-small.clif b/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
+index f577175b..6ed197cc 100644
+--- a/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
++++ b/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
+@@ -63,20 +63,20 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x39
++;   jno 0x35
+ ;   ucomiss %xmm0, %xmm0
+-;   jp 0x50
++;   jp 0x4c
+ ;   movl $0xcf000000, %esi
+ ;   movd %esi, %xmm3
+ ;   ucomiss %xmm3, %xmm0
+-;   jb 0x52
++;   jb 0x4e
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jb 0x54
++;   jb 0x50
+ ;   cmpl $0x7f, %eax
+-;   jg 0x56
++;   jg 0x52
+ ;   cmpl $-0x80, %eax
+-;   jl 0x58
++;   jl 0x54
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -150,14 +150,14 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x33
++;   jno 0x24
+ ;   ucomiss %xmm0, %xmm0
+-;   jnp 0x21
++;   jnp 0x16
+ ;   xorl %eax, %eax
+-;   jmp 0x33
++;   jmp 0x24
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jae 0x33
++;   jae 0x24
+ ;   movl $0x7fffffff, %eax
+ ;   movl $0x7f, %esi
+ ;   cmpl $0x7f, %eax
+@@ -230,20 +230,20 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x42
++;   jno 0x3e
+ ;   ucomisd %xmm0, %xmm0
+-;   jp 0x5d
++;   jp 0x59
+ ;   movabsq $13970166044105375744, %rsi
+ ;   movq %rsi, %xmm3
+ ;   ucomisd %xmm3, %xmm0
+-;   jbe 0x5f
++;   jbe 0x5b
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jb 0x61
++;   jb 0x5d
+ ;   cmpl $0x7fff, %eax
+-;   jg 0x63
++;   jg 0x5f
+ ;   cmpl $0xffff8000, %eax
+-;   jl 0x65
++;   jl 0x61
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -317,14 +317,14 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x35
++;   jno 0x26
+ ;   ucomisd %xmm0, %xmm0
+-;   jnp 0x22
++;   jnp 0x17
+ ;   xorl %eax, %eax
+-;   jmp 0x35
++;   jmp 0x26
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jae 0x35
++;   jae 0x26
+ ;   movl $0x7fffffff, %eax
+ ;   movl $0x7fff, %esi
+ ;   cmpl $0x7fff, %eax
+diff --git a/cranelift/filetests/filetests/isa/x64/fcvt.clif b/cranelift/filetests/filetests/isa/x64/fcvt.clif
+index 3779bfb6..e5d3438c 100644
+--- a/cranelift/filetests/filetests/isa/x64/fcvt.clif
++++ b/cranelift/filetests/filetests/isa/x64/fcvt.clif
+@@ -310,9 +310,9 @@ block0(v0: i8, v1: i16, v2: i32, v3: i64):
+ ;   movl %edx, %eax
+ ;   cvtsi2ssq %rax, %xmm2
+ ;   testq %rcx, %rcx
+-;   jl 0x39
++;   jl 0x32
+ ;   cvtsi2ssq %rcx, %xmm3
+-;   jmp 0x53
++;   jmp 0x4c
+ ;   movq %rcx, %rdx
+ ;   shrq $1, %rdx
+ ;   movq %rcx, %rax
+@@ -475,17 +475,17 @@ block0(v0: f32):
+ ;   movl $0x5f000000, %esi
+ ;   movd %esi, %xmm3
+ ;   ucomiss %xmm3, %xmm0
+-;   jae 0x2c
+-;   jp 0x53
++;   jae 0x24
++;   jp 0x4b
+ ;   cvttss2si %xmm0, %rax
+ ;   testq %rax, %rax
+-;   jge 0x4e
++;   jge 0x46
+ ;   ud2 ; trap: int_ovf
+ ;   movaps %xmm0, %xmm4
+ ;   subss %xmm3, %xmm4
+ ;   cvttss2si %xmm4, %rax
+ ;   testq %rax, %rax
+-;   jl 0x55
++;   jl 0x4d
+ ;   movabsq $9223372036854775808, %rsi
+ ;   addq %rsi, %rax
+ ;   movq %rbp, %rsp
+@@ -554,17 +554,17 @@ block0(v0: f64):
+ ;   movabsq $0x43e0000000000000, %rsi
+ ;   movq %rsi, %xmm3
+ ;   ucomisd %xmm3, %xmm0
+-;   jae 0x33
+-;   jp 0x5a
++;   jae 0x2b
++;   jp 0x52
+ ;   cvttsd2si %xmm0, %rax
+ ;   testq %rax, %rax
+-;   jge 0x55
++;   jge 0x4d
+ ;   ud2 ; trap: int_ovf
+ ;   movaps %xmm0, %xmm4
+ ;   subsd %xmm3, %xmm4
+ ;   cvttsd2si %xmm4, %rax
+ ;   testq %rax, %rax
+-;   jl 0x5c
++;   jl 0x54
+ ;   movabsq $9223372036854775808, %rsi
+ ;   addq %rsi, %rax
+ ;   movq %rbp, %rsp
+@@ -632,22 +632,22 @@ block0(v0: f32):
+ ;   movl $0x5f000000, %esi
+ ;   movd %esi, %xmm3
+ ;   ucomiss %xmm3, %xmm0
+-;   jae 0x39
+-;   jnp 0x24
++;   jae 0x27
++;   jnp 0x19
+ ;   xorq %rax, %rax
+-;   jmp 0x67
++;   jmp 0x4e
+ ;   cvttss2si %xmm0, %rax
+ ;   testq %rax, %rax
+-;   jge 0x67
++;   jge 0x4e
+ ;   xorl %eax, %eax
+-;   jmp 0x67
++;   jmp 0x4e
+ ;   movaps %xmm0, %xmm4
+ ;   subss %xmm3, %xmm4
+ ;   cvttss2si %xmm4, %rax
+ ;   testq %rax, %rax
+-;   jge 0x5a
++;   jge 0x41
+ ;   movq $18446744073709551615, %rax
+-;   jmp 0x67
++;   jmp 0x4e
+ ;   movabsq $9223372036854775808, %rsi
+ ;   addq %rsi, %rax
+ ;   movq %rbp, %rsp
+@@ -713,22 +713,22 @@ block0(v0: f64):
+ ;   movabsq $0x43e0000000000000, %rsi
+ ;   movq %rsi, %xmm3
+ ;   ucomisd %xmm3, %xmm0
+-;   jae 0x40
+-;   jnp 0x2b
++;   jae 0x2e
++;   jnp 0x20
+ ;   xorq %rax, %rax
+-;   jmp 0x6e
++;   jmp 0x55
+ ;   cvttsd2si %xmm0, %rax
+ ;   testq %rax, %rax
+-;   jge 0x6e
++;   jge 0x55
+ ;   xorl %eax, %eax
+-;   jmp 0x6e
++;   jmp 0x55
+ ;   movaps %xmm0, %xmm4
+ ;   subsd %xmm3, %xmm4
+ ;   cvttsd2si %xmm4, %rax
+ ;   testq %rax, %rax
+-;   jge 0x61
++;   jge 0x48
+ ;   movq $18446744073709551615, %rax
+-;   jmp 0x6e
++;   jmp 0x55
+ ;   movabsq $9223372036854775808, %rsi
+ ;   addq %rsi, %rax
+ ;   movq %rbp, %rsp
+@@ -757,16 +757,16 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x39
++;   jno 0x35
+ ;   ucomiss %xmm0, %xmm0
+-;   jp 0x3e
++;   jp 0x3a
+ ;   movl $0xcf000000, %esi
+ ;   movd %esi, %xmm3
+ ;   ucomiss %xmm3, %xmm0
+-;   jb 0x40
++;   jb 0x3c
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jb 0x42
++;   jb 0x3e
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -796,16 +796,16 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %rax
+ ;   cmpq $1, %rax
+-;   jno 0x3b
++;   jno 0x37
+ ;   ucomiss %xmm0, %xmm0
+-;   jp 0x40
++;   jp 0x3c
+ ;   movl $0xdf000000, %esi
+ ;   movd %esi, %xmm3
+ ;   ucomiss %xmm3, %xmm0
+-;   jb 0x42
++;   jb 0x3e
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jb 0x44
++;   jb 0x40
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -835,16 +835,16 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x42
++;   jno 0x3e
+ ;   ucomisd %xmm0, %xmm0
+-;   jp 0x47
++;   jp 0x43
+ ;   movabsq $13970166044105375744, %rsi
+ ;   movq %rsi, %xmm3
+ ;   ucomisd %xmm3, %xmm0
+-;   jbe 0x49
++;   jbe 0x45
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jb 0x4b
++;   jb 0x47
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -874,16 +874,16 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %rax
+ ;   cmpq $1, %rax
+-;   jno 0x44
++;   jno 0x40
+ ;   ucomisd %xmm0, %xmm0
+-;   jp 0x49
++;   jp 0x45
+ ;   movabsq $14114281232179134464, %rsi
+ ;   movq %rsi, %xmm3
+ ;   ucomisd %xmm3, %xmm0
+-;   jb 0x4b
++;   jb 0x47
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jb 0x4d
++;   jb 0x49
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -913,14 +913,14 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x33
++;   jno 0x24
+ ;   ucomiss %xmm0, %xmm0
+-;   jnp 0x21
++;   jnp 0x16
+ ;   xorl %eax, %eax
+-;   jmp 0x33
++;   jmp 0x24
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jae 0x33
++;   jae 0x24
+ ;   movl $0x7fffffff, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -948,14 +948,14 @@ block0(v0: f32):
+ ; block1: ; offset 0x4
+ ;   cvttss2si %xmm0, %rax
+ ;   cmpq $1, %rax
+-;   jno 0x3a
++;   jno 0x2b
+ ;   ucomiss %xmm0, %xmm0
+-;   jnp 0x23
++;   jnp 0x18
+ ;   xorl %eax, %eax
+-;   jmp 0x3a
++;   jmp 0x2b
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomiss %xmm0, %xmm3
+-;   jae 0x3a
++;   jae 0x2b
+ ;   movabsq $0x7fffffffffffffff, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -983,14 +983,14 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %eax
+ ;   cmpl $1, %eax
+-;   jno 0x35
++;   jno 0x26
+ ;   ucomisd %xmm0, %xmm0
+-;   jnp 0x22
++;   jnp 0x17
+ ;   xorl %eax, %eax
+-;   jmp 0x35
++;   jmp 0x26
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jae 0x35
++;   jae 0x26
+ ;   movl $0x7fffffff, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -1018,14 +1018,14 @@ block0(v0: f64):
+ ; block1: ; offset 0x4
+ ;   cvttsd2si %xmm0, %rax
+ ;   cmpq $1, %rax
+-;   jno 0x3c
++;   jno 0x2d
+ ;   ucomisd %xmm0, %xmm0
+-;   jnp 0x24
++;   jnp 0x19
+ ;   xorl %eax, %eax
+-;   jmp 0x3c
++;   jmp 0x2d
+ ;   xorpd %xmm3, %xmm3
+ ;   ucomisd %xmm0, %xmm3
+-;   jae 0x3c
++;   jae 0x2d
+ ;   movabsq $0x7fffffffffffffff, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+diff --git a/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif b/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
+index dcf49d19..1bcc0b05 100644
+--- a/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
++++ b/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
+@@ -74,22 +74,22 @@ block5:
+ ; block1: ; offset 0x4
+ ;   movq %rdi, %r10
+ ;   addl %esi, %r10d
+-;   je 0x28
+-; block2: ; offset 0x10
++;   je 0x18
++; block2: ; offset 0xc
+ ;   subl %edx, %edi
+-;   je 0x28
+-; block3: ; offset 0x18
++;   je 0x18
++; block3: ; offset 0x10
+ ;   orl %ecx, %esi
+-;   je 0x28
+-; block4: ; offset 0x20
++;   je 0x18
++; block4: ; offset 0x14
+ ;   xorl %ecx, %edx
+-;   jne 0x32
+-; block5: ; offset 0x28
++;   jne 0x22
++; block5: ; offset 0x18
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block6: ; offset 0x32
++; block6: ; offset 0x22
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -146,17 +146,17 @@ block3:
+ ; block1: ; offset 0x4
+ ;   addl %esi, %edi
+ ;   testb %dil, %dil
+-;   je 0x1a
+-; block2: ; offset 0xf
++;   je 0x12
++; block2: ; offset 0xb
+ ;   addl %ecx, %edx
+ ;   testw %dx, %dx
+-;   jne 0x24
+-; block3: ; offset 0x1a
++;   jne 0x1c
++; block3: ; offset 0x12
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block4: ; offset 0x24
++; block4: ; offset 0x1c
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -200,13 +200,13 @@ block2:
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   addq $-1, %rdi
+-;   jne 0x18
+-; block2: ; offset 0xe
++;   jne 0x14
++; block2: ; offset 0xa
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x18
++; block3: ; offset 0x14
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -251,13 +251,13 @@ block2:
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+ ;   orl %esi, %edi
+-;   je 0x16
+-; block2: ; offset 0xc
++;   je 0x12
++; block2: ; offset 0x8
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x16
++; block3: ; offset 0x12
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -302,13 +302,13 @@ block2:
+ ; block1: ; offset 0x4
+ ;   movq %rdi, %rax
+ ;   addl %esi, %eax
+-;   jne 0x19
+-; block2: ; offset 0xf
++;   jne 0x15
++; block2: ; offset 0xb
+ ;   movl $7, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x19
++; block3: ; offset 0x15
+ ;   imull %edi, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -357,7 +357,7 @@ block2:
+ ;   addq %rdi, %rax
+ ;   subq $1, %rdi
+ ;   jne 6
+-; block3: ; offset 0x13
++; block3: ; offset 0xf
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -406,13 +406,13 @@ block2:
+ ;   orq %rsi, %r8
+ ;   movq %r8, (%rdx) ; trap: heap_oob
+ ;   orq %rsi, %rdi
+-;   jne 0x20
+-; block2: ; offset 0x16
++;   jne 0x1c
++; block2: ; offset 0x12
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x20
++; block3: ; offset 0x1c
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -472,16 +472,16 @@ block3:
+ ;   xorl %esi, %r8d
+ ;   movl %r8d, (%rcx) ; trap: heap_oob
+ ;   testl %edx, %edx
+-;   je 0x27
+-; block2: ; offset 0x15
++;   je 0x1f
++; block2: ; offset 0x11
+ ;   xorl %esi, %edi
+-;   jne 0x27
+-; block3: ; offset 0x1d
++;   jne 0x1f
++; block3: ; offset 0x15
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block4: ; offset 0x27
++; block4: ; offset 0x1f
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -534,13 +534,13 @@ block2:
+ ;   cmovnel %edx, %ecx
+ ;   movl %ecx, (%r8) ; trap: heap_oob
+ ;   orl %esi, %edi
+-;   jne 0x22
+-; block2: ; offset 0x18
++;   jne 0x1e
++; block2: ; offset 0x14
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x22
++; block3: ; offset 0x1e
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -651,13 +651,13 @@ block2:
+ ; block1: ; offset 0x4
+ ;   addl %edi, %esi
+ ;   testl %esi, %esi
+-;   jl 0x18
+-; block2: ; offset 0xe
++;   jl 0x14
++; block2: ; offset 0xa
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x18
++; block3: ; offset 0x14
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -706,13 +706,13 @@ block2:
+ ;   orq %rdx, %rdi
+ ;   orq %rcx, %rsi
+ ;   orq %rsi, %rdi
+-;   jne 0x1d
+-; block2: ; offset 0x13
++;   jne 0x19
++; block2: ; offset 0xf
+ ;   movl $2, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block3: ; offset 0x1d
++; block3: ; offset 0x19
+ ;   movl $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+diff --git a/cranelift/filetests/filetests/isa/x64/ishl.clif b/cranelift/filetests/filetests/isa/x64/ishl.clif
+index 05445693..239c1823 100644
+--- a/cranelift/filetests/filetests/isa/x64/ishl.clif
++++ b/cranelift/filetests/filetests/isa/x64/ishl.clif
+@@ -22,9 +22,8 @@ block0(v0: i128, v1: i8):
+ ;   mov rdx, rdi
+ ;   shl rdx, cl
+ ;   shl rsi, cl
+-;   mov rax, rcx
++;   mov r8, rcx
+ ;   mov ecx, 0x40
+-;   mov r8, rax
+ ;   sub rcx, r8
+ ;   shr rdi, cl
+ ;   uninit  rax
+@@ -48,9 +47,8 @@ block0(v0: i128, v1: i8):
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+-;   movq %rcx, %rax
++;   movq %rcx, %r8
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r8
+ ;   subq %r8, %rcx
+ ;   shrq %cl, %rdi
+ ;   xorl %eax, %eax
+@@ -74,14 +72,12 @@ block0(v0: i128, v1: i64):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   mov rdx, rdi
+ ;   shl rdx, cl
+ ;   shl rsi, cl
+-;   mov rax, rcx
++;   mov r8, rcx
+ ;   mov ecx, 0x40
+-;   mov r8, rax
+ ;   sub rcx, r8
+ ;   shr rdi, cl
+ ;   uninit  rax
+@@ -101,14 +97,12 @@ block0(v0: i128, v1: i64):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+-;   movq %rcx, %rax
++;   movq %rcx, %r8
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r8
+ ;   subq %r8, %rcx
+ ;   shrq %cl, %rdi
+ ;   xorl %eax, %eax
+@@ -132,14 +126,12 @@ block0(v0: i128, v1: i32):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   mov rdx, rdi
+ ;   shl rdx, cl
+ ;   shl rsi, cl
+-;   mov rax, rcx
++;   mov r8, rcx
+ ;   mov ecx, 0x40
+-;   mov r8, rax
+ ;   sub rcx, r8
+ ;   shr rdi, cl
+ ;   uninit  rax
+@@ -159,14 +151,12 @@ block0(v0: i128, v1: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+-;   movq %rcx, %rax
++;   movq %rcx, %r8
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r8
+ ;   subq %r8, %rcx
+ ;   shrq %cl, %rdi
+ ;   xorl %eax, %eax
+@@ -190,14 +180,12 @@ block0(v0: i128, v1: i16):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   mov rdx, rdi
+ ;   shl rdx, cl
+ ;   shl rsi, cl
+-;   mov rax, rcx
++;   mov r8, rcx
+ ;   mov ecx, 0x40
+-;   mov r8, rax
+ ;   sub rcx, r8
+ ;   shr rdi, cl
+ ;   uninit  rax
+@@ -217,14 +205,12 @@ block0(v0: i128, v1: i16):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+-;   movq %rcx, %rax
++;   movq %rcx, %r8
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r8
+ ;   subq %r8, %rcx
+ ;   shrq %cl, %rdi
+ ;   xorl %eax, %eax
+@@ -248,14 +234,12 @@ block0(v0: i128, v1: i8):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   mov rdx, rdi
+ ;   shl rdx, cl
+ ;   shl rsi, cl
+-;   mov rax, rcx
++;   mov r8, rcx
+ ;   mov ecx, 0x40
+-;   mov r8, rax
+ ;   sub rcx, r8
+ ;   shr rdi, cl
+ ;   uninit  rax
+@@ -275,14 +259,12 @@ block0(v0: i128, v1: i8):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   movq %rdi, %rdx
+ ;   shlq %cl, %rdx
+ ;   shlq %cl, %rsi
+-;   movq %rcx, %rax
++;   movq %rcx, %r8
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r8
+ ;   subq %r8, %rcx
+ ;   shrq %cl, %rdi
+ ;   xorl %eax, %eax
 diff --git a/cranelift/filetests/filetests/isa/x64/issue-10906.clif b/cranelift/filetests/filetests/isa/x64/issue-10906.clif
-index 36333e23..4d3e867a 100644
+index 22a55371..2e6c9fa8 100644
 --- a/cranelift/filetests/filetests/isa/x64/issue-10906.clif
 +++ b/cranelift/filetests/filetests/isa/x64/issue-10906.clif
 @@ -14,23 +14,19 @@ block0:
  }
  
  ; VCode:
--;   pushq %rbp
--;   movq %rsp, %rbp
-+;   nopl (%rax)
+-;   push rbp
+-;   mov rbp, rsp
++;   nop dword ptr [rax]
  ; block0:
- ;   uninit  %xmm0
- ;   pcmpeqd %xmm0, %xmm0
--;   movq %rbp, %rsp
--;   popq %rbp
-+;   nopl (%rax)
- ;   retq
+ ;   uninit  xmm0
+ ;   pcmpeqd xmm0, xmm0
+-;   mov rsp, rbp
+-;   pop rbp
++;   nop dword ptr [rax]
+ ;   ret
  ;
  ; Disassembled:
  ; block0: ; offset 0x0
@@ -544,7 +1406,7 @@ index 36333e23..4d3e867a 100644
  function %scalar_to_vector() -> i16x8 fast {
 diff --git a/cranelift/filetests/filetests/isa/x64/leaf-frame.clif b/cranelift/filetests/filetests/isa/x64/leaf-frame.clif
 new file mode 100644
-index 00000000..1a737b31
+index 00000000..75d8116d
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/leaf-frame.clif
 @@ -0,0 +1,160 @@
@@ -562,11 +1424,11 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   nopl (%rax)
++;   nop dword ptr [rax]
 +; block0:
-+;   movl (%rdi), %eax
-+;   nopl (%rax)
-+;   retq
++;   mov eax, dword ptr [rdi]
++;   nop dword ptr [rax]
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -583,14 +1445,14 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq    %rbp, %rax
-+;   movq 8(%rax), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   movq    rbp, rax
++;   mov rax, qword ptr [rax+0x8]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -610,13 +1472,13 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq    %rbp, %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   movq    rbp, rax
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -636,14 +1498,14 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
-+;   subq $0x10, %rsp
++;   push rbp
++;   mov rbp, rsp
++;   sub rsp, 0x10
 +; block0:
-+;   leaq <offset:1>+(%rsp), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea rax, ptr [rsp+<offset:1>]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -664,14 +1526,14 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   load_ext_name %g+0, %rsi
-+;   call    *%rsi
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   load_ext_name %g+0, rsi
++;   call    *rsi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -690,13 +1552,13 @@ index 00000000..1a737b31
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq <offset:0>+-0x10(%rbp), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq $0x20
++;   mov rax, qword ptr [rbp+<offset:0>-0x10]
++;   mov rsp, rbp
++;   pop rbp
++;   ret 0x20
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -709,22 +1571,22 @@ index 00000000..1a737b31
 +;   retq $0x20
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif b/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
-index 8213784e..b6553d4e 100644
+index 6a4a3ed6..3602e29c 100644
 --- a/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
 +++ b/cranelift/filetests/filetests/isa/x64/leaf_with_preserve_frame_pointers.clif
 @@ -11,21 +11,17 @@ block0(v0: i64):
  }
  
  ; VCode:
--;   pushq %rbp
--;   movq %rsp, %rbp
-+;   nopl (%rax)
+-;   push rbp
+-;   mov rbp, rsp
++;   nop dword ptr [rax]
  ; block0:
- ;   movq %rdi, %rax
--;   movq %rbp, %rsp
--;   popq %rbp
-+;   nopl (%rax)
- ;   retq
+ ;   mov rax, rdi
+-;   mov rsp, rbp
+-;   pop rbp
++;   nop dword ptr [rax]
+ ;   ret
  ;
  ; Disassembled:
  ; block0: ; offset 0x0
@@ -738,6 +1600,615 @@ index 8213784e..b6553d4e 100644
 +;   nopl (%rax)
  ;   retq
  
+diff --git a/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif b/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
+index de3aa58f..d8af832f 100644
+--- a/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
++++ b/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
+@@ -137,10 +137,8 @@ block2:
+ ;   push rbp
+ ;   mov rbp, rsp
+ ;   mov r10, qword ptr [rdi+0x8]
+-;   mov r10, qword ptr [r10+0x10]
+-;   add r10, 0x10
+-;   cmp r10, rsp
+-;   jnbe #trap=stk_ovf
++;   cmp rsp, qword ptr [r10+0x10]
++;   jb #trap=stk_ovf
+ ; block0:
+ ;   test edx, edx
+ ;   jz      label1; j label2
+@@ -167,13 +165,16 @@ block2:
+ ;   mov r8d, dword ptr [rax+rdx*1+0x4]
+ ;   mov edx, 0xffffffff
+ ;   jmp     label7
++; block14:
++;   lea r9d, ptr [rdi+rdx*4+0x10]
++;   add r10d, dword ptr [rax+r9*1]
++;   jmp     label7
+ ; block7:
+-;   lea r9d, ptr [rdx+0x1]
+-;   cmp r8d, r9d
++;   lea edx, ptr [rdx+0x1]
++;   cmp r8d, edx
+ ;   jbe     label9; j label8
+ ; block8:
+ ;   mov r9d, 0x1
+-;   lea edx, ptr [rdx+0x1]
+ ;   jmp     label10
+ ; block9:
+ ;   uninit  r9
+@@ -185,17 +186,13 @@ block2:
+ ;   jnz     label11; j label15
+ ; block11:
+ ;   cmp edx, r8d
+-;   jnb     label24; j label12
++;   jnb     label23; j label12
+ ; block12:
+ ;   test edi, edi
+-;   jz      label22; j label13
++;   jz      label21; j label13
+ ; block13:
+ ;   cmp edx, r8d
+-;   jnb     label23; j label14
+-; block14:
+-;   lea r9d, ptr [rdi+rdx*4+0x10]
+-;   add r10d, dword ptr [rax+r9*1]
+-;   jmp     label7
++;   jnb     label22; j label14
+ ; block15:
+ ;   jmp     label16
+ ; block16:
+@@ -207,8 +204,6 @@ block2:
+ ; block19:
+ ;   jmp     label20
+ ; block20:
+-;   jmp     label21
+-; block21:
+ ;   mov rdx, r10
+ ;   mov rsi, r11
+ ;   mov rdi, rsi
+@@ -218,28 +213,28 @@ block2:
+ ;   ret
+ ; block1:
+ ;   mov rsi, rdi
+-;   jmp     label25
++;   jmp     label24
+ ; block3:
+ ;   mov rsi, r11
+-;   jmp     label25
++;   jmp     label24
+ ; block18:
+ ;   mov rsi, r11
+-;   jmp     label25
+-; block22:
++;   jmp     label24
++; block21:
+ ;   mov rsi, r11
+-;   jmp     label25
+-; block23:
++;   jmp     label24
++; block22:
+ ;   mov rsi, r11
+ ;   mov edx, 0x2
+ ;   mov rdi, rsi
+ ;   call    User(userextname0)
+ ;   ud2
+-; block24:
++; block23:
+ ;   mov rsi, r11
+ ;   mov rdi, rsi
+ ;   call    User(userextname1)
+ ;   ud2
+-; block25:
++; block24:
+ ;   mov edx, 0x1
+ ;   mov rdi, rsi
+ ;   call    User(userextname0)
+@@ -250,99 +245,97 @@ block2:
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ;   movq 8(%rdi), %r10
+-;   movq 0x10(%r10), %r10
+-;   addq $0x10, %r10
+-;   cmpq %rsp, %r10
+-;   ja 0x11d
+-; block1: ; offset 0x19
++;   cmpq 0x10(%r10), %rsp
++;   jb 0xdc
++; block1: ; offset 0x12
+ ;   testl %edx, %edx
+-;   je 0xcf
+-; block2: ; offset 0x21
++;   je 0x9a
++; block2: ; offset 0x1a
+ ;   movq 0x38(%rdi), %rax
+ ;   movq %rdi, %r11
+ ;   movl %edx, %ecx
+ ;   movl 4(%rax, %rcx), %ecx ; trap: heap_oob
+ ;   testl %ecx, %ecx
+-;   je 0xd7
+-; block3: ; offset 0x36
++;   je 0x9f
++; block3: ; offset 0x2b
+ ;   xorl %edx, %edx
+ ;   movq %rdx, %r10
+ ;   movl %ecx, %ecx
+ ;   movq %r10, %rsi
+-; block4: ; offset 0x40
++; block4: ; offset 0x35
+ ;   movl 4(%rax, %rcx), %edi ; trap: heap_oob
+ ;   testl %edi, %edi
+-;   je 0xdf
+-; block5: ; offset 0x4c
++;   je 0xa4
++; block5: ; offset 0x3d
+ ;   movl %edi, %edx
+ ;   movl 4(%rax, %rdx), %r8d ; trap: heap_oob
+ ;   movl $0xffffffff, %edx
+-; block6: ; offset 0x58
+-;   leal 1(%rdx), %r9d
+-;   cmpl %r9d, %r8d
+-;   jbe 0x76
+-; block7: ; offset 0x65
+-;   movl $1, %r9d
+-;   addl $1, %edx
+-;   jmp 0x7c
+-; block8: ; offset 0x76
+-;   xorl %r9d, %r9d
+-;   movq %r8, %rdx
+-; block9: ; offset 0x7c
+-;   testl %r9d, %r9d
+-;   je 0xad
+-; block10: ; offset 0x85
+-;   cmpl %r8d, %edx
+-;   jae 0x101
+-; block11: ; offset 0x8e
+-;   testl %edi, %edi
+-;   je 0xe7
+-; block12: ; offset 0x96
+-;   cmpl %r8d, %edx
+-;   jae 0xef
+-; block13: ; offset 0x9f
++;   jmp 0x54
++; block6: ; offset 0x4b
+ ;   leal 0x10(%rdi, %rdx, 4), %r9d
+ ;   addl (%rax, %r9), %r10d ; trap: heap_oob
+-;   jmp 0x58
+-; block14: ; offset 0xad
++; block7: ; offset 0x54
++;   addl $1, %edx
++;   cmpl %edx, %r8d
++;   jbe 0x64
++; block8: ; offset 0x5c
++;   movl $1, %r9d
++;   jmp 0x6a
++; block9: ; offset 0x64
++;   xorl %r9d, %r9d
++;   movq %r8, %rdx
++; block10: ; offset 0x6a
++;   testl %r9d, %r9d
++;   je 0x7f
++; block11: ; offset 0x6f
++;   cmpl %r8d, %edx
++;   jae 0xc0
++; block12: ; offset 0x74
++;   testl %edi, %edi
++;   je 0xa9
++; block13: ; offset 0x78
++;   cmpl %r8d, %edx
++;   jae 0xae
++;   jmp 0x4b
++; block14: ; offset 0x7f
+ ;   addl $1, %esi
+ ;   cmpl $0x10, %esi
+-;   jl 0x40
+-; block15: ; offset 0xbc
++;   jl 0x35
++; block15: ; offset 0x87
+ ;   movq %r10, %rdx
+ ;   movq %r11, %rsi
+ ;   movq %rsi, %rdi
+-;   callq 0xca ; reloc_external CallPCRel4 u0:1 -4
++;   callq 0x95 ; reloc_external CallPCRel4 u0:1 -4
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block16: ; offset 0xcf
++; block16: ; offset 0x9a
+ ;   movq %rdi, %rsi
+-;   jmp 0x10e
+-; block17: ; offset 0xd7
++;   jmp 0xcd
++; block17: ; offset 0x9f
+ ;   movq %r11, %rsi
+-;   jmp 0x10e
+-; block18: ; offset 0xdf
++;   jmp 0xcd
++; block18: ; offset 0xa4
+ ;   movq %r11, %rsi
+-;   jmp 0x10e
+-; block19: ; offset 0xe7
++;   jmp 0xcd
++; block19: ; offset 0xa9
+ ;   movq %r11, %rsi
+-;   jmp 0x10e
+-; block20: ; offset 0xef
++;   jmp 0xcd
++; block20: ; offset 0xae
+ ;   movq %r11, %rsi
+ ;   movl $2, %edx
+ ;   movq %rsi, %rdi
+-;   callq 0xff ; reloc_external CallPCRel4 u0:2 -4
++;   callq 0xbe ; reloc_external CallPCRel4 u0:2 -4
+ ;   ud2 ; trap: user12
+-; block21: ; offset 0x101
++; block21: ; offset 0xc0
+ ;   movq %r11, %rsi
+ ;   movq %rsi, %rdi
+-;   callq 0x10c ; reloc_external CallPCRel4 u0:0 -4
++;   callq 0xcb ; reloc_external CallPCRel4 u0:0 -4
+ ;   ud2 ; trap: user12
+-; block22: ; offset 0x10e
++; block22: ; offset 0xcd
+ ;   movl $1, %edx
+ ;   movq %rsi, %rdi
+-;   callq 0x11b ; reloc_external CallPCRel4 u0:2 -4
++;   callq 0xda ; reloc_external CallPCRel4 u0:2 -4
+ ;   ud2 ; trap: user12
+ ;   ud2 ; trap: stk_ovf
+ 
+diff --git a/cranelift/filetests/filetests/isa/x64/select-avx.clif b/cranelift/filetests/filetests/isa/x64/select-avx.clif
+index 6f48f63e..f6820ffa 100644
+--- a/cranelift/filetests/filetests/isa/x64/select-avx.clif
++++ b/cranelift/filetests/filetests/isa/x64/select-avx.clif
+@@ -364,7 +364,7 @@ block0(v0: f64, v1: f64, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   vucomisd %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   je 0x15
++;   je 0x11
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -395,7 +395,7 @@ block0(v0: f32, v1: f32, v2: f32, v3: f32):
+ ; block1: ; offset 0x4
+ ;   vucomiss %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   jne 0x15
++;   jne 0x11
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -426,7 +426,7 @@ block0(v0: f32, v1: f32, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   vucomiss %xmm0, %xmm1
+ ;   movdqa %xmm3, %xmm0
+-;   jbe 0x15
++;   jbe 0x11
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+diff --git a/cranelift/filetests/filetests/isa/x64/select-i128.clif b/cranelift/filetests/filetests/isa/x64/select-i128.clif
+index e9c1d5c0..0ee73169 100644
+--- a/cranelift/filetests/filetests/isa/x64/select-i128.clif
++++ b/cranelift/filetests/filetests/isa/x64/select-i128.clif
+@@ -14,12 +14,12 @@ block0(v0: i32, v1: i128, v2: i128):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
++;   mov r9, rdx
+ ;   cmp edi, 0x2a
+ ;   mov rax, rcx
+ ;   cmovz rax, rsi
+-;   mov r10, rdx
+ ;   mov rdx, r8
+-;   cmovz rdx, r10
++;   cmovz rdx, r9
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -29,12 +29,12 @@ block0(v0: i32, v1: i128, v2: i128):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
++;   movq %rdx, %r9
+ ;   cmpl $0x2a, %edi
+ ;   movq %rcx, %rax
+ ;   cmoveq %rsi, %rax
+-;   movq %rdx, %r10
+ ;   movq %r8, %rdx
+-;   cmoveq %r10, %rdx
++;   cmoveq %r9, %rdx
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+diff --git a/cranelift/filetests/filetests/isa/x64/select-sse41.clif b/cranelift/filetests/filetests/isa/x64/select-sse41.clif
+index 21f504fd..66fce5b8 100644
+--- a/cranelift/filetests/filetests/isa/x64/select-sse41.clif
++++ b/cranelift/filetests/filetests/isa/x64/select-sse41.clif
+@@ -428,7 +428,7 @@ block0(v0: f64, v1: f64, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   ucomisd %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   je 0x15
++;   je 0x11
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -459,7 +459,7 @@ block0(v0: f32, v1: f32, v2: f32, v3: f32):
+ ; block1: ; offset 0x4
+ ;   ucomiss %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   jne 0x14
++;   jne 0x10
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -490,7 +490,7 @@ block0(v0: f32, v1: f32, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   ucomiss %xmm0, %xmm1
+ ;   movdqa %xmm3, %xmm0
+-;   jbe 0x14
++;   jbe 0x10
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+diff --git a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
+index 034066b4..df333cbe 100644
+--- a/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
++++ b/cranelift/filetests/filetests/isa/x64/simd-widen-mul.clif
+@@ -739,12 +739,10 @@ block0(v0: i32x4, v1: i64):
+ ;   movdqa xmm3, xmm0
+ ;   movq xmm0, rdi
+ ;   pshufd xmm1, xmm0, 0x44
+-;   movdqa xmm2, xmm3
+-;   pshufd xmm0, xmm2, 0x50
++;   pshufd xmm0, xmm3, 0x50
+ ;   pshufd xmm2, xmm1, 0x50
+ ;   pmuludq xmm0, xmm2
+-;   movdqa xmm2, xmm3
+-;   pshufd xmm2, xmm2, 0xfa
++;   pshufd xmm2, xmm3, 0xfa
+ ;   pshufd xmm1, xmm1, 0xfa
+ ;   pmuludq xmm2, xmm1
+ ;   paddq xmm0, xmm2
+@@ -760,12 +758,10 @@ block0(v0: i32x4, v1: i64):
+ ;   movdqa %xmm0, %xmm3
+ ;   movq %rdi, %xmm0
+ ;   pshufd $0x44, %xmm0, %xmm1
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0x50, %xmm2, %xmm0
++;   pshufd $0x50, %xmm3, %xmm0
+ ;   pshufd $0x50, %xmm1, %xmm2
+ ;   pmuludq %xmm2, %xmm0
+-;   movdqa %xmm3, %xmm2
+-;   pshufd $0xfa, %xmm2, %xmm2
++;   pshufd $0xfa, %xmm3, %xmm2
+ ;   pshufd $0xfa, %xmm1, %xmm1
+ ;   pmuludq %xmm1, %xmm2
+ ;   paddq %xmm2, %xmm0
+diff --git a/cranelift/filetests/filetests/isa/x64/sshr.clif b/cranelift/filetests/filetests/isa/x64/sshr.clif
+index e27119be..8edf74d4 100644
+--- a/cranelift/filetests/filetests/isa/x64/sshr.clif
++++ b/cranelift/filetests/filetests/isa/x64/sshr.clif
+@@ -21,9 +21,8 @@ block0(v0: i128, v1: i8):
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+ ;   sar r8, cl
+-;   mov rax, rcx
++;   mov r9, rcx
+ ;   mov ecx, 0x40
+-;   mov r9, rax
+ ;   sub rcx, r9
+ ;   mov rax, rsi
+ ;   shl rax, cl
+@@ -51,9 +50,8 @@ block0(v0: i128, v1: i8):
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+-;   movq %rcx, %rax
++;   movq %rcx, %r9
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r9
+ ;   subq %r9, %rcx
+ ;   movq %rsi, %rax
+ ;   shlq %cl, %rax
+@@ -81,14 +79,12 @@ block0(v0: i128, v1: i64):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+ ;   sar r8, cl
+-;   mov rax, rcx
++;   mov r9, rcx
+ ;   mov ecx, 0x40
+-;   mov r9, rax
+ ;   sub rcx, r9
+ ;   mov rax, rsi
+ ;   shl rax, cl
+@@ -112,14 +108,12 @@ block0(v0: i128, v1: i64):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+-;   movq %rcx, %rax
++;   movq %rcx, %r9
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r9
+ ;   subq %r9, %rcx
+ ;   movq %rsi, %rax
+ ;   shlq %cl, %rax
+@@ -147,14 +141,12 @@ block0(v0: i128, v1: i32):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+ ;   sar r8, cl
+-;   mov rax, rcx
++;   mov r9, rcx
+ ;   mov ecx, 0x40
+-;   mov r9, rax
+ ;   sub rcx, r9
+ ;   mov rax, rsi
+ ;   shl rax, cl
+@@ -178,14 +170,12 @@ block0(v0: i128, v1: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+-;   movq %rcx, %rax
++;   movq %rcx, %r9
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r9
+ ;   subq %r9, %rcx
+ ;   movq %rsi, %rax
+ ;   shlq %cl, %rax
+@@ -213,14 +203,12 @@ block0(v0: i128, v1: i16):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+ ;   sar r8, cl
+-;   mov rax, rcx
++;   mov r9, rcx
+ ;   mov ecx, 0x40
+-;   mov r9, rax
+ ;   sub rcx, r9
+ ;   mov rax, rsi
+ ;   shl rax, cl
+@@ -244,14 +232,12 @@ block0(v0: i128, v1: i16):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+-;   movq %rcx, %rax
++;   movq %rcx, %r9
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r9
+ ;   subq %r9, %rcx
+ ;   movq %rsi, %rax
+ ;   shlq %cl, %rax
+@@ -279,14 +265,12 @@ block0(v0: i128, v1: i8):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+ ;   sar r8, cl
+-;   mov rax, rcx
++;   mov r9, rcx
+ ;   mov ecx, 0x40
+-;   mov r9, rax
+ ;   sub rcx, r9
+ ;   mov rax, rsi
+ ;   shl rax, cl
+@@ -310,14 +294,12 @@ block0(v0: i128, v1: i8):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+ ;   sarq %cl, %r8
+-;   movq %rcx, %rax
++;   movq %rcx, %r9
+ ;   movl $0x40, %ecx
+-;   movq %rax, %r9
+ ;   subq %r9, %rcx
+ ;   movq %rsi, %rax
+ ;   shlq %cl, %rax
+diff --git a/cranelift/filetests/filetests/isa/x64/ushr.clif b/cranelift/filetests/filetests/isa/x64/ushr.clif
+index 96b73647..cb3b3a5f 100644
+--- a/cranelift/filetests/filetests/isa/x64/ushr.clif
++++ b/cranelift/filetests/filetests/isa/x64/ushr.clif
+@@ -72,7 +72,6 @@ block0(v0: i128, v1: i64):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+@@ -99,7 +98,6 @@ block0(v0: i128, v1: i64):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -130,7 +128,6 @@ block0(v0: i128, v1: i32):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+@@ -157,7 +154,6 @@ block0(v0: i128, v1: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -188,7 +184,6 @@ block0(v0: i128, v1: i16):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+@@ -215,7 +210,6 @@ block0(v0: i128, v1: i16):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
+@@ -246,7 +240,6 @@ block0(v0: i128, v1: i8):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   mov rax, rdx
+ ;   mov rcx, rdx
+ ;   shr rdi, cl
+ ;   mov r8, rsi
+@@ -273,7 +266,6 @@ block0(v0: i128, v1: i8):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   movq %rdx, %rax
+ ;   movq %rdx, %rcx
+ ;   shrq %cl, %rdi
+ ;   movq %rsi, %r8
 diff --git a/crates/cranelift/src/compiled_function.rs b/crates/cranelift/src/compiled_function.rs
 index 3c7632c6..80021986 100644
 --- a/crates/cranelift/src/compiled_function.rs
@@ -766,10 +2237,19 @@ index 3c7632c6..80021986 100644
  
      /// Get the function's address map from the metadata.
 diff --git a/crates/cranelift/src/lib.rs b/crates/cranelift/src/lib.rs
-index 81ad4b10..09b54098 100644
+index dfacc092..a9be8d41 100644
 --- a/crates/cranelift/src/lib.rs
 +++ b/crates/cranelift/src/lib.rs
-@@ -330,6 +330,7 @@ pub fn mach_trap_to_trap(trap: &MachTrap, tunables: &Tunables) -> Option<TrapInf
+@@ -12,6 +12,8 @@
+ 
+ // See documentation in crates/wasmtime/src/runtime.rs for why this is
+ // selectively enabled here.
++// greent patch: `define_vm_type_alias_region_helpers` recurses per field.
++#![recursion_limit = "256"]
+ #![warn(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+ 
+ use cranelift_codegen::{
+@@ -330,6 +332,7 @@ pub fn mach_trap_to_trap(trap: &MachTrap, tunables: &Tunables) -> Option<TrapInf
      Some(TrapInformation {
          code_offset: offset,
          trap_code: clif_trap_to_env_trap(code, tunables)?,
@@ -935,7 +2415,7 @@ index 60d33747..3f4411aa 100644
      pub fn pc(&self) -> usize {
          self.pc
 diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
-index 228cd8e3..9567c6a1 100644
+index 249fcefb..5f02548c 100644
 --- a/crates/wasmtime/src/runtime/code_memory.rs
 +++ b/crates/wasmtime/src/runtime/code_memory.rs
 @@ -752,7 +752,7 @@ impl CodeMemory {
@@ -948,7 +2428,7 @@ index 228cd8e3..9567c6a1 100644
      }
  
 diff --git a/crates/wasmtime/src/runtime/vm/interpreter.rs b/crates/wasmtime/src/runtime/vm/interpreter.rs
-index 1e627bc4..ef2400a7 100644
+index eabf83b9..759d6d3a 100644
 --- a/crates/wasmtime/src/runtime/vm/interpreter.rs
 +++ b/crates/wasmtime/src/runtime/vm/interpreter.rs
 @@ -1,7 +1,8 @@
@@ -961,7 +2441,7 @@ index 1e627bc4..ef2400a7 100644
  };
  use crate::{Engine, ValRaw};
  use core::marker;
-@@ -523,6 +524,7 @@ impl InterpreterRef<'_> {
+@@ -521,6 +522,7 @@ impl InterpreterRef<'_> {
              pc: pc.as_ptr() as usize,
              fp: self.vm().fp() as usize,
              lr,
@@ -969,7 +2449,7 @@ index 1e627bc4..ef2400a7 100644
          };
          let trap = match kind {
              Some(kind) => match kind {
-@@ -542,7 +544,8 @@ impl InterpreterRef<'_> {
+@@ -540,7 +542,8 @@ impl InterpreterRef<'_> {
                          trap = store
                              .modules()
                              .code_memory_by_pc(regs.pc)
@@ -979,7 +2459,7 @@ index 1e627bc4..ef2400a7 100644
                      });
                  }
                  match trap {
-@@ -560,13 +563,13 @@ impl InterpreterRef<'_> {
+@@ -558,13 +561,13 @@ impl InterpreterRef<'_> {
          // handler, and this activation has no Wasm frames for the backtrace, so
          // record the trap and return to the host directly.
          if lr.is_some() && self.vm().lr_is_host_return() {
@@ -1298,10 +2778,10 @@ index 49743b9c..ef827b56 100644
              }
              _ => {
 diff --git a/crates/wasmtime/src/runtime/vm/traphandlers.rs b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-index c1b708af..4f728308 100644
+index 256665f1..2e011993 100644
 --- a/crates/wasmtime/src/runtime/vm/traphandlers.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers.rs
-@@ -59,6 +59,21 @@ pub(crate) struct TrapRegisters {
+@@ -61,6 +61,21 @@ pub(crate) struct TrapRegisters {
      /// set up its frame, while `fp` is still its caller's frame pointer. See
      /// `set_jit_trap` for how this is used.
      pub lr: Option<usize>,
@@ -1323,7 +2803,7 @@ index c1b708af..4f728308 100644
  }
  
  /// Return value from `test_if_trap`.
-@@ -1113,8 +1128,8 @@ impl CallThreadState {
+@@ -1172,8 +1187,8 @@ impl CallThreadState {
                  // If doesn't yet already have a backtrace, and one's not been
                  // captured yet, then assign one now.
                  if !has_backtrace {
@@ -1334,7 +2814,7 @@ index c1b708af..4f728308 100644
                  }
  
                  // Apply `CallKind` if we've come this far (as caught
-@@ -1180,12 +1195,15 @@ impl CallThreadState {
+@@ -1239,13 +1254,14 @@ impl CallThreadState {
          &self,
          limits: *const VMStoreContext,
          trap_pc_and_fp: Option<(usize, usize)>,
@@ -1344,14 +2824,13 @@ index c1b708af..4f728308 100644
              return None;
          }
  
--        Some(unsafe { Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp) })
-+        Some(unsafe {
-+            Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp, leaf_pc)
-+        })
+         Some(unsafe {
+-            Backtrace::new_with_trap_state(limits, self.unwinder, Some(self), trap_pc_and_fp)
++            Backtrace::new_with_trap_state(limits, self.unwinder, Some(self), trap_pc_and_fp, leaf_pc)
+         })
      }
  
-     pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
-@@ -1243,22 +1261,28 @@ impl CallThreadState {
+@@ -1304,22 +1320,28 @@ impl CallThreadState {
          // trapping, then that's a bug in Cranelift/Winch/etc. Don't try to
          // catch the trap and pretend this isn't wasm so the program likely
          // aborts.
@@ -1383,7 +2862,7 @@ index c1b708af..4f728308 100644
      ) {
          // The backtrace starts at the trapping PC and FP, except for stack
          // overflows that are detected before the trapping function has set up
-@@ -1276,7 +1300,21 @@ impl CallThreadState {
+@@ -1337,7 +1359,21 @@ impl CallThreadState {
              }
              _ => pc,
          };
@@ -1406,7 +2885,7 @@ index c1b708af..4f728308 100644
      }
  
      /// Records a trap at `pc`, capturing a backtrace starting from
-@@ -1284,12 +1322,16 @@ impl CallThreadState {
+@@ -1345,12 +1381,16 @@ impl CallThreadState {
      ///
      /// If `backtrace_pc_and_fp` is `None` then the current activation has no
      /// Wasm frames, and only older activations are included in the backtrace.
@@ -1423,7 +2902,7 @@ index c1b708af..4f728308 100644
      ) {
          let mut unwind = UnwindReason::from(TrapReason::Jit {
              pc,
-@@ -1297,10 +1339,9 @@ impl CallThreadState {
+@@ -1358,10 +1398,9 @@ impl CallThreadState {
              trap,
          });
          if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
@@ -1437,7 +2916,7 @@ index c1b708af..4f728308 100644
          }
          self.record_unwind(unwind);
      }
-@@ -1324,8 +1365,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+@@ -1385,8 +1424,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
  ///
  /// Only on the thread whose innermost wasm activation was interrupted at `pc`
  /// in a wasm function body, before it resumes; `fp` is its frame pointer
@@ -1449,7 +2928,7 @@ index c1b708af..4f728308 100644
  pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: UnwindReason) -> Handler {
      tls::with(|state| {
          let Some(state) = state else {
-@@ -1334,8 +1376,8 @@ pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: Unwind
+@@ -1395,8 +1435,8 @@ pub(super) unsafe fn record_preemption_trap(pc: usize, fp: usize, reason: Unwind
          let mut unwind = reason;
          if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
              let ctx = state.vm_store_context.get().as_ptr();
@@ -1461,29 +2940,29 @@ index c1b708af..4f728308 100644
          state.record_unwind(unwind);
          state.entry_trap_handler()
 diff --git a/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs b/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
-index 514b9e8c..34f75844 100644
+index 40db1659..eb6dfecb 100644
 --- a/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers/backtrace.rs
-@@ -75,7 +75,7 @@ impl Backtrace {
+@@ -115,7 +115,7 @@ impl Backtrace {
+         let vm_store_context = store.vm_store_context();
          let unwind = store.unwinder();
-         tls::with(|state| match state {
-             Some(state) => unsafe {
--                Self::new_with_trap_state(vm_store_context, unwind, state, None)
-+                Self::new_with_trap_state(vm_store_context, unwind, state, None, None)
-             },
-             None => Backtrace(TryVec::new()),
+         tls::with(|state| unsafe {
+-            Self::new_with_trap_state(vm_store_context, unwind, state, None)
++            Self::new_with_trap_state(vm_store_context, unwind, state, None, None)
          })
-@@ -86,13 +86,22 @@ impl Backtrace {
-     /// If Wasm hit a trap, and we calling this from the trap handler, then the
-     /// Wasm exit trampoline didn't run, and we use the provided PC and FP
-     /// instead of looking them up in `VMStoreContext`.
+     }
+ 
+@@ -127,13 +127,22 @@ impl Backtrace {
+     ///
+     /// If some of the store's activations are on another thread's stack, then
+     /// this only contains the frames on the current thread's stack.
 +    ///
 +    /// greent patch: `leaf_pc` is a PC in a function without a frame record that
 +    /// the function at `trap_pc_and_fp` called.
      pub(crate) unsafe fn new_with_trap_state(
          vm_store_context: *const VMStoreContext,
          unwind: &dyn Unwind,
-         state: &CallThreadState,
+         state: Option<&CallThreadState>,
          trap_pc_and_fp: Option<(usize, usize)>,
 +        leaf_pc: Option<usize>,
      ) -> Backtrace {
@@ -1509,10 +2988,10 @@ index e2933a3f..049a93ac 100644
          None
      }
 diff --git a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
-index 3481b36d..82878c63 100644
+index 5f6ff6bb..a7a6aeb7 100644
 --- a/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
 +++ b/crates/wasmtime/src/runtime/vm/traphandlers/coredump_enabled.rs
-@@ -25,12 +25,19 @@ impl CallThreadState {
+@@ -25,6 +25,7 @@ impl CallThreadState {
          &self,
          vm_store_context: *const VMStoreContext,
          trap_pc_and_fp: Option<(usize, usize)>,
@@ -1520,16 +2999,11 @@ index 3481b36d..82878c63 100644
      ) -> Option<CoreDumpStack> {
          if !self.capture_coredump {
              return None;
-         }
-         let bt = unsafe {
--            Backtrace::new_with_trap_state(vm_store_context, self.unwinder, self, trap_pc_and_fp)
-+            Backtrace::new_with_trap_state(
-+                vm_store_context,
-+                self.unwinder,
-+                self,
-+                trap_pc_and_fp,
+@@ -35,6 +36,7 @@ impl CallThreadState {
+                 self.unwinder,
+                 Some(self),
+                 trap_pc_and_fp,
 +                leaf_pc,
-+            )
+             )
          };
  
-         Some(CoreDumpStack {

@@ -1,8 +1,8 @@
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index 9bc0de8..f3b8bc0 100644
+index 5e922b8b..6ad399da 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -950,21 +950,30 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -955,21 +955,30 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      && !self.result.module.memories.is_empty()
                      && self.result.module.memories.values().all(|m| m.shared)
                  {

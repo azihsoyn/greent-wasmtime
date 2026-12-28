@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index e47b9833..89b0f1e1 100644
+index af1b71da..033ef42f 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -3685,6 +3685,16 @@
+@@ -4054,6 +4054,16 @@
        (side_effect (side_effect_concat
         (x64_movrm ty (to_amode flags address (zero_offset)) value)
         (x64_mfence_zo))))
@@ -20,7 +20,7 @@ index e47b9833..89b0f1e1 100644
  (rule 1 (lower (atomic_store (little_or_native_endian flags) value @ (value_type $I128) address))
        (if-let true (has_cmpxchg16b))
 diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
-index d9816688..975e1b69 100644
+index f76c960a..71686eaa 100644
 --- a/cranelift/codegen/src/isa/x64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
 @@ -307,6 +307,17 @@ fn mul_lea_enabled() -> bool {
@@ -41,9 +41,9 @@ index d9816688..975e1b69 100644
  impl Context for IsleContext<'_, '_, MInst, X64Backend> {
      fn test_band_enabled(&mut self) -> bool {
          test_band_enabled()
-@@ -319,6 +330,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
-         mask32_enabled()
-     }
+@@ -315,6 +326,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
  
 +    /// greent patch: whether an atomic store is an `xchg`.
 +    fn store_xchg(&mut self) -> bool {
@@ -55,7 +55,7 @@ index d9816688..975e1b69 100644
          match c >> self.mul_lea_amount(c) {
 diff --git a/cranelift/filetests/filetests/isa/x64/atomic-store.clif b/cranelift/filetests/filetests/isa/x64/atomic-store.clif
 new file mode 100644
-index 00000000..446ebed6
+index 00000000..2cda3c7b
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/atomic-store.clif
 @@ -0,0 +1,133 @@
@@ -69,13 +69,13 @@ index 00000000..446ebed6
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   xchgq %rdi, (%rsi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   xchg qword ptr [rsi], rdi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -94,13 +94,13 @@ index 00000000..446ebed6
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   xchgl %edi, (%rsi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   xchg dword ptr [rsi], edi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -119,13 +119,13 @@ index 00000000..446ebed6
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   xchgw %di, (%rsi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   xchg word ptr [rsi], di
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -144,13 +144,13 @@ index 00000000..446ebed6
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   xchgb %dil, (%rsi)
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   xchg byte ptr [rsi], dil
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -170,15 +170,15 @@ index 00000000..446ebed6
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq %rdi, %r8
-+;   xchgl %r8d, (%rsi)
-+;   movq %rdi, %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov r8, rdi
++;   xchg dword ptr [rsi], r8d
++;   mov rax, rdi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

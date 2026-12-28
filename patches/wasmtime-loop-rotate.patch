@@ -144,7 +144,7 @@ index 7732e534..c49581f8 100644
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-rotate.clif b/cranelift/filetests/filetests/isa/x64/loop-rotate.clif
 new file mode 100644
-index 00000000..fc603316
+index 00000000..71d1467d
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/loop-rotate.clif
 @@ -0,0 +1,143 @@
@@ -175,24 +175,24 @@ index 00000000..fc603316
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   uninit  %rax
-+;   xorq %rax, %rax
++;   uninit  rax
++;   xor eax, eax
 +;   jmp     label1
 +; block2:
-+;   leaq (%rdi, %rsi), %rdi
-+;   leaq (%rax, %r10), %rax
++;   lea rdi, ptr [rdi+rsi*1]
++;   lea rax, ptr [rax+r10*1]
 +;   jmp     label1
 +; block1:
-+;   movq (%rdi), %r10
-+;   testq %r10, %r10
++;   mov r10, qword ptr [rdi]
++;   test r10, r10
 +;   jnz     label2; j label3
 +; block3:
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -240,32 +240,32 @@ index 00000000..fc603316
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   uninit  %rax
-+;   xorq %rax, %rax
++;   uninit  rax
++;   xor eax, eax
 +;   jmp     label1
 +; block2:
 +;   jmp     label3
 +; block4:
-+;   leaq (%rax, %r8), %rax
++;   lea rax, ptr [rax+r8*1]
 +;   jmp     label3
 +; block3:
-+;   movq 8(%r8), %r8
-+;   testq %r8, %r8
++;   mov r8, qword ptr [r8+0x8]
++;   test r8, r8
 +;   jnz     label4; j label5
 +; block5:
-+;   leaq (%rdi, %rsi), %rdi
++;   lea rdi, ptr [rdi+rsi*1]
 +;   jmp     label1
 +; block1:
-+;   movq (%rdi), %r8
-+;   testq %r8, %r8
++;   mov r8, qword ptr [rdi]
++;   test r8, r8
 +;   jnz     label2; j label6
 +; block6:
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

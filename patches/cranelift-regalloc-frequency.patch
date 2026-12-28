@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 3013855..16e4519 100644
+index 43779bac..156c9938 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2932,8 +2932,6 @@ dependencies = [
+@@ -2845,8 +2845,6 @@ dependencies = [
  [[package]]
  name = "regalloc2"
  version = "0.15.4"
@@ -12,7 +12,7 @@ index 3013855..16e4519 100644
   "allocator-api2",
   "bumpalo",
 diff --git a/Cargo.toml b/Cargo.toml
-index ecaed12..adedd1b 100644
+index 711d39b5..9de47ad6 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -225,6 +225,7 @@ members = [
@@ -23,14 +23,14 @@ index ecaed12..adedd1b 100644
  ]
  
  [workspace.package]
-@@ -830,3 +831,5 @@ wasmparser = { path = "wasm-tools/wasmparser" }
+@@ -839,3 +840,5 @@ wasmparser = { path = "wasm-tools/wasmparser" }
  wasmprinter = { path = "wasm-tools/wasmprinter" }
  wast = { path = "wasm-tools/wast" }
  wit-component = { path = "wasm-tools/wit-component" }
 +# greent: spill weights from estimated block shares; see regalloc2/src/cfg.rs.
 +regalloc2 = { path = "regalloc2" }
 diff --git a/regalloc2/src/cfg.rs b/regalloc2/src/cfg.rs
-index 6cd9062..c67fab7 100644
+index 6cd90627..c67fab77 100644
 --- a/regalloc2/src/cfg.rs
 +++ b/regalloc2/src/cfg.rs
 @@ -7,9 +7,27 @@
@@ -147,7 +147,7 @@ index 6cd9062..c67fab7 100644
              0
          } else {
 diff --git a/regalloc2/src/ion/liveranges.rs b/regalloc2/src/ion/liveranges.rs
-index efe497b..a3083f0 100644
+index efe497b5..a3083f0e 100644
 --- a/regalloc2/src/ion/liveranges.rs
 +++ b/regalloc2/src/ion/liveranges.rs
 @@ -215,12 +215,8 @@ impl<'a, F: Function> Env<'a, F> {
@@ -166,7 +166,7 @@ index efe497b..a3083f0 100644
  
          trace!(
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index aea231c..dafa3ac 100644
+index aea231c2..dafa3ac0 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -13,7 +13,7 @@

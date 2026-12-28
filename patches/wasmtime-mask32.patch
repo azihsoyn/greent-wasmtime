@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 3621dfd4..5acf5093 100644
+index d7e1f463..04d1b859 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -1535,6 +1535,22 @@
+@@ -1546,6 +1546,22 @@
  (rule 10 (lower (band (fits_in_64 (ty_scalar_float ty)) (bnot _ y) x))
        (bic_vec x y (float_vector_size_in_64 ty)))
  
@@ -82,24 +82,18 @@ index 5cbd887e..eb818cbf 100644
  fn cmn_enabled() -> bool {
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index 043f3755..9bd9de23 100644
+index c40cc967..44ce5d82 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -621,6 +621,20 @@
+@@ -613,6 +613,14 @@
           (if-let (ishl _ (u64_from_iconst 1) index) (val_minus_one y))
           (x64_bzhi ty x (x64_and ty (lo_gpr index) (RegMemImm.Imm (u32_wrapping_sub (ty_bits ty) 1)))))
  
 +;; greent patch (on unless `GREENT_CRANELIFT_MASK32=0`): take the low 32 bits of
-+;; a 64-bit value with a 32-bit move, instead of an `and` with a constant loaded
-+;; from memory. When the value is shifted left first, one 32-bit shift does both.
-+(rule 17 (lower (band $I64 x (u64_from_iconst 0xffff_ffff)))
-+      (if-let true (mask32_enabled))
-+      (x64_movzx (ExtMode.LQ) (put_in_gpr x)))
-+(rule 18 (lower (band $I64 (ishl _ x (u64_from_iconst k)) (u64_from_iconst mask)))
++;; a 64-bit value that is shifted left with one 32-bit shift.
++(rule 19 (lower (band $I64 (ishl _ x (u64_from_iconst k)) (u64_from_iconst mask)))
 +      (if-let amt (shl32_amount k mask))
 +      (x64_shl $I32 (put_in_gpr x) (Imm8Gpr.Imm8 amt)))
-+(decl pure mask32_enabled () bool)
-+(extern constructor mask32_enabled mask32_enabled)
 +(decl pure partial shl32_amount (u64 u64) u8)
 +(extern constructor shl32_amount shl32_amount)
 +
@@ -107,10 +101,10 @@ index 043f3755..9bd9de23 100644
  
  ;; `{i,b}64` and smaller.
 diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
-index cf6310bd..8dd67986 100644
+index 3a5aedfb..a1dec4d0 100644
 --- a/cranelift/codegen/src/isa/x64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
-@@ -285,10 +285,33 @@ pub(crate) fn lower_branch(
+@@ -285,10 +285,29 @@ pub(crate) fn lower_branch(
      generated_code::constructor_lower_branch(&mut isle_ctx, branch, &targets)
  }
  
@@ -129,10 +123,6 @@ index cf6310bd..8dd67986 100644
      isle_lower_prelude_methods!();
      isle_assembler_methods!();
  
-+    fn mask32_enabled(&mut self) -> bool {
-+        mask32_enabled()
-+    }
-+
 +    /// greent patch: `k`, when `(x << k) & mask` is the low 32 bits of `x << k`.
 +    fn shl32_amount(&mut self, k: u64, mask: u64) -> Option<u8> {
 +        if !mask32_enabled() || !(1..32).contains(&k) {
@@ -257,7 +247,7 @@ index 00000000..2d3fadc3
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/mask32.clif b/cranelift/filetests/filetests/isa/x64/mask32.clif
 new file mode 100644
-index 00000000..d4139c15
+index 00000000..a558b2e1
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/mask32.clif
 @@ -0,0 +1,129 @@
@@ -276,14 +266,14 @@ index 00000000..d4139c15
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   leaq (%rdi, %rdi), %rsi
-+;   movl %esi, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea rsi, ptr [rdi+rdi*1]
++;   mov eax, esi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -306,14 +296,14 @@ index 00000000..d4139c15
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq %rdi, %rax
-+;   shll $0x7, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rax, rdi
++;   shl eax, 0x7
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -336,14 +326,14 @@ index 00000000..d4139c15
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq %rdi, %rax
-+;   shll $0x7, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rax, rdi
++;   shl eax, 0x7
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -366,15 +356,15 @@ index 00000000..d4139c15
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   shlq $0x7, %rdi
-+;   movq %rdi, %rax
-+;   andq (%rip), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   shl rdi, 0x7
++;   mov rax, rdi
++;   and rax, qword ptr [rip]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

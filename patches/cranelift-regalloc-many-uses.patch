@@ -1,5 +1,5 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index dafa3ac..880ea68 100644
+index dafa3ac0..880ea684 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -345,7 +345,13 @@ impl<'a, F: Function> Env<'a, F> {

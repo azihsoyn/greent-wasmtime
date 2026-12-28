@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index c059386..f4891ed 100644
+index a46785f1..511681d4 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5566,7 +5566,7 @@
+@@ -5600,7 +5600,7 @@
  (rule 6 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst (imm12_from_u64 c)))
    (CondResult.Cond (cmp_imm (operand_size ty) rn c) (cond_code cond)))
  
@@ -12,7 +12,7 @@ index c059386..f4891ed 100644
  ;; wasm, which has no overflow flag, says it) as `adds` and `b.vs`; the `adds`
  ;; also gives `s` when nothing else needs it computed.
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 684299e..9a5bafe 100644
+index 684299e3..9a5bafe8 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -1219,10 +1219,10 @@ fn ccmp_enabled() -> bool {

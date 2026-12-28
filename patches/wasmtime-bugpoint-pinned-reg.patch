@@ -1,5 +1,5 @@
 diff --git a/cranelift/src/bugpoint.rs b/cranelift/src/bugpoint.rs
-index 1a661d2..b3b4083 100644
+index 1a661d2b..b3b40838 100644
 --- a/cranelift/src/bugpoint.rs
 +++ b/cranelift/src/bugpoint.rs
 @@ -590,7 +590,9 @@ impl Mutator for RemoveUnusedEntities {

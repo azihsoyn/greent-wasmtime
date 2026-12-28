@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
-index 843606e..87dd721 100644
+index f0d56ecc..e37c8c70 100644
 --- a/cranelift/codegen/src/context.rs
 +++ b/cranelift/codegen/src/context.rs
-@@ -190,6 +190,14 @@ impl Context {
+@@ -198,6 +198,14 @@ impl Context {
          self.eliminate_unreachable_code(isa)?;
          self.remove_constant_phis(isa)?;
  
@@ -17,20 +17,9 @@ index 843606e..87dd721 100644
          self.func.dfg.resolve_all_aliases();
  
          if opt_level != OptLevel::None {
-diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
-index d05d5e4..11883a6 100644
---- a/cranelift/codegen/src/lib.rs
-+++ b/cranelift/codegen/src/lib.rs
-@@ -88,6 +88,7 @@ mod context;
- mod ctxhash;
- mod egraph;
- mod inst_predicates;
-+mod jump_thread;
- mod isle_prelude;
- mod nan_canonicalization;
- mod opts;
 diff --git a/cranelift/codegen/src/jump_thread.rs b/cranelift/codegen/src/jump_thread.rs
 new file mode 100644
+index 00000000..6c6456f3
 --- /dev/null
 +++ b/cranelift/codegen/src/jump_thread.rs
 @@ -0,0 +1,276 @@
@@ -310,3 +299,15 @@ new file mode 100644
 +    }
 +    changed
 +}
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index 8c3da747..95dd6bd8 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -88,6 +88,7 @@ mod context;
+ mod ctxhash;
+ mod egraph;
+ mod inst_predicates;
++mod jump_thread;
+ mod isle_prelude;
+ mod nan_canonicalization;
+ mod opts;

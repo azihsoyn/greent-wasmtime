@@ -1,32 +1,32 @@
 diff --git a/cranelift/codegen/src/isa/x64/inst/emit.rs b/cranelift/codegen/src/isa/x64/inst/emit.rs
-index ed931c33..838a7b4a 100644
+index 531ad45a..be4fe970 100644
 --- a/cranelift/codegen/src/isa/x64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/emit.rs
-@@ -2189,7 +2189,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+@@ -2177,7 +2177,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
              m32,
              sink,
-             |dst, amode, s| leal_rm::<R>::new(dst, amode).encode(s),
--            |dst, simm32, s| addl_mi::<R>::new(dst, simm32.cast_unsigned()).encode(s),
+             |dst, amode, s| lea_rm32::<R>::new(dst, amode).encode(s),
+-            |dst, simm32, s| add_mi32::<R>::new(dst, simm32.cast_unsigned()).encode(s),
 +            |dst, simm32, s| match i8::try_from(simm32) {
-+                Ok(simm8) if short_add_enabled() => addl_mi_sxb::<R>::new(dst, simm8).encode(s),
-+                _ => addl_mi::<R>::new(dst, simm32.cast_unsigned()).encode(s),
++                Ok(simm8) if short_add_enabled() => add_mi32_sxb::<R>::new(dst, simm8).encode(s),
++                _ => add_mi32::<R>::new(dst, simm32.cast_unsigned()).encode(s),
 +            },
-             |dst, reg, s| addl_rm::<R>::new(dst, reg).encode(s),
+             |dst, reg, s| add_rm32::<R>::new(dst, reg).encode(s),
          ),
-         Inst::leaq_rm(leaq_rm { r64, m64 }) => emit_lea(
-@@ -2197,7 +2200,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+         Inst::lea_rm64(lea_rm64 { r64, m64 }) => emit_lea(
+@@ -2185,7 +2188,10 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
              m64,
              sink,
-             |dst, amode, s| leaq_rm::<R>::new(dst, amode).encode(s),
--            |dst, simm32, s| addq_mi_sxl::<R>::new(dst, simm32).encode(s),
+             |dst, amode, s| lea_rm64::<R>::new(dst, amode).encode(s),
+-            |dst, simm32, s| add_mi64_sxl::<R>::new(dst, simm32).encode(s),
 +            |dst, simm32, s| match i8::try_from(simm32) {
-+                Ok(simm8) if short_add_enabled() => addq_mi_sxb::<R>::new(dst, simm8).encode(s),
-+                _ => addq_mi_sxl::<R>::new(dst, simm32).encode(s),
++                Ok(simm8) if short_add_enabled() => add_mi64_sxb::<R>::new(dst, simm8).encode(s),
++                _ => add_mi64_sxl::<R>::new(dst, simm32).encode(s),
 +            },
-             |dst, reg, s| addq_rm::<R>::new(dst, reg).encode(s),
+             |dst, reg, s| add_rm64::<R>::new(dst, reg).encode(s),
          ),
  
-@@ -2207,6 +2213,19 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
+@@ -2195,6 +2201,19 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
      }
  }
  
@@ -47,10 +47,10 @@ index ed931c33..838a7b4a 100644
  /// Currently all candidate `iadd`s become an `lea` pseudo-instruction here but
  /// maximizing the use of `lea` is not necessarily optimal. The `lea`
 diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
-index cf4ceef1..104bdfc1 100644
+index cd4d5677..e15abc62 100644
 --- a/cranelift/codegen/src/isa/x64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
-@@ -1558,6 +1558,8 @@ impl MachInst for Inst {
+@@ -1570,6 +1570,8 @@ impl MachInst for Inst {
          }
      }
  
@@ -59,7 +59,7 @@ index cf4ceef1..104bdfc1 100644
      fn function_alignment() -> FunctionAlignment {
          FunctionAlignment {
              minimum: 1,
-@@ -1803,4 +1805,22 @@ impl MachInstLabelUse for LabelUse {
+@@ -1827,4 +1829,22 @@ impl MachInstLabelUse for LabelUse {
              _ => None,
          }
      }
@@ -542,100 +542,8 @@ index 89b585f5..7d42395e 100644
          Ok(EmitResult {
              buffer: text.finish(&self.constants, ctrl_plane),
              constants,
-diff --git a/cranelift/filetests/filetests/isa/x64/cmp-mem-bug.clif b/cranelift/filetests/filetests/isa/x64/cmp-mem-bug.clif
-index 64c22d23..60862c0f 100644
---- a/cranelift/filetests/filetests/isa/x64/cmp-mem-bug.clif
-+++ b/cranelift/filetests/filetests/isa/x64/cmp-mem-bug.clif
-@@ -81,9 +81,9 @@ block0(v0: f64, v1: i64):
- ;   movzbq %r10b, %rax
- ;   ucomisd %xmm1, %xmm0
- ;   movdqa %xmm0, %xmm1
--;   jnp 0x2c
-+;   jnp 0x28
- ;   movaps %xmm1, %xmm0
--;   je 0x35
-+;   je 0x2d
- ;   movaps %xmm1, %xmm0
- ;   movq %rbp, %rsp
- ;   popq %rbp
-diff --git a/cranelift/filetests/filetests/isa/x64/cold-blocks.clif b/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
-index fc77e81a..e1141aa1 100644
---- a/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
-+++ b/cranelift/filetests/filetests/isa/x64/cold-blocks.clif
-@@ -37,13 +37,13 @@ block2:
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   testl %edi, %edi
--;   je 0x14
--; block2: ; offset 0xc
-+;   je 0xd
-+; block2: ; offset 0x8
- ;   movq %rdi, %rax
--;   jmp 0x19
--; block3: ; offset 0x14
-+;   jmp 0x12
-+; block3: ; offset 0xd
- ;   movl $0x61, %eax
--; block4: ; offset 0x19
-+; block4: ; offset 0x12
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -83,17 +83,16 @@ block2 cold:
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   testl %edi, %edi
--;   je 0x14
--; block2: ; offset 0xc
-+;   je 0x10
-+; block2: ; offset 0x8
- ;   movq %rdi, %rax
--; block3: ; offset 0xf
-+; block3: ; offset 0xb
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block4: ; offset 0x14
-+; block4: ; offset 0x10
- ;   movl $0x61, %eax
--;   jmp 0xf
--
-+;   jmp 0xb
- 
- ;; The edge `block1 -> block3` is a critical edge (`block1` has multiple
- ;; successors and `block3` has multiple predecessors) so it gets split into its
-@@ -148,21 +147,21 @@ block4 cold:
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   testl %edi, %edi
--;   jne 0x19
--; block2: ; offset 0xc
-+;   jne 0x15
-+; block2: ; offset 0x8
- ;   movq %rsi, %rax
- ;   movq %rdx, %rsi
--; block3: ; offset 0x12
-+; block3: ; offset 0xe
- ;   subl %esi, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block4: ; offset 0x19
-+; block4: ; offset 0x15
- ;   testl %edi, %edi
--;   je 0x29
--; block5: ; offset 0x21
-+;   je 0x1e
-+; block5: ; offset 0x19
- ;   movq %rdx, %rax
--;   jmp 0x12
--; block6: ; offset 0x29
-+;   jmp 0xe
-+; block6: ; offset 0x1e
- ;   ud2 ; trap: user1
- 
 diff --git a/cranelift/filetests/filetests/isa/x64/conditional-values.clif b/cranelift/filetests/filetests/isa/x64/conditional-values.clif
-index 24f048c1..9ccff9ee 100644
+index 303928df..6b2d968f 100644
 --- a/cranelift/filetests/filetests/isa/x64/conditional-values.clif
 +++ b/cranelift/filetests/filetests/isa/x64/conditional-values.clif
 @@ -64,13 +64,13 @@ block2:
@@ -707,7 +615,7 @@ index 24f048c1..9ccff9ee 100644
  ;   movq %rbp, %rsp
  ;   popq %rbp
 diff --git a/cranelift/filetests/filetests/isa/x64/crit-edge.clif b/cranelift/filetests/filetests/isa/x64/crit-edge.clif
-index b6480744..b4339280 100644
+index 336b592e..6a564361 100644
 --- a/cranelift/filetests/filetests/isa/x64/crit-edge.clif
 +++ b/cranelift/filetests/filetests/isa/x64/crit-edge.clif
 @@ -60,25 +60,25 @@ function %f(i32) -> i32 {
@@ -748,7 +656,7 @@ index b6480744..b4339280 100644
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/div-checks.clif b/cranelift/filetests/filetests/isa/x64/div-checks.clif
-index df7e381b..564e868b 100644
+index e548bade..5d885070 100644
 --- a/cranelift/filetests/filetests/isa/x64/div-checks.clif
 +++ b/cranelift/filetests/filetests/isa/x64/div-checks.clif
 @@ -32,9 +32,9 @@ block0(v0: i8, v1: i8):
@@ -800,7 +708,7 @@ index df7e381b..564e868b 100644
  ;   movq %rdx, %rax
  ;   movq %rbp, %rsp
 diff --git a/cranelift/filetests/filetests/isa/x64/f64-branches-avx.clif b/cranelift/filetests/filetests/isa/x64/f64-branches-avx.clif
-index 3ec8899a..44e1f6e2 100644
+index 5e64d8dc..1fafcd17 100644
 --- a/cranelift/filetests/filetests/isa/x64/f64-branches-avx.clif
 +++ b/cranelift/filetests/filetests/isa/x64/f64-branches-avx.clif
 @@ -38,14 +38,14 @@ block2:
@@ -841,585 +749,13 @@ index 3ec8899a..44e1f6e2 100644
  ;   movl $1, %eax
  ;   movq %rbp, %rsp
  ;   popq %rbp
-diff --git a/cranelift/filetests/filetests/isa/x64/fcvt-small.clif b/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
-index d49cea1d..82d532a8 100644
---- a/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
-+++ b/cranelift/filetests/filetests/isa/x64/fcvt-small.clif
-@@ -28,20 +28,20 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x39
-+;   jno 0x35
- ;   ucomiss %xmm0, %xmm0
--;   jp 0x52
-+;   jp 0x4e
- ;   movl $0xcf000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jb 0x54
-+;   jb 0x50
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jb 0x56
-+;   jb 0x52
- ;   cmpl $0xff, %eax
--;   jg 0x58
-+;   jg 0x54
- ;   cmpl $0, %eax
--;   jl 0x5a
-+;   jl 0x56
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -77,20 +77,20 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x39
-+;   jno 0x35
- ;   ucomiss %xmm0, %xmm0
--;   jp 0x50
-+;   jp 0x4c
- ;   movl $0xcf000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jb 0x52
-+;   jb 0x4e
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jb 0x54
-+;   jb 0x50
- ;   cmpl $0x7f, %eax
--;   jg 0x56
-+;   jg 0x52
- ;   cmpl $-0x80, %eax
--;   jl 0x58
-+;   jl 0x54
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -129,14 +129,14 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x33
-+;   jno 0x24
- ;   ucomiss %xmm0, %xmm0
--;   jnp 0x21
-+;   jnp 0x16
- ;   xorl %eax, %eax
--;   jmp 0x33
-+;   jmp 0x24
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jae 0x33
-+;   jae 0x24
- ;   movl $0x7fffffff, %eax
- ;   movl $0xff, %esi
- ;   cmpl $0xff, %eax
-@@ -176,14 +176,14 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x33
-+;   jno 0x24
- ;   ucomiss %xmm0, %xmm0
--;   jnp 0x21
-+;   jnp 0x16
- ;   xorl %eax, %eax
--;   jmp 0x33
-+;   jmp 0x24
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jae 0x33
-+;   jae 0x24
- ;   movl $0x7fffffff, %eax
- ;   movl $0x7f, %esi
- ;   cmpl $0x7f, %eax
-@@ -221,20 +221,20 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x42
-+;   jno 0x3e
- ;   ucomisd %xmm0, %xmm0
--;   jp 0x5b
-+;   jp 0x57
- ;   movabsq $13970166044105375744, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jbe 0x5d
-+;   jbe 0x59
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jb 0x5f
-+;   jb 0x5b
- ;   cmpl $0xffff, %eax
--;   jg 0x61
-+;   jg 0x5d
- ;   cmpl $0, %eax
--;   jl 0x63
-+;   jl 0x5f
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -270,20 +270,20 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x42
-+;   jno 0x3e
- ;   ucomisd %xmm0, %xmm0
--;   jp 0x5d
-+;   jp 0x59
- ;   movabsq $13970166044105375744, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jbe 0x5f
-+;   jbe 0x5b
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jb 0x61
-+;   jb 0x5d
- ;   cmpl $0x7fff, %eax
--;   jg 0x63
-+;   jg 0x5f
- ;   cmpl $0xffff8000, %eax
--;   jl 0x65
-+;   jl 0x61
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -322,14 +322,14 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x35
-+;   jno 0x26
- ;   ucomisd %xmm0, %xmm0
--;   jnp 0x22
-+;   jnp 0x17
- ;   xorl %eax, %eax
--;   jmp 0x35
-+;   jmp 0x26
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jae 0x35
-+;   jae 0x26
- ;   movl $0x7fffffff, %eax
- ;   movl $0xffff, %esi
- ;   cmpl $0xffff, %eax
-@@ -369,14 +369,14 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x35
-+;   jno 0x26
- ;   ucomisd %xmm0, %xmm0
--;   jnp 0x22
-+;   jnp 0x17
- ;   xorl %eax, %eax
--;   jmp 0x35
-+;   jmp 0x26
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jae 0x35
-+;   jae 0x26
- ;   movl $0x7fffffff, %eax
- ;   movl $0x7fff, %esi
- ;   cmpl $0x7fff, %eax
-diff --git a/cranelift/filetests/filetests/isa/x64/fcvt.clif b/cranelift/filetests/filetests/isa/x64/fcvt.clif
-index cca1d280..a933644e 100644
---- a/cranelift/filetests/filetests/isa/x64/fcvt.clif
-+++ b/cranelift/filetests/filetests/isa/x64/fcvt.clif
-@@ -310,9 +310,9 @@ block0(v0: i8, v1: i16, v2: i32, v3: i64):
- ;   movl %edx, %eax
- ;   cvtsi2ssq %rax, %xmm2
- ;   cmpq $0, %rcx
--;   jl 0x3a
-+;   jl 0x33
- ;   cvtsi2ssq %rcx, %xmm3
--;   jmp 0x54
-+;   jmp 0x4d
- ;   movq %rcx, %rdx
- ;   shrq $1, %rdx
- ;   movq %rcx, %rax
-@@ -438,17 +438,17 @@ block0(v0: f32):
- ;   movl $0x4f000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jae 0x2b
--;   jp 0x49
-+;   jae 0x23
-+;   jp 0x41
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $0, %eax
--;   jge 0x44
-+;   jge 0x3c
- ;   ud2 ; trap: int_ovf
- ;   movaps %xmm0, %xmm4
- ;   subss %xmm3, %xmm4
- ;   cvttss2si %xmm4, %eax
- ;   cmpl $0, %eax
--;   jl 0x4b
-+;   jl 0x43
- ;   addl $0x80000000, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -479,17 +479,17 @@ block0(v0: f32):
- ;   movl $0x5f000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jae 0x2d
--;   jp 0x55
-+;   jae 0x25
-+;   jp 0x4d
- ;   cvttss2si %xmm0, %rax
- ;   cmpq $0, %rax
--;   jge 0x50
-+;   jge 0x48
- ;   ud2 ; trap: int_ovf
- ;   movaps %xmm0, %xmm4
- ;   subss %xmm3, %xmm4
- ;   cvttss2si %xmm4, %rax
- ;   cmpq $0, %rax
--;   jl 0x57
-+;   jl 0x4f
- ;   movabsq $9223372036854775808, %rsi
- ;   addq %rsi, %rax
- ;   movq %rbp, %rsp
-@@ -521,17 +521,17 @@ block0(v0: f64):
- ;   movabsq $0x41e0000000000000, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jae 0x32
--;   jp 0x50
-+;   jae 0x2a
-+;   jp 0x48
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $0, %eax
--;   jge 0x4b
-+;   jge 0x43
- ;   ud2 ; trap: int_ovf
- ;   movaps %xmm0, %xmm4
- ;   subsd %xmm3, %xmm4
- ;   cvttsd2si %xmm4, %eax
- ;   cmpl $0, %eax
--;   jl 0x52
-+;   jl 0x4a
- ;   addl $0x80000000, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -562,17 +562,17 @@ block0(v0: f64):
- ;   movabsq $0x43e0000000000000, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jae 0x34
--;   jp 0x5c
-+;   jae 0x2c
-+;   jp 0x54
- ;   cvttsd2si %xmm0, %rax
- ;   cmpq $0, %rax
--;   jge 0x57
-+;   jge 0x4f
- ;   ud2 ; trap: int_ovf
- ;   movaps %xmm0, %xmm4
- ;   subsd %xmm3, %xmm4
- ;   cvttsd2si %xmm4, %rax
- ;   cmpq $0, %rax
--;   jl 0x5e
-+;   jl 0x56
- ;   movabsq $9223372036854775808, %rsi
- ;   addq %rsi, %rax
- ;   movq %rbp, %rsp
-@@ -604,22 +604,22 @@ block0(v0: f32):
- ;   movl $0x4f000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jae 0x37
--;   jnp 0x23
-+;   jae 0x25
-+;   jnp 0x18
- ;   xorl %eax, %eax
--;   jmp 0x5a
-+;   jmp 0x41
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $0, %eax
--;   jge 0x5a
-+;   jge 0x41
- ;   xorl %eax, %eax
--;   jmp 0x5a
-+;   jmp 0x41
- ;   movaps %xmm0, %xmm4
- ;   subss %xmm3, %xmm4
- ;   cvttss2si %xmm4, %eax
- ;   cmpl $0, %eax
--;   jge 0x55
-+;   jge 0x3c
- ;   movl $0xffffffff, %eax
--;   jmp 0x5a
-+;   jmp 0x41
- ;   addl $0x80000000, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -648,22 +648,22 @@ block0(v0: f32):
- ;   movl $0x5f000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jae 0x3b
--;   jnp 0x24
-+;   jae 0x29
-+;   jnp 0x19
- ;   xorq %rax, %rax
--;   jmp 0x6a
-+;   jmp 0x51
- ;   cvttss2si %xmm0, %rax
- ;   cmpq $0, %rax
--;   jge 0x6a
-+;   jge 0x51
- ;   xorq %rax, %rax
--;   jmp 0x6a
-+;   jmp 0x51
- ;   movaps %xmm0, %xmm4
- ;   subss %xmm3, %xmm4
- ;   cvttss2si %xmm4, %rax
- ;   cmpq $0, %rax
--;   jge 0x5d
-+;   jge 0x44
- ;   movq $18446744073709551615, %rax
--;   jmp 0x6a
-+;   jmp 0x51
- ;   movabsq $9223372036854775808, %rsi
- ;   addq %rsi, %rax
- ;   movq %rbp, %rsp
-@@ -693,22 +693,22 @@ block0(v0: f64):
- ;   movabsq $0x41e0000000000000, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jae 0x3e
--;   jnp 0x2a
-+;   jae 0x2c
-+;   jnp 0x1f
- ;   xorl %eax, %eax
--;   jmp 0x61
-+;   jmp 0x48
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $0, %eax
--;   jge 0x61
-+;   jge 0x48
- ;   xorl %eax, %eax
--;   jmp 0x61
-+;   jmp 0x48
- ;   movaps %xmm0, %xmm4
- ;   subsd %xmm3, %xmm4
- ;   cvttsd2si %xmm4, %eax
- ;   cmpl $0, %eax
--;   jge 0x5c
-+;   jge 0x43
- ;   movl $0xffffffff, %eax
--;   jmp 0x61
-+;   jmp 0x48
- ;   addl $0x80000000, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -737,22 +737,22 @@ block0(v0: f64):
- ;   movabsq $0x43e0000000000000, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jae 0x42
--;   jnp 0x2b
-+;   jae 0x30
-+;   jnp 0x20
- ;   xorq %rax, %rax
--;   jmp 0x71
-+;   jmp 0x58
- ;   cvttsd2si %xmm0, %rax
- ;   cmpq $0, %rax
--;   jge 0x71
-+;   jge 0x58
- ;   xorq %rax, %rax
--;   jmp 0x71
-+;   jmp 0x58
- ;   movaps %xmm0, %xmm4
- ;   subsd %xmm3, %xmm4
- ;   cvttsd2si %xmm4, %rax
- ;   cmpq $0, %rax
--;   jge 0x64
-+;   jge 0x4b
- ;   movq $18446744073709551615, %rax
--;   jmp 0x71
-+;   jmp 0x58
- ;   movabsq $9223372036854775808, %rsi
- ;   addq %rsi, %rax
- ;   movq %rbp, %rsp
-@@ -781,16 +781,16 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x39
-+;   jno 0x35
- ;   ucomiss %xmm0, %xmm0
--;   jp 0x3e
-+;   jp 0x3a
- ;   movl $0xcf000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jb 0x40
-+;   jb 0x3c
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jb 0x42
-+;   jb 0x3e
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -820,16 +820,16 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %rax
- ;   cmpq $1, %rax
--;   jno 0x3b
-+;   jno 0x37
- ;   ucomiss %xmm0, %xmm0
--;   jp 0x40
-+;   jp 0x3c
- ;   movl $0xdf000000, %esi
- ;   movd %esi, %xmm3
- ;   ucomiss %xmm3, %xmm0
--;   jb 0x42
-+;   jb 0x3e
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jb 0x44
-+;   jb 0x40
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -859,16 +859,16 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x42
-+;   jno 0x3e
- ;   ucomisd %xmm0, %xmm0
--;   jp 0x47
-+;   jp 0x43
- ;   movabsq $13970166044105375744, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jbe 0x49
-+;   jbe 0x45
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jb 0x4b
-+;   jb 0x47
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -898,16 +898,16 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %rax
- ;   cmpq $1, %rax
--;   jno 0x44
-+;   jno 0x40
- ;   ucomisd %xmm0, %xmm0
--;   jp 0x49
-+;   jp 0x45
- ;   movabsq $14114281232179134464, %rsi
- ;   movq %rsi, %xmm3
- ;   ucomisd %xmm3, %xmm0
--;   jb 0x4b
-+;   jb 0x47
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jb 0x4d
-+;   jb 0x49
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -937,14 +937,14 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x33
-+;   jno 0x24
- ;   ucomiss %xmm0, %xmm0
--;   jnp 0x21
-+;   jnp 0x16
- ;   xorl %eax, %eax
--;   jmp 0x33
-+;   jmp 0x24
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jae 0x33
-+;   jae 0x24
- ;   movl $0x7fffffff, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -972,14 +972,14 @@ block0(v0: f32):
- ; block1: ; offset 0x4
- ;   cvttss2si %xmm0, %rax
- ;   cmpq $1, %rax
--;   jno 0x3b
-+;   jno 0x2c
- ;   ucomiss %xmm0, %xmm0
--;   jnp 0x24
-+;   jnp 0x19
- ;   xorq %rax, %rax
--;   jmp 0x3b
-+;   jmp 0x2c
- ;   xorpd %xmm3, %xmm3
- ;   ucomiss %xmm0, %xmm3
--;   jae 0x3b
-+;   jae 0x2c
- ;   movabsq $0x7fffffffffffffff, %rax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -1007,14 +1007,14 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %eax
- ;   cmpl $1, %eax
--;   jno 0x35
-+;   jno 0x26
- ;   ucomisd %xmm0, %xmm0
--;   jnp 0x22
-+;   jnp 0x17
- ;   xorl %eax, %eax
--;   jmp 0x35
-+;   jmp 0x26
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jae 0x35
-+;   jae 0x26
- ;   movl $0x7fffffff, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -1042,14 +1042,14 @@ block0(v0: f64):
- ; block1: ; offset 0x4
- ;   cvttsd2si %xmm0, %rax
- ;   cmpq $1, %rax
--;   jno 0x3d
-+;   jno 0x2e
- ;   ucomisd %xmm0, %xmm0
--;   jnp 0x25
-+;   jnp 0x1a
- ;   xorq %rax, %rax
--;   jmp 0x3d
-+;   jmp 0x2e
- ;   xorpd %xmm3, %xmm3
- ;   ucomisd %xmm0, %xmm3
--;   jae 0x3d
-+;   jae 0x2e
- ;   movabsq $0x7fffffffffffffff, %rax
- ;   movq %rbp, %rsp
- ;   popq %rbp
 diff --git a/cranelift/filetests/filetests/isa/x64/i128-shift-amount-bt-bzhi.clif b/cranelift/filetests/filetests/isa/x64/i128-shift-amount-bt-bzhi.clif
-index 43b3eaa7..65c73215 100644
+index f37a169a..d13a1fac 100644
 --- a/cranelift/filetests/filetests/isa/x64/i128-shift-amount-bt-bzhi.clif
 +++ b/cranelift/filetests/filetests/isa/x64/i128-shift-amount-bt-bzhi.clif
 @@ -45,13 +45,13 @@ block2:
  ; block1: ; offset 0x4
- ;   xorq %r8, %r8
+ ;   xorl %r8d, %r8d
  ;   btq %rsi, %rdi
 -;   jb 0x18
 -; block2: ; offset 0x11
@@ -1434,217 +770,8 @@ index 43b3eaa7..65c73215 100644
  ;   movl $1, %eax
  ;   movq %rbp, %rsp
  ;   popq %rbp
-diff --git a/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif b/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
-index d0ffc35a..04ac61f6 100644
---- a/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
-+++ b/cranelift/filetests/filetests/isa/x64/iadd_isub_bor_bxor_brif.clif
-@@ -74,22 +74,22 @@ block5:
- ; block1: ; offset 0x4
- ;   movq %rdi, %r10
- ;   addl %esi, %r10d
--;   je 0x28
--; block2: ; offset 0x10
-+;   je 0x18
-+; block2: ; offset 0xc
- ;   subl %edx, %edi
--;   je 0x28
--; block3: ; offset 0x18
-+;   je 0x18
-+; block3: ; offset 0x10
- ;   orl %ecx, %esi
--;   je 0x28
--; block4: ; offset 0x20
-+;   je 0x18
-+; block4: ; offset 0x14
- ;   xorl %ecx, %edx
--;   jne 0x32
--; block5: ; offset 0x28
-+;   jne 0x22
-+; block5: ; offset 0x18
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block6: ; offset 0x32
-+; block6: ; offset 0x22
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -146,17 +146,17 @@ block3:
- ; block1: ; offset 0x4
- ;   addl %esi, %edi
- ;   testb %dil, %dil
--;   je 0x1a
--; block2: ; offset 0xf
-+;   je 0x12
-+; block2: ; offset 0xb
- ;   addl %ecx, %edx
- ;   testw %dx, %dx
--;   jne 0x24
--; block3: ; offset 0x1a
-+;   jne 0x1c
-+; block3: ; offset 0x12
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block4: ; offset 0x24
-+; block4: ; offset 0x1c
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -200,13 +200,13 @@ block2:
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   addq $-1, %rdi
--;   jne 0x18
--; block2: ; offset 0xe
-+;   jne 0x14
-+; block2: ; offset 0xa
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x18
-+; block3: ; offset 0x14
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -251,13 +251,13 @@ block2:
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
- ;   orl %esi, %edi
--;   je 0x16
--; block2: ; offset 0xc
-+;   je 0x12
-+; block2: ; offset 0x8
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x16
-+; block3: ; offset 0x12
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -302,13 +302,13 @@ block2:
- ; block1: ; offset 0x4
- ;   movq %rdi, %rax
- ;   addl %esi, %eax
--;   jne 0x19
--; block2: ; offset 0xf
-+;   jne 0x15
-+; block2: ; offset 0xb
- ;   movl $7, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x19
-+; block3: ; offset 0x15
- ;   imull %edi, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -357,7 +357,7 @@ block2:
- ;   addq %rdi, %rax
- ;   subq $1, %rdi
- ;   jne 7
--; block3: ; offset 0x14
-+; block3: ; offset 0x10
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -406,13 +406,13 @@ block2:
- ;   orq %rsi, %r8
- ;   movq %r8, (%rdx) ; trap: heap_oob
- ;   orq %rsi, %rdi
--;   jne 0x20
--; block2: ; offset 0x16
-+;   jne 0x1c
-+; block2: ; offset 0x12
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x20
-+; block3: ; offset 0x1c
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -472,16 +472,16 @@ block3:
- ;   xorl %esi, %r8d
- ;   movl %r8d, (%rcx) ; trap: heap_oob
- ;   testl %edx, %edx
--;   je 0x27
--; block2: ; offset 0x15
-+;   je 0x1f
-+; block2: ; offset 0x11
- ;   xorl %esi, %edi
--;   jne 0x27
--; block3: ; offset 0x1d
-+;   jne 0x1f
-+; block3: ; offset 0x15
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block4: ; offset 0x27
-+; block4: ; offset 0x1f
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -534,13 +534,13 @@ block2:
- ;   cmovnel %edx, %ecx
- ;   movl %ecx, (%r8) ; trap: heap_oob
- ;   orl %esi, %edi
--;   jne 0x22
--; block2: ; offset 0x18
-+;   jne 0x1e
-+; block2: ; offset 0x14
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x22
-+; block3: ; offset 0x1e
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -651,13 +651,13 @@ block2:
- ; block1: ; offset 0x4
- ;   addl %edi, %esi
- ;   testl %esi, %esi
--;   jl 0x18
--; block2: ; offset 0xe
-+;   jl 0x14
-+; block2: ; offset 0xa
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x18
-+; block3: ; offset 0x14
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
-@@ -706,13 +706,13 @@ block2:
- ;   orq %rdx, %rdi
- ;   orq %rcx, %rsi
- ;   orq %rsi, %rdi
--;   jne 0x1d
--; block2: ; offset 0x13
-+;   jne 0x19
-+; block2: ; offset 0xf
- ;   movl $2, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
--; block3: ; offset 0x1d
-+; block3: ; offset 0x19
- ;   movl $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
 diff --git a/cranelift/filetests/filetests/isa/x64/lea-shared-iadd.clif b/cranelift/filetests/filetests/isa/x64/lea-shared-iadd.clif
-index 621a931a..18c19b21 100644
+index 480ac16c..fac28b13 100644
 --- a/cranelift/filetests/filetests/isa/x64/lea-shared-iadd.clif
 +++ b/cranelift/filetests/filetests/isa/x64/lea-shared-iadd.clif
 @@ -67,7 +67,7 @@ block2:
@@ -1657,10 +784,30 @@ index 621a931a..18c19b21 100644
  ;   movq %rbp, %rsp
  ;   popq %rbp
 diff --git a/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif b/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
-index 4cabb62f..22adfdea 100644
+index 0adef75e..cb0c568c 100644
 --- a/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
 +++ b/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
-@@ -87,13 +87,13 @@ block3(v6: i32):
+@@ -24,7 +24,8 @@ block0(v0: i32):
+ ;   push rbp
+ ;   mov rbp, rsp
+ ; block0:
+-;   imul eax, edi, 0xa
++;   lea eax, ptr [rdi+rdi*4]
++;   shl eax, 0x1
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -34,7 +35,8 @@ block0(v0: i32):
+ ;   pushq %rbp
+ ;   movq %rsp, %rbp
+ ; block1: ; offset 0x4
+-;   imull $0xa, %edi, %eax
++;   leal (%rdi, %rdi, 4), %eax
++;   shll $1, %eax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -85,13 +87,13 @@ block3(v6: i32):
  ; block1: ; offset 0x4
  ;   xorl %eax, %eax
  ;   testl %edi, %edi
@@ -1680,61 +827,65 @@ index 4cabb62f..22adfdea 100644
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-rotate.clif b/cranelift/filetests/filetests/isa/x64/loop-rotate.clif
-index fc603316..add60548 100644
+index 71d1467d..afe229e2 100644
 --- a/cranelift/filetests/filetests/isa/x64/loop-rotate.clif
 +++ b/cranelift/filetests/filetests/isa/x64/loop-rotate.clif
-@@ -50,15 +50,15 @@ block3:
+@@ -49,16 +49,16 @@ block3:
+ ;   pushq %rbp
  ;   movq %rsp, %rbp
  ; block1: ; offset 0x4
- ;   xorq %rax, %rax
+-;   xorq %rax, %rax
 -;   jmp 0x12
 -; block2: ; offset 0xc
-+;   jmp 0xf
-+; block2: ; offset 0x9
++;   xorl %eax, %eax
++;   jmp 0xe
++; block2: ; offset 0x8
  ;   addq %rsi, %rdi
  ;   addq %r10, %rax
 -; block3: ; offset 0x12
-+; block3: ; offset 0xf
++; block3: ; offset 0xe
  ;   movq (%rdi), %r10 ; trap: heap_oob
  ;   testq %r10, %r10
 -;   jne 0xc
 -; block4: ; offset 0x1e
-+;   jne 9
-+; block4: ; offset 0x17
++;   jne 8
++; block4: ; offset 0x16
  ;   movq %rbp, %rsp
  ;   popq %rbp
  ;   retq
-@@ -123,20 +123,20 @@ block5:
+@@ -122,21 +122,21 @@ block5:
+ ;   pushq %rbp
  ;   movq %rsp, %rbp
  ; block1: ; offset 0x4
- ;   xorq %rax, %rax
+-;   xorq %rax, %rax
 -;   jmp 0x1f
 -; block2: ; offset 0xc
-+;   jmp 0x18
-+; block2: ; offset 0x9
++;   xorl %eax, %eax
++;   jmp 0x17
++; block2: ; offset 0x8
  ;   addq %r8, %rax
 -; block3: ; offset 0xf
-+; block3: ; offset 0xc
++; block3: ; offset 0xb
  ;   movq 8(%r8), %r8 ; trap: heap_oob
  ;   testq %r8, %r8
 -;   jne 0xc
 -; block4: ; offset 0x1c
-+;   jne 9
-+; block4: ; offset 0x15
++;   jne 8
++; block4: ; offset 0x14
  ;   addq %rsi, %rdi
 -; block5: ; offset 0x1f
-+; block5: ; offset 0x18
++; block5: ; offset 0x17
  ;   movq (%rdi), %r8 ; trap: heap_oob
  ;   testq %r8, %r8
 -;   jne 0xf
 -; block6: ; offset 0x2b
-+;   jne 0xc
-+; block6: ; offset 0x20
++;   jne 0xb
++; block6: ; offset 0x1f
  ;   movq %rbp, %rsp
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif b/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
-index 3c90877b..2b7442de 100644
+index 3d1f7fe5..05541cb9 100644
 --- a/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
 +++ b/cranelift/filetests/filetests/isa/x64/loop-tail-first.clif
 @@ -70,21 +70,21 @@ block4:
@@ -1768,9 +919,57 @@ index 3c90877b..2b7442de 100644
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
-index 21d4a3ca..5ad11c43 100644
+index d3842a52..c79f56f8 100644
 --- a/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
 +++ b/cranelift/filetests/filetests/isa/x64/mul_overflow_flag_consumers.clif
+@@ -131,9 +131,9 @@ block0(v0: i64, v1: i64, v2: i64):
+ ;   mov r8, rdx
+ ;   imul rsi ;; implicit: rax, rdx
+ ;   mov rdx, r8
+-;   mov r8, rax
++;   mov rsi, rax
+ ;   mov rax, rdx
+-;   cmovo rax, r8
++;   cmovo rax, rsi
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -147,9 +147,9 @@ block0(v0: i64, v1: i64, v2: i64):
+ ;   movq %rdx, %r8
+ ;   imulq %rsi
+ ;   movq %r8, %rdx
+-;   movq %rax, %r8
++;   movq %rax, %rsi
+ ;   movq %rdx, %rax
+-;   cmovoq %r8, %rax
++;   cmovoq %rsi, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -169,9 +169,9 @@ block0(v0: i64, v1: i64, v2: i64):
+ ;   mov r8, rdx
+ ;   mul rsi ;; implicit: rax, rdx
+ ;   mov rdx, r8
+-;   mov r8, rax
++;   mov rsi, rax
+ ;   mov rax, rdx
+-;   cmovo rax, r8
++;   cmovo rax, rsi
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -185,9 +185,9 @@ block0(v0: i64, v1: i64, v2: i64):
+ ;   movq %rdx, %r8
+ ;   mulq %rsi
+ ;   movq %r8, %rdx
+-;   movq %rax, %r8
++;   movq %rax, %rsi
+ ;   movq %rdx, %rax
+-;   cmovoq %r8, %rax
++;   cmovoq %rsi, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
 @@ -232,13 +232,13 @@ block2:
  ;   movq %rdi, %rax
  ;   movq %rdx, %r8
@@ -1788,8 +987,86 @@ index 21d4a3ca..5ad11c43 100644
  ;   addl %eax, %eax
  ;   movq %rbp, %rsp
  ;   popq %rbp
+@@ -291,9 +291,8 @@ block0(v0: i64, v1: i32, v2: i64, v3: i64):
+ ;   mov dword ptr [rdi], eax
+ ;   mov rax, rsi
+ ;   imul r10d ;; implicit: eax, edx
+-;   mov rdx, r8
+ ;   mov rax, rcx
+-;   cmovo rax, rdx
++;   cmovo rax, r8
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -310,9 +309,8 @@ block0(v0: i64, v1: i32, v2: i64, v3: i64):
+ ;   movl %eax, (%rdi) ; trap: heap_oob
+ ;   movq %rsi, %rax
+ ;   imull %r10d
+-;   movq %r8, %rdx
+ ;   movq %rcx, %rax
+-;   cmovoq %rdx, %rax
++;   cmovoq %r8, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -334,14 +332,12 @@ block0(v0: i64, v1: i32, v2: i64):
+ ;   mov r10d, dword ptr [rdi]
+ ;   mov rax, rsi
+ ;   imul r10d ;; implicit: eax, edx
+-;   mov eax, eax
+-;   mov rdx, rax
++;   mov edx, eax
+ ;   mov rax, rsi
+ ;   mov rsi, rdx
+ ;   imul r10d ;; implicit: eax, edx
+ ;   mov rax, rsi
+-;   mov rdx, rcx
+-;   cmovo rax, rdx
++;   cmovo rax, rcx
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -355,14 +351,12 @@ block0(v0: i64, v1: i32, v2: i64):
+ ;   movl (%rdi), %r10d ; trap: heap_oob
+ ;   movq %rsi, %rax
+ ;   imull %r10d
+-;   movl %eax, %eax
+-;   movq %rax, %rdx
++;   movl %eax, %edx
+ ;   movq %rsi, %rax
+ ;   movq %rdx, %rsi
+ ;   imull %r10d
+ ;   movq %rsi, %rax
+-;   movq %rcx, %rdx
+-;   cmovoq %rdx, %rax
++;   cmovoq %rcx, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+@@ -382,9 +376,8 @@ block0(v0: i64, v1: i32, v2: i64, v3: i64):
+ ;   mov rax, rsi
+ ;   mov r8, rdx
+ ;   imul dword ptr [rdi] ;; implicit: eax, edx
+-;   mov rdx, r8
+ ;   mov rax, rcx
+-;   cmovo rax, rdx
++;   cmovo rax, r8
+ ;   mov rsp, rbp
+ ;   pop rbp
+ ;   ret
+@@ -397,9 +390,8 @@ block0(v0: i64, v1: i32, v2: i64, v3: i64):
+ ;   movq %rsi, %rax
+ ;   movq %rdx, %r8
+ ;   imull (%rdi) ; trap: heap_oob
+-;   movq %r8, %rdx
+ ;   movq %rcx, %rax
+-;   cmovoq %rdx, %rax
++;   cmovoq %r8, %rax
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/select.clif b/cranelift/filetests/filetests/isa/x64/select.clif
-index cccb74df..07ffa9a0 100644
+index fe73cded..7d0a40c8 100644
 --- a/cranelift/filetests/filetests/isa/x64/select.clif
 +++ b/cranelift/filetests/filetests/isa/x64/select.clif
 @@ -91,7 +91,7 @@ block0(v0: i8, v1: f16, v2: f16):
@@ -1828,8 +1105,35 @@ index cccb74df..07ffa9a0 100644
  ;   movdqa %xmm6, %xmm0
  ;   movq %rbp, %rsp
  ;   popq %rbp
+@@ -738,7 +738,7 @@ block0(v0: f64, v1: f64, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   ucomisd %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   je 0x15
++;   je 0x11
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -769,7 +769,7 @@ block0(v0: f32, v1: f32, v2: f32, v3: f32):
+ ; block1: ; offset 0x4
+ ;   ucomiss %xmm1, %xmm0
+ ;   movdqa %xmm3, %xmm0
+-;   jne 0x14
++;   jne 0x10
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+@@ -800,7 +800,7 @@ block0(v0: f32, v1: f32, v2: f64, v3: f64):
+ ; block1: ; offset 0x4
+ ;   ucomiss %xmm0, %xmm1
+ ;   movdqa %xmm3, %xmm0
+-;   jbe 0x14
++;   jbe 0x10
+ ;   movaps %xmm2, %xmm0
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
 diff --git a/cranelift/filetests/filetests/isa/x64/srem.clif b/cranelift/filetests/filetests/isa/x64/srem.clif
-index 865caa74..0f67614d 100644
+index ee684fc4..00e64fb6 100644
 --- a/cranelift/filetests/filetests/isa/x64/srem.clif
 +++ b/cranelift/filetests/filetests/isa/x64/srem.clif
 @@ -27,9 +27,9 @@ block0(v0: i8, v1: i8):
@@ -1977,7 +1281,7 @@ index 905f55b9..436d12b2 100644
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/tighten.clif b/cranelift/filetests/filetests/isa/x64/tighten.clif
 new file mode 100644
-index 00000000..0d8a919d
+index 00000000..2f9a7336
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/tighten.clif
 @@ -0,0 +1,156 @@
@@ -2017,30 +1321,30 @@ index 00000000..0d8a919d
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq 8(%rdi), %rax
-+;   imulq 0x400(%rdi), %rax
-+;   imulq 0x800(%rdi), %rax
-+;   imulq 0x1000(%rdi), %rax
++;   mov rax, qword ptr [rdi+0x8]
++;   imul rax, qword ptr [rdi+0x400]
++;   imul rax, qword ptr [rdi+0x800]
++;   imul rax, qword ptr [rdi+0x1000]
 +;   jmp     label1
 +; block1:
-+;   movq (%rdi), %rdx
-+;   movq 0x200(%rdi), %rcx
-+;   leaq 8(%rdi), %rdi
-+;   xorq %rdx, %rax
-+;   imulq %rsi, %rax
-+;   xorq %rcx, %rax
-+;   imulq %rsi, %rax
-+;   cmpq %rsi, %rdi
++;   mov rdx, qword ptr [rdi]
++;   mov rcx, qword ptr [rdi+0x200]
++;   lea rdi, ptr [rdi+0x8]
++;   xor rax, rdx
++;   imul rax, rsi
++;   xor rax, rcx
++;   imul rax, rsi
++;   cmp rdi, rsi
 +;   jb      label2; j label3
 +; block2:
 +;   jmp     label1
 +; block3:
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -2086,15 +1390,15 @@ index 00000000..0d8a919d
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movq (%rdi), %rsi
-+;   leaq 0x7f(%rdi), %rdi
-+;   leaq -0x80(%rdi, %rsi), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov rsi, qword ptr [rdi]
++;   lea rdi, ptr [rdi+0x7f]
++;   lea rax, ptr [rdi+rsi*1-0x80]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -2117,14 +1421,14 @@ index 00000000..0d8a919d
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   movl $0x80, %eax
-+;   addq (%rdi), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   mov eax, 0x80
++;   add rax, qword ptr [rdi]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -2138,7 +1442,7 @@ index 00000000..0d8a919d
 +;   retq
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/traps.clif b/cranelift/filetests/filetests/isa/x64/traps.clif
-index ed093186..ee761cdc 100644
+index 74f81ceb..3c22f3b6 100644
 --- a/cranelift/filetests/filetests/isa/x64/traps.clif
 +++ b/cranelift/filetests/filetests/isa/x64/traps.clif
 @@ -271,8 +271,8 @@ block0(v0: f64, v1: f64):
@@ -2164,7 +1468,7 @@ index ed093186..ee761cdc 100644
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/very-carefully-sink-loads-in-float-compares.clif b/cranelift/filetests/filetests/isa/x64/very-carefully-sink-loads-in-float-compares.clif
-index efc563b2..f749f795 100644
+index 2f048ed1..f5033a2c 100644
 --- a/cranelift/filetests/filetests/isa/x64/very-carefully-sink-loads-in-float-compares.clif
 +++ b/cranelift/filetests/filetests/isa/x64/very-carefully-sink-loads-in-float-compares.clif
 @@ -203,14 +203,14 @@ block1(v8: i32):
@@ -2304,7 +1608,7 @@ index efc563b2..f749f795 100644
  ;   popq %rbp
  ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/xmm-select-load.clif b/cranelift/filetests/filetests/isa/x64/xmm-select-load.clif
-index 0ae4b2cb..54c76337 100644
+index f5632dfe..c61b7a17 100644
 --- a/cranelift/filetests/filetests/isa/x64/xmm-select-load.clif
 +++ b/cranelift/filetests/filetests/isa/x64/xmm-select-load.clif
 @@ -26,7 +26,7 @@ block0(v0: i32, v1: f64, v2: i64):

@@ -29,10 +29,10 @@ index 43c3eab1..a07985c3 100644
 +    true
 +}
 diff --git a/cranelift/codegen/src/opts/bitops.isle b/cranelift/codegen/src/opts/bitops.isle
-index 86c51b35..5937f70d 100644
+index 61256424..12b077f4 100644
 --- a/cranelift/codegen/src/opts/bitops.isle
 +++ b/cranelift/codegen/src/opts/bitops.isle
-@@ -702,10 +702,14 @@
+@@ -712,10 +712,14 @@
  (rule (simplify (band ty (bxor ty x (bxor ty z y)) (bxor ty y x))) (band ty (bxor ty x y) (bnot ty z)))
  
  ;; (~x & y) ^ z --> (x & y) ^ (z ^ y)
@@ -145,7 +145,7 @@ index 00000000..9b249bb6
 +
 diff --git a/cranelift/filetests/filetests/isa/x64/and-not-xor.clif b/cranelift/filetests/filetests/isa/x64/and-not-xor.clif
 new file mode 100644
-index 00000000..1ffac440
+index 00000000..f4c85ce4
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/and-not-xor.clif
 @@ -0,0 +1,65 @@
@@ -163,14 +163,14 @@ index 00000000..1ffac440
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   andnq %rsi, %rdi, %rax
-+;   xorq %rdx, %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   andn rax, rdi, rsi
++;   xor rax, rdx
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -192,15 +192,15 @@ index 00000000..1ffac440
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   andnl %esi, %edi, %esi
-+;   movq %rdx, %rax
-+;   xorl %esi, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   andn esi, edi, esi
++;   mov rax, rdx
++;   xor eax, esi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index f137b56..53ba2e0 100644
+index fa3c9eea..e61da29d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1651,6 +1651,15 @@ dependencies = [
+@@ -1623,6 +1623,15 @@ dependencies = [
   "smallvec",
  ]
  
@@ -18,7 +18,7 @@ index f137b56..53ba2e0 100644
  [[package]]
  name = "gzip-header"
  version = "1.0.0"
-@@ -2209,6 +2218,20 @@ version = "0.7.4"
+@@ -2169,6 +2178,20 @@ version = "0.7.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "4ee93343901ab17bd981295f2cf0026d4ad018c7c31ba84549a4ddbb47a45104"
  
@@ -39,7 +39,7 @@ index f137b56..53ba2e0 100644
  [[package]]
  name = "log"
  version = "0.4.35"
-@@ -2958,6 +2981,12 @@ dependencies = [
+@@ -2871,6 +2894,12 @@ dependencies = [
   "regex",
  ]
  
@@ -52,16 +52,16 @@ index f137b56..53ba2e0 100644
  [[package]]
  name = "regex-syntax"
  version = "0.8.12"
-@@ -4335,6 +4364,7 @@ dependencies = [
+@@ -4224,6 +4253,7 @@ dependencies = [
   "filecheck",
   "futures",
-  "gimli 0.33.0",
+  "gimli",
 + "greent-llvm",
   "http",
   "http-body-util",
   "hyper",
 diff --git a/Cargo.toml b/Cargo.toml
-index e74cb21..ef841c7 100644
+index db161553..ca10386b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -62,6 +62,8 @@ wasmtime-cache = { workspace = true, optional = true }
@@ -73,7 +73,7 @@ index e74cb21..ef841c7 100644
  wasmtime-explorer = { workspace = true, optional = true }
  wasmtime-wast = { workspace = true, optional = true }
  wasmtime-wasi = { workspace = true, default-features = true, optional = true }
-@@ -494,6 +496,8 @@ v8 = "139.0.0"
+@@ -492,6 +494,8 @@ v8 = "139.0.0"
  # When adding or removing a feature, make sure to keep the C API in sync by
  # modifying locations marked WASMTIME_FEATURE_LIST
  [features]
@@ -83,7 +83,7 @@ index e74cb21..ef841c7 100644
    # All subcommands are included by default.
    "run",
 diff --git a/tests/wast.rs b/tests/wast.rs
-index 82be42c..7fa957c 100644
+index 82be42ce..7fa957c2 100644
 --- a/tests/wast.rs
 +++ b/tests/wast.rs
 @@ -92,7 +92,8 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {

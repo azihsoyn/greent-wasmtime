@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index a986fc16..c0593860 100644
+index b23975ba..a46785f1 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
 @@ -259,6 +259,14 @@
@@ -17,7 +17,7 @@ index a986fc16..c0593860 100644
         ;; A conditional comparison with an immediate.
         (CCmpImm
          (size OperandSize)
-@@ -5258,6 +5266,105 @@
+@@ -5265,6 +5273,105 @@
  
  (rule 1 (is_nonzero_cmp (maybe_uextend (fcmp _ cc a b))) (emit_fcmp cc a b))
  (rule 1 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b))) (emit_icmp cc a b))
@@ -123,7 +123,7 @@ index a986fc16..c0593860 100644
  (rule 0 (is_nonzero_cmp val) (is_nonzero val))
  
  ;; Converts a `Value` to a `CondResult` with the condition being tested if
-@@ -6163,6 +6270,7 @@
+@@ -6197,6 +6304,7 @@
  (attr MInst.FpuRRIMod (tag float))
  (attr MInst.FpuRRRR (tag float))
  (attr MInst.FpuCmp (tag float))
@@ -132,10 +132,10 @@ index a986fc16..c0593860 100644
  (attr MInst.FpuLoad16 (tag narrowfloat))
  (attr MInst.FpuStore16 (tag float))
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index 7c9e97bb..4ef43023 100644
+index 71cff215..ba610216 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-@@ -2792,6 +2792,22 @@ impl MachInstEmit for Inst {
+@@ -2795,6 +2795,22 @@ impl MachInstEmit for Inst {
              &Inst::FpuCmp { size, rn, rm } => {
                  sink.put4(enc_fcmp(size, rn, rm));
              }
@@ -159,7 +159,7 @@ index 7c9e97bb..4ef43023 100644
                  let top16 = match op {
                      // FCVTZS (32/32-bit)
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-index 8bc921aa..22469e9a 100644
+index b2ef7b68..80b64e60 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 @@ -506,6 +506,10 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
@@ -194,10 +194,10 @@ index 8bc921aa..22469e9a 100644
                  let rd = pretty_print_vreg_scalar(rd.to_reg(), ScalarSize::Size16);
                  let mem = mem.clone();
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 5acf5093..80b72168 100644
+index 04d1b859..d1c336f7 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -1495,6 +1495,18 @@
+@@ -1506,6 +1506,18 @@
  
  ;;;; Rules for `band` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
  
@@ -216,7 +216,7 @@ index 5acf5093..80b72168 100644
  (rule band_fits_in_64 -5 (lower (band (fits_in_64 (ty_int ty)) x y))
        (alu_rs_imm_logic_commutative (ALUOp.And) ty x y))
  
-@@ -1553,6 +1565,18 @@
+@@ -1564,6 +1576,18 @@
  
  ;;;; Rules for `bor` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
  

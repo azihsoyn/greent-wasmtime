@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index b26e527a..f4a259f9 100644
+index 5b44c9f6..7229dd1e 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -2452,6 +2452,21 @@
+@@ -2456,6 +2456,21 @@
  (decl pure partial shift_used_once_src (Value) Value)
  (extern constructor shift_used_once_src shift_used_once_src)
  
@@ -25,7 +25,7 @@ index b26e527a..f4a259f9 100644
  (extern constructor ashr_from_u64 ashr_from_u64)
  
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index e1e20683..2f3399fc 100644
+index 93969599..d7e5523e 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
 @@ -83,9 +83,35 @@

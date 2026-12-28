@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 80b7216..cec4716 100644
+index d1c336f7..173329cd 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -1547,6 +1547,14 @@
+@@ -1558,6 +1558,14 @@
  (rule 10 (lower (band (fits_in_64 (ty_scalar_float ty)) (bnot _ y) x))
        (bic_vec x y (float_vector_size_in_64 ty)))
  
@@ -18,7 +18,7 @@ index 80b7216..cec4716 100644
  ;; one instruction. The low 32 bits of a 64-bit value shifted left are a 32-bit
  ;; shift, and the low bits of a value shifted right are a bitfield extract.
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 3490751..9f525fa 100644
+index 34907517..9f525fa2 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -316,6 +316,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
@@ -52,7 +52,7 @@ index 3490751..9f525fa 100644
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 diff --git a/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif b/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif
 new file mode 100644
-index 0000000..da1a45b
+index 00000000..da1a45b0
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/aarch64/mask-mov.clif
 @@ -0,0 +1,84 @@
@@ -142,7 +142,7 @@ index 0000000..da1a45b
 +
 diff --git a/cranelift/filetests/filetests/runtests/mask-low32.clif b/cranelift/filetests/filetests/runtests/mask-low32.clif
 new file mode 100644
-index 0000000..520562b
+index 00000000..520562b6
 --- /dev/null
 +++ b/cranelift/filetests/filetests/runtests/mask-low32.clif
 @@ -0,0 +1,17 @@

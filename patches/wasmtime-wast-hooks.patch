@@ -1,5 +1,5 @@
 diff --git a/crates/wast/src/lib.rs b/crates/wast/src/lib.rs
-index c0c2db8..9302a01 100644
+index c0c2db83..9302a018 100644
 --- a/crates/wast/src/lib.rs
 +++ b/crates/wast/src/lib.rs
 @@ -9,7 +9,7 @@ mod spectest;
@@ -12,7 +12,7 @@ index c0c2db8..9302a01 100644
  /// Version number of this crate.
  pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 diff --git a/crates/wast/src/wast.rs b/crates/wast/src/wast.rs
-index 89573a7..3e7634f 100644
+index f4e29c6b..82f6d216 100644
 --- a/crates/wast/src/wast.rs
 +++ b/crates/wast/src/wast.rs
 @@ -69,6 +69,22 @@ pub struct WastContext {

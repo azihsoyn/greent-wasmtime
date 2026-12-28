@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/inline.rs b/cranelift/codegen/src/inline.rs
-index 55b7f92..d45e2ea 100644
+index 0ad63bed..6f3c13b5 100644
 --- a/cranelift/codegen/src/inline.rs
 +++ b/cranelift/codegen/src/inline.rs
-@@ -1540,7 +1540,9 @@ fn create_global_values(
+@@ -1586,7 +1586,9 @@ fn create_global_values(
  
              // These kinds of global values do not reference other entities,
              // so we can just clone them.
@@ -14,7 +14,7 @@ index 55b7f92..d45e2ea 100644
              }
          });
 diff --git a/cranelift/codegen/src/ir/globalvalue.rs b/cranelift/codegen/src/ir/globalvalue.rs
-index b59751e..8884273 100644
+index b59751ef..88842735 100644
 --- a/cranelift/codegen/src/ir/globalvalue.rs
 +++ b/cranelift/codegen/src/ir/globalvalue.rs
 @@ -15,6 +15,9 @@ pub enum GlobalValueData {
@@ -53,7 +53,7 @@ index b59751e..8884273 100644
                  base,
                  offset,
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index 4b555f3..7bc6207 100644
+index 645144fb..162f5911 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
 @@ -593,6 +593,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
@@ -68,10 +68,10 @@ index 4b555f3..7bc6207 100644
          spilltmp_reg()
      }
 diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
-index 8142f1d..50755dc 100644
+index c69764a5..0133c974 100644
 --- a/cranelift/codegen/src/isa/x64/abi.rs
 +++ b/cranelift/codegen/src/isa/x64/abi.rs
-@@ -545,6 +545,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+@@ -548,6 +548,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
          }
      }
  
@@ -83,7 +83,7 @@ index 8142f1d..50755dc 100644
          // As per comment on trait definition, we must return a caller-save
          // register that is not used as an argument here.
 diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
-index 8584e4a..743b9b9 100644
+index e3a1e475..b63fc843 100644
 --- a/cranelift/codegen/src/machinst/abi.rs
 +++ b/cranelift/codegen/src/machinst/abi.rs
 @@ -512,6 +512,11 @@ pub trait ABIMachineSpec {
@@ -96,9 +96,9 @@ index 8584e4a..743b9b9 100644
 +    }
 +
      /// Generate a load to the given [base+offset] address.
-     fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Self::I;
- 
-@@ -1532,6 +1537,7 @@ fn generate_gv<M: ABIMachineSpec>(
+     fn gen_load_base_offset(
+         into_reg: Writable<Reg>,
+@@ -1542,6 +1547,7 @@ fn generate_gv<M: ABIMachineSpec>(
              get_special_purpose_param_register(f, sigs, sig, ir::ArgumentPurpose::VMContext)
                  .expect("no vmcontext parameter found")
          }
@@ -107,7 +107,7 @@ index 8584e4a..743b9b9 100644
          // in to a temporary register.
          ir::GlobalValueData::Load {
 diff --git a/cranelift/codegen/src/verifier/mod.rs b/cranelift/codegen/src/verifier/mod.rs
-index d358865..650198a 100644
+index 24e4dde6..70cedeb6 100644
 --- a/cranelift/codegen/src/verifier/mod.rs
 +++ b/cranelift/codegen/src/verifier/mod.rs
 @@ -371,6 +371,13 @@ impl<'a> Verifier<'a> {
@@ -125,7 +125,7 @@ index d358865..650198a 100644
                      base, global_type, ..
                  } => {
 diff --git a/cranelift/interpreter/src/interpreter.rs b/cranelift/interpreter/src/interpreter.rs
-index 161572d..95d14ca 100644
+index 161572d8..95d14ca4 100644
 --- a/cranelift/interpreter/src/interpreter.rs
 +++ b/cranelift/interpreter/src/interpreter.rs
 @@ -525,6 +525,8 @@ impl<'a> State<'a> for InterpreterState<'a> {
@@ -138,10 +138,10 @@ index 161572d..95d14ca 100644
                  },
                  Some(ResolveAction::Add(dv)) => {
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index 766847a..f545762 100644
+index 2ad1b100..57b610ec 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -252,10 +252,15 @@ impl Compiler {
+@@ -256,10 +256,15 @@ impl Compiler {
              caller_vmctx,
              wasmtime_environ::VMCONTEXT_MAGIC,
          );
@@ -161,7 +161,7 @@ index 766847a..f545762 100644
          save_last_wasm_exit_fp_and_pc(
              &mut builder,
              pointer_type,
-@@ -658,10 +663,15 @@ impl Compiler {
+@@ -703,10 +708,15 @@ impl Compiler {
              vmctx,
              wasmtime_environ::VMCONTEXT_MAGIC,
          );
@@ -181,7 +181,7 @@ index 766847a..f545762 100644
          save_last_wasm_exit_fp_and_pc(
              &mut builder,
              pointer_type,
-@@ -888,8 +898,13 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -949,8 +959,13 @@ impl wasmtime_environ::Compiler for Compiler {
                  .vm_store_context()
                  .stack_limit()
                  .to_deferred_load(&mut context.func);
@@ -197,7 +197,7 @@ index 766847a..f545762 100644
              context.func.stack_limit = if self.tunables.signals_based_traps {
                  ir::StackLimit::Trap { limit }
              } else {
-@@ -2021,6 +2036,42 @@ impl Compiler {
+@@ -2099,6 +2114,42 @@ impl Compiler {
              call
          });
  
@@ -240,7 +240,7 @@ index 766847a..f545762 100644
          let try_call_block = builder.create_block();
          builder.ins().jump(try_call_block, []);
          builder.switch_to_block(try_call_block);
-@@ -2046,12 +2097,12 @@ impl Compiler {
+@@ -2124,12 +2175,12 @@ impl Compiler {
              vmctx,
              expected_vmctx_magic,
          );
@@ -259,7 +259,7 @@ index 766847a..f545762 100644
          save_last_wasm_entry_context(
              &mut builder,
              pointer_type,
-@@ -2059,6 +2110,14 @@ impl Compiler {
+@@ -2137,6 +2188,14 @@ impl Compiler {
              vm_store_ctx,
              try_call_block,
          );
@@ -274,7 +274,7 @@ index 766847a..f545762 100644
  
          // Create the invocation of wasm, which is notably done with a
          // `try_call` with an exception handler that's used to handle traps.
-@@ -2136,6 +2195,9 @@ impl Compiler {
+@@ -2214,6 +2273,9 @@ impl Compiler {
                  succeeded,
              );
          }
@@ -284,7 +284,7 @@ index 766847a..f545762 100644
          builder.ins().return_(&[succeeded]);
  
          // On the exceptional return path just return "false" for "did not
-@@ -2183,6 +2245,9 @@ impl Compiler {
+@@ -2261,6 +2323,9 @@ impl Compiler {
                  false_return,
              );
          }
@@ -293,12 +293,12 @@ index 766847a..f545762 100644
 +        }
          builder.ins().return_(&[false_return]);
  
-         builder.finalize(self.isa().frontend_config());
+         builder.finalize();
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 88a6ed2..574c11b 100644
+index 4a3702b4..17a23640 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -567,6 +567,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -574,6 +574,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
      ) -> (ir::Value, i32) {
          let vmctx = self.vmctx_val(pos);
          if let Some(def_index) = self.module.defined_global_index(index) {
@@ -308,7 +308,7 @@ index 88a6ed2..574c11b 100644
              let offset = i32::try_from(self.offsets.globals().at(def_index)).unwrap();
              (vmctx, offset)
          } else {
-@@ -581,8 +584,38 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
+@@ -588,8 +591,38 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
          }
      }
  
@@ -347,7 +347,7 @@ index 88a6ed2..574c11b 100644
          let vmctx = self.vmctx_val(&mut builder.cursor());
          self.alias_regions
              .vmctx()
-@@ -2068,7 +2101,48 @@ impl FuncEnvironment<'_> {
+@@ -2090,7 +2123,48 @@ impl FuncEnvironment<'_> {
          // and its base load is `readonly` and `can_move`.
          let is_static = Some(table.limits.min) == table.limits.max;
  
@@ -397,7 +397,7 @@ index 88a6ed2..574c11b 100644
              // A defined table's `VMTableDefinition` is inlined into the vmctx,
              // reached at an absolute `vmctx` offset.
              let vmctx_off = self.offsets.tables().at(def_index);
-@@ -3742,6 +3816,12 @@ impl FuncEnvironment<'_> {
+@@ -3768,6 +3842,12 @@ impl FuncEnvironment<'_> {
          let func = &self.module.functions[func_index];
          assert!(func.is_escaping());
          let func_ref_offset = self.offsets.func_refs().at(func.func_ref);
@@ -410,7 +410,7 @@ index 88a6ed2..574c11b 100644
          let sig = func.signature.unwrap_module_type_index();
  
          let wasm_func = self.get_or_create_defined_func_ref(pos.func, def_index);
-@@ -4629,6 +4709,13 @@ impl FuncEnvironment<'_> {
+@@ -4662,6 +4742,13 @@ impl FuncEnvironment<'_> {
          // the value 0 to the `VMContext`'s slot for this passive data segment.
          let vmctx = self.vmctx_val(&mut pos);
          let new_length = pos.ins().iconst(I32, 0);
@@ -425,7 +425,7 @@ index 88a6ed2..574c11b 100644
              .vmctx()
              .runtime_data_lengths(runtime_index)
 diff --git a/crates/cranelift/src/translate/heap.rs b/crates/cranelift/src/translate/heap.rs
-index 219252d..98b683d 100644
+index 219252db..98b683d7 100644
 --- a/crates/cranelift/src/translate/heap.rs
 +++ b/crates/cranelift/src/translate/heap.rs
 @@ -50,7 +50,11 @@ impl Load {
@@ -488,10 +488,10 @@ index 219252d..98b683d 100644
          }
          val
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index 9fea52a..4b6f861 100644
+index 750c873f..948a62a7 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -689,6 +689,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -694,6 +694,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
  
                  let cnt = usize::try_from(globals.count()).unwrap();
                  self.result.module.globals.reserve_exact(cnt)?;
@@ -504,7 +504,7 @@ index 9fea52a..4b6f861 100644
  
                  for entry in globals {
                      let wasmparser::Global { ty, init_expr } = entry?;
-@@ -699,6 +705,9 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -704,6 +710,9 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                      let ty = self.convert_global_type(&ty)?;
                      let index = self.result.module.globals.push(ty)?;
                      let defined_index = self.result.module.defined_global_index(index).unwrap();
@@ -514,7 +514,7 @@ index 9fea52a..4b6f861 100644
                      match initializer.const_eval() {
                          Some(val) => {
                              self.result
-@@ -890,6 +899,29 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -895,6 +904,29 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
  
              Payload::CodeSectionEntry(body) => {
                  let validator = self.validator.code_section_entry(&body)?;
@@ -545,7 +545,7 @@ index 9fea52a..4b6f861 100644
                      self.result.code_index + self.result.module.num_imported_funcs as u32;
                  let func_index = FuncIndex::from_u32(func_index);
 diff --git a/crates/environ/src/module.rs b/crates/environ/src/module.rs
-index dbddec6..dcabb8c 100644
+index dbddec69..dcabb8c2 100644
 --- a/crates/environ/src/module.rs
 +++ b/crates/environ/src/module.rs
 @@ -324,6 +324,19 @@ pub struct Module {
@@ -610,7 +610,7 @@ index dbddec6..dcabb8c 100644
  
          for t in types.values_mut() {
 diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
-index ffa4129..7286420 100644
+index ffa41297..72864205 100644
 --- a/crates/environ/src/tunables.rs
 +++ b/crates/environ/src/tunables.rs
 @@ -86,6 +86,10 @@ define_tunables! {
@@ -633,7 +633,7 @@ index ffa4129..7286420 100644
      }
  
 diff --git a/crates/environ/src/vmoffsets.rs b/crates/environ/src/vmoffsets.rs
-index 66d8498..d1a922d 100644
+index 360bdecb..78bb72e9 100644
 --- a/crates/environ/src/vmoffsets.rs
 +++ b/crates/environ/src/vmoffsets.rs
 @@ -16,6 +16,17 @@ use crate::{
@@ -654,7 +654,7 @@ index 66d8498..d1a922d 100644
  /// Capacity of the `lazy_lenders` buffer in the `VMStoreContext`.
  ///
  /// Fast paths usually lend only one or two handles, so this is small; a lend
-@@ -76,6 +87,7 @@ macro_rules! define_vm_type_offsets {
+@@ -77,6 +88,7 @@ macro_rules! define_vm_type_offsets {
      (@size ($p:expr) NonZeroU32) => { 4u32 };
      (@size ($p:expr) Option < VMGcRef >) => { 4u32 };
      (@size ($p:expr) [u32; $n:expr]) => { 4u32 * u32::try_from($n).unwrap() };
@@ -662,7 +662,7 @@ index 66d8498..d1a922d 100644
      (@size ($p:expr) VMSharedTypeIndex) => { u32::from(($p).size_of_vmshared_type_index()) };
      (@size ($p:expr) DefinedTableIndex) => { 4u32 };
      (@size ($p:expr) DefinedMemoryIndex) => { 4u32 };
-@@ -135,6 +147,7 @@ macro_rules! define_vm_type_offsets {
+@@ -134,6 +146,7 @@ macro_rules! define_vm_type_offsets {
      (@align ($p:expr) NonZeroU32) => { 4u32 };
      (@align ($p:expr) Option < VMGcRef >) => { 4u32 };
      (@align ($p:expr) [u32; $n:expr]) => { 4u32 };
@@ -670,7 +670,7 @@ index 66d8498..d1a922d 100644
      (@align ($p:expr) VMSharedTypeIndex) => { u32::from(($p).align_of_vmshared_type_index()) };
      (@align ($p:expr) DefinedTableIndex) => { 4u32 };
      (@align ($p:expr) DefinedMemoryIndex) => { 4u32 };
-@@ -650,7 +663,7 @@ macro_rules! define_vmctx_static_offsets {
+@@ -648,7 +661,7 @@ macro_rules! define_vmctx_static_offsets {
  /// These types are namespaced within their own module so that they never collide
  /// with the real definitions of the `VM*` types themselves.
  pub mod offsets {
@@ -680,7 +680,7 @@ index 66d8498..d1a922d 100644
      for_each_vm_type!(define_vm_type_offsets);
      for_each_vmctx_type!(define_vmctx_static_offsets);
 diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
-index f82c79d..044e9a9 100644
+index e02f7638..c4c5983a 100644
 --- a/crates/environ/src/vmtypes.rs
 +++ b/crates/environ/src/vmtypes.rs
 @@ -336,7 +336,10 @@ macro_rules! for_each_vm_type {
@@ -695,7 +695,7 @@ index f82c79d..044e9a9 100644
              #[snake_name = vm_store_context]
              pub struct VMStoreContext {
                  // NB: 64-bit integer fields are located first with pointer-sized fields
-@@ -503,6 +506,29 @@ macro_rules! for_each_vm_type {
+@@ -514,6 +517,29 @@ macro_rules! for_each_vm_type {
                  /// before calling the `rr_enter` and `rr_leave` builtins. Like
                  /// `replay_control` it is present even without the `rr` feature.
                  pub recording: u32,
@@ -726,7 +726,7 @@ index f82c79d..044e9a9 100644
  
              /// The fixed-layout state shared between a record/replay guest
 diff --git a/crates/unwinder/src/arch/aarch64.rs b/crates/unwinder/src/arch/aarch64.rs
-index a79ccfb..ae89d34 100644
+index a79ccfba..ae89d34f 100644
 --- a/crates/unwinder/src/arch/aarch64.rs
 +++ b/crates/unwinder/src/arch/aarch64.rs
 @@ -135,6 +135,39 @@ pub unsafe fn resume_to_exception_handler(
@@ -770,7 +770,7 @@ index a79ccfb..ae89d34 100644
  pub const NEXT_OLDER_FP_FROM_FP_OFFSET: usize = 0;
  
 diff --git a/crates/unwinder/src/arch/mod.rs b/crates/unwinder/src/arch/mod.rs
-index ac160e3..93da282 100644
+index ac160e35..93da2827 100644
 --- a/crates/unwinder/src/arch/mod.rs
 +++ b/crates/unwinder/src/arch/mod.rs
 @@ -100,6 +100,37 @@ cfg_select! {
@@ -812,7 +812,7 @@ index ac160e3..93da282 100644
          /// frame from the given FP.
          ///
 diff --git a/crates/unwinder/src/arch/x86.rs b/crates/unwinder/src/arch/x86.rs
-index 71b2311..8131477 100644
+index 71b2311d..8131477b 100644
 --- a/crates/unwinder/src/arch/x86.rs
 +++ b/crates/unwinder/src/arch/x86.rs
 @@ -42,6 +42,33 @@ pub unsafe fn resume_to_exception_handler(
@@ -850,10 +850,10 @@ index 71b2311..8131477 100644
  pub const NEXT_OLDER_FP_FROM_FP_OFFSET: usize = 0;
  
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 0fd53cb..f7d8ebf 100644
+index f103b20c..d4cb9cfe 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -809,6 +809,14 @@ impl Config {
+@@ -816,6 +816,14 @@ impl Config {
          self
      }
  
@@ -868,7 +868,7 @@ index 0fd53cb..f7d8ebf 100644
      /// XXX: MMU interruption is not yet fully landed; this config flag, not yet
      /// plumbed through to the CLI, serves as a feature flag that keeps its
      /// landed portions from kicking in.
-@@ -2939,6 +2947,12 @@ impl Config {
+@@ -2942,6 +2950,12 @@ impl Config {
  
          self.tunables.configure(&mut tunables);
  
@@ -878,10 +878,10 @@ index 0fd53cb..f7d8ebf 100644
 +            tunables.table_lazy_init = false;
 +        }
 +
-         // Debuggers set watchpoints through linear memories' shadows.
+         // Debuggers set watchpoints, and replay tracks the memory written
+         // since each checkpoint, through linear memories' shadows.
          tunables.memory_watchpoints = tunables.debug_guest;
-         if rr == Some(RrConfig::Replaying) && tunables.table_lazy_init {
-@@ -3260,6 +3274,26 @@ impl Config {
+@@ -3267,6 +3281,26 @@ impl Config {
              .flags
              .insert("enable_probestack".into(), UserSpecified::No);
  
@@ -909,7 +909,7 @@ index 0fd53cb..f7d8ebf 100644
          // FIXME(#9510) handle this in wasmtime-cranelift instead.
          self.compiler_config_mut()
 diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
-index 99e175b..b150e34 100644
+index 99e175b2..b150e343 100644
 --- a/crates/wasmtime/src/engine/serialization.rs
 +++ b/crates/wasmtime/src/engine/serialization.rs
 @@ -351,6 +351,7 @@ impl Metadata<'_> {
@@ -934,10 +934,10 @@ index 99e175b..b150e34 100644
          Self::check_bool(
              guard_before_linear_memory,
 diff --git a/crates/wasmtime/src/runtime/instance.rs b/crates/wasmtime/src/runtime/instance.rs
-index 6ca0ca7..a435bb7 100644
+index 9aeda32c..a0a100e2 100644
 --- a/crates/wasmtime/src/runtime/instance.rs
 +++ b/crates/wasmtime/src/runtime/instance.rs
-@@ -370,6 +370,18 @@ impl Instance {
+@@ -366,6 +366,18 @@ impl Instance {
  
          let instance = Instance::from_wasmtime(id, store);
  
@@ -956,7 +956,7 @@ index 6ca0ca7..a435bb7 100644
          let needs_startup = instance.id.get_mut(store).needs_startup();
  
          // At this point the instance is created and stored within the store,
-@@ -381,6 +393,14 @@ impl Instance {
+@@ -377,6 +389,14 @@ impl Instance {
          Ok((instance, needs_startup))
      }
  
@@ -972,7 +972,7 @@ index 6ca0ca7..a435bb7 100644
          Instance {
              id: StoreInstanceId::new(store.id(), id),
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index c2d034e..7011fe3 100644
+index c2d034e8..7011fe3b 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -662,6 +662,39 @@ impl Module {
@@ -1016,10 +1016,10 @@ index c2d034e..7011fe3 100644
          self.compiled_module().module()
      }
 diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
-index 1187fc9..f64cdbc 100644
+index d00f6144..ab987f73 100644
 --- a/crates/wasmtime/src/runtime/store.rs
 +++ b/crates/wasmtime/src/runtime/store.rs
-@@ -486,6 +486,21 @@ pub struct StoreOpaque {
+@@ -488,6 +488,21 @@ pub struct StoreOpaque {
  
      engine: Engine,
      vm_store_context: VMStoreContext,
@@ -1041,7 +1041,7 @@ index 1187fc9..f64cdbc 100644
  
      /// A stand-in for all state that Wasm execution can mutate in this
      /// store (e.g. its stack frames); see `WasmState`.
-@@ -511,7 +526,9 @@ pub struct StoreOpaque {
+@@ -513,7 +528,9 @@ pub struct StoreOpaque {
      func_refs: FuncRefs,
      host_globals: TryPrimaryMap<DefinedGlobalIndex, StoreBox<VMHostGlobalContext>>,
      // GC-related fields.
@@ -1052,7 +1052,7 @@ index 1187fc9..f64cdbc 100644
      #[cfg(feature = "gc")]
      gc_data: gc::StoreGcData,
  
-@@ -684,7 +701,7 @@ impl<'a> AutoAssertNoGc<'a> {
+@@ -686,7 +703,7 @@ impl<'a> AutoAssertNoGc<'a> {
      pub fn new(store: &'a mut StoreOpaque) -> Self {
          let entered = if !cfg!(feature = "gc") {
              false
@@ -1061,7 +1061,7 @@ index 1187fc9..f64cdbc 100644
              gc_store.gc_heap.get_mut().enter_no_gc_scope();
              true
          } else {
-@@ -774,6 +791,113 @@ enum StoreInstanceKind {
+@@ -776,6 +793,113 @@ enum StoreInstanceKind {
  }
  
  impl<T> Store<T> {
@@ -1175,7 +1175,7 @@ index 1187fc9..f64cdbc 100644
      /// Creates a new [`Store`] to be associated with the given [`Engine`] and
      /// `data` provided.
      ///
-@@ -807,6 +931,12 @@ impl<T> Store<T> {
+@@ -809,6 +933,12 @@ impl<T> Store<T> {
              _marker: marker::PhantomPinned,
              engine: engine.clone(),
              vm_store_context: Default::default(),
@@ -1188,7 +1188,7 @@ index 1187fc9..f64cdbc 100644
              wasm_state,
              rr: Default::default(),
              #[cfg(feature = "stack-switching")]
-@@ -1858,7 +1988,7 @@ impl StoreOpaque {
+@@ -1860,7 +1990,7 @@ impl StoreOpaque {
              .get_disjoint_mut(ids)
              .unwrap()
              .map(|h| h.handle.get_mut());
@@ -1197,7 +1197,7 @@ index 1187fc9..f64cdbc 100644
      }
  
      /// Pair of `Self::optional_gc_store_mut` and `Self::instance_mut`
-@@ -1866,7 +1996,7 @@ impl StoreOpaque {
+@@ -1868,7 +1998,7 @@ impl StoreOpaque {
          &mut self,
          id: InstanceId,
      ) -> (Option<&mut GcStore>, Pin<&mut vm::Instance>) {
@@ -1206,7 +1206,7 @@ index 1187fc9..f64cdbc 100644
      }
  
      /// Tuple of `Self::optional_gc_store_mut`, `Self::modules`, and
-@@ -1880,7 +2010,7 @@ impl StoreOpaque {
+@@ -1882,7 +2012,7 @@ impl StoreOpaque {
          Pin<&mut vm::Instance>,
      ) {
          (
@@ -1215,7 +1215,7 @@ index 1187fc9..f64cdbc 100644
              &self.modules,
              self.instances[id].handle.get_mut(),
          )
-@@ -2020,7 +2150,7 @@ impl StoreOpaque {
+@@ -2059,7 +2189,7 @@ impl StoreOpaque {
      #[inline]
      #[cfg(feature = "gc")]
      pub(crate) fn optional_gc_store(&self) -> Option<&GcStore> {
@@ -1224,7 +1224,7 @@ index 1187fc9..f64cdbc 100644
      }
  
      /// Attempts to access the GC store that has been previously allocated.
-@@ -2036,7 +2166,7 @@ impl StoreOpaque {
+@@ -2075,7 +2205,7 @@ impl StoreOpaque {
              debug_assert!(self.gc_store.is_none());
              None
          } else {
@@ -1233,16 +1233,7 @@ index 1187fc9..f64cdbc 100644
          }
      }
  
-@@ -2069,7 +2199,7 @@ impl StoreOpaque {
-     #[inline]
-     #[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
-     pub(crate) fn try_gc_store_mut(&mut self) -> Option<&mut GcStore> {
--        self.gc_store.as_mut()
-+        self.gc_store.as_deref_mut()
-     }
- 
-     /// Helper function execute a `init_gc_ref` when placing `gc_ref` in `dest`.
-@@ -2180,6 +2310,107 @@ impl StoreOpaque {
+@@ -2212,6 +2342,107 @@ impl StoreOpaque {
      }
  
      #[inline]
@@ -1350,7 +1341,7 @@ index 1187fc9..f64cdbc 100644
      pub fn traitobj(&self) -> NonNull<dyn VMStore> {
          self.traitobj.0.unwrap()
      }
-@@ -2429,6 +2660,22 @@ at https://bytecodealliance.org/security.
+@@ -2461,6 +2692,22 @@ at https://bytecodealliance.org/security.
      ) -> Result<InstanceId> {
          self.instances.reserve(1)?;
  
@@ -1373,7 +1364,7 @@ index 1187fc9..f64cdbc 100644
          let id = self.instances.next_key();
  
          let allocator = match kind {
-@@ -2449,6 +2696,8 @@ at https://bytecodealliance.org/security.
+@@ -2481,6 +2728,8 @@ at https://bytecodealliance.org/security.
                  .await?
          };
  
@@ -1383,10 +1374,10 @@ index 1187fc9..f64cdbc 100644
              AllocateInstanceKind::Module(module_id) => {
                  log::trace!(
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index 861a0ec..eba4261 100644
+index ad4d3fb7..d35d4d8e 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -253,7 +253,7 @@ impl StoreOpaque {
+@@ -272,7 +272,7 @@ impl StoreOpaque {
      // which we do not want to expose the raw fields for piecewise
      // borrows.
      pub(crate) fn trim_gc_liveness_flags(&mut self, eager: bool) {
@@ -1395,25 +1386,16 @@ index 861a0ec..eba4261 100644
              self.gc_data.gc_roots.trim_liveness_flags(gc_store, eager);
          }
      }
-@@ -268,7 +268,7 @@ impl StoreOpaque {
-     ) -> Result<()> {
-         log::trace!("collect_and_maybe_grow_gc_heap(bytes_needed = {bytes_needed:#x?})");
-         self.do_gc(asyncness).await?;
+@@ -289,7 +289,7 @@ impl StoreOpaque {
+         // Ignore a failed collection because of activations on other threads.
+         // This just means we might try growing when it isn't needed.
+         let _: Result<(), vm::ActivationsOnOtherThread> = self.do_gc(asyncness).await?;
 -        let (allocatable_bytes, last_gc_heap_usage) = self.gc_store.as_ref().map_or((0, 0), |gc| {
 +        let (allocatable_bytes, last_gc_heap_usage) = self.gc_store.as_deref().map_or((0, 0), |gc| {
              (
                  gc.gc_heap_allocatable_bytes(),
                  gc.last_post_gc_allocated_bytes.unwrap_or(0),
-@@ -471,7 +471,7 @@ impl StoreOpaque {
-                         .gc_store
-                         .as_ref()
-                         .map_or(0, |gc_store| gc_store.gc_heap_allocatable_bytes());
--                    let last_gc_heap_usage = store.gc_store.as_ref().map_or(0, |gc_store| {
-+                    let last_gc_heap_usage = store.gc_store.as_deref().map_or(0, |gc_store| {
-                         gc_store.last_post_gc_allocated_bytes.unwrap_or(0)
-                     });
- 
-@@ -532,7 +532,7 @@ impl StoreOpaque {
+@@ -494,7 +494,7 @@ impl StoreOpaque {
      /// GC barriers are not required by the caller of this function.
      pub(crate) fn set_pending_exception(&mut self, exnref: &VMGcRef) -> crate::Error {
          debug_assert!(exnref.is_exnref(&**self.unwrap_gc_store_mut().gc_heap.get()));
@@ -1422,7 +1404,7 @@ index 861a0ec..eba4261 100644
          match gc_store.write_gc_ref(&mut self.gc_data.pending_exception, Some(exnref)) {
              Ok(()) => ThrownException.into(),
              Err(e) => e,
-@@ -590,7 +590,7 @@ impl StoreOpaque {
+@@ -568,7 +568,7 @@ impl StoreOpaque {
              Some(r) => r,
              None => return Ok(None),
          };
@@ -1431,7 +1413,7 @@ index 861a0ec..eba4261 100644
          let mut nogc = AutoAssertNoGc::new(self);
          Ok(Some(crate::OwnedRooted::new(&mut nogc, cloned)?))
      }
-@@ -637,7 +637,7 @@ impl StoreOpaque {
+@@ -615,7 +615,7 @@ impl StoreOpaque {
      /// Returns the current capacity of the GC heap in bytes, or 0 if the GC
      /// heap has not been initialized yet.
      pub(crate) fn gc_heap_capacity(&self) -> usize {
@@ -1440,7 +1422,7 @@ index 861a0ec..eba4261 100644
              Some(gc_store) => gc_store.gc_heap_capacity(),
              None => 0,
          }
-@@ -650,7 +650,7 @@ impl StoreOpaque {
+@@ -636,7 +636,7 @@ impl StoreOpaque {
          }
  
          if log::log_enabled!(log::Level::Trace) {
@@ -1449,8 +1431,8 @@ index 861a0ec..eba4261 100644
              let capacity = gc_store.gc_heap_capacity();
              let live_set_size = gc_store.last_post_gc_allocated_bytes.unwrap_or(0);
              let utilization = live_set_size as f64 / capacity as f64 * 100.0;
-@@ -688,7 +688,7 @@ impl StoreOpaque {
-         self.gc_data.gc_roots_list = roots;
+@@ -689,7 +689,7 @@ impl StoreOpaque {
+         }
  
          if log::log_enabled!(log::Level::Trace) {
 -            let gc_store = self.gc_store.as_ref().unwrap();
@@ -1458,7 +1440,7 @@ index 861a0ec..eba4261 100644
              let capacity = gc_store.gc_heap_capacity();
              let live_set_size = gc_store.last_post_gc_allocated_bytes.unwrap_or(0);
              let utilization = live_set_size as f64 / capacity as f64 * 100.0;
-@@ -965,7 +965,7 @@ impl StoreOpaque {
+@@ -1024,7 +1024,7 @@ impl StoreOpaque {
          limiter: Option<&mut StoreResourceLimiter<'_>>,
      ) -> Result<&mut GcStore> {
          if self.gc_store.is_some() {
@@ -1467,7 +1449,7 @@ index 861a0ec..eba4261 100644
          }
          self.allocate_gc_store(limiter).await
      }
-@@ -1037,7 +1037,7 @@ impl StoreOpaque {
+@@ -1096,7 +1096,7 @@ impl StoreOpaque {
              engine.tunables().gc_zeal_alloc_counter,
          );
          *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();
@@ -1475,8 +1457,8 @@ index 861a0ec..eba4261 100644
 +        Ok(self.gc_store.insert(alloc::boxed::Box::new(gc_store)))
      }
  
-     /// Tests whether there is a pending exception.
-@@ -1064,7 +1064,7 @@ impl StoreOpaque {
+     /// The pending exception, without taking it.
+@@ -1138,7 +1138,7 @@ impl StoreOpaque {
      pub(crate) fn exit_gc_lifo_scope(&mut self, scope: usize) {
          self.gc_data
              .gc_roots
@@ -1486,10 +1468,10 @@ index 861a0ec..eba4261 100644
  }
  
 diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
-index be834fd..2c979be 100644
+index 790774f0..b8aec7ec 100644
 --- a/crates/wasmtime/src/runtime/vm.rs
 +++ b/crates/wasmtime/src/runtime/vm.rs
-@@ -107,13 +107,14 @@ pub use crate::runtime::vm::gc::*;
+@@ -107,7 +107,7 @@ pub use crate::runtime::vm::gc::*;
  pub use crate::runtime::vm::imports::Imports;
  pub use crate::runtime::vm::instance::{
      GcHeapAllocationIndex, Instance, InstanceAllocationRequest, InstanceAllocator, InstanceHandle,
@@ -1498,14 +1480,15 @@ index be834fd..2c979be 100644
  };
  #[cfg(feature = "pooling-allocator")]
  pub use crate::runtime::vm::instance::{
-     PoolConcurrencyLimitError, PoolingAllocatorMetrics, PoolingInstanceAllocator,
+@@ -115,6 +115,7 @@ pub use crate::runtime::vm::instance::{
  };
  pub use crate::runtime::vm::interpreter::*;
+ pub use crate::runtime::vm::memory::WATCH_CLEAN;
 +pub(crate) use crate::runtime::vm::instance::PassiveElementSegment;
  #[cfg(feature = "debug")]
  pub use crate::runtime::vm::memory::WATCH_DEBUG;
  pub use crate::runtime::vm::memory::{Memory, ShadowMemory, SharedMemory};
-@@ -368,6 +369,20 @@ impl ModuleRuntimeInfo {
+@@ -386,6 +387,20 @@ impl ModuleRuntimeInfo {
          }
      }
  
@@ -1527,10 +1510,10 @@ index be834fd..2c979be 100644
      /// interned type index.
      #[cfg(feature = "gc")]
 diff --git a/crates/wasmtime/src/runtime/vm/instance.rs b/crates/wasmtime/src/runtime/vm/instance.rs
-index 264195e..9b6df94 100644
+index b557c821..bd591e89 100644
 --- a/crates/wasmtime/src/runtime/vm/instance.rs
 +++ b/crates/wasmtime/src/runtime/vm/instance.rs
-@@ -336,8 +336,25 @@ impl Instance {
+@@ -337,8 +337,25 @@ impl Instance {
          let (store, instance) = unsafe {
              let instance = Instance::from_vmctx(vmctx);
              let instance = instance.as_ref();
@@ -1558,7 +1541,7 @@ index 264195e..9b6df94 100644
          };
  
          // Thread the `store` and `instance` through panic/trap infrastructure
-@@ -509,11 +526,34 @@ impl Instance {
+@@ -510,11 +527,34 @@ impl Instance {
          }
      }
  
@@ -1593,7 +1576,7 @@ index 264195e..9b6df94 100644
      /// Get all globals within this instance.
      ///
      /// Returns both import and defined globals.
-@@ -874,6 +914,20 @@ impl Instance {
+@@ -890,6 +930,20 @@ impl Instance {
          }
      }
  
@@ -1614,7 +1597,7 @@ index 264195e..9b6df94 100644
      /// Initializes a defined function's `VMFuncRef` in-place and then returns a
      /// pointer to that location.
      fn initialize_defined_funcref(
-@@ -1034,6 +1088,43 @@ impl Instance {
+@@ -1050,6 +1104,43 @@ impl Instance {
          Ok(())
      }
  
@@ -1658,7 +1641,7 @@ index 264195e..9b6df94 100644
      /// Get a locally-defined memory.
      pub fn get_defined_memory_mut(self: Pin<&mut Self>, index: DefinedMemoryIndex) -> &mut Memory {
          &mut self.memories_mut()[index].1
-@@ -1917,12 +2008,33 @@ impl<T: InstanceLayout> Drop for OwnedInstance<T> {
+@@ -1933,12 +2024,33 @@ impl<T: InstanceLayout> Drop for OwnedInstance<T> {
  }
  
  #[derive(Debug)]
@@ -1693,7 +1676,7 @@ index 264195e..9b6df94 100644
      pub(crate) fn new(ty: WasmRefType, capacity: usize) -> Result<Self, OutOfMemory> {
          let mut elements = TryVec::with_capacity(capacity)?;
 diff --git a/crates/wasmtime/src/runtime/vm/libcalls.rs b/crates/wasmtime/src/runtime/vm/libcalls.rs
-index 309184f..3e28372 100644
+index 631636ea..2442bf6a 100644
 --- a/crates/wasmtime/src/runtime/vm/libcalls.rs
 +++ b/crates/wasmtime/src/runtime/vm/libcalls.rs
 @@ -253,6 +253,23 @@ fn memory_grow(
@@ -1720,7 +1703,7 @@ index 309184f..3e28372 100644
      let object = Growable::Memory(instance, memory_index);
      let (mut limiter, store) = store.resource_limiter_and_store_opaque();
      let limiter = limiter.as_mut();
-@@ -356,6 +373,12 @@ unsafe impl HostResultHasUnwindSentinel for TableGrowResult {
+@@ -355,6 +372,12 @@ unsafe impl<T: HostResultHasUnwindSentinel> HostResultHasUnwindSentinel for With
      }
  }
  
@@ -1733,7 +1716,7 @@ index 309184f..3e28372 100644
  /// Implementation of `table.grow`.
  unsafe fn table_grow(
      store: &mut dyn VMStore,
-@@ -396,6 +419,13 @@ unsafe fn table_grow(
+@@ -395,6 +418,13 @@ unsafe fn table_grow(
                  let (mut limiter, store) = store.resource_limiter_and_store_opaque();
                  let limiter = limiter.as_mut();
                  block_on!(store, async |store, _| {
@@ -1747,7 +1730,7 @@ index 309184f..3e28372 100644
                      store
                          .instance_mut(instance)
                          .defined_table_grow_check(defined_table_index, limiter, delta)
-@@ -411,11 +441,19 @@ unsafe fn table_grow(
+@@ -410,11 +440,19 @@ unsafe fn table_grow(
                  // SAFETY: compiled code fills in the new elements after this
                  // libcall returns.
                  unsafe {
@@ -1772,7 +1755,7 @@ index 309184f..3e28372 100644
                  }
              }
              None => None,
-@@ -438,6 +476,9 @@ fn passive_elem_segment_len(
+@@ -437,6 +475,9 @@ fn passive_elem_segment_len(
      elem_index: u32,
  ) -> usize {
      let elem_index = PassiveElemIndex::from_u32(elem_index);
@@ -1782,7 +1765,7 @@ index 309184f..3e28372 100644
      store
          .instance_mut(instance)
          .passive_element_segment(elem_index)
-@@ -450,6 +491,9 @@ fn passive_elem_segment_base(
+@@ -449,6 +490,9 @@ fn passive_elem_segment_base(
      elem_index: u32,
  ) -> *mut u8 {
      let elem_index = PassiveElemIndex::from_u32(elem_index);
@@ -1792,7 +1775,7 @@ index 309184f..3e28372 100644
      store
          .instance_mut(instance)
          .passive_element_segment(elem_index)
-@@ -464,6 +508,10 @@ fn passive_elem_segment_drop(
+@@ -463,6 +507,10 @@ fn passive_elem_segment_drop(
      elem_index: u32,
  ) -> Result<()> {
      let elem_index = PassiveElemIndex::from_u32(elem_index);
@@ -1804,7 +1787,7 @@ index 309184f..3e28372 100644
      instance.passive_elem_drop(gc_store, elem_index)?;
      Ok(())
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-index 4824559..3487fda 100644
+index d14c3bec..24176e18 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
 +++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 @@ -20,7 +20,7 @@ use core::ptr::{self, NonNull};
@@ -1863,9 +1846,9 @@ index 4824559..3487fda 100644
  // The `VMStoreContext` type is a pod-type with no destructor, and we don't
  // access any fields from other threads, so add in these trait impls which are
  // otherwise not available due to the `fuel_consumed` and `epoch_deadline`
-@@ -1072,6 +1112,10 @@ impl Default for VMStoreContext {
-             lazy_lenders_len: UnsafeCell::new(0),
+@@ -1073,6 +1113,10 @@ impl Default for VMStoreContext {
              replay_control: None,
+             activation_count: UnsafeCell::new(0),
              recording: 0,
 +            thread_globals_pad: 0,
 +            thread_globals: UnsafeCell::new([0; THREAD_GLOBAL_WORDS]),

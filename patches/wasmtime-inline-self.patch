@@ -1,8 +1,8 @@
 diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
-index eb8796e0..6c9b31ea 100644
+index 115c9028..c2cdb00e 100644
 --- a/crates/cranelift/src/compiler.rs
 +++ b/crates/cranelift/src/compiler.rs
-@@ -1552,6 +1552,80 @@ impl InliningCompiler for Compiler {
+@@ -1613,6 +1613,80 @@ impl InliningCompiler for Compiler {
          }
      }
  
@@ -102,10 +102,10 @@ index 66a64b56..b069bab3 100644
      ///
      /// This method **must** be called before passing the
 diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
-index e574ac19..cfa6834e 100644
+index 26acfcb1..8dc09c83 100644
 --- a/crates/wasmtime/src/compile.rs
 +++ b/crates/wasmtime/src/compile.rs
-@@ -788,7 +788,7 @@ the use case.
+@@ -829,7 +829,7 @@ the use case.
              // Process this layer's members in parallel.
              engine.run_maybe_parallel_mut(
                  &mut layer_outputs,
@@ -114,7 +114,7 @@ index e574ac19..cfa6834e 100644
                      log::trace!("processing inlining for {:?}", output.key);
                      debug_assert!(is_inlining_function(output.key));
  
-@@ -838,7 +838,11 @@ the use case.
+@@ -879,7 +879,11 @@ the use case.
                                  None
                              }
                          },
@@ -127,7 +127,7 @@ index e574ac19..cfa6834e 100644
                  },
              )?;
  
-@@ -994,6 +998,17 @@ the use case.
+@@ -1035,6 +1039,17 @@ the use case.
      }
  }
  

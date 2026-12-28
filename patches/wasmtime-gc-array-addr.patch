@@ -30,10 +30,10 @@ index aaf867f8..e4f11eee 100644
      builder: &mut FunctionBuilder,
      env: &mut FuncEnvironment<'_>,
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index 90dd6fc7..71bb2599 100644
+index 33c9cb3e..260c422e 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
-@@ -1297,6 +1297,11 @@ fn emit_array_size_info(
+@@ -1404,6 +1404,11 @@ fn emit_array_size_info(
      })
  }
  
@@ -45,7 +45,7 @@ index 90dd6fc7..71bb2599 100644
  /// Get the bounds-checked address of an element in an array.
  ///
  /// The emitted code will trap if `index >= array.length`.
-@@ -1327,6 +1332,33 @@ fn array_elem_addr(
+@@ -1434,6 +1439,33 @@ fn array_elem_addr(
      let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
      func_env.trapz(builder, in_bounds, TRAP_ARRAY_OUT_OF_BOUNDS);
  

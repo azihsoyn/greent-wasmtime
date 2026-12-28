@@ -1,8 +1,8 @@
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index c20f1197..e47b9833 100644
+index 314d1ce7..af1b71da 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -1265,6 +1265,22 @@
+@@ -1250,6 +1250,22 @@
  (rule -3 (lower (imul (ty_int_ref_16_to_64 ty) (i32_from_iconst x) y))
           (x64_imul_imm ty y x))
  
@@ -26,7 +26,7 @@ index c20f1197..e47b9833 100644
  ;; instruction since the 8-bit-multiply places both the high and low halves in
  ;; the same register
 diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
-index 02ba8e48..d9816688 100644
+index 01b9ee17..f76c960a 100644
 --- a/cranelift/codegen/src/isa/x64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
 @@ -296,6 +296,17 @@ fn mask32_enabled() -> bool {
@@ -47,9 +47,9 @@ index 02ba8e48..d9816688 100644
  impl Context for IsleContext<'_, '_, MInst, X64Backend> {
      fn test_band_enabled(&mut self) -> bool {
          test_band_enabled()
-@@ -308,6 +319,20 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
-         mask32_enabled()
-     }
+@@ -304,6 +315,20 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
  
 +    /// greent patch: `s`, when `c` is `(1 + (1 << s)) << mul_lea_amount(c)`.
 +    fn mul_lea_scale(&mut self, c: i32) -> Option<u8> {
@@ -68,33 +68,9 @@ index 02ba8e48..d9816688 100644
      /// greent patch: `k`, when `(x << k) & mask` is the low 32 bits of `x << k`.
      fn shl32_amount(&mut self, k: u64, mask: u64) -> Option<u8> {
          if !mask32_enabled() || !(1..32).contains(&k) {
-diff --git a/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif b/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
-index df52810e..4cabb62f 100644
---- a/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
-+++ b/cranelift/filetests/filetests/isa/x64/leaf_function_detection.clif
-@@ -24,7 +24,8 @@ block0(v0: i32):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block0:
--;   imull $0xa, %edi, %eax
-+;   leal (%rdi, %rdi, 4), %eax
-+;   shll $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
-@@ -34,7 +35,8 @@ block0(v0: i32):
- ;   pushq %rbp
- ;   movq %rsp, %rbp
- ; block1: ; offset 0x4
--;   imull $0xa, %edi, %eax
-+;   leal (%rdi, %rdi, 4), %eax
-+;   shll $1, %eax
- ;   movq %rbp, %rsp
- ;   popq %rbp
- ;   retq
 diff --git a/cranelift/filetests/filetests/isa/x64/mul-lea.clif b/cranelift/filetests/filetests/isa/x64/mul-lea.clif
 new file mode 100644
-index 00000000..d865fa09
+index 00000000..d271915e
 --- /dev/null
 +++ b/cranelift/filetests/filetests/isa/x64/mul-lea.clif
 @@ -0,0 +1,136 @@
@@ -110,13 +86,13 @@ index 00000000..d865fa09
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   leal (%rdi, %rdi, 2), %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea eax, ptr [rdi+rdi*2]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -136,13 +112,13 @@ index 00000000..d865fa09
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   leaq (%rdi, %rdi, 4), %rax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea rax, ptr [rdi+rdi*4]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -162,13 +138,13 @@ index 00000000..d865fa09
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   leal (%rdi, %rdi, 8), %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea eax, ptr [rdi+rdi*8]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -188,14 +164,14 @@ index 00000000..d865fa09
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   leal (%rdi, %rdi, 2), %eax
-+;   shll $0x3, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   lea eax, ptr [rdi+rdi*2]
++;   shl eax, 0x3
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0
@@ -216,13 +192,13 @@ index 00000000..d865fa09
 +}
 +
 +; VCode:
-+;   pushq %rbp
-+;   movq %rsp, %rbp
++;   push rbp
++;   mov rbp, rsp
 +; block0:
-+;   imull $0x7, %edi, %eax
-+;   movq %rbp, %rsp
-+;   popq %rbp
-+;   retq
++;   imul eax, edi, 0x7
++;   mov rsp, rbp
++;   pop rbp
++;   ret
 +;
 +; Disassembled:
 +; block0: ; offset 0x0

@@ -1,5 +1,5 @@
 diff --git a/crates/cli-flags/src/lib.rs b/crates/cli-flags/src/lib.rs
-index 703d4d2..dfeafeb 100644
+index 807b9fa7..2d95c3e9 100644
 --- a/crates/cli-flags/src/lib.rs
 +++ b/crates/cli-flags/src/lib.rs
 @@ -486,6 +486,8 @@ wasmtime_option_group! {
@@ -11,7 +11,7 @@ index 703d4d2..dfeafeb 100644
          /// Configure support for the memory64 proposal.
          pub memory64: Option<bool>,
          /// Configure support for the component-model proposal.
-@@ -850,6 +852,11 @@ static WASM_FEATURE_OPTIONS: &[(WasmFeatures, fn(&WasmOptions) -> Option<bool>,
+@@ -860,6 +862,11 @@ static WASM_FEATURE_OPTIONS: &[(WasmFeatures, fn(&WasmOptions) -> Option<bool>,
      (F::COMPACT_IMPORTS, |w| w.compact_imports, None),
      (F::EXTENDED_CONST, |w| w.extended_const, None),
      (F::THREADS, |w| w.threads, None),
@@ -23,7 +23,7 @@ index 703d4d2..dfeafeb 100644
      (F::GC, |w| w.gc, None),
      (F::GC_TYPES, |w| w.gc_support, Some("gc-support")),
      (F::REFERENCE_TYPES, |w| w.reference_types, None),
-@@ -1752,6 +1759,9 @@ impl CommonOptions {
+@@ -1762,6 +1769,9 @@ impl CommonOptions {
                  multi_value: Some(features.contains(WasmFeatures::MULTI_VALUE)),
                  reference_types: Some(features.contains(WasmFeatures::REFERENCE_TYPES)),
                  relaxed_simd: Some(features.contains(WasmFeatures::RELAXED_SIMD)),
@@ -34,7 +34,7 @@ index 703d4d2..dfeafeb 100644
                  stack_switching: Some(features.contains(WasmFeatures::STACK_SWITCHING)),
                  tail_call: Some(features.contains(WasmFeatures::TAIL_CALL)),
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index fc33690..819758b 100644
+index 9752065b..fa220278 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -1,5 +1,6 @@
@@ -44,7 +44,7 @@ index fc33690..819758b 100644
  pub(crate) mod stack_switching;
  
  use self::gc::Initialized;
-@@ -2754,7 +2755,8 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
+@@ -2776,7 +2777,8 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
          // Test if a type check is necessary for this table. If this table is a
          // table of typed functions and that type matches `ty_index`, then
          // there's no need to perform a typecheck.
@@ -54,7 +54,7 @@ index fc33690..819758b 100644
              // Functions do not have a statically known type in the table, a
              // typecheck is required. Fall through to below to perform the
              // actual typecheck.
-@@ -3458,6 +3460,30 @@ impl FuncEnvironment<'_> {
+@@ -3484,6 +3486,30 @@ impl FuncEnvironment<'_> {
          gc::translate_struct_new_default(self, builder, struct_type_index)
      }
  
@@ -85,7 +85,7 @@ index fc33690..819758b 100644
      pub fn translate_struct_get(
          &mut self,
          builder: &mut FunctionBuilder,
-@@ -3980,6 +4006,29 @@ impl FuncEnvironment<'_> {
+@@ -4006,6 +4032,29 @@ impl FuncEnvironment<'_> {
          self.emit_global_set(builder, global_index, val, Initialized::Yes)
      }
  
@@ -116,10 +116,10 @@ index fc33690..819758b 100644
      ///
      /// The main difference with `translate_global_set`, the main entrypoint, is
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index ad60a63..cf58d13 100644
+index 898c8b95..8a79bcd0 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
-@@ -190,7 +190,7 @@ fn unbarriered_load_gc_ref(
+@@ -200,7 +200,7 @@ fn unbarriered_load_gc_ref(
  ) -> WasmResult<ir::Value> {
      debug_assert!(ty.is_vmgcref_type());
      let gc_ref = builder.ins().load(ir::types::I32, flags, ptr_to_gc_ref, 0);
@@ -128,7 +128,7 @@ index ad60a63..cf58d13 100644
          builder.declare_value_needs_stack_map(gc_ref);
      }
      Ok(gc_ref)
-@@ -388,7 +388,7 @@ pub fn intern_func_ref(
+@@ -398,7 +398,7 @@ pub fn intern_func_ref(
          .builtin_functions
          .intern_func_ref_for_gc_heap(builder.func);
  
@@ -137,7 +137,7 @@ index ad60a63..cf58d13 100644
          let null = builder.ins().iconst(func_env.pointer_type(), 0);
          if !ref_type.nullable {
              // Because `nofunc` is uninhabited, and this reference is
-@@ -417,7 +417,7 @@ fn intern_cont_ref(
+@@ -463,7 +463,7 @@ fn intern_cont_ref(
  ) -> ir::Value {
      assert_eq!(ref_type.heap_type.top(), WasmHeapTopType::Cont);
  
@@ -146,8 +146,8 @@ index ad60a63..cf58d13 100644
          let zero = builder.ins().iconst(ir::types::I32, 0);
  
          if !ref_type.nullable {
-@@ -596,6 +596,189 @@ pub fn translate_struct_new_default(
-     gc_compiler(func_env)?.alloc_struct(func_env, builder, struct_type_index, &fields)
+@@ -654,6 +654,189 @@ pub fn translate_struct_new_default(
+     translate_struct_new(func_env, builder, struct_type_index, &fields)
  }
  
 +/// greent patch: the shared-everything-threads atomic accesses to a struct
@@ -336,7 +336,7 @@ index ad60a63..cf58d13 100644
  pub fn translate_struct_get(
      func_env: &mut FuncEnvironment<'_>,
      builder: &mut FunctionBuilder<'_>,
-@@ -1245,7 +1428,7 @@ pub fn translate_ref_test(
+@@ -1352,7 +1535,7 @@ pub fn translate_ref_test(
  
      // `i31ref`s are a little interesting because they don't point to GC
      // objects; we test the bit pattern of the reference itself.
@@ -345,7 +345,7 @@ index ad60a63..cf58d13 100644
          let i31_mask = builder.ins().iconst(
              ir::types::I32,
              i64::from(wasmtime_environ::I31_DISCRIMINANT),
-@@ -1349,7 +1532,8 @@ pub fn translate_ref_test(
+@@ -1456,7 +1639,8 @@ pub fn translate_ref_test(
              .icmp(ir::condcodes::IntCC::Equal, and, expected_kind);
          builder.ins().uextend(ir::types::I32, kind_matches)
      };
@@ -355,7 +355,7 @@ index ad60a63..cf58d13 100644
          WasmHeapType::Any
          | WasmHeapType::None
          | WasmHeapType::Extern
-@@ -1382,7 +1566,7 @@ pub fn translate_ref_test(
+@@ -1489,7 +1673,7 @@ pub fn translate_ref_test(
              // `any.convert_extern`, and such an object's header holds the
              // reserved type index rather than a real one, so check the object's
              // kind before reading it.
@@ -364,15 +364,15 @@ index ad60a63..cf58d13 100644
                  let expected_kind = match test_ty.heap_type {
                      WasmHeapType::ConcreteArray(_) => VMGcKind::ArrayRef,
                      WasmHeapType::ConcreteStruct(_) => VMGcKind::StructRef,
-@@ -1542,7 +1726,6 @@ fn initialize_struct_fields(
+@@ -1649,7 +1833,6 @@ fn initialize_struct_fields(
      let field_offsets: SmallVec<[_; 8]> = struct_layout.fields.iter().map(|f| f.offset).collect();
      assert_eq!(field_offsets.len(), field_values.len());
  
 -    assert!(!func_env.types[struct_ty].composite_type.shared);
+     let inner = &func_env.types[struct_ty].composite_type.inner;
      // Struct and exception payloads use different alias region keys.
-     let (fields, is_exn) = match &func_env.types[struct_ty].composite_type.inner {
-         WasmCompositeInnerType::Struct(s) => (&s.fields, false),
-@@ -1810,7 +1993,8 @@ impl FuncEnvironment<'_> {
+     let is_exn = inner.is_exn();
+@@ -1917,7 +2100,8 @@ impl FuncEnvironment<'_> {
          assert_eq!(builder.func.dfg.value_type(gc_ref), ir::types::I32);
          assert!(ty.is_vmgcref_type_and_not_i31());
  
@@ -383,7 +383,7 @@ index ad60a63..cf58d13 100644
              // emitting dynamic checks for it, and the caller shouldn't call
              // this function. Should have been caught by the assertion at the
 diff --git a/crates/cranelift/src/func_environ/gc/copying.rs b/crates/cranelift/src/func_environ/gc/copying.rs
-index b552e19..ea5cedd 100644
+index b552e194..ea5cedd4 100644
 --- a/crates/cranelift/src/func_environ/gc/copying.rs
 +++ b/crates/cranelift/src/func_environ/gc/copying.rs
 @@ -374,7 +374,7 @@ impl GcCompiler for CopyingCompiler {
@@ -405,10 +405,10 @@ index b552e19..ea5cedd 100644
          }
  
 diff --git a/crates/cranelift/src/func_environ/gc/drc.rs b/crates/cranelift/src/func_environ/gc/drc.rs
-index 63741fe..3138a62 100644
+index 5b634dfb..62f86dc1 100644
 --- a/crates/cranelift/src/func_environ/gc/drc.rs
 +++ b/crates/cranelift/src/func_environ/gc/drc.rs
-@@ -474,7 +474,7 @@ impl GcCompiler for DrcCompiler {
+@@ -477,7 +477,7 @@ impl GcCompiler for DrcCompiler {
          // Special case for references to uninhabited bottom types: the
          // reference must either be nullable and we can just eagerly return
          // null, or we are in dynamically unreachable code and should just trap.
@@ -417,7 +417,7 @@ index 63741fe..3138a62 100644
              let null = builder.ins().iconst(reference_type, 0);
  
              // If the `flags` can trap, then we need to do an actual load. We
-@@ -503,7 +503,7 @@ impl GcCompiler for DrcCompiler {
+@@ -506,7 +506,7 @@ impl GcCompiler for DrcCompiler {
          };
  
          // Special case for `i31` references: they don't need barriers.
@@ -426,7 +426,7 @@ index 63741fe..3138a62 100644
              return unbarriered_load_gc_ref(builder, ty.heap_type, src, flags);
          }
  
-@@ -655,7 +655,7 @@ impl DrcCompiler {
+@@ -666,7 +666,7 @@ impl DrcCompiler {
          // Special case for references to uninhabited bottom types: either the
          // reference is nullable and we can just eagerly store null into `dst`
          // or we are in unreachable code and should just trap.
@@ -435,7 +435,7 @@ index 63741fe..3138a62 100644
              if ty.nullable {
                  let null = builder.ins().iconst(ref_ty, 0);
                  builder.ins().store(flags, null, dst, 0);
-@@ -670,7 +670,7 @@ impl DrcCompiler {
+@@ -681,7 +681,7 @@ impl DrcCompiler {
          };
  
          // Special case for `i31` references: they don't need barriers.
@@ -444,7 +444,7 @@ index 63741fe..3138a62 100644
              return unbarriered_store_gc_ref(builder, ty.heap_type, dst, new_val, flags);
          }
  
-@@ -860,7 +860,7 @@ impl DrcCompiler {
+@@ -871,7 +871,7 @@ impl DrcCompiler {
  
          // Special case for references to uninhabited bottom types: see
          // `write_initialized_gc_reference` for details.
@@ -453,7 +453,7 @@ index 63741fe..3138a62 100644
              if ty.nullable {
                  let null = builder.ins().iconst(ref_ty, 0);
                  builder.ins().store(flags, null, dst, 0);
-@@ -872,7 +872,7 @@ impl DrcCompiler {
+@@ -883,7 +883,7 @@ impl DrcCompiler {
          };
  
          // Special case for `i31ref`s: no need for any barriers.
@@ -463,7 +463,7 @@ index 63741fe..3138a62 100644
          }
  
 diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
-index 31f1c3c..36319dc 100644
+index 31f1c3ca..36319dc8 100644
 --- a/crates/cranelift/src/translate/code_translator.rs
 +++ b/crates/cranelift/src/translate/code_translator.rs
 @@ -72,7 +72,7 @@
@@ -983,10 +983,10 @@ index 31f1c3c..36319dc 100644
      widened_ty: Type,
      access_ty: Type,
 diff --git a/crates/environ/src/compile/module_environ.rs b/crates/environ/src/compile/module_environ.rs
-index 4b6f861..211309f 100644
+index 948a62a7..6281bc87 100644
 --- a/crates/environ/src/compile/module_environ.rs
 +++ b/crates/environ/src/compile/module_environ.rs
-@@ -698,14 +698,19 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -703,14 +703,19 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
  
                  for entry in globals {
                      let wasmparser::Global { ty, init_expr } = entry?;
@@ -1007,7 +1007,7 @@ index 4b6f861..211309f 100644
                          self.result.module.thread_globals.push(defined_index)?;
                      }
                      match initializer.const_eval() {
-@@ -796,10 +801,16 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -801,10 +806,16 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                          }
                          ElementItems::Expressions(ty, items) => {
                              let ty = self.convert_ref_type(ty)?;
@@ -1025,7 +1025,7 @@ index 4b6f861..211309f 100644
                                  exprs.push(expr);
                                  for func in escaped {
                                      self.flag_func_escaped(func);
-@@ -818,8 +829,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
+@@ -823,8 +834,12 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                              offset_expr,
                          } => {
                              let table_index = TableIndex::from_u32(table_index.unwrap_or(0));
@@ -1038,7 +1038,7 @@ index 4b6f861..211309f 100644
  
                              // The spec's instantiation evaluates the
                              // expressions of all element segments before
-@@ -1181,6 +1196,39 @@ and for re-adding support for interface types you can see this issue:
+@@ -1186,6 +1201,39 @@ and for re-adding support for interface types you can see this issue:
          }
      }
  
@@ -1079,7 +1079,7 @@ index 4b6f861..211309f 100644
          let ty = &mut self.result.module.functions[func];
          // If this was already assigned a funcref index no need to re-assign it.
 diff --git a/crates/environ/src/compile/module_types.rs b/crates/environ/src/compile/module_types.rs
-index 082b3ca..cc3840a 100644
+index 082b3cab..cc3840a4 100644
 --- a/crates/environ/src/compile/module_types.rs
 +++ b/crates/environ/src/compile/module_types.rs
 @@ -4,7 +4,6 @@ use crate::{
@@ -1183,7 +1183,7 @@ index 082b3ca..cc3840a 100644
                          wasmparser::CompositeInnerType::Array(_) => {
                              WasmHeapType::ConcreteArray(index)
 diff --git a/crates/environ/src/gc.rs b/crates/environ/src/gc.rs
-index 4ed49cd..c5a212a 100644
+index 4ed49cda..c5a212a1 100644
 --- a/crates/environ/src/gc.rs
 +++ b/crates/environ/src/gc.rs
 @@ -259,7 +259,6 @@ pub trait GcTypeLayouts {
@@ -1195,7 +1195,7 @@ index 4ed49cd..c5a212a 100644
              WasmCompositeInnerType::Array(ty) => Ok(Some(self.array_layout(ty).into())),
              WasmCompositeInnerType::Struct(ty) => {
 diff --git a/crates/environ/src/types.rs b/crates/environ/src/types.rs
-index d08f088..f336637 100644
+index 69bcfaad..c6f1c3b0 100644
 --- a/crates/environ/src/types.rs
 +++ b/crates/environ/src/types.rs
 @@ -490,6 +490,78 @@ pub enum WasmHeapType {
@@ -1361,7 +1361,7 @@ index d08f088..f336637 100644
              WasmHeapType::Extern | WasmHeapType::NoExtern => WasmHeapBottomType::NoExtern,
  
              WasmHeapType::Func | WasmHeapType::ConcreteFunc(_) | WasmHeapType::NoFunc => {
-@@ -1426,108 +1515,83 @@ impl fmt::Display for WasmSubType {
+@@ -1439,108 +1528,83 @@ impl fmt::Display for WasmSubType {
      }
  }
  
@@ -1483,7 +1483,7 @@ index d08f088..f336637 100644
          self.composite_type.inner.unwrap_exn()
      }
  }
-@@ -1927,6 +1991,9 @@ pub struct Global {
+@@ -1940,6 +2004,9 @@ pub struct Global {
      pub wasm_ty: crate::WasmValType,
      /// A flag indicating whether the value may change at runtime.
      pub mutability: bool,
@@ -1493,7 +1493,7 @@ index d08f088..f336637 100644
  }
  
  impl TypeTrace for Global {
-@@ -1937,6 +2004,7 @@ impl TypeTrace for Global {
+@@ -1950,6 +2017,7 @@ impl TypeTrace for Global {
          let Global {
              wasm_ty,
              mutability: _,
@@ -1501,7 +1501,7 @@ index d08f088..f336637 100644
          } = self;
          wasm_ty.trace(func)
      }
-@@ -1948,6 +2016,7 @@ impl TypeTrace for Global {
+@@ -1961,6 +2029,7 @@ impl TypeTrace for Global {
          let Global {
              wasm_ty,
              mutability: _,
@@ -1509,7 +1509,7 @@ index d08f088..f336637 100644
          } = self;
          wasm_ty.trace_mut(func)
      }
-@@ -2117,6 +2186,8 @@ impl ConstOp {
+@@ -2130,6 +2199,8 @@ impl ConstOp {
              O::RefFunc { function_index } => Self::RefFunc(FuncIndex::from_u32(function_index)),
              O::GlobalGet { global_index } => Self::GlobalGet(GlobalIndex::from_u32(global_index)),
              O::RefI31 => Self::RefI31,
@@ -1518,7 +1518,7 @@ index d08f088..f336637 100644
              O::I32Add => Self::I32Add,
              O::I32Sub => Self::I32Sub,
              O::I32Mul => Self::I32Mul,
-@@ -2271,6 +2342,8 @@ pub struct Table {
+@@ -2284,6 +2355,8 @@ pub struct Table {
      pub limits: Limits,
      /// The table elements' Wasm type.
      pub ref_type: WasmRefType,
@@ -1527,7 +1527,7 @@ index d08f088..f336637 100644
  }
  
  impl TypeTrace for Table {
-@@ -2282,6 +2355,7 @@ impl TypeTrace for Table {
+@@ -2295,6 +2368,7 @@ impl TypeTrace for Table {
              ref_type: wasm_ty,
              idx_type: _,
              limits: _,
@@ -1535,7 +1535,7 @@ index d08f088..f336637 100644
          } = self;
          wasm_ty.trace(func)
      }
-@@ -2294,6 +2368,7 @@ impl TypeTrace for Table {
+@@ -2307,6 +2381,7 @@ impl TypeTrace for Table {
              ref_type: wasm_ty,
              idx_type: _,
              limits: _,
@@ -1543,7 +1543,7 @@ index d08f088..f336637 100644
          } = self;
          wasm_ty.trace_mut(func)
      }
-@@ -2588,6 +2663,7 @@ pub trait TypeConvert {
+@@ -2601,6 +2676,7 @@ pub trait TypeConvert {
          Ok(Global {
              wasm_ty: self.convert_valtype(ty.content_type)?,
              mutability: ty.mutable,
@@ -1551,7 +1551,7 @@ index d08f088..f336637 100644
          })
      }
  
-@@ -2605,6 +2681,7 @@ pub trait TypeConvert {
+@@ -2618,6 +2694,7 @@ pub trait TypeConvert {
              idx_type,
              limits,
              ref_type: self.convert_ref_type(ty.element_type)?,
@@ -1559,7 +1559,7 @@ index d08f088..f336637 100644
          })
      }
  
-@@ -2740,6 +2817,10 @@ pub trait TypeConvert {
+@@ -2753,6 +2830,10 @@ pub trait TypeConvert {
                  wasmparser::AbstractHeapType::Exn => WasmHeapType::Exn,
                  wasmparser::AbstractHeapType::NoExn => WasmHeapType::NoExn,
              },
@@ -1571,7 +1571,7 @@ index d08f088..f336637 100644
          })
      }
 diff --git a/crates/test-util/src/wasmtime_wast.rs b/crates/test-util/src/wasmtime_wast.rs
-index dbea4b5..9fb3554 100644
+index dbea4b58..9fb35546 100644
 --- a/crates/test-util/src/wasmtime_wast.rs
 +++ b/crates/test-util/src/wasmtime_wast.rs
 @@ -69,6 +69,7 @@ impl TestConfig {
@@ -1591,7 +1591,7 @@ index dbea4b5..9fb3554 100644
          w.function_references = Some(function_references);
          w.relaxed_simd = Some(relaxed_simd);
 diff --git a/crates/test-util/src/wast.rs b/crates/test-util/src/wast.rs
-index 46187ff..0021f44 100644
+index 46187ff5..0021f44f 100644
 --- a/crates/test-util/src/wast.rs
 +++ b/crates/test-util/src/wast.rs
 @@ -349,6 +349,7 @@ macro_rules! foreach_config_option {
@@ -1603,10 +1603,10 @@ index 46187ff..0021f44 100644
              function_references
              relaxed_simd
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index 5d82120..394e276 100644
+index 88bb18cd..b05f929f 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -1181,6 +1181,21 @@ impl Config {
+@@ -1188,6 +1188,21 @@ impl Config {
          self
      }
  
@@ -1628,7 +1628,7 @@ index 5d82120..394e276 100644
      /// Configures whether the [WebAssembly reference types proposal][proposal]
      /// will be enabled for compilation.
      ///
-@@ -2620,6 +2635,7 @@ impl Config {
+@@ -2624,6 +2639,7 @@ impl Config {
          // of features we _definitely can't support_ because wasmtime
          // has never heard of them.
          let features_known_to_wasmtime = WasmFeatures::WASM3
@@ -1637,10 +1637,10 @@ index 5d82120..394e276 100644
              | WasmFeatures::CUSTOM_PAGE_SIZES
              | WasmFeatures::COMPACT_IMPORTS
 diff --git a/crates/wasmtime/src/runtime/externals/global.rs b/crates/wasmtime/src/runtime/externals/global.rs
-index 2a58563..61b3d9c 100644
+index fe98690b..3525fd9c 100644
 --- a/crates/wasmtime/src/runtime/externals/global.rs
 +++ b/crates/wasmtime/src/runtime/externals/global.rs
-@@ -212,7 +212,8 @@ impl Global {
+@@ -220,7 +220,8 @@ impl Global {
                      ._get_numeric(store)
                      .expect("numeric globals always have a numeric value"),
                  ValType::Ref(ref_ty) => {
@@ -1650,7 +1650,7 @@ index 2a58563..61b3d9c 100644
                          HeapType::Func | HeapType::ConcreteFunc(_) => Ref::Func(
                              definition
                                  .get_func_ref()
-@@ -415,6 +416,7 @@ impl Global {
+@@ -428,6 +429,7 @@ impl Global {
                  const TY: wasmtime_environ::Global = wasmtime_environ::Global {
                      mutability: true,
                      wasm_ty: wasmtime_environ::WasmValType::I32,
@@ -1659,10 +1659,10 @@ index 2a58563..61b3d9c 100644
                  &TY
              }
 diff --git a/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs b/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
-index 76c1615..5076441 100644
+index 529f4dd1..0150b3ac 100644
 --- a/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
 +++ b/crates/wasmtime/src/runtime/gc/enabled/arrayref.rs
-@@ -1102,7 +1102,8 @@ unsafe impl WasmTy for Rooted<ArrayRef> {
+@@ -1120,7 +1120,8 @@ unsafe impl WasmTy for Rooted<ArrayRef> {
          _nullable: bool,
          ty: &HeapType,
      ) -> Result<()> {
@@ -1672,7 +1672,7 @@ index 76c1615..5076441 100644
              HeapType::Any | HeapType::Eq | HeapType::Array => Ok(()),
              HeapType::ConcreteArray(ty) => self.ensure_matches_ty(store, ty),
  
-@@ -1201,7 +1202,8 @@ unsafe impl WasmTy for OwnedRooted<ArrayRef> {
+@@ -1219,7 +1220,8 @@ unsafe impl WasmTy for OwnedRooted<ArrayRef> {
          _: bool,
          ty: &HeapType,
      ) -> Result<()> {
@@ -1683,10 +1683,10 @@ index 76c1615..5076441 100644
              HeapType::ConcreteArray(ty) => self.ensure_matches_ty(store, ty),
  
 diff --git a/crates/wasmtime/src/runtime/gc/enabled/structref.rs b/crates/wasmtime/src/runtime/gc/enabled/structref.rs
-index bff3249..841551b 100644
+index 10bf229d..fb8e3c87 100644
 --- a/crates/wasmtime/src/runtime/gc/enabled/structref.rs
 +++ b/crates/wasmtime/src/runtime/gc/enabled/structref.rs
-@@ -686,7 +686,8 @@ unsafe impl WasmTy for Rooted<StructRef> {
+@@ -702,7 +702,8 @@ unsafe impl WasmTy for Rooted<StructRef> {
          _nullable: bool,
          ty: &HeapType,
      ) -> Result<()> {
@@ -1696,7 +1696,7 @@ index bff3249..841551b 100644
              HeapType::Any | HeapType::Eq | HeapType::Struct => Ok(()),
              HeapType::ConcreteStruct(ty) => self.ensure_matches_ty(store, ty),
  
-@@ -785,7 +786,8 @@ unsafe impl WasmTy for OwnedRooted<StructRef> {
+@@ -801,7 +802,8 @@ unsafe impl WasmTy for OwnedRooted<StructRef> {
          _: bool,
          ty: &HeapType,
      ) -> Result<()> {
@@ -1707,7 +1707,7 @@ index bff3249..841551b 100644
              HeapType::ConcreteStruct(ty) => self.ensure_matches_ty(store, ty),
  
 diff --git a/crates/wasmtime/src/runtime/trampoline/global.rs b/crates/wasmtime/src/runtime/trampoline/global.rs
-index c416cd2..9bd4035 100644
+index c416cd23..9bd40357 100644
 --- a/crates/wasmtime/src/runtime/trampoline/global.rs
 +++ b/crates/wasmtime/src/runtime/trampoline/global.rs
 @@ -23,6 +23,7 @@ pub fn generate_global_export(
@@ -1719,10 +1719,10 @@ index c416cd2..9bd4035 100644
      let ctx = StoreBox::new(VMHostGlobalContext {
          ty: global,
 diff --git a/crates/wasmtime/src/runtime/type_registry.rs b/crates/wasmtime/src/runtime/type_registry.rs
-index 045dab0..972e259 100644
+index 34387dca..83177c3f 100644
 --- a/crates/wasmtime/src/runtime/type_registry.rs
 +++ b/crates/wasmtime/src/runtime/type_registry.rs
-@@ -1203,7 +1203,6 @@ impl TypeRegistryInner {
+@@ -1207,7 +1207,6 @@ impl TypeRegistryInner {
              debug_assert!(entry.0.shared_type_indices.iter().all(|ty| {
                  let id = shared_type_index_to_slab_id(*ty);
                  let sub_ty = self.types[id].as_ref().unwrap();
@@ -1730,7 +1730,7 @@ index 045dab0..972e259 100644
                  matches!(
                      &sub_ty.composite_type.inner,
                      wasmtime_environ::WasmCompositeInnerType::Func(_)
-@@ -1215,7 +1214,6 @@ impl TypeRegistryInner {
+@@ -1219,7 +1218,6 @@ impl TypeRegistryInner {
          for &ty_idx in &entry.0.shared_type_indices {
              let id = shared_type_index_to_slab_id(ty_idx);
              let sub_ty = self.types[id].as_ref().unwrap();
@@ -1739,7 +1739,7 @@ index 045dab0..972e259 100644
              let gc_layout = match &sub_ty.composite_type.inner {
                  wasmtime_environ::WasmCompositeInnerType::Func(_) => continue,
 diff --git a/crates/wasmtime/src/runtime/types.rs b/crates/wasmtime/src/runtime/types.rs
-index b33dabd..1082da6 100644
+index 63889877..b4277a24 100644
 --- a/crates/wasmtime/src/runtime/types.rs
 +++ b/crates/wasmtime/src/runtime/types.rs
 @@ -828,6 +828,11 @@ pub enum HeapType {
@@ -1881,7 +1881,7 @@ index b33dabd..1082da6 100644
              ConcreteFunc(ty) => Some(ty.registered_type),
              ConcreteArray(ty) => Some(ty.registered_type),
              ConcreteStruct(ty) => Some(ty.registered_type),
-@@ -2407,6 +2463,12 @@ impl Display for FuncType {
+@@ -2412,6 +2468,12 @@ impl Display for FuncType {
  }
  
  impl FuncType {
@@ -1894,7 +1894,7 @@ index b33dabd..1082da6 100644
      /// Creates a new function type from the given parameters and results.
      ///
      /// The function type returned will represent a function which takes
-@@ -3023,6 +3085,7 @@ impl ExnType {
+@@ -3028,6 +3090,7 @@ impl ExnType {
  pub struct GlobalType {
      content: ValType,
      mutability: Mutability,
@@ -1902,7 +1902,7 @@ index b33dabd..1082da6 100644
  }
  
  impl GlobalType {
-@@ -3032,9 +3095,22 @@ impl GlobalType {
+@@ -3037,9 +3100,22 @@ impl GlobalType {
          GlobalType {
              content,
              mutability,
@@ -1925,7 +1925,7 @@ index b33dabd..1082da6 100644
      /// Returns the value type of this global descriptor.
      pub fn content(&self) -> &ValType {
          &self.content
-@@ -3054,7 +3130,7 @@ impl GlobalType {
+@@ -3059,7 +3135,7 @@ impl GlobalType {
          } else {
              Mutability::Const
          };
@@ -1934,7 +1934,7 @@ index b33dabd..1082da6 100644
      }
      /// Construct a new global import with this type’s default value.
      ///
-@@ -3160,6 +3236,7 @@ impl TableType {
+@@ -3165,6 +3241,7 @@ impl TableType {
                  idx_type: IndexType::I32,
                  limits,
                  ref_type,
@@ -1942,7 +1942,7 @@ index b33dabd..1082da6 100644
              },
          })
      }
-@@ -3191,6 +3268,7 @@ impl TableType {
+@@ -3196,6 +3273,7 @@ impl TableType {
                  ref_type,
                  idx_type: IndexType::I64,
                  limits: Limits { min, max },
@@ -1950,7 +1950,7 @@ index b33dabd..1082da6 100644
              },
          })
      }
-@@ -3208,6 +3286,18 @@ impl TableType {
+@@ -3213,6 +3291,18 @@ impl TableType {
          &self.element
      }
  
@@ -1970,7 +1970,7 @@ index b33dabd..1082da6 100644
      pub fn minimum(&self) -> u64 {
          self.ty.limits.min
 diff --git a/crates/wasmtime/src/runtime/types/matching.rs b/crates/wasmtime/src/runtime/types/matching.rs
-index f0158fb..e365aad 100644
+index f0158fb8..e365aad8 100644
 --- a/crates/wasmtime/src/runtime/types/matching.rs
 +++ b/crates/wasmtime/src/runtime/types/matching.rs
 @@ -182,7 +182,23 @@ fn match_heap(
@@ -1999,7 +1999,7 @@ index f0158fb..e365aad 100644
          | (H::ConcreteFunc(actual), H::ConcreteFunc(expected))
          | (H::ConcreteStruct(actual), H::ConcreteStruct(expected))
 diff --git a/crates/wasmtime/src/runtime/values.rs b/crates/wasmtime/src/runtime/values.rs
-index 7549b18..1f2d2b5 100644
+index 935626c1..e6e81560 100644
 --- a/crates/wasmtime/src/runtime/values.rs
 +++ b/crates/wasmtime/src/runtime/values.rs
 @@ -334,7 +334,8 @@ impl Val {
@@ -2012,7 +2012,7 @@ index 7549b18..1f2d2b5 100644
                      // SAFETY: it's a safety contract of this function that the
                      // funcref is valid and owned by the provided store.
                      HeapType::Func | HeapType::ConcreteFunc(_) => unsafe {
-@@ -1700,7 +1701,15 @@ impl Ref {
+@@ -1714,7 +1715,15 @@ impl Ref {
          if self.is_null() && !ty.is_nullable() {
              return Ok(false);
          }
@@ -2029,7 +2029,7 @@ index 7549b18..1f2d2b5 100644
              (Ref::Extern(Some(e)), HeapType::Extern) => {
                  e.try_gc_ref(store)?;
                  true
-@@ -1738,6 +1747,17 @@ impl Ref {
+@@ -1752,6 +1761,17 @@ impl Ref {
          })
      }
  
@@ -2048,7 +2048,7 @@ index 7549b18..1f2d2b5 100644
          if !self.comes_from_same_store(store) {
              bail!("reference used with wrong store")
 diff --git a/crates/wast/src/core.rs b/crates/wast/src/core.rs
-index 29eb7e7..85b1017 100644
+index 29eb7e7e..85b1017c 100644
 --- a/crates/wast/src/core.rs
 +++ b/crates/wast/src/core.rs
 @@ -157,7 +157,7 @@ pub fn match_val(store: &mut Store<WastStore>, actual: &Val, expected: &CoreCons
@@ -2061,7 +2061,7 @@ index 29eb7e7..85b1017 100644
                  Ok(())
              } else {
 diff --git a/crates/wast/src/wast.rs b/crates/wast/src/wast.rs
-index 3e7634f..e27cb23 100644
+index 82f6d216..9c0f39a9 100644
 --- a/crates/wast/src/wast.rs
 +++ b/crates/wast/src/wast.rs
 @@ -70,6 +70,7 @@ pub struct WastContext {
@@ -2151,7 +2151,7 @@ index 3e7634f..e27cb23 100644
                  threads.insert(name.to_string(), child);
 diff --git a/tests/misc_testsuite/shared-everything-threads/atomic-values.wast b/tests/misc_testsuite/shared-everything-threads/atomic-values.wast
 new file mode 100644
-index 0000000..3b342df
+index 00000000..3b342dfe
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/atomic-values.wast
 @@ -0,0 +1,138 @@
@@ -2295,7 +2295,7 @@ index 0000000..3b342df
 +(assert_trap (invoke "array-oob") "out of bounds array access")
 diff --git a/tests/misc_testsuite/shared-everything-threads/flags.wast b/tests/misc_testsuite/shared-everything-threads/flags.wast
 new file mode 100644
-index 0000000..6e580f1
+index 00000000..6e580f12
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/flags.wast
 @@ -0,0 +1,3 @@
@@ -2304,7 +2304,7 @@ index 0000000..6e580f1
 +(module)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-arrays.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-arrays.wast
 new file mode 100644
-index 0000000..d5a6664
+index 00000000..d5a66643
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-arrays.wast
 @@ -0,0 +1,900 @@
@@ -3210,7 +3210,7 @@ index 0000000..d5a6664
 +)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-funcs.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-funcs.wast
 new file mode 100644
-index 0000000..f6532b6
+index 00000000..f6532b61
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-funcs.wast
 @@ -0,0 +1,71 @@
@@ -3287,7 +3287,7 @@ index 0000000..f6532b6
 +  "shared functions cannot access unshared structs")
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-gc-unreachable.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-gc-unreachable.wast
 new file mode 100644
-index 0000000..3f3589d
+index 00000000..3f3589d9
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-gc-unreachable.wast
 @@ -0,0 +1,159 @@
@@ -3452,7 +3452,7 @@ index 0000000..3f3589d
 +  "br_on_cast to label with empty types")
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-globals.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-globals.wast
 new file mode 100644
-index 0000000..247d8d0
+index 00000000..247d8d07
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-globals.wast
 @@ -0,0 +1,448 @@
@@ -3906,7 +3906,7 @@ index 0000000..247d8d0
 +)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-i31.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-i31.wast
 new file mode 100644
-index 0000000..55a93ec
+index 00000000..55a93ecc
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-i31.wast
 @@ -0,0 +1,237 @@
@@ -4149,7 +4149,7 @@ index 0000000..55a93ec
 +(assert_return (invoke "get" (i32.const 3)) (i32.const 789))
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-polymorphism.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-polymorphism.wast
 new file mode 100644
-index 0000000..1cdc709
+index 00000000..1cdc7092
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-polymorphism.wast
 @@ -0,0 +1,30 @@
@@ -4185,7 +4185,7 @@ index 0000000..1cdc709
 +)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-ref-equivalence.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-ref-equivalence.wast
 new file mode 100644
-index 0000000..c2d2e0f
+index 00000000..c2d2e0f0
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-ref-equivalence.wast
 @@ -0,0 +1,209 @@
@@ -4400,7 +4400,7 @@ index 0000000..c2d2e0f
 +)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-structs.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-structs.wast
 new file mode 100644
-index 0000000..3036741
+index 00000000..30367414
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-structs.wast
 @@ -0,0 +1,579 @@
@@ -4985,7 +4985,7 @@ index 0000000..3036741
 +)
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-tables.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-tables.wast
 new file mode 100644
-index 0000000..9c27280
+index 00000000..9c272802
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-tables.wast
 @@ -0,0 +1,227 @@
@@ -5218,7 +5218,7 @@ index 0000000..9c27280
 +  "invalid type: `table.atomic.rmw.xchg` only allows subtypes of `anyref`")
 diff --git a/tests/misc_testsuite/shared-everything-threads/proposal/shared-types.wast b/tests/misc_testsuite/shared-everything-threads/proposal/shared-types.wast
 new file mode 100644
-index 0000000..4a8e9a5
+index 00000000..4a8e9a5b
 --- /dev/null
 +++ b/tests/misc_testsuite/shared-everything-threads/proposal/shared-types.wast
 @@ -0,0 +1,393 @@
@@ -5616,7 +5616,7 @@ index 0000000..4a8e9a5
 +  (module (type $t (shared (struct (field funcref)))))
 +  "shared composite type must contain shared types")
 diff --git a/tests/wast.rs b/tests/wast.rs
-index 7fa957c..69db0c5 100644
+index 7fa957c2..69db0c58 100644
 --- a/tests/wast.rs
 +++ b/tests/wast.rs
 @@ -262,6 +262,8 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {

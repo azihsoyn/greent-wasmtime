@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index a8f6b188..dec73d7c 100644
+index 29703e48..b0d232c5 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
 @@ -1032,7 +1032,9 @@
@@ -13,7 +13,7 @@ index a8f6b188..dec73d7c 100644
  
         ;; Load an inline symbol reference.
         (LoadExtNameGot
-@@ -5912,7 +5914,15 @@
+@@ -5946,7 +5948,15 @@
        (let ((rtmp1 WritableReg (temp_writable_reg $I64))
              (rtmp2 WritableReg (temp_writable_reg $I64)))
         (ConsumesFlags.ConsumesFlagsSideEffect
@@ -31,7 +31,7 @@ index a8f6b188..dec73d7c 100644
  ;; Helpers for emitting `MInst.CondBr` instructions.
  ;; Chainable helper terms: handled via chaining (inlined into specified
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index 8b807cb3..3163715d 100644
+index e02d5ec2..b1bc2ddb 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 @@ -815,42 +815,45 @@ impl Inst {
@@ -120,10 +120,10 @@ index 8b807cb3..3163715d 100644
              ),
              flags: MemFlagsData::trusted(),
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-index 2477b357..392c6cf1 100644
+index 3127d40a..0534aac6 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-@@ -3088,13 +3088,23 @@ impl Inst {
+@@ -3094,13 +3094,23 @@ impl Inst {
                  ridx,
                  rtmp1,
                  rtmp2,
@@ -149,10 +149,10 @@ index 2477b357..392c6cf1 100644
                      "mov {rtmp2}, #{num_targets} ; \
                       csel {rtmp2}, {ridx}, {rtmp2}, lo ; \
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 3e06f301..10bb4c14 100644
+index 9794c98c..54375040 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -3661,6 +3661,13 @@
+@@ -3736,6 +3736,13 @@
              (ridx Reg (put_in_reg_zext32 idx)))
         (br_table_impl jt_size ridx default targets)))
  
@@ -167,10 +167,10 @@ index 3e06f301..10bb4c14 100644
  
  (rule (lower (get_exception_handler_address _ block (u64_from_imm64 idx)))
 diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
-index 6cb20796..c20f1197 100644
+index 03294386..314d1ce7 100644
 --- a/cranelift/codegen/src/isa/x64/lower.isle
 +++ b/cranelift/codegen/src/isa/x64/lower.isle
-@@ -3877,6 +3877,14 @@
+@@ -4246,6 +4246,14 @@
                (cmove ty (CC.B) idx_reg size_reg))))
        (emit_side_effect (jmp_table_seq ty clamped_idx default_target jt_targets))))
  

@@ -18,7 +18,7 @@ index 968ac6e1..e1f5b363 100644
          "sign_return_address_all",
          "If function return address signing is enabled, then apply it to all \
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index dec73d7c..aa725f0c 100644
+index b0d232c5..b26a408e 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
 @@ -1519,6 +1519,9 @@
@@ -31,7 +31,7 @@ index dec73d7c..aa725f0c 100644
  ))
  
  (model MemLabel (type !))
-@@ -2226,6 +2229,10 @@
+@@ -2230,6 +2233,10 @@
  (decl use_dotprod () Inst)
  (extern extractor use_dotprod use_dotprod)
  
@@ -42,7 +42,7 @@ index dec73d7c..aa725f0c 100644
  ;; Matches any instruction when the `has_i8mm` (FEAT_I8MM) setting is on.
  (decl use_i8mm () Inst)
  (extern extractor use_i8mm use_i8mm)
-@@ -3709,6 +3716,12 @@
+@@ -3716,6 +3723,12 @@
  (decl a64_clz (Type Reg) Reg)
  (rule (a64_clz ty x) (bit_rr (BitOp.Clz) ty x))
  
@@ -56,7 +56,7 @@ index dec73d7c..aa725f0c 100644
  (attr a64_cls (veri chain))
  (decl a64_cls (Type Reg) Reg)
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index 3163715d..00f0d47d 100644
+index b1bc2ddb..549678e2 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 @@ -1142,6 +1142,8 @@ impl MachInstEmit for Inst {
@@ -124,7 +124,7 @@ index ad40e4ac..89f379b4 100644
          Inst::ULoad8 {
              rd: writable_xreg(1),
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
-index 392c6cf1..0fee224f 100644
+index 0534aac6..c268f2b2 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
 @@ -80,6 +80,8 @@ impl BitOp {
@@ -137,10 +137,10 @@ index 392c6cf1..0fee224f 100644
      }
  }
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index ca8d45da..c9e9f65e 100644
+index 2904ad62..3c17aafd 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -2206,6 +2206,11 @@
+@@ -2243,6 +2243,11 @@
  (rule ctz_32_64 -1 (lower (ctz ty x))
        (a64_clz ty (rbit ty x)))
  
@@ -150,9 +150,9 @@ index ca8d45da..c9e9f65e 100644
 +      (a64_ctz ty x))
 +
  ;;;; Rules for `cls` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
- (attr rule cls_8 (veri priority))
- (rule cls_8 (lower (cls $I8 x))
-@@ -2306,6 +2311,9 @@
+ 
+ (rule (lower (cls $I8X16 x)) (vec_misc (VecMisc2.Cls) x (VectorSize.Size8x16)))
+@@ -2358,6 +2363,9 @@
              (added Reg (addv nbits (VectorSize.Size8x8))))
          (mov_from_vec added 0 (ScalarSize.Size8))))
  
@@ -338,10 +338,10 @@ index b4e4ead7..babe344f 100644
  target x86_64
  target x86_64 has_popcnt has_sse42
 diff --git a/cranelift/native/src/lib.rs b/cranelift/native/src/lib.rs
-index bf5e099f..62c6fab5 100644
+index 257ed52d..e3732ea5 100644
 --- a/cranelift/native/src/lib.rs
 +++ b/cranelift/native/src/lib.rs
-@@ -133,6 +133,10 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
+@@ -145,6 +145,10 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
              isa_builder.enable("has_i8mm").unwrap();
          }
  
@@ -352,7 +352,7 @@ index bf5e099f..62c6fab5 100644
          #[cfg(target_os = "macos")]
          {
              // Describing return addresses as signed when macOS has disabled
-@@ -201,6 +205,47 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
+@@ -236,6 +240,47 @@ fn has_apx() -> bool {
  /// Version number of this crate.
  pub const VERSION: &str = env!("CARGO_PKG_VERSION");
  
@@ -401,10 +401,10 @@ index bf5e099f..62c6fab5 100644
  mod tests {
      use super::builder;
 diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
-index edecb7de..2a906371 100644
+index bd3729ca..5bd7a6d5 100644
 --- a/crates/wasmtime/src/config.rs
 +++ b/crates/wasmtime/src/config.rs
-@@ -5155,6 +5155,47 @@ impl PoolingAllocationConfig {
+@@ -5169,6 +5169,47 @@ impl PoolingAllocationConfig {
      }
  }
  
@@ -452,7 +452,7 @@ index edecb7de..2a906371 100644
  #[cfg(feature = "std")]
  fn detect_host_feature(feature: &str) -> Option<bool> {
      #[cfg(target_arch = "aarch64")]
-@@ -5165,6 +5206,7 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
+@@ -5179,6 +5220,7 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
              "fp16" => Some(std::arch::is_aarch64_feature_detected!("fp16")),
              "dotprod" => Some(std::arch::is_aarch64_feature_detected!("dotprod")),
              "i8mm" => Some(std::arch::is_aarch64_feature_detected!("i8mm")),
@@ -461,7 +461,7 @@ index edecb7de..2a906371 100644
              _ => None,
          };
 diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
-index cc3c71e6..ebd6d963 100644
+index 1a4615fc..0900bbc7 100644
 --- a/crates/wasmtime/src/engine.rs
 +++ b/crates/wasmtime/src/engine.rs
 @@ -607,6 +607,7 @@ information about this check\

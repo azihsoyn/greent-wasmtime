@@ -1,5 +1,5 @@
 diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
-index 17efd46..83326dc 100644
+index 17efd465..83326dc3 100644
 --- a/cranelift/codegen/src/egraph/elaborate.rs
 +++ b/cranelift/codegen/src/egraph/elaborate.rs
 @@ -96,6 +96,9 @@ pub(crate) struct Elaborator<'a> {
@@ -96,10 +96,10 @@ index 17efd46..83326dc 100644
 +    0
 +}
 diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
-index ea6033b..c2198e3 100644
+index ea50f0a4..ab6295e7 100644
 --- a/cranelift/codegen/src/isa/aarch64/abi.rs
 +++ b/cranelift/codegen/src/isa/aarch64/abi.rs
-@@ -706,7 +706,47 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -716,7 +716,47 @@ impl ABIMachineSpec for AArch64MachineDeps {
              }
          }
  
@@ -148,7 +148,7 @@ index ea6033b..c2198e3 100644
              // stp fp (x29), lr (x30), [sp, #-16]!
              insts.push(Inst::StoreP64 {
                  rt: fp_reg(),
-@@ -751,7 +791,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -761,7 +801,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
          let setup_frame = frame_layout.setup_area_size > 0;
          let mut insts = SmallVec::new();
  
@@ -158,7 +158,7 @@ index ea6033b..c2198e3 100644
              // N.B.: sp is already adjusted to the appropriate place by the
              // clobber-restore code (which also frees the fixed frame). Hence, there
              // is no need for the usual `mov sp, fp` here.
-@@ -838,7 +879,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -848,7 +889,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
          let mut insts = SmallVec::new();
          let setup_frame = frame_layout.setup_area_size > 0;
  
@@ -167,7 +167,7 @@ index ea6033b..c2198e3 100644
              // The *unwind* frame (but not the actual frame) starts at the
              // clobbers, just below the saved FP/LR pair.
              //
-@@ -854,6 +895,72 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -864,6 +905,72 @@ impl ABIMachineSpec for AArch64MachineDeps {
              });
          }
  
@@ -240,7 +240,7 @@ index ea6033b..c2198e3 100644
          // When a return_call within this function required more stack arguments than we have
          // present, resize the incoming argument area of the frame to accommodate those arguments.
          let incoming_args_diff = frame_layout.tail_args_size - frame_layout.incoming_args_size;
-@@ -1095,6 +1202,48 @@ impl ABIMachineSpec for AArch64MachineDeps {
+@@ -1105,6 +1212,48 @@ impl ABIMachineSpec for AArch64MachineDeps {
              insts.extend(Self::gen_sp_reg_adjust(stack_size as i32));
          }
  
@@ -289,7 +289,7 @@ index ea6033b..c2198e3 100644
          if call_conv == isa::CallConv::PreserveAll {
              for reg in clobbered_vec.iter() {
                  let inst = Inst::FpuLoad128 {
-@@ -1807,3 +1956,67 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
+@@ -1817,3 +1966,67 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
  
      env
  }
@@ -358,10 +358,10 @@ index ea6033b..c2198e3 100644
 +    }
 +}
 diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
-index 8c79e21..033f187 100644
+index c09915da..0b13612f 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst.isle
 +++ b/cranelift/codegen/src/isa/aarch64/inst.isle
-@@ -5406,6 +5406,97 @@
+@@ -5440,6 +5440,97 @@
  (rule 6 (emit_icmp cond rn @ (value_type (ty_32_or_64 ty)) (u64_from_iconst (imm12_from_u64 c)))
    (CondResult.Cond (cmp_imm (operand_size ty) rn c) (cond_code cond)))
  
@@ -460,10 +460,10 @@ index 8c79e21..033f187 100644
  ;; nonzero comparison and then invert the whole conditional to test for zero.
  (rule 7 (emit_icmp (IntCC.Equal) a (u64_from_iconst 0)) (cond_result_invert (is_nonzero a)))
 diff --git a/cranelift/codegen/src/isa/aarch64/inst/emit.rs b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-index fe623be..0440a9f 100644
+index 7b16e409..e858b782 100644
 --- a/cranelift/codegen/src/isa/aarch64/inst/emit.rs
 +++ b/cranelift/codegen/src/isa/aarch64/inst/emit.rs
-@@ -4271,7 +4271,10 @@ fn emit_return_call_common_sequence<T>(
+@@ -4275,7 +4275,10 @@ fn emit_return_call_common_sequence<T>(
      }
  
      let setup_area_size = state.frame_layout().setup_area_size;
@@ -476,10 +476,10 @@ index fe623be..0440a9f 100644
          // clobber-restore code (which also frees the fixed frame). Hence, there
          // is no need for the usual `mov sp, fp` here.
 diff --git a/cranelift/codegen/src/isa/aarch64/lower.isle b/cranelift/codegen/src/isa/aarch64/lower.isle
-index 6099d0f..96eabd3 100644
+index 52910249..a62f65dd 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower.isle
 +++ b/cranelift/codegen/src/isa/aarch64/lower.isle
-@@ -2469,6 +2469,15 @@
+@@ -2532,6 +2532,15 @@
                    (atomic_rmw (valid_atomic_transaction ty) (little_or_native_endian flags) (AtomicRmwOp.And) addr src)))
        (lse_atomic_rmw (AtomicRMWOp.Clr) addr (eon ty src (zero_reg)) ty flags))
  
@@ -496,7 +496,7 @@ index 6099d0f..96eabd3 100644
  (rule (lower (atomic_rmw (valid_atomic_transaction ty) (little_or_native_endian flags) (AtomicRmwOp.Add) addr src))
        (atomic_rmw_loop (AtomicRMWLoopOp.Add) addr src ty flags))
 diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
-index 28ae490..a719687 100644
+index 28ae490a..a7196874 100644
 --- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 +++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
 @@ -276,6 +276,47 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
@@ -612,7 +612,7 @@ index 28ae490..a719687 100644
 +    false
 +}
 diff --git a/cranelift/codegen/src/isa/aarch64/mod.rs b/cranelift/codegen/src/isa/aarch64/mod.rs
-index 0147eb2..3f35a8c 100644
+index f78469a7..4dfbe5bc 100644
 --- a/cranelift/codegen/src/isa/aarch64/mod.rs
 +++ b/cranelift/codegen/src/isa/aarch64/mod.rs
 @@ -21,7 +21,7 @@ use cranelift_control::ControlPlane;
@@ -625,7 +625,7 @@ index 0147eb2..3f35a8c 100644
  mod lower;
  pub mod settings;
 diff --git a/cranelift/codegen/src/machinst/lower.rs b/cranelift/codegen/src/machinst/lower.rs
-index e152cdc..1c94b8d 100644
+index e152cdcb..1c94b8d7 100644
 --- a/cranelift/codegen/src/machinst/lower.rs
 +++ b/cranelift/codegen/src/machinst/lower.rs
 @@ -204,6 +204,11 @@ pub struct Lower<'func, I: VCodeInst> {
@@ -764,7 +764,7 @@ index e152cdc..1c94b8d 100644
 +    true
 +}
 diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
-index 2ed7b84..31f1c3c 100644
+index 2ed7b846..31f1c3ca 100644
 --- a/crates/cranelift/src/translate/code_translator.rs
 +++ b/crates/cranelift/src/translate/code_translator.rs
 @@ -580,7 +580,7 @@ pub fn translate_operator(
@@ -869,10 +869,10 @@ index 2ed7b84..31f1c3c 100644
 +    builder.ins().br_table(val, jt);
 +}
 diff --git a/crates/wasmtime/src/compile/code_builder.rs b/crates/wasmtime/src/compile/code_builder.rs
-index 0762e6a..301e9b9 100644
+index de981ad6..c758d15b 100644
 --- a/crates/wasmtime/src/compile/code_builder.rs
 +++ b/crates/wasmtime/src/compile/code_builder.rs
-@@ -860,6 +860,14 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+@@ -887,6 +887,14 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
          self.0.features().hash(hasher);
          config.wmemcheck.hash(hasher);
          config.external_cache_key().hash(hasher);

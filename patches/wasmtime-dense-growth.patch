@@ -1,8 +1,8 @@
 diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
-index d8ed45ba..27efe2ec 100644
+index 247cddff..1431cfb4 100644
 --- a/crates/wasmtime/src/engine.rs
 +++ b/crates/wasmtime/src/engine.rs
-@@ -949,6 +949,9 @@ impl Engine {
+@@ -953,6 +953,9 @@ impl Engine {
      /// gets its first new pages in one call instead of a fault for each. A
      /// program that touches one page in many, as one with thousands of thread
      /// stacks does, would take much more memory. Off by default.
@@ -13,7 +13,7 @@ index d8ed45ba..27efe2ec 100644
      pub fn set_dense_memories(&self, dense: bool) {
          self.inner.dense_memories.store(dense, Ordering::Relaxed);
 diff --git a/crates/wasmtime/src/runtime/vm/memory/mmap.rs b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
-index 801a23d6..fb499a2e 100644
+index ebd404b9..5bc31123 100644
 --- a/crates/wasmtime/src/runtime/vm/memory/mmap.rs
 +++ b/crates/wasmtime/src/runtime/vm/memory/mmap.rs
 @@ -54,12 +54,21 @@ pub struct MmapMemory {
@@ -46,8 +46,8 @@ index 801a23d6..fb499a2e 100644
          })
      }
  
-@@ -150,6 +160,35 @@ impl MmapMemory {
-         accessible
+@@ -173,6 +183,35 @@ impl MmapMemory {
+         Ok(())
      }
  
 +    /// greent patch: `start..end` just became accessible in a dense memory; have
@@ -82,7 +82,7 @@ index 801a23d6..fb499a2e 100644
      /// Get the amount to which this memory can grow.
      fn current_capacity(&self) -> HostAlignedByteCount {
          let mmap_len = self.mmap.len_aligned();
-@@ -217,6 +256,7 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -240,6 +279,7 @@ unsafe impl LinearMemory for MmapMemory {
                  new_mmap.prefer_huge_pages();
              }
              self.mmap = try_new::<Arc<_>>(new_mmap)?;
@@ -90,7 +90,7 @@ index 801a23d6..fb499a2e 100644
          } else {
              // If the new size of this heap fits within the existing allocation
              // then all we need to do is to make the new pages accessible. This
-@@ -243,10 +283,10 @@ unsafe impl LinearMemory for MmapMemory {
+@@ -266,10 +306,10 @@ unsafe impl LinearMemory for MmapMemory {
                      )?;
                  }
                  if self.dense {
