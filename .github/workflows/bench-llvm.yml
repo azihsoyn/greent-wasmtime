@@ -56,18 +56,18 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
-          git fetch -q --depth 1 origin wasmtime-1224
-          git checkout -q FETCH_HEAD
-          git submodule update --init --depth 1 vendor/wasmtime-src
-          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
-          cp "$T/lto/release/greent" "$T/b-new"
-          git -C vendor/wasmtime-src apply ../../../exp/ring.patch
-          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --target-dir "$T/lto"
-          cp "$T/lto/release/greent" "$T/b-ring"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
+          # Wasmtime's own release profile, from the commit greent is based on.
+          git init -q "$T/upstream"
+          cd "$T/upstream"
+          git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime 2984ebe33cde25d67ea118063785fd101690c13b
+          git checkout -q FETCH_HEAD
+          git submodule update --init --depth 1
+          cargo build --profile fastest-runtime --locked
+          cp target/fastest-runtime/wasmtime "$T/b-wasmtime"
           cd "$GITHUB_WORKSPACE/greent"
           sudo apt-get install -y -q wrk > /dev/null
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
@@ -78,18 +78,31 @@ jobs:
         shell: bash
         run: |
           T="$RUNNER_TEMP"
-          mkdir "$T/start"
-          cp "$T/threads.wasm" "$T/mem.wasm" "$T/module.wasm" "$T/start/"
-          ls -l "$T/b-main" "$T/b-new"
-          python3 exp/mem/start.py "$T/start" "greent=$T/b-main" "new=$T/b-new" "ring=$T/b-ring" | tee -a "$GITHUB_STEP_SUMMARY"
-          size "$T/b-main" "$T/b-new" "$T/b-ring" | sed 's/^/SIZE /'
-          for v in main new ring; do strip "$T/b-$v" -o "$T/s-$v"; done
-          ls -l "$T"/s-*
+          TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
+          ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "greent=$T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" "wasmtime=$T/b-wasmtime serve -Scli" | tee -a "$GITHUB_STEP_SUMMARY"
           sudo apt-get install -y -q "linux-tools-$(uname -r)" linux-tools-common > /dev/null
           PERF=$(ls /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -1 || true)
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          for v in main new ring; do
-            "$PERF" stat -r 200 -e page-faults,instructions:u,instructions:k "$T/b-$v" --version 2>&1 > /dev/null | grep -E "page-faults|instructions" | sed "s/^/STAT $v /" || true
+          port=8500
+          KEEP="-Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
+          for load in "1 /" "4 /" "500 /fib/25"; do
+            conns=${load% *}; path=${load#* }
+            for v in "greent $T/b-main serve" "tuned $TUNED $KEEP"; do
+              port=$((port + 1))
+              tag="${v%% *} $conns"
+              taskset -c 0-2 ${v#* } --addr 127.0.0.1:$port "$T/spin.wasm" > /dev/null 2>&1 &
+              P=$!
+              sleep 2
+              taskset -c 3 wrk -t1 -c$conns -d12s http://127.0.0.1:$port$path | grep -E "Requests/sec|requests in" | sed "s/^/PROF $tag /" &
+              sleep 1
+              sudo "$PERF" stat -p $P -e context-switches,cpu-migrations,page-faults,task-clock,'syscalls:sys_enter_*' -x, -- sleep 4 2>&1 | awk -F, '$1 + 0 > 200 {print $1, $3}' | sed "s/^/STAT $tag /" || true
+              sudo "$PERF" record -q -e cpu-clock -F 1999 -p $P -o "$T/p.data" -- sleep 4 > /dev/null 2>&1 || true
+              sleep 4
+              for by in dso sym; do
+                sudo "$PERF" report -i "$T/p.data" --sort $by --stdio 2>/dev/null | grep -v '^#' | grep . | cut -c1-140 | awk 'NR <= 60' | sed "s/^/PROF $tag $by /" || true
+              done
+              kill $P || true
+            done
           done
 
   probe:
