@@ -342,7 +342,7 @@ const EVEN: std::ops::Range<Duration> = Duration::from_micros(250)..Duration::fr
 /// Ticks such a request may run.
 const EVEN_SLICE: u32 = 2;
 /// Not for this many ticks after a shorter one: it would wait behind all of
-/// them, while a stopped request lets those that came later pass.
+/// them, while requests that are stopped let the later ones pass.
 const SHORT_TICKS: u32 = 256;
 
 /// How many requests took how long to compute.
@@ -699,7 +699,6 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
             let exec = exec.clone();
             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
                 let mut ticks: u128 = 0;
-                let fixed = std::env::var("GREENT_SERVE_SLICE").ok().map(|v| v.parse::<u32>().unwrap());
                 let mut recent = Recent::default();
                 let mut slices = Default::default();
                 loop {
@@ -708,7 +707,6 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
                     exec.io_tick();
                     exec.tick();
                     let slice = recent.slice(&lengths);
-                    let slice = fixed.unwrap_or(slice);
                     match check_every {
                         Some(n) if ticks % n == 0 => exec.preempt_all(),
                         _ => exec.preempt_long_running(&mut slices, slice),
@@ -890,6 +888,37 @@ fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::Was
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_of_even_length_run_in_one_go() {
+        let us = Duration::from_micros;
+        let (l, mut r) = (Lengths::default(), Recent::default());
+        assert_eq!(r.slice(&l), 0);
+        for _ in 0..8 {
+            l.add(us(800));
+        }
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        // One in eight may be longer, not more.
+        l.add(us(5000));
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        l.add(us(5000));
+        assert_eq!(r.slice(&l), 0);
+        // A short one stops it for a while.
+        let mut r = Recent::default();
+        let l = Lengths::default();
+        l.add(us(20));
+        for _ in 0..SHORT_TICKS {
+            l.add(us(800));
+            assert_eq!(r.slice(&l), 0);
+        }
+        l.add(us(800));
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        // So does having nothing to do.
+        for _ in 0..100 {
+            r.slice(&l);
+        }
+        assert_eq!(r.slice(&l), 0);
+    }
 
     #[test]
     fn live_instances_fit_in_the_pool() {
