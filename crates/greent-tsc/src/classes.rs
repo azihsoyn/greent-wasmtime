@@ -1720,6 +1720,10 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(match all {
+            Some(Ty::Null | Ty::Undef) if !self.in_javascript && !func.name.starts_with("__") => {
+                // `[undefined]` alone: nothing says what else is in it.
+                self.array(self.unknown())
+            }
             None | Some(Ty::Null | Ty::Undef | Ty::Void) => self.array(Ty::Num),
             Some(t @ Ty::Union(_)) if !self.spec.above.is_empty() => {
                 let above = self.spec.above.get(&self.ty_key(t)).cloned();
@@ -2782,7 +2786,14 @@ local.set $x
         let name = self.method_called(func, c, cid, p)?;
         let Some((sig, _)) = self.classes[cid].methods.get(&name).cloned() else {
             // Some methods of the language's classes are functions.
-            let of = if self.classes[cid].name == "Set" || self.classes[cid].generic.as_ref().is_some_and(|g| g.0 == "Set") {
+            let above = std::iter::successors(Some(cid), |&k| self.classes[k].parent);
+            let mut names = above.map(|k| self.classes[k].generic.as_ref().map_or(&*self.classes[k].name, |g| &*g.0));
+            let whose = names.find(|n| matches!(*n, "Map" | "Uint8Array"));
+            let of = if whose == Some("Map") {
+                Some("map")
+            } else if whose.is_some() {
+                Some("u8")
+            } else if self.classes[cid].name == "Set" || self.classes[cid].generic.as_ref().is_some_and(|g| g.0 == "Set") {
                 Some("set")
             } else {
                 let (mut at, mut found) = (Some(cid), None);

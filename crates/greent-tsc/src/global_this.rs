@@ -169,18 +169,91 @@ impl VisitMut for Members {
     }
 }
 
-/// For a file of TypeScript.
-pub(super) fn rewrite(m: &mut ast::Module) {
-    struct Named(bool);
-    impl Visit for Named {
-        fn visit_ident(&mut self, i: &ast::Ident) {
-            self.0 |= matches!(&*i.sym, "globalThis" | "global");
+/// `performance.mark("a")` as a call of the library's object; `now` is
+/// compiled in place.
+struct Clock;
+
+/// Whether something is declared with that name here, besides in functions
+/// and blocks.
+fn declares_clock(n: &impl VisitWith<Declared>) -> bool {
+    let mut found = Declared(false);
+    n.visit_with(&mut found);
+    found.0
+}
+
+struct Declared(bool);
+
+impl Visit for Declared {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0 |= &*i.id.sym == "performance";
+    }
+    fn visit_import_decl(&mut self, i: &ast::ImportDecl) {
+        self.0 |= i.specifiers.iter().any(|s| s.local().sym == "performance");
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_block_stmt(&mut self, _: &ast::BlockStmt) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+impl VisitMut for Clock {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        if !declares_clock(all) {
+            all.visit_mut_children_with(self);
         }
     }
-    let mut named = Named(false);
-    m.visit_with(&mut named);
-    if !named.0 {
-        return;
+    fn visit_mut_module_items(&mut self, all: &mut Vec<ast::ModuleItem>) {
+        if !declares_clock(all) {
+            all.visit_mut_children_with(self);
+        }
     }
-    m.visit_mut_with(&mut Members(Vec::new()));
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        if !declares_clock(&f.params) {
+            f.visit_mut_children_with(self);
+        }
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        if !declares_clock(&f.params) {
+            f.visit_mut_children_with(self);
+        }
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::Member(m) if is_now(m) => {}
+            ast::Expr::Ident(i) if &*i.sym == "performance" => i.sym = "__performance".into(),
+            _ => e.visit_mut_children_with(self),
+        }
+    }
+}
+
+fn is_now(m: &ast::MemberExpr) -> bool {
+    matches!((&*m.obj, &m.prop), (ast::Expr::Ident(i), ast::MemberProp::Ident(p)) if &*i.sym == "performance" && &*p.sym == "now")
+}
+
+/// For a file of TypeScript.
+pub(super) fn rewrite(m: &mut ast::Module) {
+    #[derive(Default)]
+    struct Named {
+        global: bool,
+        clock: bool,
+    }
+    impl Visit for Named {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.global |= matches!(&*i.sym, "globalThis" | "global");
+            self.clock |= &*i.sym == "performance";
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if !is_now(m) {
+                m.visit_children_with(self);
+            }
+        }
+    }
+    let mut named = Named::default();
+    m.visit_with(&mut named);
+    if named.clock {
+        m.visit_mut_with(&mut Clock);
+    }
+    if named.global {
+        m.visit_mut_with(&mut Members(Vec::new()));
+    }
 }

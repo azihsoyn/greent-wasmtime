@@ -3061,6 +3061,221 @@ interface ErrorOptions { cause?: unknown }
 interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
+// --- Newer functions of the language, and stacks for `using`.
+function __map_getOrInsert<K, V>(m: Map<K, V>, key: K, value: V): V {
+  if (m.has(key)) return m.get(key)!;
+  m.set(key, value);
+  return value;
+}
+function __map_getOrInsertComputed<K, V>(m: Map<K, V>, key: K, f: (key: K) => V): V {
+  if (m.has(key)) return m.get(key)!;
+  const value = f(key);
+  m.set(key, value);
+  return value;
+}
+
+function __Error_isError(x: unknown): boolean { return x instanceof Error; }
+
+function __hex2(n: number): string { return (n < 16 ? "0" : "") + n.toString(16); }
+function __RegExp_escape(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i), x = s.charAt(i);
+    const digit = c >= 48 && c <= 57, letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if (i === 0 && (digit || letter)) out += "\\x" + __hex2(c);
+    else if ("^$\\.*+?()[]{}|/".includes(x)) out += "\\" + x;
+    else if (c >= 9 && c <= 13) out += "\\" + "tnvfr".charAt(c - 9);
+    else if (",-=<>#&!%:;@~'`\" \u00a0".includes(x)) out += "\\x" + __hex2(c);
+    else if (c === 0xfeff || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000) out += "\\u" + c.toString(16).padStart(4, "0");
+    else if (c >= 0xd800 && c <= 0xdfff) {
+      const next = c < 0xdc00 && i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) out += x + s.charAt(++i);
+      else out += "\\u" + c.toString(16);
+    } else out += x;
+  }
+  return out;
+}
+
+// The bytes of an `Uint8Array` as text.
+function __u8_toHex(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.length; i++) out += __hex2(b[i]);
+  return out;
+}
+function __Uint8Array_fromHex(s: string): Uint8Array {
+  if (s.length % 2 !== 0) throw new SyntaxError("Input string must contain hex characters in even length");
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const hi = __hexValue(s.charCodeAt(i * 2)), lo = __hexValue(s.charCodeAt(i * 2 + 1));
+    if (hi < 0 || lo < 0) throw new SyntaxError("Input string must contain hex characters in even length");
+    out[i] = hi * 16 + lo;
+  }
+  return out;
+}
+function __hexValue(c: number): number {
+  return c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1;
+}
+interface __Base64Options { alphabet?: string; omitPadding?: boolean }
+function __u8_toBase64(b: Uint8Array, options?: __Base64Options): string {
+  const url = options?.alphabet === "base64url", bare = options?.omitPadding === true;
+  const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" + (url ? "-_" : "+/");
+  let out = "";
+  for (let i = 0; i < b.length; i += 3) {
+    const left = b.length - i, n = (b[i] << 16) | (left > 1 ? b[i + 1] << 8 : 0) | (left > 2 ? b[i + 2] : 0);
+    out += digits.charAt(n >> 18) + digits.charAt((n >> 12) & 63);
+    if (left > 1) out += digits.charAt((n >> 6) & 63); else if (!bare) out += "=";
+    if (left > 2) out += digits.charAt(n & 63); else if (!bare) out += "=";
+  }
+  return out;
+}
+function __Uint8Array_fromBase64(s: string, options?: __Base64Options): Uint8Array {
+  const url = options?.alphabet === "base64url", all: number[] = [];
+  let bits = 0, have = 0, digits = 0, ends = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) continue;
+    if (c === 61) { ends++; continue; }
+    const v = c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === (url ? 45 : 43) ? 62 : c === (url ? 95 : 47) ? 63 : -1;
+    if (v < 0 || ends > 0) throw new SyntaxError("Found a character that cannot be part of a valid base64 string.");
+    digits++;
+    bits = ((bits << 6) | v) & 0xffff;
+    have += 6;
+    if (have >= 8) { have -= 8; all.push((bits >> have) & 255); }
+  }
+  if (ends > 0 && (ends > 2 || (digits + ends) % 4 !== 0)) throw new SyntaxError("Found a character that cannot be part of a valid base64 string.");
+  if (digits % 4 === 1) throw new SyntaxError("The base64 input terminates with a single character, excluding padding (=).");
+  return new Uint8Array(all);
+}
+
+// `DisposableStack`: what is disposed of last to first.
+class DisposableStack {
+  disposed: boolean = false;
+  __all: (() => void)[] = [];
+  __open(): void { if (this.disposed) throw new ReferenceError("Cannot add values to a disposed stack!"); }
+  use<T extends Disposable | null | undefined>(x: T): T {
+    this.__open();
+    if (x) { const it = x as Disposable; this.__all.push(() => { it[Symbol.dispose](); }); }
+    return x;
+  }
+  adopt<T>(x: T, f: (x: T) => void): T {
+    this.__open();
+    this.__all.push(() => { f(x); });
+    return x;
+  }
+  defer(f: () => void): void {
+    this.__open();
+    this.__all.push(f);
+  }
+  move(): DisposableStack {
+    this.__open();
+    const to = new DisposableStack();
+    to.__all = this.__all;
+    this.__all = [];
+    this.disposed = true;
+    return to;
+  }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = this.__all;
+    this.__all = [];
+    let failed = false, error: unknown = undefined;
+    while (all.length > 0) {
+      const f = all.pop()!;
+      try { f(); } catch (e) { if (!failed) { failed = true; error = e; } }
+    }
+    if (failed) throw error;
+  }
+  [Symbol.dispose](): void { this.dispose(); }
+}
+class AsyncDisposableStack {
+  disposed: boolean = false;
+  __all: (() => unknown)[] = [];
+  __open(): void { if (this.disposed) throw new ReferenceError("Cannot add values to a disposed stack!"); }
+  use<T extends AsyncDisposable | null | undefined>(x: T): T {
+    this.__open();
+    if (x) { const it = x as AsyncDisposable; this.__all.push(() => it[Symbol.asyncDispose]()); }
+    return x;
+  }
+  adopt<T>(x: T, f: (x: T) => unknown): T {
+    this.__open();
+    this.__all.push(() => f(x));
+    return x;
+  }
+  defer(f: () => unknown): void {
+    this.__open();
+    this.__all.push(f);
+  }
+  async disposeAsync(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = this.__all;
+    this.__all = [];
+    let failed = false, error: unknown = undefined;
+    while (all.length > 0) {
+      const f = all.pop()!;
+      try { await f(); } catch (e) { if (!failed) { failed = true; error = e; } }
+    }
+    if (failed) throw error;
+  }
+  [Symbol.asyncDispose](): Promise<void> { return this.disposeAsync(); }
+}
+
+// --- `performance`, besides `now`.
+class PerformanceEntry {
+  name: string;
+  entryType: string;
+  startTime: number;
+  duration: number;
+  detail: unknown;
+  constructor(name: string, entryType: string, startTime: number, duration: number, detail: unknown) {
+    this.name = name;
+    this.entryType = entryType;
+    this.startTime = startTime;
+    this.duration = duration;
+    this.detail = detail;
+  }
+}
+interface __MeasureOptions { start?: number | string; end?: number | string; duration?: number; detail?: unknown }
+class __Performance {
+  timeOrigin: number = Date.now() - performance.now();
+  __all: PerformanceEntry[] = [];
+  now(): number { return performance.now(); }
+  __add(e: PerformanceEntry): PerformanceEntry {
+    let i = this.__all.length;
+    while (i > 0 && this.__all[i - 1].startTime > e.startTime) i--;
+    this.__all.splice(i, 0, e);
+    return e;
+  }
+  __at(x: number | string): number {
+    if (typeof x === "number") return x;
+    for (let i = this.__all.length - 1; i >= 0; i--) { const e = this.__all[i]; if (e.name === x && e.entryType === "mark") return e.startTime; }
+    throw new SyntaxError("The \"" + x + "\" performance mark has not been set");
+  }
+  mark(name: string, options?: { startTime?: number; detail?: unknown }): PerformanceEntry {
+    return this.__add(new PerformanceEntry(name, "mark", options?.startTime ?? performance.now(), 0, options?.detail ?? null));
+  }
+  measure(name: string, from?: string | __MeasureOptions, to?: string): PerformanceEntry {
+    let start = 0, end = 0, detail: unknown = null;
+    if (from === undefined || typeof from === "string") {
+      end = to === undefined ? performance.now() : this.__at(to);
+      if (from !== undefined) start = this.__at(from);
+    } else {
+      detail = from.detail ?? null;
+      const { start: a, end: b, duration: d } = from;
+      end = b !== undefined ? this.__at(b) : a !== undefined && d !== undefined ? this.__at(a) + d : performance.now();
+      start = a !== undefined ? this.__at(a) : d !== undefined ? end - d : 0;
+    }
+    return this.__add(new PerformanceEntry(name, "measure", start, end - start, detail));
+  }
+  getEntries(): PerformanceEntry[] { return [...this.__all]; }
+  getEntriesByName(name: string, type?: string): PerformanceEntry[] { return this.__all.filter((e) => e.name === name && (type === undefined || e.entryType === type)); }
+  getEntriesByType(type: string): PerformanceEntry[] { return this.__all.filter((e) => e.entryType === type); }
+  clearMarks(name?: string): void { this.__all = this.__all.filter((e) => e.entryType !== "mark" || (name !== undefined && e.name !== name)); }
+  clearMeasures(name?: string): void { this.__all = this.__all.filter((e) => e.entryType !== "measure" || (name !== undefined && e.name !== name)); }
+}
+const __performance = new __Performance();
+
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
 // Where the names were that a program reads, by a number for each name: most
@@ -5738,19 +5953,91 @@ class TextEncoder {
     const s = text ?? "";
     return __u8(__bytes(s), __size8(s));
   }
+  encodeInto(s: string, to: Uint8Array): { read: number; written: number } {
+    let read = 0, written = 0;
+    while (read < s.length) {
+      const units = s.codePointAt(read)! > 0xffff ? 2 : 1, b = this.encode(s.slice(read, read + units));
+      if (written + b.length > to.length) break;
+      to.set(b, written);
+      written += b.length;
+      read += units;
+    }
+    return { read, written };
+  }
 }
 
+// How many bytes at the end begin a character that is not whole.
+function __cutOff(b: Uint8Array): number {
+  const n = b.length;
+  for (let k = 1; k <= 3 && k <= n; k++) {
+    const c = b[n - k];
+    if ((c & 0xc0) === 0x80) continue;
+    return k < (c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 1) ? k : 0;
+  }
+  return 0;
+}
+const __CP1252: string = "\u20ac\x81\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\x8d\u017d\x8f\x90\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\x9d\u017e\u0178";
 class TextDecoder {
   encoding: string = "utf-8";
-  constructor(label?: string) {
-    const l = (label ?? "utf-8").toLowerCase();
-    if (l !== "utf-8" && l !== "utf8") throw new RangeError("The \"" + label + "\" encoding is not supported");
+  fatal: boolean = false;
+  ignoreBOM: boolean = false;
+  // What is left of the last part, and whether something came before.
+  __rest: Uint8Array | null = null;
+  __begun: boolean = false;
+  constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }) {
+    const l = (label ?? "utf-8").trim().toLowerCase();
+    if (l === "utf-16le" || l === "utf-16" || l === "ucs-2") this.encoding = "utf-16le";
+    else if (l === "latin1" || l === "iso-8859-1" || l === "ascii" || l === "us-ascii" || l === "windows-1252") this.encoding = "windows-1252";
+    else if (l !== "utf-8" && l !== "utf8") throw new RangeError("The \"" + label + "\" encoding is not supported");
+    if (options !== undefined) {
+      this.fatal = options.fatal ?? false;
+      this.ignoreBOM = options.ignoreBOM ?? false;
+    }
   }
-  decode(from?: Uint8Array | ArrayBuffer): string {
-    if (from === undefined) return "";
-    const given = from instanceof ArrayBuffer ? new Uint8Array(from) : from, n = given.length;
-    const b = given.direct === n ? given : new Uint8Array(given), mark = n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
-    return __utf8(b.data, b.start + mark, b.start + n);
+  decode(from?: Uint8Array | ArrayBuffer, options?: { stream?: boolean }): string {
+    const stream = options !== undefined && options.stream === true, rest = this.__rest;
+    if (from === undefined && rest === null) { if (!stream) this.__begun = false; return ""; }
+    const given = from === undefined ? new Uint8Array(0) : from instanceof ArrayBuffer ? new Uint8Array(from) : from;
+    let b = given.direct === given.length ? given : new Uint8Array(given);
+    if (rest !== null) {
+      const all = new Uint8Array(rest.length + b.length);
+      all.set(rest);
+      all.set(b, rest.length);
+      b = all;
+      this.__rest = null;
+    }
+    let n = b.length;
+    if (stream) {
+      const more = this.encoding === "utf-8" ? __cutOff(b) : this.encoding === "utf-16le" ? n % 2 + (n % 2 === 0 && n > 1 && (b[n - 1] & 0xfc) === 0xd8 ? 2 : 0) : 0;
+      if (more > 0) { n -= more; this.__rest = b.slice(n); }
+    }
+    const first = !this.__begun;
+    this.__begun = stream && (first ? n > 0 : true);
+    if (this.encoding === "utf-8") {
+      const mark = first && !this.ignoreBOM && n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+      const s = __utf8(b.data, b.start + mark, b.start + n);
+      if (this.fatal && s.includes("\ufffd")) {
+        let own = 0, all = 0;
+        for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 0xfffd) all++;
+        for (let i = 2; i < n; i++) if (b[i] === 0xbd && b[i - 1] === 0xbf && b[i - 2] === 0xef) own++;
+        if (all > own) this.__fail();
+      }
+      return s;
+    }
+    let out = "";
+    if (this.encoding === "utf-16le") {
+      for (let i = first && !this.ignoreBOM && n >= 2 && b[0] === 0xff && b[1] === 0xfe ? 2 : 0; i + 1 < n; i += 2) out += String.fromCharCode(b[i] | (b[i + 1] << 8));
+      if (n % 2 === 1) out += "\ufffd";
+      if (this.fatal && (n % 2 === 1 || !out.isWellFormed())) this.__fail();
+      return out.toWellFormed();
+    }
+    for (let i = 0; i < n; i++) out += b[i] >= 0x80 && b[i] < 0xa0 ? __CP1252.charAt(b[i] - 0x80) : String.fromCharCode(b[i]);
+    return out;
+  }
+  __fail(): void {
+    this.__rest = null;
+    this.__begun = false;
+    throw new TypeError("The encoded data was not valid for encoding " + this.encoding);
   }
 }
 

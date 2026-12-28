@@ -231,11 +231,16 @@ fn declares(m: &ast::Module) -> bool {
 }
 
 /// Replaces the symbols in the interfaces of the library, `Disposable` and
-/// `AsyncDisposable`.
+/// `AsyncDisposable`, and in the two stacks for `using`.
 pub(super) fn interfaces(m: &mut ast::Module) {
     for i in &mut m.body {
         if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsInterface(t))) = i {
             t.visit_mut_with(&mut Symbols::default());
+        }
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
+            if c.ident.sym.ends_with("DisposableStack") {
+                c.visit_mut_with(&mut Symbols::default());
+            }
         }
     }
 }
