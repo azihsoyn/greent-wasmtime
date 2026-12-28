@@ -586,6 +586,8 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
             let exec = exec.clone();
             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
                 let mut ticks: u128 = 0;
+                let slice = std::env::var("GREENT_SERVE_SLICE").map_or(1, |v| v.parse().unwrap());
+                let mut slices = Default::default();
                 loop {
                     std::thread::sleep(YIELD_EVERY);
                     ticks += 1;
@@ -593,7 +595,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
                     exec.tick();
                     match check_every {
                         Some(n) if ticks % n == 0 => exec.preempt_all(),
-                        _ => exec.preempt_running(),
+                        _ => exec.preempt_long_running(&mut slices, slice),
                     }
                 }
             })?;

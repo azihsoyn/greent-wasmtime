@@ -320,6 +320,11 @@ impl Io {
 #[cfg(unix)]
 const PREEMPTED_PER_WORKER: usize = 4;
 
+/// Per worker: the tasks it had begun at the last tick, and how many ticks in
+/// a row that number stayed (`Executor::preempt_long_running`).
+#[derive(Default)]
+pub struct Slices(Vec<(u64, u32)>);
+
 /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
 
@@ -1110,6 +1115,29 @@ impl Executor {
         for id in 0..s.threads.len() {
             let thread = s.threads[id].load(Ordering::Relaxed);
             if thread != 0
+                && s.polling[id].load(Ordering::Relaxed)
+                && (queued || s.chained[id].load(Ordering::Relaxed))
+            {
+                crate::preempt::signal(thread as libc::pthread_t);
+            }
+        }
+    }
+
+    /// `preempt_running`, for a ticker that calls only this: stops a task only
+    /// once `ticks` of its ticks passed since the first that found it running.
+    /// Tasks shorter than that finish in one go.
+    #[cfg(unix)]
+    pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
+        let s = &*self.shared;
+        slices.0.resize(s.threads.len(), (0, 0));
+        let queued = s.has_visible_work();
+        for (id, (runs, seen)) in slices.0.iter_mut().enumerate() {
+            let now = s.stats[id].runs.load(Ordering::Relaxed);
+            *seen = if *runs == now { seen.saturating_add(1) } else { 0 };
+            *runs = now;
+            let thread = s.threads[id].load(Ordering::Relaxed);
+            if *seen >= ticks
+                && thread != 0
                 && s.polling[id].load(Ordering::Relaxed)
                 && (queued || s.chained[id].load(Ordering::Relaxed))
             {
