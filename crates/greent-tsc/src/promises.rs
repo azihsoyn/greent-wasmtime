@@ -329,7 +329,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.iterable(func, e, ty)?
                 };
-                if self.is_unknown(ty) && self.loose_arrays(func) {
+                if self.is_unknown(ty) {
                     return self.library_call(func, span, "__async_each", ty, Vec::new(), None).map(Some);
                 }
                 let item = match ty {
@@ -364,7 +364,7 @@ impl<'a> Compiler<'a> {
                 Ok(Some(Ty::Undef))
             }
             "setTimeout" | "setInterval" | "setImmediate" | "queueMicrotask" => {
-                if func.binding(name).is_some() || self.globals.contains_key(name) || self.fns.contains_key(name) {
+                if func.binding(name).is_some() || self.globals.contains_key(name) || self.fns.contains_key(name) || self.generics.contains_key(name) {
                     return Ok(None);
                 }
                 let plain = if name == "setTimeout" || name == "setInterval" { 2 } else { 1 };

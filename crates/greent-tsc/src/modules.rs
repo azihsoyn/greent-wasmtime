@@ -387,6 +387,10 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "stream" => include_str!("node/stream.ts"),
         "stream/promises" => include_str!("node/stream_promises.ts"),
         "crypto" => include_str!("node/crypto.ts"),
+        "async_hooks" => include_str!("node/async_hooks.ts"),
+        "string_decoder" => include_str!("node/string_decoder.ts"),
+        "zlib" => include_str!("node/zlib_streams.ts"),
+        "greent:zlib" => include_str!("node/zlib.ts"),
         "child_process" => include_str!("node/child_process.ts"),
         _ => return None,
     })
@@ -394,7 +398,7 @@ fn node_module(spec: &str) -> Option<&'static str> {
 
 /// What is in the text of programs that need all of `node:stream` for
 /// `process.stdin` and files.
-const STREAMS: [&str; 7] = ["node:stream", "\"stream", "'stream", ".pipe(", "createReadStream", "createWriteStream", "readable"];
+const STREAMS: [&str; 11] = ["createG", "createDeflate", "createInflate", "createUnzip", "node:stream", "\"stream", "'stream", ".pipe(", "createReadStream", "createWriteStream", "readable"];
 
 struct Joiner<'a> {
     cm: &'a SourceMap,
@@ -429,6 +433,8 @@ struct Joiner<'a> {
     formats_json: std::cell::Cell<bool>,
     /// Whether there is a `new Proxy` in TypeScript.
     proxies: std::cell::Cell<bool>,
+    /// Whether it uses `node:async_hooks`.
+    contexts: std::cell::Cell<bool>,
     bigints: std::cell::RefCell<super::bigint::Used>,
 }
 
@@ -479,7 +485,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
-    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -961,8 +967,15 @@ impl Joiner<'_> {
     fn built_in(&mut self, spec: &str) -> R<Option<usize>> {
         let name = spec.strip_prefix("node:").unwrap_or(spec);
         let Some(mut source) = node_module(spec) else { return Ok(None) };
+        if name == "async_hooks" {
+            self.contexts.set(true);
+        }
         if name == "greent:streams" && !self.streams.get() {
             source = include_str!("node/stdin_stream.ts");
+            self.small.set(true);
+        }
+        if name == "zlib" && !self.streams.get() {
+            source = include_str!("node/zlib.ts");
             self.small.set(true);
         }
         // No file has this path.
@@ -1345,6 +1358,9 @@ impl Joiner<'_> {
         let mut library_text = LIBRARY.to_string();
         if self.proxies.get() {
             library_text = library_text.replace("//%y ", "");
+        }
+        if self.contexts.get() {
+            library_text = library_text.replace("//%K ", "");
         }
         if self.formats_json.get() {
             let none = "function __formatJson(x: unknown): string {";

@@ -95,4 +95,74 @@ export function once(of: EventEmitter, name: string): Promise<any[]> {
   });
 }
 
+// `for await (const args of on(e, "data", { signal }))`
+class Arriving {
+  #of: EventEmitter;
+  #name: string;
+  #came: any[][] = [];
+  #wanted: { resolve: (r: IteratorResult<any[], any>) => void; reject: (e: unknown) => void }[] = [];
+  #error: unknown = undefined;
+  #ended: boolean = false;
+  #take: Listener;
+  #failed: Listener;
+  constructor(of: EventEmitter, name: string, options?: { signal?: AbortSignal; close?: string[] }) {
+    this.#of = of;
+    this.#name = name;
+    this.#take = (...args: any[]): any => {
+      const w = this.#wanted.shift();
+      if (w !== undefined) w.resolve({ value: args, done: false }); else this.#came.push(args);
+    };
+    this.#failed = (...args: any[]): any => { this.#fail(args[0]); };
+    of.on(name, this.#take);
+    if (name !== "error") of.on("error", this.#failed);
+    for (const c of options?.close ?? []) of.once(c, () => { this.#end(); });
+    const signal = options?.signal;
+    if (signal === undefined) return;
+    const stop = (): void => {
+      const e = new Error("The operation was aborted", { cause: signal.reason });
+      e.name = "AbortError";
+      this.#fail(e);
+    };
+    if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+  }
+  #leave(): void {
+    this.#ended = true;
+    this.#of.removeListener(this.#name, this.#take);
+    this.#of.removeListener("error", this.#failed);
+  }
+  #end(): void {
+    this.#leave();
+    for (const w of this.#wanted.splice(0)) w.resolve({ value: undefined, done: true });
+  }
+  #fail(e: unknown): void {
+    const w = this.#wanted.shift();
+    if (w !== undefined) w.reject(e); else this.#error = e;
+    this.#end();
+  }
+  next(): Promise<IteratorResult<any[], any>> {
+    if (this.#came.length > 0) return Promise.resolve<IteratorResult<any[], any>>({ value: this.#came.shift()!, done: false });
+    if (this.#error !== undefined) {
+      const e = this.#error;
+      this.#error = undefined;
+      return Promise.reject(e);
+    }
+    if (this.#ended) return Promise.resolve<IteratorResult<any[], any>>({ value: undefined, done: true });
+    return new Promise<IteratorResult<any[], any>>((resolve, reject) => { this.#wanted.push({ resolve, reject }); });
+  }
+  stop(): void { this.#end(); }
+}
+
+export async function* on(of: EventEmitter, name: string, options?: { signal?: AbortSignal; close?: string[] }): AsyncGenerator<any[], void, unknown> {
+  const all = new Arriving(of, name, options);
+  try {
+    while (true) {
+      const r = await all.next();
+      if (r.done) return;
+      yield r.value;
+    }
+  } finally {
+    all.stop();
+  }
+}
+
 export default EventEmitter;

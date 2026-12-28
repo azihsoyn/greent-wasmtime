@@ -4431,6 +4431,14 @@ class __Timer {
   }
 }
 
+// What `AsyncLocalStorage`s hold for what runs now, and `job` for the same.
+//%K let __context: Map<unknown, unknown> = new Map<unknown, unknown>();
+//%K function __setContext(c: Map<unknown, unknown>): void { __context = c; }
+//%K function __kept(job: () => void): () => void {
+//%K   const own = __context;
+//%K   return () => { const before = __context; __context = own; try { job(); } finally { __context = before; } };
+//%K }
+
 class __Loop {
   jobs: (() => void)[] = [];
   at: number = 0;
@@ -4448,9 +4456,17 @@ class __Loop {
   ticks: (() => void)[] = [];
   ticking: boolean = true;
 
-  add(job: () => void): void { this.jobs.push(job); }
+  add(job: () => void): void {
+    //%K job = __kept(job);
+    this.jobs.push(job);
+  }
+  tick(job: () => void): void {
+    //%K job = __kept(job);
+    this.ticks.push(job);
+  }
 
   start(job: () => void, ms: number, repeat: boolean): __Timer {
+    //%K job = __kept(job);
     const wait = ms >= 1 && ms <= 2147483647 ? ms : 1;
     const t = new __Timer(this.now + wait, this.made++, repeat ? wait : 0, job);
     this.waiting++;
@@ -4658,6 +4674,7 @@ function __go<T>(f: () => T | Promise<T>): Promise<T> {
 function __setTimeout(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, false); }
 function __setInterval(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, true); }
 function __setImmediate(job: () => void): __Timer {
+  //%K job = __kept(job);
   const t = new __Timer(0, 0, 0, job);
   __loop.waiting++;
   __loop.soon.push(t);
@@ -4695,6 +4712,7 @@ class __Awaited {
   __any(): unknown { return undefined; }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
+    //%K job = __kept(job);
     (this.root ?? this).handled = true;
     //%4 if (this.made) { __loop.add(job); return; }
     //%4 __lock(this.home.at + 236);

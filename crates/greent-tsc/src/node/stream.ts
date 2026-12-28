@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 
 type Callback = (error?: any, value?: any) => void;
 
-const later = (f: () => void): void => { __loop.ticks.push(f); };
+const later = (f: () => void): void => { __loop.tick(f); };
 
 class StreamError extends Error {
   code: string;

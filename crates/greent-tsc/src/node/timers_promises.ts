@@ -16,23 +16,25 @@ function later<T>(value: T, signal: AbortSignal | undefined, start: (job: () => 
   });
 }
 
-export function setTimeout<T = void>(ms?: number, value?: T, options?: Options): Promise<T> {
+function setTimeoutLater<T = void>(ms?: number, value?: T, options?: Options): Promise<T> {
   return later<T>(value as T, options?.signal, (job) => { const t = __setTimeout(job, ms ?? 1); return () => __clearTimeout(t); });
 }
-export function setImmediate<T = void>(value?: T, options?: Options): Promise<T> {
+function setImmediateLater<T = void>(value?: T, options?: Options): Promise<T> {
   return later<T>(value as T, options?.signal, (job) => { const t = __setImmediate(job); return () => __clearImmediate(t); });
 }
-export async function* setInterval<T = void>(ms?: number, value?: T, options?: Options): AsyncGenerator<T, void, unknown> {
+async function* setIntervalLater<T = void>(ms?: number, value?: T, options?: Options): AsyncGenerator<T, void, unknown> {
   const every = Math.max(1, ms ?? 1);
   let next = performance.now();
   while (true) {
     next += every;
-    await setTimeout(Math.max(0, next - performance.now()), undefined, options);
+    await setTimeoutLater(Math.max(0, next - performance.now()), undefined, options);
     yield value as T;
   }
 }
 class Scheduler {
-  wait(ms: number, options?: Options): Promise<void> { return setTimeout<void>(ms, undefined, options); }
-  yield(): Promise<void> { return setImmediate<void>(); }
+  wait(ms: number, options?: Options): Promise<void> { return setTimeoutLater<void>(ms, undefined, options); }
+  yield(): Promise<void> { return setImmediateLater<void>(); }
 }
 export const scheduler = new Scheduler();
+// Under other names here, as those are functions of the language too.
+export { setTimeoutLater as setTimeout, setImmediateLater as setImmediate, setIntervalLater as setInterval };
