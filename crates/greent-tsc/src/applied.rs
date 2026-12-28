@@ -16,7 +16,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::records::{arg, ident};
 use super::{Compiler, Func, Ty, R};
 
-const THIS: &str = "%this";
+pub(super) const THIS: &str = "%this";
 
 /// `f.call(x)` as `(f, "call")`.
 fn applied(c: &ast::CallExpr) -> Option<(&ast::Expr, &str)> {

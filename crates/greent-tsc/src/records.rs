@@ -681,7 +681,7 @@ impl<'a> Compiler<'a> {
         // One that a store further away left out is `undefined`, too.
         if holes && matches!(elem, Ty::Num) {
             func.code.insert_str(at, "call $opt_box\n");
-        } else if holes && matches!(elem, Ty::Str | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.spec.nullable.contains(&self.tn(elem)) {
+        } else if (holes && elem == Ty::Str || (holes || self.spec.blanks) && matches!(elem, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) && !self.spec.nullable.contains(&self.tn(elem)) {
             let t = func.temp(elem);
             let code = format!("local.tee {t}\nref.is_null\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {t}\nend\n");
             func.code.insert_str(at, &code);
@@ -1430,6 +1430,23 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
+        // What a class has a getter or method for, which is on its prototype.
+        if let (ast::Expr::Lit(ast::Lit::Str(s)), false, false) = (strip(&b.left), self.in_javascript, func.name.starts_with("__")) {
+            let name = s.value.to_string_lossy();
+            let on = |c: usize| self.classes[c].object.is_none() && !self.classes[c].name.starts_with("__") && self.classes[c].methods.contains_key(&*name) || self.has_accessor(c, &format!("get.{name}"));
+            let ids: Vec<Ty> = (0..self.classes.len()).filter(|c| self.record_value(Ty::Obj(*c)).is_none() && self.field(*c, &name).is_none() && on(*c)).map(Ty::Obj).collect();
+            if !ids.is_empty() && (self.is_unknown(ty) || ty == Ty::Any) {
+                let unknown = self.unknown();
+                self.coerce(func, b.span, unknown, ty)?;
+                let x = func.temp(unknown);
+                func.emit(&format!("local.tee {x}"));
+                self.test_any(func, &ids);
+                func.emit(&format!("if (result i32)\ni32.const 1\nelse\nlocal.get {x}"));
+                self.library_call(func, b.span, "__hasKey", unknown, vec![arg(text(&name, b.span))], None)?;
+                func.emit("end");
+                return Ok(Ty::Bool);
+            }
+        }
         let has = if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
     }
@@ -1583,6 +1600,13 @@ impl<'a> Compiler<'a> {
                     self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false)?;
                     func.emit("i32.const 1");
                     return Ok(Ty::Bool);
+                }
+            }
+            // `delete xs[i]`: nothing is there then.
+            if let (Ty::Arr(k), false, ast::MemberProp::Computed(i)) = (ty, self.in_javascript, &m.prop) {
+                if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_)) {
+                    self.spec.blanks = true;
+                    return self.library_call(func, u.span, "__emptied", ty, vec![arg((*i.expr).clone())], None);
                 }
             }
             if let (true, Some(key)) = (self.is_unknown(ty) || self.loose_arrays(func), key_of(&m.prop, m.span)) {
@@ -1809,7 +1833,12 @@ impl<'a> Compiler<'a> {
             for f in from {
                 types.push(self.aside(func, &f.expr)?.0);
             }
-            if types.is_empty() || types.iter().any(|t| self.record_value(*t).is_some() || !matches!(t, Ty::Obj(_))) {
+            // One that is missing is passed over.
+            let fits = |t: Ty| match t {
+                Ty::Union(u) if !self.is_unknown(t) => self.members(u).into_iter().all(|t| matches!(t, Ty::Undef | Ty::Null) || matches!(t, Ty::Obj(_)) && self.record_value(t).is_none()),
+                t => matches!(t, Ty::Obj(_)) && self.record_value(t).is_none(),
+            };
+            if types.is_empty() || !types.iter().all(|t| fits(*t)) {
                 return Ok(None);
             }
             let mut o = o.clone();

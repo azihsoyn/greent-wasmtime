@@ -1765,6 +1765,14 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            // `O extends undefined ? () => T : (o?: O) => T` of a function.
+            (ast::TsType::TsConditionalType(c), Ty::Fn(_)) => {
+                for of in [&c.true_type, &c.false_type] {
+                    if matches!(super::strip_ts(of), ast::TsType::TsFnOrConstructorType(_)) {
+                        self.unify(of, got, tps, env);
+                    }
+                }
+            }
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
             (ts @ ast::TsType::TsMappedType(_), got) if !self.in_javascript => {
                 if let Some((p, of)) = self.unmapped(ts, got, tps) {
@@ -1901,6 +1909,8 @@ impl<'a> Compiler<'a> {
                 for (q, t) in ft.params.iter().enumerate().filter_map(|(i, q)| Some((q, taken(i)?))) {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
+                            // `(o?: T) => R`: the `undefined` is not of `T`.
+                            let t = if b.id.optional { self.non_nullish_undefined(t) } else { t };
                             self.unify(&ta.type_ann, t, tps, env);
                         }
                     }

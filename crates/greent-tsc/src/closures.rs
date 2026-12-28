@@ -1113,7 +1113,8 @@ impl<'a> Compiler<'a> {
             self.note_changes(f, &own);
         }
         // A parameter with a default can be left out.
-        let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).map_or(Vec::new(), |f| {
+        let base = name.rsplit_once("__g").and_then(|(base, _)| self.generics.get(base));
+        let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).or(base).map_or(Vec::new(), |f| {
             let default = |p: &'a ast::Param| if let ast::Pat::Assign(a) = &p.pat { Some(&*a.right) } else { None };
             f.params.iter().map(default).collect()
         });
@@ -1210,11 +1211,30 @@ impl<'a> Compiler<'a> {
         }
         let this = func.this_given.take();
         let name = func.callee.take();
+        // `make(opts as O)` of an `opts?: O`, where `make` takes an `O` or nothing.
+        let mut without = Vec::new();
+        if !self.in_javascript && !self.env().is_empty() && args.iter().all(|a| a.spread.is_none()) {
+            for (a, want) in args.iter().zip(&sig.params) {
+                let plain = match super::strip(&a.expr) {
+                    ast::Expr::TsAs(c) if c.expr.is_ident() && self.takes_undefined(*want) && self.type_aside(func, &c.expr)? == *want => c.expr.clone(),
+                    _ => a.expr.clone(),
+                };
+                without.push(ast::ExprOrSpread { spread: None, expr: plain });
+            }
+            without.extend(args.iter().skip(sig.params.len()).cloned());
+        }
+        let args = if without.is_empty() { args } else { &without[..] };
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
         // `make(opts as O)`, where `O` is `undefined` and `make` takes nothing.
-        let quiet = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Lit(_));
+        let quiet = |a: &ast::ExprOrSpread| {
+            let mut e = super::strip(&a.expr);
+            while let ast::Expr::TsAs(a) = e {
+                e = super::strip(&a.expr);
+            }
+            a.spread.is_none() && matches!(e, ast::Expr::Ident(_) | ast::Expr::Lit(_))
+        };
         let more = !self.in_javascript && args.len() > sig.params.len() && !self.env().is_empty() && args[sig.params.len()..].iter().all(quiet);
         let args = if more { &args[..sig.params.len()] } else { args };
         if args.len() < least || args.len() > sig.params.len() {

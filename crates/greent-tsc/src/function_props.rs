@@ -394,51 +394,111 @@ pub(super) fn typed(m: &mut ast::Module) {
 /// `const f = Object.assign(() => v, { set: (n) => { v = n; } })`.
 struct Local;
 
+/// A function that may be followed by `f.a = 1;`.
+struct Candidate {
+    name: String,
+    /// Where it is among the statements.
+    at: usize,
+    /// The declaration that has become a `const`, until it has a property.
+    from: Option<ast::FnDecl>,
+}
+
 impl VisitMut for Local {
     fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
         all.visit_mut_children_with(self);
+        assigned(all);
+        // A function that is called before its declaration can use one that is
+        // declared further up, which must stay where it is then.
+        let hoisted: Vec<ast::Stmt> = all.iter().filter(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))).cloned().collect();
         let mut out: Vec<ast::Stmt> = Vec::new();
-        // The last statement of `out` declares it.
-        let mut function: Option<String> = None;
-        // Where in `out` a function declaration is that has become a `const`.
-        let mut held: Option<(usize, ast::FnDecl)> = None;
+        let mut open: Vec<Candidate> = Vec::new();
         for s in all.drain(..) {
-            if let (Some(f), Some((name, value))) = (&function, store(&s, function.as_deref())) {
-                let ast::Stmt::Decl(ast::Decl::Var(v)) = out.last_mut().expect("it declares the function") else { unreachable!() };
-                let init = v.decls[0].init.as_mut().expect("the function");
-                if add(init, name, value, f) {
-                    held = None;
-                    continue;
+            let to = open.iter().position(|c| store(&s, Some(&c.name)).is_some());
+            if let Some(k) = to {
+                let at = open[k].at;
+                let next = at + 1 == out.len();
+                let moves = open[k].from.is_none() && !used(&out[at + 1..], &open[k].name) && !used(&hoisted, &open[k].name);
+                if next || moves {
+                    let (name, value) = store(&s, Some(&open[k].name)).expect("just checked");
+                    let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut out[at] else { unreachable!("it declares the function") };
+                    let init = v.decls[0].init.as_mut().expect("the function");
+                    if add(init, name, value, &open[k].name) {
+                        if let ast::Pat::Ident(b) = &mut v.decls[0].name {
+                            b.type_ann = None;
+                        }
+                        open[k].from = None;
+                        if !next {
+                            let s = out.remove(at);
+                            out.push(s);
+                            open.iter_mut().filter(|c| c.at > at).for_each(|c| c.at -= 1);
+                            open[k].at = out.len() - 1;
+                        }
+                        continue;
+                    }
                 }
             }
-            // It has none.
-            if let Some((at, d)) = held.take() {
-                out[at] = ast::Stmt::Decl(ast::Decl::Fn(d));
-            }
+            // Those that it uses have no more, and those that were declared
+            // stand just before.
+            let one = [s];
+            open.retain(|c| {
+                let done = c.from.is_some() || used(&one, &c.name);
+                if let (true, Some(d)) = (done, &c.from) {
+                    out[c.at] = ast::Stmt::Decl(ast::Decl::Fn(d.clone()));
+                }
+                !done
+            });
+            let [s] = one;
             // `function f() {}` just before `f.a = 1;` as a `const`.
+            let mut from = None;
             let s = match s {
                 ast::Stmt::Decl(ast::Decl::Fn(d)) if !d.declare && !used(&out, &d.ident.sym) => {
                     let init = Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function: d.function.clone() }));
-                    held = Some((out.len(), d.clone()));
+                    from = Some(d.clone());
                     let decl = ast::VarDeclarator { span: d.ident.span, name: ast::Pat::Ident(d.ident.clone().into()), init: Some(init), definite: false };
                     ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.ident.span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
                 }
                 s => s,
             };
-            function = match &s {
-                ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Const => match &v.decls[..] {
-                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }] if b.type_ann.is_none() && matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) => Some(b.id.sym.to_string()),
-                    _ => None,
-                },
-                _ => None,
-            };
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = &s {
+                if let (ast::VarDeclKind::Const, [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }]) = (v.kind, &v.decls[..]) {
+                    let any = |t: &ast::TsTypeAnn| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+                    if b.type_ann.as_deref().is_none_or(any) && matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+                        open.push(Candidate { name: b.id.sym.to_string(), at: out.len(), from });
+                    }
+                }
+            }
             out.push(s);
         }
-        if let Some((at, d)) = held.take() {
-            out[at] = ast::Stmt::Decl(ast::Decl::Fn(d));
+        for c in open {
+            if let Some(d) = c.from {
+                out[c.at] = ast::Stmt::Decl(ast::Decl::Fn(d));
+            }
         }
         *all = out;
     }
+}
+
+/// `Object.assign(f, p); return f as T;` of a function `f` that `all` declare
+/// as `return Object.assign(f, p) as T;`.
+fn assigned(all: &mut Vec<ast::Stmt>) {
+    let [.., ast::Stmt::Expr(e), ast::Stmt::Return(ast::ReturnStmt { arg: Some(r), .. })] = &all[..] else { return };
+    let ast::Expr::Call(c) = &*e.expr else { return };
+    let (true, Some(ast::ExprOrSpread { spread: None, expr })) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) else { return };
+    let ast::Expr::Ident(f) = &**expr else { return };
+    let given = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Ident(i) if i.sym == f.sym);
+    let fits = given(r) || matches!(super::strip(r), ast::Expr::TsAs(a) if given(&a.expr));
+    if !fits || !all.iter().any(|s| declares(s).is_some_and(|i| i.sym == f.sym)) {
+        return;
+    }
+    let call = e.expr.clone();
+    all.remove(all.len() - 2);
+    let Some(ast::Stmt::Return(ast::ReturnStmt { arg: Some(r), .. })) = all.last_mut() else { unreachable!("just checked") };
+    let mut plain = super::strip(r).clone();
+    match &mut plain {
+        ast::Expr::TsAs(a) => a.expr = call,
+        e => *e = *call,
+    }
+    **r = plain;
 }
 
 /// Whether `stmts` name `f`.
@@ -526,4 +586,43 @@ fn apart(uses: &Uses, declared: &Declared) -> HashMap<String, BTreeSet<String>> 
             && (!uses.values.contains(f) || props.iter().all(only))
     };
     uses.stored.iter().filter(|(f, p)| fits(f, p)).map(|(f, p)| (f.clone(), p.clone())).collect()
+}
+
+/// Whether a TypeScript program may give a function properties as an `any`:
+/// `function f(h: any) { h.size = 1; }`.
+pub(super) fn given_as_any(body: &[ast::ModuleItem]) -> bool {
+    #[derive(Default)]
+    struct Given {
+        any: HashSet<String>,
+        stored: HashSet<String>,
+    }
+    impl Given {
+        fn stores(&mut self, e: &ast::Expr) {
+            self.stored.extend(super::strip(e).as_ident().map(|i| i.sym.to_string()));
+        }
+    }
+    impl Visit for Given {
+        fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+            let any = |t: &ast::TsTypeAnn| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+            if b.type_ann.as_deref().is_some_and(any) {
+                self.any.insert(b.id.sym.to_string());
+            }
+            b.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                self.stores(&m.obj);
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
+                self.stores(&to.expr);
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut given = Given::default();
+    body.iter().for_each(|i| i.visit_with(&mut given));
+    given.any.iter().any(|n| given.stored.contains(n))
 }

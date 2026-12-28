@@ -563,6 +563,7 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
                 module.visit_mut_with(&mut super::usings::Usings);
+                super::known::ambient(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
                 let mut typed = super::typed_proxies::Typed::default();
@@ -585,6 +586,7 @@ impl Joiner<'_> {
                     let own = super::undeclared::declared_in(&module);
                     self.lifted.borrow_mut().extend(super::error_fields::rewrite(&mut module, &own));
                     super::natives::rewrite(&mut module, &own);
+                    super::kinds::rewrite(&mut module, &own);
                 }
                 module.visit_mut_with(&mut super::pairs::Pairs::new(&module));
                 super::known_keys::rewrite(&mut module);
@@ -776,7 +778,7 @@ impl Joiner<'_> {
                         // `.d.ts` declares: nothing is known of it.
                         if let ast::ImportSpecifier::Named(n) = &s {
                             let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
-                            if !file.javascript && (d.type_only || n.is_type_only) && self.files[from].javascript && matches!(self.exported(from, &name, s.span(), &mut HashSet::new()), Ok(None)) {
+                            if !file.javascript && (d.type_only || n.is_type_only) && self.files[from].javascript && self.no_type(from, &name, s.span()) {
                                 let span = s.span();
                                 let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
                                 file.stmts.push(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span, declare: false, id: n.local.clone(), type_params: None, type_ann: Box::new(any) }))));
@@ -1176,6 +1178,27 @@ impl Joiner<'_> {
         Ok(found)
     }
 
+    /// Whether what the JavaScript file `id` exports as `name` is no class:
+    /// `import type { K }` is then of its `.d.ts` only.
+    fn no_type(&self, id: usize, name: &str, span: Span) -> bool {
+        match self.exported(id, name, span, &mut HashSet::new()) {
+            Ok(None) => true,
+            Ok(Some(Entity::Decl(f, name))) => {
+                let class = |s: &ast::Stmt| match s {
+                    ast::Stmt::Decl(ast::Decl::Class(c)) => *c.ident.sym == *name,
+                    ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().any(|d| {
+                        matches!(&d.name, ast::Pat::Ident(b) if *b.id.sym == *name) && matches!(d.init.as_deref(), Some(ast::Expr::Class(_) | ast::Expr::Ident(_)))
+                    }),
+                    // One can be a constructor.
+                    ast::Stmt::Decl(ast::Decl::Fn(f)) => *f.ident.sym == *name,
+                    _ => false,
+                };
+                self.files[f].javascript && !self.files[f].stmts.iter().any(class)
+            }
+            _ => false,
+        }
+    }
+
     /// What `source` stands for in file `id`.
     fn entity(&self, id: usize, source: &Source, seen: &mut HashSet<(usize, String)>) -> R<Entity> {
         let span = source.span;
@@ -1528,11 +1551,20 @@ impl Joiner<'_> {
                 }
             }
         }
+        super::symbols::joined(&mut body);
         super::static_this::rewrite(&mut body);
         if !self.files.iter().any(|f| f.javascript) {
             super::taken_out::rewrite(&mut body);
         }
         super::generic_members::rewrite(&mut body);
+        // Before classes that are values become functions.
+        let plain = with_setters.is_empty() && !self.files.iter().any(|f| f.javascript);
+        let mut throws = plain && super::again::rewrite(&mut body);
+        let above = super::kinds::parents(&body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
+        if !above.is_empty() {
+            let none = "function __parentName(name: string): string {";
+            library_text = library_text.replacen(none, &format!("{none}{above}"), 1);
+        }
         super::ctors::types(&mut body);
         // A program without JavaScript: `typed` has done this for the others.
         if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
@@ -1547,6 +1579,9 @@ impl Joiner<'_> {
                 }
                 with_setters = made.classes;
             }
+        }
+        if plain && super::function_props::given_as_any(&body) {
+            library_text = library_text.replace("//%q ", "");
         }
         if self.bigints.borrow().any {
             library_text = super::bigint::library(&library_text, &self.bigints.borrow());
@@ -1719,7 +1754,9 @@ impl Joiner<'_> {
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }
-        let throws = super::again::rewrite(&mut body);
+        if !plain {
+            throws = super::again::rewrite(&mut body);
+        }
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);
         super::heirs::arrows(&mut body);

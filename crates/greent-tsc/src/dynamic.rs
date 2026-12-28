@@ -552,9 +552,18 @@ impl<'a> Compiler<'a> {
         } else {
             params = names.iter().map(|p| ast::Pat::Ident(ast::Ident::new_no_ctxt(p.as_str().into(), DUMMY_SP).into())).collect();
         }
+        let own_this = sig.this && !elems.is_empty();
+        if own_this {
+            // Its first parameter is its `this`.
+            elems.remove(0);
+            params[0] = ast::Pat::Ident(ast::Ident::new_no_ctxt(super::applied::THIS.into(), DUMMY_SP).into());
+        }
         let list = ast::Expr::Array(ast::ArrayLit { span: DUMMY_SP, elems });
         let (mut callee, mut args, mut span) = ("__call", vec![arg(ident(&v)), arg(list)], DUMMY_SP);
-        if self.takes_this() {
+        if own_this {
+            callee = "__callThis";
+            args.insert(1, arg(ident(super::applied::THIS)));
+        } else if self.takes_this() {
             // It passes on its `this`.
             (callee, span) = ("__callThis", super::this::AROUND);
             args.insert(1, arg(ast::Expr::Call(call(ident("__takeThis"), Vec::new()))));
@@ -1245,6 +1254,13 @@ impl<'a> Compiler<'a> {
                 let types = (0..self.fn_types.borrow().len()).take_while(|f| d.calls_made.contains(&(*n, Some(*f)))).count();
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
+            }
+            // An object type that can be called.
+            for c in 0..self.classes.len() {
+                if let Some((i, Ty::Fn(_))) = self.field(c, super::objects::CALL) {
+                    let c = self.cname(c);
+                    let _ = writeln!(out, "(if (ref.test (ref ${c}) (local.get $x)) (then (struct.get ${c} {i} (ref.cast (ref ${c}) (local.get $x))){pass} call $v_call_{n} return))");
+                }
             }
             let _ = writeln!(out, "local.get $x{pass} call $v_none_{n})");
         }

@@ -416,6 +416,12 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
     })))
 }
 
+/// `interface D { [k: string]: V }` is a record, as with `type`.
+fn indexed(i: &ast::TsInterfaceDecl) -> Option<ast::Decl> {
+    super::records::index_and_others(&i.body.body)?;
+    super::heirs::as_type(i).map(|t| ast::Decl::TsTypeAlias(Box::new(t)))
+}
+
 /// Whether some `return` of the function itself has a value.
 pub(super) fn returns_value(stmts: &[ast::Stmt]) -> bool {
     #[derive(Default)]
@@ -1021,7 +1027,34 @@ impl VisitMut for File {
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDefaultDecl(ast::ExportDefaultDecl { decl: ast::DefaultDecl::Fn(f), .. })) => {
                     self.top_function(&mut f.function)
                 }
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => {
+                    if let ast::Decl::TsInterface(i) = &mut e.decl {
+                        if let Some(t) = indexed(i) {
+                            e.decl = t;
+                        }
+                    }
+                    e.visit_mut_with(self);
+                }
                 item => item.visit_mut_with(self),
+            }
+        }
+    }
+
+    // `(x: T | undefined = d)` as `(x: T = d)`: the default stands for the
+    // `undefined`.
+    fn visit_mut_assign_pat(&mut self, a: &mut ast::AssignPat) {
+        a.visit_mut_children_with(self);
+        let undefined = |t: &ast::TsType| matches!(t, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUndefinedKeyword);
+        let given = !matches!(super::strip(&a.right), ast::Expr::Ident(i) if &*i.sym == "undefined");
+        if let (ast::Pat::Ident(ast::BindingIdent { type_ann: Some(t), .. }), true) = (&mut *a.left, given) {
+            if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = &mut *t.type_ann {
+                if u.types.iter().any(|t| !undefined(t)) {
+                    u.types.retain(|t| !undefined(t));
+                }
+                if let [_] = u.types[..] {
+                    let one = u.types.pop().expect("there is one");
+                    t.type_ann = one;
+                }
             }
         }
     }
@@ -1102,11 +1135,8 @@ impl VisitMut for File {
             }
         }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
-            // `interface D { [k: string]: V }` is a record, as with `type`.
-            if super::records::index_and_others(&i.body.body).is_some() {
-                if let Some(t) = super::heirs::as_type(i) {
-                    *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(t)));
-                }
+            if let Some(t) = indexed(i) {
+                *s = ast::Stmt::Decl(t);
             }
         }
         if let ast::Stmt::Expr(e) = s {
@@ -1161,6 +1191,13 @@ impl VisitMut for File {
     }
 
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        // `let x = undefined;` as `let x;`.
+        for d in &mut v.decls {
+            let bare = v.kind == ast::VarDeclKind::Let && matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
+            if bare && matches!(d.init.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "undefined") {
+                d.init = None;
+            }
+        }
         // The type of the value is not what `never` says, so it is anything.
         for d in &mut v.decls {
             if let (ast::Pat::Ident(b), Some(init)) = (&d.name, &mut d.init) {

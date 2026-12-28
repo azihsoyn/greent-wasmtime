@@ -430,6 +430,24 @@ impl VisitMut for Typeof<'_> {
     }
 }
 
+/// Takes out `declare const TextEncoder: any;` and the like, as the program
+/// has these.
+pub(super) fn ambient(m: &mut ast::Module) {
+    let has = |n: &str| kind(n).is_some();
+    m.body.retain_mut(|i| {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = i else { return true };
+        match d {
+            ast::Decl::Var(v) if v.declare => {
+                v.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if has(&i.id.sym)));
+                !v.decls.is_empty()
+            }
+            ast::Decl::Fn(f) => !(f.declare && has(&f.ident.sym)),
+            ast::Decl::Class(c) => !(c.declare && has(&c.ident.sym)),
+            _ => true,
+        }
+    });
+}
+
 /// Answers what a file of TypeScript asks with `typeof`.
 pub(super) fn typeofs(m: &mut ast::Module) {
     // `declare const window: any` declares nothing.

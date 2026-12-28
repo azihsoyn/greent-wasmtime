@@ -31,6 +31,17 @@ pub(super) enum Place {
     },
 }
 
+/// Whether the constructor of `class` gives its field `name` a value in a
+/// statement of its own.
+fn set_at_once(class: &ast::Class, name: &str) -> bool {
+    let sets = |s: &ast::Stmt| {
+        let ast::Stmt::Expr(e) = s else { return false };
+        let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) = &*e.expr else { return false };
+        m.obj.is_this() && matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *name)
+    };
+    class.body.iter().any(|m| matches!(m, ast::ClassMember::Constructor(c) if c.body.as_ref().is_some_and(|b| b.stmts.iter().any(sets))))
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn wt(&self, ty: Ty) -> String {
         match ty {
@@ -354,6 +365,7 @@ impl<'a> Compiler<'a> {
             object: None,
             literals: Default::default(),
             strings: Default::default(),
+            narrower: Default::default(),
             parent: None,
             fields: Vec::new(),
             methods: Default::default(),
@@ -456,6 +468,7 @@ impl<'a> Compiler<'a> {
         if let Some(p) = self.classes[id].parent {
             self.classes[id].literals = self.classes[p].literals.clone();
             self.classes[id].strings = self.classes[p].strings.clone();
+            self.classes[id].narrower = self.classes[p].narrower.clone();
         }
         self.type_env.borrow_mut().push(self.classes[id].env.clone());
         let mut ctor_rest = self.classes[id].parent.is_some_and(|p| self.classes[p].ctor_rest);
@@ -482,7 +495,7 @@ impl<'a> Compiler<'a> {
                     if old == Some(Ty::Undef) && p.value.is_some() && !self.in_javascript {
                         continue;
                     }
-                    if let (Some(old), true) = (old, p.value.is_some() || p.declare || self.is_abstract_field(id, &key.sym)) {
+                    if let (Some(old), true) = (old, p.value.is_some() || p.declare || self.is_abstract_field(id, &key.sym) || !self.in_javascript && set_at_once(class, &key.sym)) {
                         let mut new = match &p.type_ann {
                             Some(t) => self.ty(&t.type_ann)?,
                             None => old,
@@ -495,6 +508,9 @@ impl<'a> Compiler<'a> {
                             if let Some(t) = &p.type_ann {
                                 let literals = self.literals(&t.type_ann, 0);
                                 self.classes[id].literals.insert(key.sym.to_string(), literals);
+                            }
+                            if self.narrows(old, new) && !p.is_optional {
+                                self.classes[id].narrower.insert(key.sym.to_string(), new);
                             }
                             continue;
                         }
@@ -585,6 +601,10 @@ impl<'a> Compiler<'a> {
                             return self.err(m.span, format!("`{name}` is declared twice"));
                         }
                         if gives_this(&m.function) {
+                            sig.ret = old.ret;
+                        }
+                        // `any` for something with a type, which it has to be.
+                        if self.is_unknown(sig.ret) && !self.is_unknown(old.ret) && old.ret != Ty::Void && !self.in_javascript {
                             sig.ret = old.ret;
                         }
                         // `[number, number]` for the parent's `number[]`: an
@@ -1129,6 +1149,28 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The class of typed arrays that `e` names in TypeScript as a value: a
+    /// function that makes one, of as many values as `hint` says, or of a
+    /// length.
+    pub(super) fn typed_class(&self, func: &Func, e: &ast::Expr, hint: Option<Ty>) -> Option<ast::Expr> {
+        let ast::Expr::Ident(i) = super::strip(e) else { return None };
+        if self.in_javascript || func.name.starts_with("__") || !super::typed::names().any(|n| *n == *i.sym) {
+            return None;
+        }
+        if func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.top_vars.contains_key(&*i.sym) {
+            return None;
+        }
+        let sig = if let Some(Ty::Fn(f)) = hint.map(|t| self.non_nullish(t)) { Some(self.sig_of(f)).filter(|s| !s.rest && !s.this) } else { None };
+        let span = i.span;
+        let number = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword });
+        let ann = sig.is_none().then(|| Box::new(ast::TsTypeAnn { span, type_ann: Box::new(number) }));
+        let names: Vec<ast::Ident> = (0..sig.map_or(1, |s| s.params.len())).map(|k| ast::Ident::new_no_ctxt(format!("%n{k}").into(), span)).collect();
+        let args = names.iter().map(|n| super::records::arg(ast::Expr::Ident(n.clone()))).collect();
+        let new = ast::Expr::New(ast::NewExpr { span, callee: Box::new(ast::Expr::Ident(i.clone())), args: Some(args), ..Default::default() });
+        let params = names.into_iter().map(|id| ast::Pat::Ident(ast::BindingIdent { id, type_ann: ann.clone() })).collect();
+        Some(ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() }))
+    }
+
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
@@ -1145,8 +1187,25 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let (Some(Ty::Fn(f)), ast::Expr::Ident(i), false) = (hint, super::strip(e), self.in_javascript) {
+            // A generic function of this function: `(a, b) => encode(a, b)`.
+            let sig = self.sig_of(f);
+            if !sig.rest && !sig.this && func.binding(&i.sym).is_some_and(|b| self.is_generic_fn(b.1)) {
+                let span = i.span;
+                let names: Vec<ast::Ident> = (0..sig.params.len()).map(|k| ast::Ident::new_no_ctxt(format!("%g{k}").into(), span)).collect();
+                let args = names.iter().map(|n| super::records::arg(ast::Expr::Ident(n.clone()))).collect();
+                let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Ident(i.clone()))), args, ..Default::default() });
+                let params = names.into_iter().map(|n| ast::Pat::Ident(n.into())).collect();
+                let arrow = ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() };
+                return self.expr_hint(func, &ast::Expr::Arrow(arrow), hint);
+            }
+        }
+        if let Some(made) = self.typed_class(func, e, hint) {
+            return self.expr_hint(func, &made, hint);
+        }
         if let Some(want) = hint {
             self.wants_record(func, e, want);
+            self.wants_filled(func, e, want);
             if self.is_unknown(want) {
                 self.fill_unknown(func, e);
             }
@@ -1943,6 +2002,22 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        // `xs[i].text` after `xs[i] !== undefined` and a call, which most often
+        // leaves it as it was: if not, this throws as in JavaScript.
+        if let (false, ast::Expr::Member(of)) = (func.narrow.is_empty() || self.in_javascript, super::strip(&m.obj)) {
+            if let Some((k, Ty::Union(u))) = of.prop.is_computed().then(|| self.member_path(func, of)).flatten() {
+                let nullish = |t: &Ty| matches!(t, Ty::Undef | Ty::Null);
+                let was = func.narrowed(&format!("{}{k}", super::narrow::WAS));
+                let sure = was.is_some_and(|t| match t {
+                    Ty::Union(u) => !self.members(u).iter().any(nullish),
+                    t => !nullish(&t),
+                });
+                if sure && func.narrowed(&k).is_none() && self.members(u).iter().any(nullish) {
+                    let obj = Box::new(ast::Expr::TsNonNull(ast::TsNonNullExpr { span: of.span, expr: m.obj.clone() }));
+                    return self.member(func, &ast::MemberExpr { obj, ..m.clone() });
+                }
+            }
+        }
         // `xs[0].text` after `xs[0].kind === "text"`.
         let element = match &m.prop {
             ast::MemberProp::Computed(_) | ast::MemberProp::Ident(_) if !func.raw && !func.narrow.is_empty() => self.member_path(func, m).filter(|(k, _)| k.ends_with(']') || k.rsplit('.').next().is_some_and(|f| f.starts_with('@'))),
@@ -1950,7 +2025,15 @@ impl<'a> Compiler<'a> {
         };
         // The library's functions that read it change nothing.
         let before = element.is_some().then(|| func.narrow.clone());
+        let raw = func.raw;
         let got = self.member_as_it_is(func, m)?;
+        let got = match self.narrower_field(func, m, got).filter(|_| !raw) {
+            Some(t) => {
+                self.from_union(func, t);
+                t
+            }
+            None => got,
+        };
         if let Some(before) = before {
             func.narrow = before;
         }
@@ -1961,6 +2044,24 @@ impl<'a> Compiler<'a> {
             }
             _ => Ok(got),
         }
+    }
+
+    /// Whether a field of type `old` is read as a `new` in a class that says so.
+    fn narrows(&self, old: Ty, new: Ty) -> bool {
+        let Ty::Union(u) = old else { return false };
+        !self.in_javascript && !self.is_unknown(old) && self.members(u).contains(&new) && !matches!(new, Ty::Undef | Ty::Null)
+    }
+
+    /// The type that the class of `m.obj` gives the field that `m` reads, of
+    /// which `got` is on the stack.
+    fn narrower_field(&mut self, func: &mut Func, m: &ast::MemberExpr, got: Ty) -> Option<Ty> {
+        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+        if !matches!(got, Ty::Union(_)) || !self.classes.iter().any(|c| c.narrower.contains_key(&*p.sym)) {
+            return None;
+        }
+        let Ok(Ty::Obj(c)) = self.type_aside(func, &m.obj) else { return None };
+        let new = self.classes[c].narrower.get(&*p.sym).copied()?;
+        self.narrows(got, new).then_some(new)
     }
 
     fn member_as_it_is(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
@@ -2239,6 +2340,15 @@ impl<'a> Compiler<'a> {
                     self.from_union(func, Ty::Num);
                     Ok(Ty::Num)
                 }
+                // Of a `number[] | Uint8Array`.
+                None if &*p.sym == "length"
+                    && !self.in_javascript
+                    && self.members(u).iter().filter(|t| matches!(t, Ty::Arr(_))).count() == 1
+                    && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.field(*c, "length").is_some() || self.has_accessor(*c, "get.length"))) =>
+                {
+                    let all = self.members(u);
+                    self.each_member(func, m.span, obj, all, |this, func, one, _| this.expr(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(one), ..m.clone() })))
+                }
                 None if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
@@ -2258,7 +2368,7 @@ impl<'a> Compiler<'a> {
                 self.with_value(func, m.span, rest, |this, func, x| this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() }), missing))
             }
             // `x[i]` of a `number[] | string[]`.
-            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_))) => {
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || self.typed_kind(*t).is_some()) => {
                 let all = self.members(u);
                 // What tells whether it was there would be that of one array.
                 let missing = if missing == Missing::Flag { Missing::Undefined } else { missing };

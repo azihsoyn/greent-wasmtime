@@ -1,0 +1,94 @@
+Uint8Array(1) [ 97 ] object { a: 1 } undefined
+0
+2 p
+0
+{ a: 2, t: 'p' }
+[ null, { t: 'p' } ]
+[ null, { t: 'q' } ]
+[ null, { t: 'q' } ]
+[ { t: 'p' } ]
+[ { t: 'p' }, null ]
+[ [ { t: 'p' } ] ]
+[ [ { t: 'p' } ] ]
+{ k: true, q: false } true { k: false, q: false }
+x
+true false
+1 -1
+[ true, true, 'Uint8Array', false ] [ true, false, 'Uint8Array', false ]
+true false
+true
+[ true, true, false, false, false ] [ true, true, false, false, false ]
+[ [ 'a', 1 ] ] [object M]
+3
+3
+3
+false
+false
+true
+true
+a! 3 4
+a2 2 x b3 3 undefined
+short ab long abcd 4 [ 1 ]
+2 true false [ 2, 3 ]
+2 [ 2, 3 ]
+Uint8Array(4) [ 0, 1, 2, 0 ]
+xy 1 xyyy 3
+function long a 4 true
+a3 b16 16 9
+a3 b16
+<km> <zq>
+Int32Array(2) [ 258, 2 ]
+ast a2
+ast
+Int32Array(2) [ 4, 9 ]
+AB2 2 -1
+3 16 1
+dk
+3 16 1
+1 3
+a3 b16
+a3 b16 16 q 9
+a7 7
+a3 b-
+a3 b5
+a3 b-
+a3 b5
+a3 b5
+[ 1, undefined, undefined, undefined ] [ 1, undefined, undefined, undefined ] [ 1, 'x', undefined, undefined ]
+[ 2, undefined, undefined, undefined ]
+9t 9t 7f
+Z1 K3
+0 1 0
+4 4 1
+4 3
+a a
+a z
+1 1
+1 1
+1
+x7 x1
+4
+4
+a 4
+4
+x7
+x1
+x 7
+x 1
+7
+1
+q
+z
+x sabc
+k
+Uint8Array(8) [
+  112,  97, 115,
+  115, 119, 111,
+  114, 100
+] Uint8Array(1) [ 97 ] Uint8Array(1) [ 0 ]
+Uint8Array(1) [ 97 ]
+Uint8Array(1) [ 97 ]
+Uint8Array(1) [ 97 ]
+Uint8Array(1) [ 97 ] 1
+7 3 -1 1
+t

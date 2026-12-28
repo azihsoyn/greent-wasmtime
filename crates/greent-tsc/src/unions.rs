@@ -374,6 +374,9 @@ impl<'a> Compiler<'a> {
         if self.in_javascript {
             return Ok(None);
         }
+        if let Some(ty) = self.same_method(func, b, negate)? {
+            return Ok(Some(ty));
+        }
         let Some((x, ast::Expr::Ident(class))) = of(&b.left, &b.right).or_else(|| of(&b.right, &b.left)) else { return Ok(None) };
         if func.binding(&class.sym).is_some() {
             return Ok(None);
@@ -401,6 +404,51 @@ impl<'a> Compiler<'a> {
         Ok(Some(Ty::Bool))
     }
 
+    /// `x.m === C.prototype.m`: whether no class between that of `x` and `C`
+    /// has an `m` of its own.
+    fn same_method(&mut self, func: &mut Func, b: &ast::BinExpr, negate: bool) -> R<Option<Ty>> {
+        fn split(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+            match super::strip(e) {
+                ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => Some((&**obj, &*p.sym)),
+                _ => None,
+            }
+        }
+        let (Some((l, name)), Some((r, other))) = (split(&b.left), split(&b.right)) else { return Ok(None) };
+        let class = |e: &ast::Expr| match split(e) {
+            Some((c, "prototype")) => super::strip(c).as_ident().filter(|c| func.binding(&c.sym).is_none()).map(|c| c.sym.to_string()),
+            _ => None,
+        };
+        let (x, Some(class)) = (match class(&r) {
+            Some(c) => (l, Some(c)),
+            None => (r, class(&l)),
+        }) else { return Ok(None) };
+        let Some(classes) = self.classes_named(&class).filter(|_| name == other && class_free(x)) else { return Ok(None) };
+        let of = |t: &Ty| if let Ty::Obj(c) = t { self.classes[*c].methods.get(name).map(|m| m.1) } else { None };
+        let Some(from) = classes.iter().map(of).collect::<Option<Vec<usize>>>() else { return Ok(None) };
+        let has = matches!(self.type_aside(func, x)?, Ty::Obj(c) if self.classes[c].methods.contains_key(name));
+        if !has {
+            return Ok(None);
+        }
+        let own = |k: usize| self.classes[k].methods.get(name).is_some_and(|m| m.1 == k);
+        let below: Vec<Ty> = (0..self.classes.len()).filter(|k| !from.contains(k) && own(*k) && from.iter().any(|c| self.subclass(*k, *c))).map(Ty::Obj).collect();
+        let from: Vec<Ty> = from.into_iter().map(Ty::Obj).collect();
+        let ty = self.expr(func, x)?;
+        let unknown = self.unknown();
+        self.coerce(func, x.span(), unknown, ty)?;
+        let value = func.temp(unknown);
+        func.emit(&format!("local.tee {value}"));
+        self.test_any(func, &from);
+        if !below.is_empty() {
+            func.emit(&format!("local.get {value}"));
+            self.test_any(func, &below);
+            func.emit("i32.eqz\ni32.and");
+        }
+        if negate {
+            func.emit("i32.eqz");
+        }
+        Ok(Some(Ty::Bool))
+    }
+
     /// The `$Num` type, if a union is used.
     pub(super) fn union_type_defs(&self) -> &'static str {
         if self.unions.borrow().is_empty() { "" } else { "(type $Num (struct (field f64)))\n" }
@@ -411,6 +459,11 @@ impl<'a> Compiler<'a> {
         self.use_str_fn("$u_truthy");
         func.emit("call $u_truthy");
     }
+}
+
+/// Whether `e` is not `C.prototype` itself.
+fn class_free(e: &ast::Expr) -> bool {
+    !matches!(super::strip(e), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype")
 }
 
 /// The code that turns a value of type `t` into a union's `eqref`.

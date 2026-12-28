@@ -186,9 +186,24 @@ impl<'a> Compiler<'a> {
         // A tuple is made of an array, any other object type of an object.
         let kind = if self.is_tuple(c) { 6.0 } else { 7.0 };
         self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
-        func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend\ni32.const {c}"));
+        // A function with fields can also be one that was given them as an
+        // `any`.
+        let called = self.field(c, super::objects::CALL).is_some();
+        if called {
+            func.emit("drop");
+        } else {
+            func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend"));
+        }
+        func.emit(&format!("i32.const {c}"));
         for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {
-            self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+            if name == super::objects::CALL {
+                func.emit("local.get $p_v\ncall $is_fn\nif (result eqref)\nlocal.get $p_v\nelse");
+                self.views = true;
+                self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+                func.emit("end");
+            } else {
+                self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+            }
             self.take(func, ty);
             if ty == Ty::Int {
                 self.demote_field(c, i + 1);

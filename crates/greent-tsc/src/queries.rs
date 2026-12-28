@@ -93,6 +93,12 @@ fn shown(d: &ast::Decl) -> Vec<(String, Option<Shown>)> {
         ast::Decl::Fn(f) => {
             let params = f.function.params.iter().map(|p| &p.pat);
             let t = f.function.return_type.as_ref().and_then(|ret| super::desugar::fn_type(params, &ret.type_ann, f.function.span));
+            let t = t.map(|mut t| {
+                if let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(of)) = &mut t {
+                    of.type_params = f.function.type_params.clone();
+                }
+                t
+            });
             vec![(f.ident.sym.to_string(), t.map(Shown::Type))]
         }
         _ => Vec::new(),

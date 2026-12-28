@@ -686,6 +686,9 @@ impl<'a> Compiler<'a> {
             return self.expr_hint(func, &array_lit(args, n.span), Some(ty));
         }
         self.impure(func);
+        if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.in_javascript && !func.name.starts_with("__") {
+            self.spec.blanks = true;
+        }
         self.index(func, &args[0].expr)?;
         let len = func.temp(Ty::Int);
         // Strings are never null.

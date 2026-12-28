@@ -419,6 +419,20 @@ impl Compiler<'_> {
         Ok(Some(Ty::Obj(id)))
     }
 
+    /// `Object.create(P.prototype) as P<T>` for a generic class `P`.
+    pub(super) fn bare_as(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
+        let (Ty::Obj(id), ast::Expr::Call(c)) = (want, super::strip(e)) else { return false };
+        let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return false };
+        let generic = |name: &str| self.classes[id].generic.as_ref().is_some_and(|g| g.0 == name);
+        let of = matches!(super::strip(expr), ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(i) if generic(&i.sym)));
+        if !of || on_object(c) != Some("create") || !is_prototype(expr) || func.binding("Object").is_some() || self.classes[id].decl.is_abstract || self.classes[id].object.is_some() {
+            return false;
+        }
+        self.bare.insert(id);
+        func.emit(&format!("call $bare_{}", self.classes[id].name));
+        true
+    }
+
     /// `Object.create(x)` and the others; `None` for anything else.
     pub(super) fn reflect(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Option<Ty>> {
         if !self.has_proxies() || !self.loose_arrays(func) || func.binding("Object").is_some() || c.args.iter().any(|a| a.spread.is_some()) {

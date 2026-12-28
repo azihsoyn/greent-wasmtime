@@ -186,7 +186,7 @@ const MARK: &str = "(;typed ";
 
 impl<'a> Compiler<'a> {
     /// Which of `KINDS` the class `ty` is.
-    fn typed_kind(&self, ty: Ty) -> Option<(usize, usize)> {
+    pub(super) fn typed_kind(&self, ty: Ty) -> Option<(usize, usize)> {
         let Ty::Obj(c) = ty else { return None };
         let mut parent = self.classes[c].parent?;
         // A class that extends one, such as `Buffer`, has the same elements.

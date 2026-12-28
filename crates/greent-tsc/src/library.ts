@@ -2640,6 +2640,52 @@ function __text(x: unknown): string {
   return typeof own === "string" ? own : own !== null ? __text(own) : __collection(x) !== "" ? "[object " + __collection(x) + "]" : "[object Object]";
 }
 
+// What `Object.getPrototypeOf` gives in TypeScript (`kinds.rs`): one for each
+// name of a class.
+class __Kind { __of: string; constructor(of: string) { this.__of = of; } }
+const __sharedStateOfKinds: Map<string, __Kind> = new Map<string, __Kind>();
+function __kindNamed(name: string): __Kind {
+  //%o __lock(220);
+  let k = __sharedStateOfKinds.get(name);
+  if (k === undefined) { k = new __Kind(name); __sharedStateOfKinds.set(name, k); }
+  //%o __unlock(220);
+  return k;
+}
+function __objectPrototype(): any { return __kindNamed("Object"); }
+// `modules.rs` adds the classes of the program.
+function __parentName(name: string): string {
+  if (name === "Buffer") return "Uint8Array";
+  if (name === "Array" || name === "Error" || name === "TypedArray") return "Object";
+  return name.endsWith("Error") ? "Error" : name.endsWith("Array") ? "TypedArray" : "Object";
+}
+// Whether `x.constructor === Object`.
+function __isPlain(x: unknown): boolean {
+  if (__kind(x) !== 7 || x instanceof __Kind) return false;
+  const name = __typeName(x);
+  //%b if (name === "__Record" && __valueAt(x, 3) === true) return false;
+  return name === "" || name === "Object" || name === "__Record";
+}
+function __prototypeOf(x: unknown): any {
+  if (__kind(x) < 2) throw new TypeError("Cannot convert undefined or null to object");
+  if (x instanceof __Kind) return x.__of === "Object" ? null : __kindNamed(__parentName(x.__of));
+  //%b if (__typeName(x) === "__Record" && __valueAt(x, 3) === true) return null;
+  return __kindNamed(__isPlain(x) ? "Object" : __className(x));
+}
+
+// The getter of `%TypedArray%.prototype[Symbol.toStringTag]`, called on `x`.
+function __typedTag(x: unknown): string | undefined {
+  if (!__ArrayBuffer_isView(x) || x instanceof DataView) return undefined;
+  const name = __className(x);
+  return name === "Buffer" ? "Uint8Array" : name;
+}
+function __ownHas(x: any, key: any): boolean { return Object.hasOwn(x, key); }
+
+// `delete xs[i]`
+function __emptied<T>(xs: T[], i: number): boolean {
+  const none = new Array<T>(1);
+  if (i >= 0 && i < xs.length && i === Math.floor(i)) xs[i] = none[0];
+  return true;
+}
 // "Map" or "Set", also for a class that extends one, or "".
 function __collection(x: unknown): string {
   //%m if (x instanceof Map) return "Map"; if (x instanceof Set) return "Set";

@@ -1418,12 +1418,15 @@ impl<'a> Compiler<'a> {
         if self.spec.copies || self.in_javascript || self.classes[want].object.is_none() || self.is_tuple(want) || self.record_value(Ty::Obj(want)).is_some() || self.classes[want].fields.is_empty() {
             return;
         }
-        // `{ text?: string }` could be nearly any object.
-        if self.classes[want].fields.iter().all(|f| self.takes_undefined(f.1)) {
-            return;
-        }
+        // `{ text?: string }` could be nearly any object, but a copy would lose
+        // what a class has a getter or method for.
+        let loose = self.classes[want].fields.iter().all(|f| self.takes_undefined(f.1));
         for c in self.in_unknown() {
-            let hides = self.classes[want].fields.iter().any(|(n, _)| self.field(c, n).is_none() && self.classes[c].methods.contains_key(n));
+            let method = |n: &str| self.field(c, n).is_none() && self.classes[c].methods.contains_key(n);
+            let hides = self.classes[want].fields.iter().any(|(n, t)| method(n) && self.fn_member(*t).is_none());
+            if loose && !self.classes[want].fields.iter().any(|(n, _)| method(n) || self.has_accessor(c, &format!("get.{n}"))) {
+                continue;
+            }
             if c != want && !hides && !self.classes[c].name.starts_with("__") && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none() && self.conforms(want, c)
                 // What it cannot hold is stored in a copy.
                 && self.classes[want].fields.iter().all(|(n, _)| self.field(c, n).is_some() || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))

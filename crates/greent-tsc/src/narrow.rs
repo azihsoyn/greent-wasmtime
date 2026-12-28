@@ -872,13 +872,21 @@ pub(super) fn known(func: &Func, so_far: &[(String, Ty)], key: &str) -> Option<T
 fn forget(all: &mut State, key: &str) {
     // `o[k]` is another one once `k` is.
     let by = format!(".[{key}]");
-    all.retain(|(k, _)| !k.contains(&by) && !k.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    all.retain(|(k, _)| !k.contains(&by) && !k.strip_prefix(WAS).unwrap_or(k).strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
 }
 
 /// Forgets what is known of elements of arrays, which a call may change.
 pub(super) fn forget_elements(func: &mut Func) {
-    func.narrow.retain(|(k, _)| !k.contains(".["));
+    for (k, _) in &mut func.narrow {
+        if k.contains(".[") && !k.starts_with(WAS) {
+            k.insert(0, WAS);
+        }
+    }
 }
+
+/// Before the path of an element that was of a type until a call: TypeScript
+/// says that it still is.
+pub(super) const WAS: char = '~';
 
 /// Whether call `c` leaves the elements of all arrays as they are.
 pub(super) fn keeps_elements(c: &ast::CallExpr) -> bool {
