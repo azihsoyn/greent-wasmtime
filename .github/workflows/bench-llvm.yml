@@ -83,7 +83,7 @@ jobs:
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
           N="env GREENT_SERVE_SLICE"
-          ROUNDS=4 python3 exp/mem/slice.py "$T/spin.wasm" "main=$T/b-main serve" "s0=$N=0 $T/b-new serve" "s1=$N=1 $T/b-new serve" "s2=$N=2 $T/b-new serve" "s4=$N=4 $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
+          ROUNDS=5 python3 exp/mem/slice.py "$T/spin.wasm" "main=$T/b-main serve" "auto=$T/b-new serve" "s2=$N=2 $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
