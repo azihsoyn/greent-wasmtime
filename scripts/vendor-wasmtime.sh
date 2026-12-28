@@ -381,7 +381,8 @@ apply . cranelift-aarch64-cssc.patch
 # TLS of wasi:http and wasi:tls uses ring, as before Wasmtime moved to
 # aws-lc-rs: with the latter the executable is larger and every start slower.
 apply . wasmtime-tls-ring.patch
-# x86_64: code forms that measured slower stay as they were: float selects on a
-# float comparison, narrow stores of constants, masks of the low 8 and 16 bits.
+# x86_64: two code forms that upstream changed and that measured slower stay as
+# they were: selects of floats on a float comparison (a branch), and 16- and
+# 32-bit narrow stores of constants (from a register).
 apply . cranelift-x64-known-forms.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
