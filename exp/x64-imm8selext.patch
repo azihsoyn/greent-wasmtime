@@ -1,0 +1,38 @@
+diff --git a/cranelift/codegen/src/isa/x64/lower.isle b/cranelift/codegen/src/isa/x64/lower.isle
+index da21fe91..76928590 100644
+--- a/cranelift/codegen/src/isa/x64/lower.isle
++++ b/cranelift/codegen/src/isa/x64/lower.isle
+@@ -500,8 +500,6 @@
+       (x64_movzx mode (put_in_gpr x)))
+ 
+ (decl pure partial zext_mask_mode (Type u64) ExtMode)
+-(rule (zext_mask_mode (ty_int_ref_16_to_64 _) 0xff) (ExtMode.BL))
+-(rule (zext_mask_mode (ty_32_or_64 _) 0xffff) (ExtMode.WL))
+ (rule (zext_mask_mode $I64 0xffffffff) (ExtMode.LQ))
+ 
+ ;; f32 and f64
+@@ -2580,10 +2578,6 @@
+ ;; to select f32's with a f64 compare or even extend the mask of a f32 compare
+ ;; to select f64's, but even LLVM doesn't seem to do that right now so that's
+ ;; left for the future if necessary.
+-(rule 2 (lower (select ty @ (ty_scalar_float _) (maybe_uextend (fcmp _ cc a @ (value_type ty) b)) x y))
+-      (if-let mask (fcmp_mask cc a b))
+-      (select_by_mask (x64_cmp_mask ty mask) x y))
+-
+ ;; Selects `x` where the bits of `mask` are set and `y` elsewhere, where each
+ ;; 32-bit lane of `mask` is all ones or all zeros.
+ (decl select_by_mask (Xmm Xmm Xmm) Xmm)
+@@ -3619,13 +3613,6 @@
+ (rule 1 (lower (istore8 (little_or_native_endian flags) (u64_from_iconst c) address offset))
+       (side_effect
+        (x64_mov_mi8_mem (to_amode flags address offset) (u64_truncate_into_u8 c))))
+-(rule 1 (lower (istore16 (little_or_native_endian flags) (u64_from_iconst c) address offset))
+-      (side_effect
+-       (x64_mov_mi16_mem (to_amode flags address offset) (u64_truncate_into_u16 c))))
+-(rule 1 (lower (istore32 (little_or_native_endian flags) (u64_from_iconst c) address offset))
+-      (side_effect
+-       (x64_mov_mi32_mem (to_amode flags address offset) (u64_truncate_into_u32 c))))
+-
+ ;; Stores of float constants don't need to deal with XMM.
+ (rule 5 (lower (store (little_or_native_endian flags) (f32const _ (u32_from_ieee32 bits)) address offset))
+       (side_effect
