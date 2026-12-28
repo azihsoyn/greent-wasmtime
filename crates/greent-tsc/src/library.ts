@@ -3669,6 +3669,11 @@ function __keysOf(x: unknown): string[] {
 function __within(x: unknown, key: string): boolean {
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
 }
+function __everyItem(xs: unknown, fits: (x: unknown) => boolean): boolean {
+  const items = xs as unknown[];
+  for (let i = 0; i < items.length; i++) if (!fits(items[i])) return false;
+  return true;
+}
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   //%p if (x instanceof __Prototype && key === "constructor") return true;

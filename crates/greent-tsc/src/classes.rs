@@ -1428,6 +1428,7 @@ impl<'a> Compiler<'a> {
             }
             return self.expr(func, e);
         };
+        let mut free = false;
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
@@ -1438,7 +1439,10 @@ impl<'a> Compiler<'a> {
                 self.array(item)
             }
             // Without a hint, what every element is.
-            _ => self.elements_type(func, a)?,
+            _ => {
+                free = !self.in_javascript && !func.name.starts_with("__");
+                self.elements_type(func, a)?
+            }
         };
         let Ty::Arr(k) = ty else { unreachable!() };
         if a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
@@ -1453,7 +1457,15 @@ impl<'a> Compiler<'a> {
                     "holes and spreads in array literals are not supported yet",
                 );
             };
-            let got = self.expr_hint(func, &el.expr, Some(elem))?;
+            // `[a, { x: 2, y: 3 }]` for an `a` that is an `{ x: number }`.
+            let more = match elem {
+                Ty::Obj(c) if free && super::strip(&el.expr).is_object() => match self.type_aside(func, &el.expr) {
+                    Ok(Ty::Obj(d)) => d != c && self.classes[d].fields.iter().any(|f| self.field(c, &f.0).is_none()),
+                    _ => false,
+                },
+                _ => false,
+            };
+            let got = self.expr_hint(func, &el.expr, Some(elem).filter(|_| !more))?;
             self.coerce(func, el.span(), elem, got)?;
         }
         if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
@@ -1638,6 +1650,12 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether it is one of several types of arrays, or nothing.
+    fn lists_or_none(&self, u: usize) -> bool {
+        let (none, some): (Vec<Ty>, Vec<Ty>) = self.members(u).into_iter().partition(|t| t.nullish());
+        !none.is_empty() && some.len() > 1 && some.iter().all(|t| matches!(t, Ty::Arr(_)))
+    }
+
     /// A type for all of these functions: it takes what they all take, and
     /// gives what any of them does.
     pub(super) fn joined_fns(&self, all: &[Ty]) -> Option<Ty> {
@@ -1712,8 +1730,8 @@ impl<'a> Compiler<'a> {
             }
             literals &= el.spread.is_none() && super::strip(&el.expr).is_object();
             // `[{ v: 1 }, { v: 2, kids: [] }]`
-            if let (true, Some(Ty::Obj(x)), Ty::Obj(y)) = (literals, all, ty) {
-                if let Some(t) = self.with_optional(el.span(), x, y, wider)? {
+            if let (true, Some(so_far)) = (literals, all) {
+                if let Some(t) = self.with_literal(el.span(), so_far, ty, wider)? {
                     wider = true;
                     all = Some(t);
                     continue;
@@ -2178,6 +2196,13 @@ impl<'a> Compiler<'a> {
                     Some(ty) => Ok(ty),
                     None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
                 }
+            }
+            // And of one that may be `undefined`, as `x?.length` elsewhere says.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.lists_or_none(u) => {
+                let rest = self.non_nullish(obj);
+                self.from_union(func, rest);
+                let missing = if missing == Missing::Flag { Missing::Undefined } else { missing };
+                self.with_value(func, m.span, rest, |this, func, x| this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() }), missing))
             }
             // `x[i]` of a `number[] | string[]`.
             (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_))) => {

@@ -216,17 +216,46 @@ impl<'a> Compiler<'a> {
         }
         let arrays = |t: &Ty| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c));
         let objects = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some() && !self.is_tuple(*c)) || self.record_value(*t).is_some();
-        let array = members.iter().copied().find(|t| arrays(t));
+        let array = members.iter().copied().filter(|t| arrays(t)).collect::<Vec<Ty>>();
         let mut objects: Vec<Ty> = members.iter().copied().filter(|t| objects(t)).collect();
-        // Records take any object, so they come last.
-        objects.sort_by_key(|t| self.record_value(*t).is_some());
-        if let Some(t) = array {
+        // Records take any object, so they come last. An `{ a: number }` takes
+        // an `{ a: number; b: string }` too, without its `b`, so types that ask
+        // for more fields come first.
+        objects.sort_by_key(|t| (self.record_value(*t).is_some(), std::cmp::Reverse(self.asks(*t))));
+        if let Some(&first) = array.first() {
             // What a list of a class that extends `Array` holds, or the array itself.
             let lists = self.class_ids.contains_key(super::lists::LIST);
             let of = if lists { ast::Expr::Call(call("__ownItems", vec![ident(VALUE, DUMMY_SP)])) } else { ident(VALUE, DUMMY_SP) };
             self.expr(func, &ast::Expr::Call(call("__kind", vec![of])))?;
             func.emit("f64.const 6\nf64.eq\nif");
-            self.build(func, t)?;
+            // One of several types of arrays: that of the elements. One whose
+            // elements cannot be told is taken if no other fits.
+            let mut told: Vec<(Ty, ast::Expr)> = Vec::new();
+            let mut last = None;
+            if !self.in_javascript && array.len() > 1 {
+                let mut sorted = array.clone();
+                sorted.sort_by_key(|t| {
+                    let of = if let Ty::Arr(k) = t { self.elem(*k) } else { *t };
+                    (self.record_value(of).is_some(), std::cmp::Reverse(self.asks(of)))
+                });
+                for t in sorted {
+                    match self.item_test(t) {
+                        Some(test) => told.push((t, test)),
+                        None => last = last.or(Some(t)),
+                    }
+                }
+            }
+            let last = last.or_else(|| told.pop().map(|t| t.0)).unwrap_or(first);
+            for (t, test) in told {
+                let params = vec![ast::Pat::Ident(ast::Ident::new_no_ctxt(VALUE.into(), DUMMY_SP).into())];
+                let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(test)));
+                let test = ast::Expr::Arrow(ast::ArrowExpr { params, body, ..Default::default() });
+                self.expr(func, &ast::Expr::Call(call("__everyItem", vec![ident(VALUE, DUMMY_SP), test])))?;
+                func.emit("if");
+                self.build(func, t)?;
+                func.emit("return\nend");
+            }
+            self.build(func, last)?;
             func.emit("return\nend");
         }
         let Some(last) = objects.pop() else {
@@ -241,6 +270,36 @@ impl<'a> Compiler<'a> {
             func.emit("return\nend");
         }
         self.build(func, last)
+    }
+
+    /// Whether the value can be an element of an array of type `t`; `None` if
+    /// that cannot be told here.
+    fn item_test(&self, t: Ty) -> Option<ast::Expr> {
+        let Ty::Arr(k) = t else { return None };
+        let is_kind = |n: f64| {
+            let kind = ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)]));
+            bin(ast::BinaryOp::EqEqEq, kind, ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: n, raw: None })))
+        };
+        let is_type = |name: &str| {
+            let kind = ast::Expr::Unary(ast::UnaryExpr { span: DUMMY_SP, op: ast::UnaryOp::TypeOf, arg: Box::new(ident(VALUE, DUMMY_SP)) });
+            bin(ast::BinaryOp::EqEqEq, kind, text(name, DUMMY_SP))
+        };
+        match self.elem(k) {
+            Ty::Num | Ty::Int => Some(is_type("number")),
+            Ty::Str => Some(is_type("string")),
+            Ty::Bool => Some(is_type("boolean")),
+            Ty::Arr(_) => Some(is_kind(6.0)),
+            t if self.record_value(t).is_some() => Some(is_kind(7.0)),
+            Ty::Obj(c) if self.classes[c].object.is_some() && !self.is_tuple(c) => Some(bin(ast::BinaryOp::LogicalAnd, is_kind(7.0), self.fits(c))),
+            _ => None,
+        }
+    }
+
+    /// How many fields an object must have to be a `t`, and how many it can.
+    fn asks(&self, t: Ty) -> (usize, usize) {
+        let Ty::Obj(c) = t else { return (0, 0) };
+        let fields = &self.classes[c].fields;
+        (fields.iter().filter(|f| !self.takes_undefined(f.1)).count(), fields.len())
     }
 
     /// Whether the object can be a value of object type `c`: it has the

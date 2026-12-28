@@ -2519,7 +2519,7 @@ impl<'a> Compiler<'a> {
                 let before = std::mem::replace(&mut func.empty_ret, empty);
                 func.literal_ret.0 &= !self.in_javascript && !func.name.starts_with("__") && r.arg.as_deref().is_some_and(|e| strip(e).is_object());
                 let wider = match (func.literal_ret, func.infer_ret.flatten(), ty) {
-                    ((true, same), Some(Ty::Obj(x)), Ty::Obj(y)) => self.with_optional(r.span, x, y, same)?,
+                    ((true, same), Some(so_far), ty) => self.with_literal(r.span, so_far, ty, same)?,
                     _ => None,
                 };
                 func.literal_ret.1 |= wider.is_some();

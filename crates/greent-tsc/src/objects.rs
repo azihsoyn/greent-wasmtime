@@ -2876,24 +2876,95 @@ impl<'a> Compiler<'a> {
 
     /// The type of `{ a: 1 }` and `{ a: 2, b: 3 }`, which are literals:
     /// `{ a: number; b?: number }`. `None` if neither has all the fields of the
-    /// other, or both have the same ones and not `same`.
+    /// other or both have the same ones, unless `same`: then a literal before
+    /// these had other fields.
     pub(super) fn with_optional(&self, span: Span, x: usize, y: usize, same: bool) -> R<Option<Ty>> {
         let (many, few) = if self.classes[x].fields.len() > self.classes[y].fields.len() { (x, y) } else { (y, x) };
         let plain = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let own = |f: &(String, Ty)| f.0.starts_with("get.") || f.0.starts_with("set.");
-        if !plain(x) || !plain(y) || !same && self.classes[many].fields.len() == self.classes[few].fields.len() || self.classes[many].fields.iter().any(own) {
+        if !plain(x) || !plain(y) || self.classes[many].fields.iter().chain(&self.classes[few].fields).any(own) {
             return Ok(None);
         }
-        if self.classes[few].fields.iter().any(|f| self.field(many, &f.0).is_none()) {
+        let more: Vec<&(String, Ty)> = self.classes[few].fields.iter().filter(|f| self.field(many, &f.0).is_none()).collect();
+        if !more.is_empty() && !same {
             return Ok(None);
+        }
+        // `{ t: "a" as const }` and `{ t: "b" as const, v: 1 }`: `t` tells them apart.
+        if let (Some(Object::Shape(a)), Some(Object::Shape(b))) = (&self.classes[x].object, &self.classes[y].object) {
+            let apart = |m: &Member| !m.literals.is_empty() && b.iter().any(|o| o.name == m.name && !o.literals.is_empty() && !o.literals.iter().any(|l| m.literals.contains(l)));
+            if a.iter().any(apart) {
+                return Ok(None);
+            }
         }
         let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
-        let member = |(name, ty): &(String, Ty)| {
-            let other = self.field(few, name).map_or(Ty::Undef, |f| wide(f.1));
-            Member { name: name.clone(), ty: self.union_of(vec![wide(*ty), other]), literals: Vec::new(), strings: Vec::new(), given: false }
-        };
-        let members = self.classes[many].fields.iter().map(member).collect();
+        let mut members = Vec::new();
+        // Whether an object in them has more fields in one than in the other.
+        let mut within = false;
+        for (name, ty) in self.classes[many].fields.iter().chain(more.iter().copied()) {
+            let (a, b) = (self.field(many, name).map(|f| wide(f.1)), self.field(few, name).map(|f| wide(f.1)));
+            let ty = match (a, b) {
+                (Some(a), Some(b)) => match self.values_joined(span, a, b)? {
+                    Some(t) => {
+                        within = true;
+                        t
+                    }
+                    None => self.union_of(vec![a, b]),
+                },
+                _ => self.union_of(vec![wide(*ty), Ty::Undef]),
+            };
+            members.push(Member { name: name.clone(), ty, literals: Vec::new(), strings: Vec::new(), given: false });
+        }
+        if !same && !within && self.classes[many].fields.len() == self.classes[few].fields.len() {
+            return Ok(None);
+        }
         self.shape(span, members).map(Some)
+    }
+
+    /// The type of a field that is an `a` in one literal and a `b` in another,
+    /// if each has one object type and one of these has more fields:
+    /// `{ at: { c: 1 } }` and `{ at: { c: 2, d: 3 } }`.
+    fn values_joined(&self, span: Span, a: Ty, b: Ty) -> R<Option<Ty>> {
+        let split = |t: Ty| {
+            let all = if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
+            all.into_iter().partition::<Vec<Ty>, _>(|t| matches!(t, Ty::Obj(_)))
+        };
+        let ((x, mut others), (y, more)) = (split(a), split(b));
+        let ([Ty::Obj(x)], [Ty::Obj(y)]) = (&x[..], &y[..]) else { return Ok(None) };
+        if x == y {
+            return Ok(None);
+        }
+        let Some(one) = self.with_optional(span, *x, *y, false)? else { return Ok(None) };
+        others.extend(more);
+        others.push(one);
+        Ok(Some(self.union_of(others)))
+    }
+
+    /// The type of the literals so far, `all`, and of one more, `ty`. In
+    /// `[{ a: 1 }, { b: 2 }, { a: 3, b: 4 }]` the last one would lose its `b`
+    /// as an `{ a: number }`: all three are `{ a?: number; b?: number }`.
+    pub(super) fn with_literal(&self, span: Span, all: Ty, ty: Ty, same: bool) -> R<Option<Ty>> {
+        let Ty::Obj(mut one) = ty else { return Ok(None) };
+        let members = match all {
+            Ty::Obj(c) => return self.with_optional(span, c, one, same),
+            Ty::Union(u) => self.members(u),
+            _ => return Ok(None),
+        };
+        if members.contains(&ty) {
+            return Ok(None);
+        }
+        let mut others = Vec::new();
+        for m in members {
+            let joined = if let Ty::Obj(c) = m { self.with_optional(span, c, one, Ty::Obj(one) != ty)? } else { None };
+            match joined {
+                Some(Ty::Obj(c)) => one = c,
+                _ => others.push(m),
+            }
+        }
+        if Ty::Obj(one) == ty {
+            return Ok(None);
+        }
+        others.push(Ty::Obj(one));
+        Ok(Some(self.union_of(others)))
     }
 
     /// `{ ...o }` for an `o` that can be `undefined`, as `{ ...(o ? { ...o } : {}) }`.
@@ -3054,6 +3125,9 @@ impl<'a> Compiler<'a> {
             func.emit("drop\nglobal.get $undef");
             return Some(Ty::Undef);
         }
+        // An `{ a: number; b: string }` can also pass the test for `{ a: number }`,
+        // which has no `b` to read.
+        fields.sort_by_key(|f| f.1.is_none());
         let all: Vec<Ty> = fields.iter().map(|f| f.2).collect();
         let ty = if all.iter().all(|t| *t == Ty::Int) { Ty::Int } else { self.union_of(all) };
         let x = func.temp(Ty::Union(u));
