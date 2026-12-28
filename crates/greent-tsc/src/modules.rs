@@ -622,6 +622,7 @@ impl Joiner<'_> {
             module.visit_with(&mut *self.functions.borrow_mut());
             if !javascript {
                 super::global_this::rewrite(&mut module);
+                super::node_forms::rewrite(&mut module);
                 // Before types of functions leave them.
                 let mut queries = super::queries::Queries::locals(&module);
                 module.visit_mut_with(&mut queries);
@@ -1552,6 +1553,10 @@ impl Joiner<'_> {
         let mut props = Props::default();
         body.iter().for_each(|i| i.visit_with(&mut props));
         props.0.extend(methods.iter().cloned());
+        if props.0.contains("maxArrayLength") {
+            // `inspect` with options.
+            library_text = library_text.replace("//%O ", "").replace("100/*items*/", "this.items");
+        }
         if wanted.contains("__symbolsOf") {
             library_text = library_text.replace("//%e ", "");
         }
@@ -1625,6 +1630,7 @@ impl Joiner<'_> {
         }
         if super::intl::wanted(&wanted) {
             let text = include_str!("intl.ts");
+            let text = &if library_text.contains("class __BigInt ") { text.replace("//%n ", "") } else { text.to_string() };
             // The rewritten calls no longer have the name.
             if own_locale {
                 library_text.push_str(&text.replace("//%y ", ""));

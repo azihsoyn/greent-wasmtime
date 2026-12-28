@@ -1,0 +1,78 @@
+{ a: { b: 2, c: 'x' }, d: true }
+{"v":[3,4]} 5 true false
+[{"v":"a","kids":[{"v":"b","kids":[]}]}]
+CLICK
+3
+[
+  { id: 'id_0001', at: 2024-02-01T00:00:00.000Z },
+  { id: 'id_0002', at: 2024-03-01T00:00:00.000Z },
+  { id: 'id_0003', at: 2024-04-01T00:00:00.000Z }
+] [ '2024-02', '2024-03', '2024-04' ]
+14 -5
+empty
+[ [ 1, 2 ], [ 3, 4 ], [ 5 ] ] [ { a: 1, b: 2 } ] 3
+sq sq 4 Sq
+ci ci 13 Ci
+[
+  [ 'name', 'qty', 'note, x' ],
+  [ 'a "q"', '2', '' ],
+  [ 'b', '3', 'l1\nl2' ]
+]
+on broken broken
+[ 0, 1, 4, 5 ]
+{ r: 255, g: 128, b: 0, lum: 145.8 } null
+[ 'The quick brown', 'fox jumps over', 'the lazy dog the', 'end' ]
+[ [ 'the', 3 ] ]
+https://a.b:8080/r%20s?x=1&y=a+b&z=%C3%A9#h a.b:8080 8080 [ [ 'x', '1' ], [ 'y', 'a b' ], [ 'z', 'é' ] ] https://a.b:8080
+b=2+3&c=%26 true true http://h/a/z
+<Buffer de ad be ef fe ff 00 00> deadbeef -2 10 true hi 2 6 -1
+┌─────────┬───┬─────┐
+│ (index) │ a │ b   │
+├─────────┼───┼─────┤
+│ 0       │ 1 │ 'x' │
+│ 1       │ 2 │ 'y' │
+└─────────┴───┴─────┘
+┌─────────┬───┬───┐
+│ (index) │ 0 │ 1 │
+├─────────┼───┼───┤
+│ 0       │ 1 │ 2 │
+│ 1       │ 3 │ 4 │
+└─────────┴───┴───┘
+g
+  in
+  ner
+{
+  a: { b: { c: { d: 1 } } }
+}
+default: 1
+x: 1
+default: 1
+[ { ok: 'xx' }, { err: 'neg' } ] [ 'xx', 'neg' ]
+18446744073709551616n 1n -1n 255n -3n -1n true true bigint byw97um9s91dlz68tsi 9007199254740993n 18,446,744,073,709,551,616 [ 1n, 2n, 3n ]
+STRASSE İSTANBUL FI 17 17 18 1 [ 'a', 'E', 'é', 'z' ] [ 'a', 'b', 'c' ] 120 ab b aXXbX % t
+1
+true true false
+got 5
+fin
+{ value: 1, done: false } { value: 10, done: false } { value: 9, done: true } { value: undefined, done: true }
+{ value: 'E', done: false } { value: undefined, done: true }
+9 6 1.5
+SyntaxError: unexpected $ at 2
+[ 'bbb', 'a' ] [ 1, 3, 'x' ]
+[
+  'Angstrom', 'Ångström',
+  'élan',     'Élan',
+  'eland',    'nu',
+  'ñu',       'ol',
+  'öl',       'zoe',
+  'Zoë',      'かき',
+  'カキ',     'がき'
+] true 0 1
+1 1
+a 1
+[ 'file1', 'File2', 'FILE02', 'fíle3', 'file10' ] 0 0 0 1
+ab
+aB
+Ab
+AB
+[ 'a', 'B', 'C' ] -1 -1 -1 -1 1

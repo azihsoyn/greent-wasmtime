@@ -3,8 +3,12 @@ import { same } from "greent:same";
 export function inspect(x: unknown, options?: any): string {
   const to = new __Inspector();
   if (typeof options === "object" && options !== null) {
-    for (const k of ["compact", "colors", "showHidden", "sorted", "getters", "maxArrayLength", "maxStringLength"]) {
-      if (options[k] !== undefined && options[k] !== false && !(k === "compact" && options[k] === 3)) throw new Error("util.inspect: the option " + k + " is not supported yet");
+    to.sorted = options.sorted === true;
+    if (options.maxArrayLength === null) to.items = Infinity; else if (typeof options.maxArrayLength === "number") to.items = options.maxArrayLength;
+    if (options.maxStringLength === null) to.chars = Infinity; else if (typeof options.maxStringLength === "number") to.chars = options.maxStringLength;
+    to.tight = options.compact === true && options.breakLength === Infinity;
+    for (const k of ["compact", "colors", "showHidden", "sorted", "getters"]) {
+      if (options[k] !== undefined && options[k] !== false && !(k === "compact" && (options[k] === 3 || (options[k] === true && options.breakLength === Infinity))) && !(k === "sorted" && options[k] === true)) throw new Error("util.inspect: the option " + k + " is not supported yet");
     }
     if (options.compact === false) throw new Error("util.inspect: the option compact is not supported yet");
     if (options.depth === null) to.most = Infinity;
@@ -135,3 +139,24 @@ export function styleText(format: string | string[], text: string, options?: { v
   if ((options?.validateStream ?? true) && (options?.stream ?? process.stdout).isTTY !== true) return text;
   return start + text + end;
 }
+
+export const types = {
+  isDate: (x: unknown): x is Date => x instanceof Date,
+  isRegExp: (x: unknown): x is RegExp => x instanceof RegExp,
+  isMap: (x: unknown): boolean => __typeName(x) === "Map",
+  isSet: (x: unknown): boolean => __typeName(x) === "Set",
+  isWeakMap: (x: unknown): boolean => __typeName(x) === "WeakMap",
+  isWeakSet: (x: unknown): boolean => __typeName(x) === "WeakSet",
+  isPromise: (x: unknown): boolean => __typeName(x) === "Promise",
+  isNativeError: (x: unknown): x is Error => x instanceof Error,
+  isArrayBuffer: (x: unknown): boolean => __typeName(x) === "ArrayBuffer",
+  isSharedArrayBuffer: (x: unknown): boolean => __typeName(x) === "SharedArrayBuffer",
+  isAnyArrayBuffer: (x: unknown): boolean => __typeName(x) === "ArrayBuffer" || __typeName(x) === "SharedArrayBuffer",
+  isTypedArray: (x: unknown): boolean => TYPED.includes(__typeName(x)),
+  isArrayBufferView: (x: unknown): boolean => __typeName(x) === "DataView" || TYPED.includes(__typeName(x)),
+  isUint8Array: (x: unknown): boolean => __typeName(x) === "Uint8Array" || __typeName(x) === "Buffer",
+  isAsyncFunction: (x: unknown): boolean => typeof x === "function" && __functionKind(x).startsWith("Async"),
+  isGeneratorFunction: (x: unknown): boolean => typeof x === "function" && __functionKind(x).includes("Generator"),
+  isGeneratorObject: (x: unknown): boolean => __typeName(x) === "Generator" || __typeName(x) === "AsyncGenerator",
+};
+const TYPED: string[] = ["Buffer", "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];

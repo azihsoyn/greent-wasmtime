@@ -62,7 +62,16 @@ export function match(s: string, r: RegExp, message?: Message): void {
   if (!r.test(s)) failed(message, "The input did not match the regular expression " + __inspect(r) + ". Input:\n\n" + __inspect(s) + "\n", s, r, "match");
 }
 
+function missing(what: string, want: unknown, message: Message): string {
+  const of = want instanceof __Thrown ? " (" + want.name + ")" : "";
+  return "Missing expected " + what + of + (typeof message === "string" ? ": " + message : ".");
+}
 function fits(e: unknown, want: unknown): boolean {
+  if (want instanceof __Thrown) {
+    if (want.fits(e)) return true;
+    const got = e instanceof Error ? "Received \"" + e.constructor.name + "\"\n\nError message:\n\n" + e.message : "Received \"" + __inspect(e) + "\"";
+    throw new AssertionError("The error is expected to be an instance of \"" + want.name + "\". " + got, e, undefined, "throws", true);
+  }
   if (want instanceof RegExp) return want.test("" + e);
   if (typeof want === "function") {
     const f = want as (e: unknown) => unknown;
@@ -81,15 +90,25 @@ export function throws(f: () => unknown, want?: unknown, message?: string): void
     if (want !== undefined && typeof want !== "string" && !fits(e, want)) throw e;
     return;
   }
-  failed(typeof want === "string" ? want : message, "Missing expected exception.", undefined, want, "throws");
+  failed(undefined, missing("exception", want, typeof want === "string" ? want : message), undefined, want, "throws");
 }
 export function doesNotThrow(f: () => unknown): void { f(); }
-export async function rejects(p: Promise<unknown>, want?: unknown): Promise<void> {
+export function doesNotMatch(s: string, r: RegExp, message?: Message): void {
+  if (r.test(s)) failed(message, "The input was expected to not match the regular expression " + __inspect(r) + ". Input:\n\n" + __inspect(s) + "\n", s, r, "doesNotMatch");
+}
+export function ifError(x: unknown): void {
+  if (x === null || x === undefined) return;
+  throw new AssertionError("ifError got unwanted exception: " + (x instanceof Error ? x.message : __inspect(x)), x, null, "ifError", true);
+}
+export async function rejects(p: Promise<unknown> | (() => Promise<unknown>), want?: unknown, message?: string): Promise<void> {
   try {
-    await p;
+    if (typeof p === "function") await p(); else await p;
   } catch (e) {
     if (want !== undefined && typeof want !== "string" && !fits(e, want)) throw e;
     return;
   }
-  failed(undefined, "Missing expected rejection.", undefined, want, "rejects");
+  failed(undefined, missing("rejection", want, typeof want === "string" ? want : message), undefined, want, "rejects");
+}
+export async function doesNotReject(p: Promise<unknown> | (() => Promise<unknown>)): Promise<void> {
+  if (typeof p === "function") await p(); else await p;
 }

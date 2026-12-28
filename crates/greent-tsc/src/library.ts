@@ -1804,22 +1804,99 @@ function __str_normalize(s: string, form: string = "NFC"): string {
   return text;
 }
 
-// The order of a dictionary, for the characters of ASCII: signs, digits,
-// then letters, small ones first where nothing else differs.
-function __str_localeCompare(a: string, b: string): number {
-  const rank = (c: number): number => {
-    if (c >= 128) return c + 1000;
-    const at = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz".indexOf(String.fromCharCode(c >= 65 && c <= 90 ? c + 32 : c));
-    return at < 0 ? c - 200 : at;
-  };
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const d = rank(a.charCodeAt(i)) - rank(b.charCodeAt(i));
-    if (d !== 0) return d < 0 ? -1 : 1;
+// What letters from U+00C0 to U+017F are for a dictionary: the plain letter,
+// and which accent it has.
+const __PLAIN: string = "abaaadaiagaf  ckebeaedegibiaidigdmnioboaodoiog  omubuaudugya    abaaadaiagaf  ckebeaedegibiaidigdmnioboaodoiog  omubuaudugya  ygananacacalalcacacdcdcjcjcecedededmdmenenececejejeleleeeegdgdgcgcgjgjgkgkhdhdhmhmiiiiininicicililij      jdjdkkkk  lalalklklelelololmlmnananknknene      ononococohoh    rararkrkreresasasdsdsksksesetktktete    uiuiununucucufufuhuhululwdwdydydygzazazjzjzezesm";
+// The accents from U+0300 to U+0328.
+const __ACCENTS: string = "badin cjg fhe                          kl";
+// The order of a character of ASCII: signs, digits, then letters.
+function __asciiRank(c: number): number {
+  const at = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz".indexOf(String.fromCharCode(c >= 65 && c <= 90 ? c + 32 : c));
+  return at < 0 ? c - 200 : at;
+}
+// Three numbers for each letter of a text: which one it is, its accent, and
+// its form (small, large and so on). The first that differs decides, but a
+// later letter comes before an accent.
+class __Collated {
+  letters: number[] = [];
+  accents: number[] = [];
+  forms: number[] = [];
+  constructor(s: string) {
+    for (let i = 0; i < s.length; i++) this.one(s.charCodeAt(i));
   }
-  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
-  for (let i = 0; i < n; i++) if (a.charCodeAt(i) !== b.charCodeAt(i)) return a.charCodeAt(i) > b.charCodeAt(i) ? -1 : 1;
-  return 0;
+  add(letter: number, accent: number, form: number): void {
+    this.letters.push(letter);
+    this.accents.push(accent);
+    this.forms.push(form);
+  }
+  one(c: number): void {
+    if (c < 128) { this.add(__asciiRank(c), 0, c >= 65 && c <= 90 ? 2 : 0); return; }
+    if (c >= 0xff01 && c <= 0xff5e) { const a = c - 0xfee0; this.add(__asciiRank(a), 0, a >= 65 && a <= 90 ? 3 : 1); return; }
+    if (c >= 0x300 && c <= 0x328 && this.accents.length > 0) {
+      const at = __ACCENTS.charCodeAt(c - 0x300) - 96;
+      if (at > 0) { const last = this.accents.length - 1; this.accents[last] = this.accents[last] * 32 + at; return; }
+    }
+    if (c >= 0xc0 && c < 0x180) { this.latin(c); return; }
+    if (c >= 0x391 && c <= 0x3a9) { this.add(1000 + c + 32, 0, 2); return; }
+    if (c >= 0x400 && c <= 0x42f) { this.one(c < 0x410 ? c + 80 : c + 32); this.forms[this.forms.length - 1] = 2; return; }
+    if (c === 0x451) { this.add(1000 + 0x435, 7, 0); return; }
+    if (c >= 0x3041 && c <= 0x3096) { this.kana(c, 0); return; }
+    if (c >= 0x30a1 && c <= 0x30f6) { this.kana(c - 0x60, 2); return; }
+    if (c >= 0xac00 && c <= 0xd7a3) { this.add(1000 + 0x2f00 + (c - 0xac00) / 65536, 0, 0); return; }
+    this.add(1000 + c, 0, 0);
+  }
+  latin(c: number): void {
+    const at = (c - 0xc0) * 2, plain = __PLAIN.charCodeAt(at);
+    const large = c < 0xdf || (c >= 0x100 && (c >= 0x139 && c <= 0x148 || c >= 0x179 ? c % 2 === 1 : c === 0x178 || (c % 2 === 0 && c !== 0x138)));
+    if (plain !== 32) { this.add(__asciiRank(plain), c === 0x17f ? 0 : __PLAIN.charCodeAt(at + 1) - 96, c === 0x17f ? 3 : large ? 2 : 0); return; }
+    const two = c === 0xc6 || c === 0xe6 ? "ae" : c === 0xdf ? "ss" : c === 0x132 || c === 0x133 ? "ij" : c === 0x152 || c === 0x153 ? "oe" : "";
+    if (two !== "") {
+      this.add(__asciiRank(two.charCodeAt(0)), c === 0xc6 || c === 0xe6 || c === 0x152 || c === 0x153 ? 15 : 0, large ? 2 : 1);
+      this.add(__asciiRank(two.charCodeAt(1)), 0, large ? 2 : 1);
+      return;
+    }
+    if (c === 0x149) { this.add(__asciiRank(122) + 0.7, 0, 0); this.add(__asciiRank(110), 0, 0); return; }
+    const after = c === 0xde || c === 0xfe ? 122 : c === 0x131 ? 105 : c === 0x138 ? 113 : c === 0x14a || c === 0x14b ? 110 : c === 0x166 || c === 0x167 ? 116 : 0;
+    if (after > 0) this.add(__asciiRank(after) + 0.5, 0, large ? 2 : 0);
+    else this.add(__asciiRank(36) + 0.5, c, 0);
+  }
+  // Hiragana, or katakana with the form 2.
+  kana(c: number, form: number): void {
+    const small = "\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308e".includes(String.fromCharCode(c));
+    let at = small ? c + 1 : c, voiced = 0;
+    if (c === 0x3095) at = 0x304b;
+    else if (c === 0x3096) at = 0x3051;
+    else if (c === 0x3094) { at = 0x3046; voiced = 1; }
+    else if (at >= 0x304b && at <= 0x3062) voiced = (at - 0x304b) % 2;
+    else if (at >= 0x3064 && at <= 0x3069) voiced = (at - 0x3064) % 2;
+    else if (at >= 0x306f && at <= 0x307d) voiced = (at - 0x306f) % 3;
+    this.add(1000 + at - (c === 0x3094 ? 0 : voiced), voiced, form + (small || c >= 0x3095 ? 0 : 1));
+  }
+}
+function __firstOther(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+// The order of a dictionary: small letters come first where nothing else
+// differs.
+function __str_localeCompare(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0, form = 0;
+  for (; i < n; i++) {
+    const c = a.charCodeAt(i), d = b.charCodeAt(i);
+    if (c >= 128 || d >= 128) break;
+    if (c === d) continue;
+    const x = __asciiRank(c), y = __asciiRank(d);
+    if (x !== y) return x < y ? -1 : 1;
+    if (form === 0) form = c > d ? -1 : 1;
+  }
+  // Only what is not of ASCII can be an accent.
+  if (i === n && (i === a.length || a.charCodeAt(i) < 128) && (i === b.length || b.charCodeAt(i) < 128)) {
+    return a.length !== b.length ? (a.length < b.length ? -1 : 1) : form;
+  }
+  const x = new __Collated(a), y = new __Collated(b);
+  return __firstOther(x.letters, y.letters) || __firstOther(x.accents, y.accents) || __firstOther(x.forms, y.forms);
 }
 
 class __ArrayEntries<T> extends __Iterator<[number, T]> {
@@ -2589,8 +2666,13 @@ class __Inspector {
   // How deep it looks, and how long a line can be.
   most: number = 2;
   width: number = 80;
+  //%O items: number = 100;
+  //%O chars: number = Infinity;
+  //%O sorted: boolean = false;
+  //%O tight: boolean = false;
 
   value(x: unknown, level: number): string {
+    //%O if (typeof x === "string" && x.length > this.chars) { const n = x.length - this.chars; return this.quoted(x.slice(0, this.chars)) + "... " + n + " more character" + (n > 1 ? "s" : ""); }
     if (typeof x === "string") return this.quoted(x);
     //%p if (x instanceof __Proxy) return x.__made ? this.value(x.__t, level) : "Proxy(" + this.value(x.__t, level) + ")";
     //%p if (x instanceof __Defined) return x.__get === undefined ? "[Setter]" : x.__set === undefined ? "[Getter]" : "[Getter/Setter]";
@@ -2634,8 +2716,8 @@ class __Inspector {
       const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
       if (level > this.most) return "[Array]";
       this.indent += 2;
-      for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(groups, i), level + 1));
-      if (n > 100) out.push(this.rest(n - 100));
+      for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(groups, i), level + 1));
+      if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
       if (typeof index === "number" && index >= 0) {
         out.push("index: " + index);
         out.push("input: " + this.value(__valueAt(x, 2), level + 1));
@@ -2666,8 +2748,8 @@ class __Inspector {
         //%M if (more.length > 0) {
         //%M   if (level > this.most) return "[" + name + "]";
         //%M   this.indent += 2;
-        //%M   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        //%M   if (n > 100) out.push(this.rest(n - 100));
+        //%M   for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        //%M   if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
         //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
         //%M   this.indent -= 2;
         //%M   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
@@ -2675,10 +2757,10 @@ class __Inspector {
         if (n === 0) return name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
-        for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        if (n > 100) out.push(this.rest(n - 100));
+        for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
         this.indent -= 2;
-        return this.joined(out.length > 6 ? this.grouped(out, n > 100, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
+        return this.joined(out.length > 6 ? this.grouped(out, n > 100/*items*/, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
       }
       if (level > this.most) return "[" + name + "]";
       const bytes: string[] = [];
@@ -2750,12 +2832,12 @@ class __Inspector {
     this.depth = level;
     this.indent += 2;
     if (isArray) {
-      for (let i = 0; i < size && i < 100; i++) {
+      for (let i = 0; i < size && i < 100/*items*/; i++) {
         const v = __valueAt(x, i);
         if (typeof v !== "number") numbers = false;
         out.push(this.value(v, level + 1));
       }
-      if (size > 100) { more = true; out.push(this.rest(size - 100)); }
+      if (size > 100/*items*/) { more = true; out.push(this.rest(size - 100/*items*/)); }
       //%r for (const k of onX) { numbers = false; out.push((__isIndex(k.slice(1)) && k.startsWith("-") ? "'" + k + "'" : this.key(k)) + ": " + this.value(__onList(x, k), level + 1)); }
     } else if (table !== null) {
       const keys = __valueAt(table, 0), n = __size(keys);
@@ -2763,7 +2845,7 @@ class __Inspector {
       for (let i = 0; i < n; i++) {
         const hash = __valueAt(hashes, i);
         if (typeof hash === "number" && hash < 0) continue;
-        if (out.length === 100) { left++; continue; }
+        if (out.length === 100/*items*/) { left++; continue; }
         const k = this.value(__valueAt(keys, i), level + 1);
         out.push(items === null ? k : k + " => " + this.value(__valueAt(items, i), level + 1));
       }
@@ -2778,6 +2860,7 @@ class __Inspector {
       }
       //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
     }
+    //%O if (this.sorted && !isArray) out.sort();
     this.indent -= 2;
     this.seen.pop();
     const at = this.circular.indexOf(x);
@@ -2807,6 +2890,7 @@ class __Inspector {
   // On one line if it is short and not too deep.
   joined(out: string[], entries: number, base: string, open: string, close: string, level: number): string {
     const before = (base === "" ? "" : base + " ") + open;
+    //%O if (this.tight) return before + " " + out.join(", ") + " " + close;
     if (this.depth - level < 3 && entries === out.length) {
       let total = out.length + (out.length + this.indent + open.length + base.length + 10);
       let fits = total + out.length <= this.width;
@@ -2819,6 +2903,7 @@ class __Inspector {
 
   // Many short elements in columns.
   grouped(out: string[], more: boolean, numbers: boolean): string[] {
+    //%O if (this.tight) return out;
     const n = more ? out.length - 1 : out.length;
     let total = 0, longest = 0;
     const sizes: number[] = [];
@@ -5964,6 +6049,13 @@ class TextEncoder {
     }
     return { read, written };
   }
+}
+
+// The class that `assert.throws` expects (`node_forms.rs`).
+class __Thrown {
+  name: string;
+  fits: (e: unknown) => boolean;
+  constructor(name: string, fits: (e: unknown) => boolean) { this.name = name; this.fits = fits; }
 }
 
 // How many bytes at the end begin a character that is not whole.
