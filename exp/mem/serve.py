@@ -22,6 +22,26 @@ def result(p):
 def cpu(pid):
     f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / TICK
+def sparse(secs):
+    """One request every 20 ms on one connection: rate, median and p99 in ms."""
+    c = socket.create_connection(("127.0.0.1", PORT))
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    took = []
+    for _ in range(int(secs / 0.02)):
+        time.sleep(0.02)
+        t = time.perf_counter()
+        c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert c.recv(4096).startswith(b"HTTP/1.1 200")
+        took.append((time.perf_counter() - t) * 1e3)
+        c.setblocking(False)
+        try:
+            while c.recv(4096):
+                pass
+        except BlockingIOError:
+            pass
+        c.setblocking(True)
+    took.sort()
+    return 50, st.median(took), took[len(took) * 99 // 100]
 def switches(pid):
     n = 0
     for t in os.listdir(f"/proc/{pid}/task"):
@@ -29,7 +49,7 @@ def switches(pid):
     return n
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
 SWITCHES = {}
-rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'mixed1': 'long/s', 'after500': 'RSS_MB'}
+rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'mixed1': 'long/s', 'pair': 'long/s', 'sparse': 'idle ms/s', 'after500': 'RSS_MB'}
 for _ in range(ROUNDS):
     for name in random.sample(list(servers), len(servers)):
         PORT += 1
@@ -56,6 +76,14 @@ for _ in range(ROUNDS):
         time.sleep(0.5)
         short = result(wrk("/", 1, SECS - 1))
         rows.setdefault(("mixed1", name), []).append((*short, result(long)[0]))
+        long = wrk("/fib/32", 1)
+        time.sleep(0.5)
+        short = result(wrk("/", 1, SECS - 1))
+        rows.setdefault(("pair", name), []).append((*short, result(long)[0]))
+        c = cpu(s.pid)
+        time.sleep(2)
+        idle = (cpu(s.pid) - c) / 2 * 1e3
+        rows.setdefault(("sparse", name), []).append((*sparse(4), idle))
         # Resident memory a while after 500 requests at once.
         many = result(wrk("/fib/25", 500, 4))
         time.sleep(1)
