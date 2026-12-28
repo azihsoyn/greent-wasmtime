@@ -1,0 +1,18 @@
+diff --git a/src/serve.rs b/src/serve.rs
+index 1ec6c9a1..f4f9b6ea 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -698,11 +698,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+             let check_every = timeout_check.map(|d| (d.as_nanos() / YIELD_EVERY.as_nanos()).max(1));
+             let exec = exec.clone();
+             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
++                let every: u32 = std::env::var("GREENT_X_TICK").map_or(1, |v| v.parse().unwrap());
+                 let mut ticks: u128 = 0;
+                 let mut recent = Recent::default();
+                 let mut slices = Default::default();
+                 loop {
+-                    std::thread::sleep(YIELD_EVERY);
++                    std::thread::sleep(YIELD_EVERY * every);
+                     ticks += 1;
+                     exec.io_tick();
+                     exec.tick();
