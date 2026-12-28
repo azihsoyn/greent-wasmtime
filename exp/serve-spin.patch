@@ -1,8 +1,20 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index cef86894..632fa769 100644
+index cef86894..74dd304f 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
-@@ -1503,6 +1503,18 @@ impl idle::Events for Counters<'_> {
+@@ -346,6 +346,11 @@ impl Shared {
+             return true;
+         }
+         let n = if self.idle.busy() <= 1 { ctx.alone.get().saturating_add(1) } else { 0 };
++        static PROBE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("GREENT_X_PROBE").is_some());
++        if n == 0 && ctx.alone.get() >= ALONE_WAKES && *PROBE {
++            // Perhaps only the ticker woke another worker: try again at once.
++            ctx.not_alone.set(0);
++        }
+         ctx.alone.set(n);
+         if n >= ALONE_WAKES {
+             return true;
+@@ -1503,6 +1508,20 @@ impl idle::Events for Counters<'_> {
      fn woke_one(&mut self) {
          inc(&self.0.wakes_sent);
      }
@@ -15,6 +27,8 @@ index cef86894..632fa769 100644
 +            1 if exec.idle.busy() <= 1 => 0,
 +            2 if !io.held.load(Ordering::Relaxed) => 0,
 +            3 => 8,
++            4 if exec.idle.busy() > 1 => 8,
++            5 if exec.idle.busy() > 1 => 2,
 +            _ => rounds,
 +        }
 +    }
@@ -45,3 +59,18 @@ index 099288a3..cb71aa43 100644
                      spin_loop();
                      find(false, true)
                  });
+diff --git a/src/serve.rs b/src/serve.rs
+index 1ec6c9a1..7c12da3b 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -706,6 +706,10 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+                     ticks += 1;
+                     exec.io_tick();
+                     exec.tick();
++                    if ticks % 1000 == 0 && std::env::var_os("GREENT_X_STATS").is_some() {
++                        let t = exec.stats();
++                        eprintln!("X runs {} sleeps {} wakes {}", t.runs, t.sleeps, t.wakes_sent);
++                    }
+                     let slice = recent.slice(&lengths);
+                     match check_every {
+                         Some(n) if ticks % n == 0 => exec.preempt_all(),
