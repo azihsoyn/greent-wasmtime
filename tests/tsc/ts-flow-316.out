@@ -1,0 +1,78 @@
+{ n: 1, log: [ 'x' ] }
+3
+end
+true true
+1 x
+[ 2, 1, 3 ]
+11
+[ 3, 2, 1 ]
+3 never true
+7
+{"a":{"c":[{"y":2,"z":1}],"d":1},"b":1}
+no 1 1
+no 2 2
+3
+TypeError: bad
+[ 'Red', 'Green' ]
+[ 'r' ]
+[ 96, 'a' ] [ 97, 'c' ] [ 100, 'd' ] undefined
+<h1>T</h1><li>a</li><p>x</p>
+3 r
+6 (1+(2+3))
+####
+#..#
+#..#
+4 #..
+[ '#', '.' ]
+8 1180591620717411303424n 255n byw97um9s91dlz68tsi 765n 3n -1n true true
+1
+2
+1
+4
+7
+[ 'ba' ]
+[ 'ab2' ]
+[ 'ab2' ]
+[ 'ab' ]
+[ 'b2' ]
+[ 'b2' ]
+[ 'b2' ]
+[ 'bb' ]
+[ 2, 2, 3 ]
+[ 2, 2 ]
+[ { x: 2, y: [ 2 ] }, { x: 3, y: [ 3 ] } ]
+[ 'a', 'b', 'c' ]
+undefined
+n
+[ [ 'a' ], [ 'x' ] ]
+4 undefined [ 'x' ]
+4 undefined u
+4 u 1 5
+2
+[ 2, 4 ]
+1 2
+3
+1 b
+5 10 [ 'n', 'double' ] {"n":5,"double":10}
+true true false
+a<1>\n<b>c \x2
+1 1
+2 1
+[ 2, 3 ]
+3
+1 3
+false
+true false false
+4
+false [ 1, 'a' ]
+true 3
+true 2 z
+[ 2, 4 ]
+a313
+2 2
+1
+1 k
+2 k
+[ 'x', 'y' ]
+2
+4

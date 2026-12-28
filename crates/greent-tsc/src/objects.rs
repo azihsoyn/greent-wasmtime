@@ -28,7 +28,11 @@ const LITERAL: char = '\u{2}';
 const KIND: &str = "%kind";
 /// Among the literals of a tuple's element: it can be left out. Those of
 /// types start with `s`, `n` or `b`.
-const LEFT_OUT: &str = "?";
+pub(super) const LEFT_OUT: &str = "?";
+
+/// How the name of the shape of `{ 0: string; 1: string }` begins, which is no
+/// tuple.
+pub(super) const NUMBERED: &str = "{#";
 
 /// What declares an object type.
 #[derive(Clone)]
@@ -110,8 +114,7 @@ pub(super) fn prop_name(k: &ast::PropName) -> Option<String> {
         ast::PropName::Ident(i) => Some(i.sym.to_string()),
         ast::PropName::Str(s) => {
             let s = s.value.to_string_lossy().into_owned();
-            // `.` is between the parts of a narrowed path.
-            (!s.is_empty() && !s.contains(|c: char| c == '.' || c.is_control())).then_some(s)
+            (!s.is_empty() && !s.contains(|c: char| c.is_control())).then_some(s)
         }
         ast::PropName::Num(n) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
         _ => None,
@@ -239,6 +242,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if t.elem_types.len() > 1 {
+            if let Some(all) = self.tuple_with_array(t)? {
+                return Ok(all);
+            }
+        }
         let mut members = Vec::new();
         for e in &t.elem_types {
             let (ty, optional) = match &*e.ty {
@@ -271,7 +279,31 @@ impl<'a> Compiler<'a> {
         if members.is_empty() {
             return self.tuple_of(t.span, &[]);
         }
-        self.shape(t.span, members)
+        self.tuple_shape(t.span, members)
+    }
+
+    /// `[string, ...number[]]` and `[...string[], number]`: an array of what
+    /// any of its elements can be.
+    fn tuple_with_array(&self, t: &ast::TsTupleType) -> R<Option<Ty>> {
+        let (mut all, mut found) = (Vec::new(), false);
+        for e in &t.elem_types {
+            match &*e.ty {
+                ast::TsType::TsRestType(r) => match self.ty(&r.type_ann)? {
+                    Ty::Arr(k) => {
+                        found = true;
+                        all.push(self.elem(k));
+                    }
+                    Ty::Obj(c) if self.is_tuple(c) => all.extend(self.members_of(c, r.span)?.into_iter().map(|m| m.ty)),
+                    _ => return Ok(None),
+                },
+                ast::TsType::TsOptionalType(_) => return Ok(None),
+                ty => all.push(self.ty(ty)?),
+            }
+        }
+        if !found || all.iter().any(|t| self.is_unknown(*t)) {
+            return Ok(None);
+        }
+        Ok(Some(self.array(self.union_of(all))))
     }
 
     /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
@@ -327,7 +359,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
-        matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
+        matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m)) && !self.classes[c].name.starts_with("numbered__c")
     }
 
     /// How many elements a tuple of type `c` has at least: those before the
@@ -399,8 +431,62 @@ impl<'a> Compiler<'a> {
         shape(a) && shape(b) && x.len() == y.len() && x.iter().all(|x| y.iter().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
     }
 
+    /// `{ name, age } as User`, where `name` and `age` are each a `string |
+    /// number`: the literal with a cast for each such field, and the types
+    /// that these have.
+    pub(super) fn fields_cast(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> Option<(ast::Expr, HashMap<String, Ty>)> {
+        let (ast::Expr::Object(o), Ty::Obj(c), false) = (super::strip(e), want, self.in_javascript) else { return None };
+        if self.classes[c].object.is_none() || self.record_value(want).is_some() || self.is_tuple(c) {
+            return None;
+        }
+        let (mut o, mut env, mut any) = (o.clone(), self.type_env.borrow().last().cloned().unwrap_or_default(), false);
+        for (i, p) in o.props.iter_mut().enumerate() {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let (key, value) = match &**p {
+                ast::Prop::Shorthand(k) => (ast::PropName::Ident(k.clone().into()), ast::Expr::Ident(k.clone())),
+                ast::Prop::KeyValue(kv) => (kv.key.clone(), (*kv.value).clone()),
+                _ => continue,
+            };
+            let Some((_, field)) = prop_name(&key).and_then(|k| self.field(c, &k)) else { continue };
+            if !matches!(super::strip(&value), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                continue;
+            }
+            let Ok(got @ Ty::Union(u)) = self.type_aside(func, &value) else { continue };
+            let field = if field == Ty::Int { Ty::Num } else { field };
+            if self.is_unknown(got) || self.assignable(field, got) || !self.members(u).iter().any(|m| self.assignable(field, *m)) {
+                continue;
+            }
+            let (name, span) = (format!("%field{i}"), value.span());
+            env.insert(name.clone(), field);
+            let value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(value), type_ann: Box::new(super::library::type_named(&name, span)) });
+            **p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) });
+            any = true;
+        }
+        any.then_some((ast::Expr::Object(o), env))
+    }
+
     /// `[a, b]` as an instance of tuple type `c`.
     pub(super) fn tuple_lit(&mut self, func: &mut Func, a: &ast::ArrayLit, c: usize) -> R<Ty> {
+        // `[...pair, c]`: the elements of the tuple `pair`.
+        for (i, e) in a.elems.iter().enumerate() {
+            let Some(ast::ExprOrSpread { spread: Some(span), expr }) = e else { continue };
+            let Ok(Ty::Obj(t)) = self.type_aside(func, expr) else { continue };
+            if self.in_javascript || !self.is_tuple(t) {
+                continue;
+            }
+            let (n, a, span) = (self.classes[t].fields.len(), a.clone(), *span);
+            let ty = self.expr(func, expr)?;
+            return self.with_value(func, span, ty, |this, func, x| {
+                let at = |k: usize| {
+                    let expr = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: k as f64, raw: None })));
+                    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr });
+                    Some(super::records::arg(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x.clone()), prop })))
+                };
+                let mut a = a;
+                a.elems.splice(i..=i, (0..n).map(at));
+                this.tuple_lit(func, &a, c)
+            });
+        }
         let mut props = Vec::new();
         for (i, e) in a.elems.iter().enumerate() {
             let Some(e) = e.as_ref().filter(|e| e.spread.is_none()) else {
@@ -516,7 +602,62 @@ impl<'a> Compiler<'a> {
             }
         }
         let args: Vec<Ty> = Self::type_param_names(&t.type_params).iter().filter_map(|n| env.get(n).copied()).collect();
-        let got = self.with_types(env, literals, || self.ty(&t.type_ann));
+        // `R<Node | undefined>` of a `T extends ...` is `R<Node> | R<undefined>`.
+        if let ([Ty::Union(u)], ast::TsType::TsConditionalType(c), true, false) = (&args[..], super::strip_ts(&t.type_ann), literals.is_empty(), self.in_javascript) {
+            let param = &t.type_params.as_ref().expect("it has one").params[0].name.sym;
+            let own = matches!(super::strip_ts(&c.check_type), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(n), type_params: None, .. }) if n.sym == *param);
+            let all = self.members(*u);
+            if own && !self.is_unknown(args[0]) && all.iter().any(|m| matches!(m, Ty::Obj(_))) {
+                let name = "%member";
+                let of = ast::TsTypeParamInstantiation { span: i.span, params: vec![Box::new(super::library::type_named(name, i.span))] };
+                let one = |m: Ty| {
+                    let mut env = self.env();
+                    env.insert(name.into(), m);
+                    self.with_types(env, HashMap::new(), || self.alias(i, Some(&of))).expect("it is an alias")
+                };
+                let made: R<Vec<Ty>> = all.into_iter().map(one).collect();
+                return Some(made.map(|all| {
+                    let all: Vec<Ty> = all.into_iter().filter(|t| *t != Ty::Void).collect();
+                    if all.is_empty() { Ty::Void } else { self.union_of(all) }
+                }));
+            }
+        }
+        // `R<Node>`, where a `Node` has a `Node[]`: `R<Node>` in itself.
+        let begun = (i.sym.to_string(), args.clone(), literals.clone());
+        // Text that a type takes apart (`Params<"/a/:id">`) has an end.
+        let holds = |t: &Ty| match t {
+            Ty::Obj(_) | Ty::Arr(_) => true,
+            Ty::Union(u) => self.members(*u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_))),
+            _ => false,
+        };
+        let again = args.iter().any(holds) && !self.in_javascript;
+        if let Some(at) = self.begun_aliases.borrow().iter().position(|b| again && *b == begun) {
+            let mut itself = self.itself.borrow_mut();
+            let tried = itself.iter_mut().find(|t| t.0 == at);
+            return Some(Ok(match (tried, &args[..]) {
+                (Some(t), [arg]) => {
+                    t.1 = true;
+                    *arg
+                }
+                _ => self.unknown(),
+            }));
+        }
+        let at = self.begun_aliases.borrow().len();
+        self.begun_aliases.borrow_mut().push(begun);
+        let mut got = None;
+        // A `Readonly` of all levels is the type itself: if `R<Node>` in
+        // itself is taken for a `Node`, a `Node` comes out.
+        if let (&[of @ Ty::Obj(c)], false) = (&args[..], self.in_javascript) {
+            self.itself.borrow_mut().push((at, false));
+            let ty = self.with_types(env.clone(), literals.clone(), || self.ty(&t.type_ann));
+            let (_, asked) = self.itself.borrow_mut().pop().expect("pushed above");
+            got = Some(match ty {
+                Ok(ty) if asked => if self.same_members(ty, c, i.span) { Some(Ok(of)) } else { None },
+                ty => Some(ty),
+            }).flatten();
+        }
+        let got = got.unwrap_or_else(|| self.with_types(env, literals, || self.ty(&t.type_ann)));
+        self.begun_aliases.borrow_mut().pop();
         if let (Ok(ty @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_))), false, false) = (&got, args.is_empty(), self.in_javascript) {
             let mut all = self.alias_args.borrow_mut();
             let made = all.entry(i.sym.to_string()).or_default();
@@ -527,6 +668,13 @@ impl<'a> Compiler<'a> {
             }
         }
         Some(got)
+    }
+
+    /// Whether `ty` is an object type with the members of `c`.
+    fn same_members(&self, ty: Ty, c: usize, span: Span) -> bool {
+        let Ty::Obj(t) = ty else { return false };
+        let (Ok(a), Ok(b)) = (self.members_of(t, span), self.members_of(c, span)) else { return false };
+        t == c || self.classes[c].object.is_some() && a.len() == b.len() && a.iter().all(|m| b.iter().any(|o| o.name == m.name && o.ty == m.ty && o.literals == m.literals))
     }
 
     /// `keyof T` of an object without properties, which is `never`.
@@ -670,7 +818,7 @@ impl<'a> Compiler<'a> {
                     (None, Some(_)) => continue,
                     _ => self.members_of(c, t.span)?,
                 };
-                members = self.with_members(members, &own).or_else(|(name, _)| self.err(t.span, format!("`{name}` has two types")))?;
+                members = self.with_members(t.span, members, &own, &mut Vec::new())?.or_else(|(name, _)| self.err(t.span, format!("`{name}` has two types")))?;
             }
             return self.named_record(t.span, parts.iter().filter_map(|p| self.record_value(*p)).collect(), members);
         }
@@ -694,7 +842,7 @@ impl<'a> Compiler<'a> {
                     _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
                 };
                 for members in &all {
-                    match self.with_members(members.clone(), &own) {
+                    match self.with_members(t.span(), members.clone(), &own, &mut Vec::new())? {
                         Ok(m) => next.push(m),
                         // `{ kind: "a" } & { kind: "b" }` in a union is nothing.
                         Err((_, true)) if union => {}
@@ -722,10 +870,33 @@ impl<'a> Compiler<'a> {
         (!both.is_empty()).then(|| self.union_of(both))
     }
 
+    /// `a & b`, where each has one object type: `{ opts: { a: number } } &
+    /// { opts?: { b: string } }`. `within` has the types that are being joined.
+    fn objects_joined(&self, span: Span, a: Ty, b: Ty, within: &mut Vec<(Ty, Ty)>) -> R<Option<Ty>> {
+        let split = |t: Ty| {
+            let all = if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
+            all.into_iter().partition::<Vec<Ty>, _>(|t| matches!(t, Ty::Obj(_)))
+        };
+        let ((x, more), (y, others)) = (split(a), split(b));
+        let ([Ty::Obj(x)], [Ty::Obj(y)]) = (&x[..], &y[..]) else { return Ok(None) };
+        let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
+        let pair = (Ty::Obj(*x), Ty::Obj(*y));
+        if x == y || !plain(*x) || !plain(*y) || within.contains(&pair) {
+            return Ok(None);
+        }
+        within.push(pair);
+        let members = self.with_members(span, self.object_members(*x, span)?, &self.object_members(*y, span)?, within)?;
+        within.pop();
+        let Ok(members) = members else { return Ok(None) };
+        let mut all = vec![self.shape(span, members)?];
+        all.extend(more.into_iter().filter(|t| others.contains(t)));
+        Ok(Some(self.union_of(all)))
+    }
+
     /// `members` and those of another type that is joined with `&`; if a name
     /// is in both with different types, that name and whether these are
     /// literals that have none in common.
-    fn with_members(&self, mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
+    fn with_members(&self, span: Span, mut members: Vec<Member>, own: &[Member], within: &mut Vec<(Ty, Ty)>) -> R<Result<Vec<Member>, (String, bool)>> {
         for m in own {
             members.iter_mut().filter(|o| o.name == m.name).for_each(|o| o.given |= m.given);
             match members.iter_mut().find(|o| o.name == m.name) {
@@ -737,25 +908,25 @@ impl<'a> Compiler<'a> {
                 Some(o) if o.ty == m.ty => {
                     o.literals.retain(|l| m.literals.contains(l));
                     if o.literals.is_empty() {
-                        return Err((m.name.clone(), true));
+                        return Ok(Err((m.name.clone(), true)));
                     }
                 }
                 // `{ note?: string } & { note: string }`: what both allow.
-                Some(o) => match self.common(o.ty, m.ty) {
+                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)) {
                     Some(ty) => {
                         o.ty = ty;
                         if o.literals.is_empty() {
                             o.literals = m.literals.clone();
                         }
                     }
-                    None => return Err((m.name.clone(), false)),
+                    None => return Ok(Err((m.name.clone(), false))),
                 },
                 // The function comes first (`Inspector.value`).
                 None if m.name == CALL => members.insert(0, m.clone()),
                 None => members.push(m.clone()),
             }
         }
-        Ok(members)
+        Ok(Ok(members))
     }
 
     /// The object type with these fields. If there is none, the next compile
@@ -764,9 +935,19 @@ impl<'a> Compiler<'a> {
         self.shape_with(span, members, &HashSet::new())
     }
 
+    /// The type of a tuple, whose members have the names `0`, `1`, ...
+    pub(super) fn tuple_shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
+        self.shape_named("{", span, members, &HashSet::new())
+    }
+
     /// The same, where the methods in `chained` return the object itself.
     fn shape_with(&self, span: Span, members: Vec<Member>, chained: &HashSet<String>) -> R<Ty> {
-        let mut name = String::from("{");
+        let begins = if tuple_members(&members) { NUMBERED } else { "{" };
+        self.shape_named(begins, span, members, chained)
+    }
+
+    fn shape_named(&self, begins: &str, span: Span, members: Vec<Member>, chained: &HashSet<String>) -> R<Ty> {
+        let mut name = String::from(begins);
         let mut keys = Vec::new();
         for m in &members {
             name.push(FIELD);
@@ -1011,9 +1192,24 @@ impl<'a> Compiler<'a> {
             && self.classes[got].object.is_some()
             && self.classes[got].fields.iter().all(|(n, _)| self.field(want, n).is_some())
             && self.classes[want].fields.iter().all(|(n, t)| match self.field(got, n) {
-                Some((_, g)) => self.assignable(*t, g),
+                Some((_, g)) => self.assignable(*t, g) || self.fits_within(*t, g),
                 None => self.takes_undefined(*t),
             })
+    }
+
+    /// The same for a literal in a field of that literal, where a `want` is
+    /// expected: also one for a record, and an empty array.
+    fn fits_within(&self, want: Ty, got: Ty) -> bool {
+        let want = self.non_nullish(want);
+        match (want, got) {
+            (_, Ty::Obj(g)) if self.record_value(want).is_some() => {
+                let value = self.record_value(want).expect("just seen");
+                matches!(self.classes[g].object, Some(Object::Shape(_))) && self.classes[g].fields.iter().all(|(_, t)| self.assignable(value, *t) || self.fits_within(value, *t))
+            }
+            (Ty::Obj(w), Ty::Obj(g)) => matches!(self.classes[g].object, Some(Object::Shape(_))) && self.fits_literal(w, g),
+            (Ty::Arr(w), Ty::Arr(g)) => self.is_unknown(self.elem(g)) || self.fits_within(self.elem(w), self.elem(g)),
+            _ => false,
+        }
     }
 
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
@@ -1265,8 +1461,36 @@ impl<'a> Compiler<'a> {
             (Ty::Num, Ty::Opt) => "call $opt_of\n".into(),
             (Ty::Int, Ty::Opt) => "f64.convert_i32_s\n".into(),
             (Ty::Undef, Ty::Opt) => format!("drop\n{}\n", super::opt::UNDEFINED),
+            // `ok?: (e: A) => boolean` read as `ok?: (e: A | B) => boolean`.
+            (Ty::Union(u), Ty::Union(w)) if !self.in_javascript => {
+                let to = self.members(w);
+                let Some(want) = to.iter().find_map(|t| if let Ty::Fn(f) = t { Some(*f) } else { None }) else { return String::new() };
+                let mut out = String::new();
+                for t in self.members(u) {
+                    let Ty::Fn(got) = t else { continue };
+                    if !to.contains(&t) {
+                        self.adapt(want, got);
+                        self.adapters_in.borrow_mut().insert((want, got));
+                        let _ = writeln!(out, "call $adapt_in_{want}_{got}");
+                    }
+                }
+                out
+            }
             (Ty::Union(_), Ty::Union(_)) => String::new(),
             (Ty::Obj(_), _) if self.promise_goes(to, from).is_some() => self.promise_as(self.promise_goes(to, from).expect("just checked")),
+            // `get(a: A)` read as `get?: (a: A, b: B) => R`.
+            (Ty::Fn(_), Ty::Union(w)) if !self.in_javascript => {
+                let to = self.members(w);
+                let want = to.iter().copied().find(|t| matches!(t, Ty::Fn(_)) && self.assignable(*t, from));
+                want.filter(|_| !to.contains(&from)).map_or(String::new(), |t| self.convert(from, t))
+            }
+            // A `Stack<T>`, which extends `Array<T>`, as a `string | T[]`.
+            (Ty::Obj(c), Ty::Union(w))
+                if self.list_of(from).is_some_and(|(_, items)| self.members(w).contains(&items)) && !self.is_unknown(to) && !self.members(w).iter().any(|t| matches!(t, Ty::Obj(_)) && self.assignable(*t, from)) =>
+            {
+                let (i, items) = self.list_of(from).expect("just checked");
+                format!("{}\n{}", self.get_field(c, i), self.convert(items, to))
+            }
             (from, Ty::Union(_)) => unions::to_union_code(from).into(),
             (Ty::Union(_), to) => {
                 let mut f = Func::new("", Kind::Plain, Ty::Void);
@@ -1281,6 +1505,7 @@ impl<'a> Compiler<'a> {
                 let (c, idx, f) = self.call_field(from).expect("just checked");
                 format!("{}\n{}", self.get_field(c, idx), self.convert(Ty::Fn(f), to))
             }
+            (Ty::Obj(c), Ty::Arr(_)) if self.list_of(from).is_some() => format!("{}\n", self.get_field(c, self.list_of(from).expect("just checked").0)),
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
             // A `(b: boolean) => void` that is taken for a `(n: number) =>
             // void`: calling it with a number is an error of the program.
@@ -1538,6 +1763,24 @@ impl<'a> Compiler<'a> {
                         }
                         _ => "unreachable\n".into(),
                     });
+                }
+                if let (false, Some(f)) = (self.classes[id].methods.contains_key(&name), self.fn_member(want).filter(|_| self.has_accessor(id, &format!("get.{name}")))) {
+                    // The function that a getter gives.
+                    let get = self.accessor_arm(id, &format!("get.{name}"), None, Ty::Fn(f), locals)?;
+                    let t = format!("$got{f}");
+                    if !locals.contains(&format!("(local {t} ")) {
+                        let _ = writeln!(locals, "(local {t} (ref null $CL))");
+                    }
+                    let mut s = format!("{get}\nlocal.tee {t}\n");
+                    for i in 0..params.len() {
+                        let _ = writeln!(s, "local.get $a{i}");
+                    }
+                    if self.takes_this() {
+                        self.wanted.borrow_mut().insert("__giveThis".into());
+                        let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
+                    }
+                    let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
+                    return Ok(s);
                 }
                 let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {
                     // An optional method that is not there; the call was guarded.
@@ -1828,6 +2071,8 @@ impl<'a> Compiler<'a> {
         }
         let without = self.cast_without_over(func, o);
         let o = without.as_ref().unwrap_or(o);
+        let named = self.known_names(o);
+        let o = named.as_ref().unwrap_or(o);
         if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
             env.extend(types);
@@ -1853,7 +2098,8 @@ impl<'a> Compiler<'a> {
             Some(t) if self.record_value(t).is_some() => return self.record_lit(func, o, t),
             // With methods that use `this`, it has only the properties that
             // are written here.
-            Some(t) if self.loose && self.is_unknown(t) && !super::closures::own_this(o) => {
+            // Nor is anything known of what `{}` gets as an `any`.
+            Some(t) if (self.loose || o.props.is_empty() && !self.in_javascript && !func.name.starts_with("__")) && self.is_unknown(t) && !super::closures::own_this(o) => {
                 let t = if self.in_javascript { t } else { self.unknown() };
                 let t = self.record(o.span, t)?;
                 return self.record_lit(func, o, t);
@@ -2475,7 +2721,7 @@ impl<'a> Compiler<'a> {
                     members.push(m);
                 }
             }
-            let wide = self.shape(span, members)?;
+            let wide = if self.is_tuple(to) { self.tuple_shape(span, members)? } else { self.shape(span, members)? };
             let (got, arm) = of(self, func, k, Some(wide))?;
             let before = std::mem::replace(&mut func.code, arm);
             self.coerce(func, span, Ty::Obj(to), got)?;
@@ -2955,7 +3201,16 @@ impl<'a> Compiler<'a> {
                 return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
             }
             self.type_env.borrow_mut().push(env.clone());
-            let c = self.class_named(i, e.type_args.as_deref());
+            let args = e.type_args.as_deref().map_or(&[][..], |t| &t.params);
+            // `implements Pick<Logger, "log">`
+            let c = if Self::makes_type(&i.sym, args.len()) && !self.class_ids.contains_key(&*i.sym) {
+                self.made_type(e.span, &i.sym, args).and_then(|t| match t {
+                    Ty::Obj(c) => Ok(c),
+                    t => self.err(e.span, format!("a class cannot implement {}", self.tn(t))),
+                })
+            } else {
+                self.class_named(i, e.type_args.as_deref())
+            };
             self.type_env.borrow_mut().pop();
             let c = c?;
             for (name, ty) in &self.classes[c].fields {

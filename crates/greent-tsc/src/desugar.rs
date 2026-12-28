@@ -100,6 +100,31 @@ pub(super) fn console_value(log: &ast::Expr, n: usize, span: Span) -> ast::Expr 
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() })
 }
 
+/// `(...a) => log(...a)` for `console.log`.
+pub(super) fn console_rest(log: &ast::Expr, span: Span) -> ast::Expr {
+    let all = name(&format!("{CONSOLE}s"), span);
+    let elem_type = Box::new(keyword(ast::TsKeywordTypeKind::TsUnknownKeyword, span));
+    let list = ann(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type }));
+    let arg = Box::new(ast::Pat::Ident(ast::BindingIdent { id: all.clone(), type_ann: None }));
+    let params = vec![ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg, type_ann: Some(list) })];
+    let args = vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(all)) }];
+    let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(log.clone())), args, ..Default::default() };
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Call(call)))), ..Default::default() })
+}
+
+/// The methods of `console` that its object has where it is a value.
+pub(super) const LOGS: [&str; 5] = ["log", "info", "debug", "warn", "error"];
+
+/// `{ log: console.log }` for `console`, with those of `names`.
+pub(super) fn console_object(span: Span, names: &[&str]) -> ast::ObjectLit {
+    let one = |n: &&str| {
+        let key = ast::IdentName::new((*n).into(), span);
+        let log = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("console", span)), prop: ast::MemberProp::Ident(key.clone()) });
+        ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(key), value: Box::new(console_value(&log, 1, span)) })))
+    };
+    ast::ObjectLit { span, props: names.iter().map(one).collect() }
+}
+
 /// `__loop.ticking = false`
 pub(super) fn ticks_later() -> ast::Stmt {
     let span = Span::default();
@@ -182,6 +207,40 @@ pub(super) fn passing_all(f: &ast::Expr, count: usize) -> ast::Expr {
     let body = call(f.clone(), names.iter().map(|x| ident(x, span)).collect(), span);
     let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(body)));
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
+}
+
+/// What the global function `name` takes and gives, where it is a value.
+fn global_function(name: &str) -> Option<(&'static [ast::TsKeywordTypeKind], ast::TsKeywordTypeKind)> {
+    use ast::TsKeywordTypeKind::{TsBooleanKeyword as B, TsNumberKeyword as N, TsStringKeyword as S, TsUnknownKeyword as U};
+    Some(match name {
+        "Number" => (&[U], N),
+        "String" => (&[U], S),
+        "Boolean" => (&[U], B),
+        "parseInt" => (&[S, N], N),
+        "parseFloat" => (&[S], N),
+        "isNaN" | "isFinite" => (&[N], B),
+        "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" | "atob" | "btoa" => (&[S], S),
+        _ => return None,
+    })
+}
+
+/// How many arguments the global function `name` takes, if it can be a value.
+pub(super) fn global_takes(name: &str) -> Option<usize> {
+    global_function(name).map(|(takes, _)| takes.len())
+}
+
+/// `(x0: string, x1?: number): number => parseInt(x0, x1)`
+pub(super) fn global_value(i: &ast::Ident) -> Option<ast::Expr> {
+    let (takes, gives) = global_function(&i.sym)?;
+    let typed = |kind| Box::new(ast::TsTypeAnn { span: i.span, type_ann: Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: i.span, kind })) });
+    let ast::Expr::Arrow(mut a) = passing_all(&ast::Expr::Ident(i.clone()), takes.len()) else { return None };
+    for (at, (p, kind)) in a.params.iter_mut().zip(takes).enumerate() {
+        let ast::Pat::Ident(p) = p else { return None };
+        p.type_ann = Some(typed(*kind));
+        p.id.optional = at > 0;
+    }
+    a.return_type = Some(typed(gives));
+    Some(ast::Expr::Arrow(a))
 }
 
 /// Whether `m` is one of the functions of `built_in`.
@@ -272,9 +331,9 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             }))
         }
         ast::Expr::Arrow(a) => match (&a.return_type, &*a.body) {
-            (Some(ret), _) => fn_type(a.params.iter(), &ret.type_ann, span),
+            (Some(ret), _) => with_type_params(fn_type(a.params.iter(), &ret.type_ann, span), &a.type_params),
             (None, ast::ArrowFunctionBody::FunctionBody(b)) if !a.is_async && !a.is_generator && !returns_value(&b.stmts) => {
-                fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span)
+                with_type_params(fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span), &a.type_params)
             }
             _ => None,
         },
@@ -286,7 +345,16 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
 fn shown_function(e: &ast::Expr) -> Option<ast::TsType> {
     let ast::Expr::Fn(f) = e else { return None };
     let ret = f.function.return_type.as_ref()?;
-    fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span)
+    with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span), &f.function.type_params)
+}
+
+/// `<T>(a: A) => R` for `(a: A) => R` and the `<T>` of a function.
+fn with_type_params(t: Option<ast::TsType>, params: &Option<Box<ast::TsTypeParamDecl>>) -> Option<ast::TsType> {
+    let mut t = t?;
+    if let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) = &mut t {
+        f.type_params = params.clone();
+    }
+    Some(t)
 }
 
 /// The type of a value that a function in it can use by its own name.
@@ -309,8 +377,19 @@ pub(super) fn guessed(t: ast::TsType) -> Box<ast::TsTypeAnn> {
 
 /// `(a: A) => R`, if every parameter has a type.
 pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast::TsType, span: Span) -> Option<ast::TsType> {
+    // `{ v, kids }: Tree` is one parameter, whose name says nothing.
+    let whole = |p: &ast::Pat, i: usize| {
+        let type_ann = match p {
+            ast::Pat::Object(o) => o.type_ann.clone(),
+            ast::Pat::Array(a) => a.type_ann.clone(),
+            _ => None,
+        };
+        type_ann.map(|t| ast::BindingIdent { id: name(&format!("%p{i}"), span), type_ann: Some(t) })
+    };
     let params: Option<Vec<ast::TsFnParam>> = params
-        .map(|p| match p {
+        .enumerate()
+        .map(|(i, p)| match p {
+            ast::Pat::Object(_) | ast::Pat::Array(_) => whole(p, i).map(ast::TsFnParam::Ident),
             ast::Pat::Ident(b) if b.type_ann.is_some() => Some(ast::TsFnParam::Ident(b.clone())),
             ast::Pat::Rest(r) if r.type_ann.is_some() => Some(ast::TsFnParam::Rest(r.clone())),
             // One with a default can be left out.
@@ -321,7 +400,10 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
                     b.id.optional = true;
                     b.type_ann.is_some().then_some(ast::TsFnParam::Ident(b))
                 }
-                _ => None,
+                p => whole(p, i).map(|mut b| {
+                    b.id.optional = true;
+                    ast::TsFnParam::Ident(b)
+                }),
             },
             _ => None,
         })
@@ -613,7 +695,7 @@ impl File {
         for (f, at) in fns.into_iter().zip(at) {
             let span = f.ident.span;
             let ret = f.function.return_type.as_ref();
-            let t = ret.and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span));
+            let t = ret.and_then(|r| with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span), &f.function.type_params));
             let value = ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function });
             match t {
                 Some(t) => {
@@ -750,15 +832,53 @@ impl Never {
         matches!(t, Some(t) if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
     }
 
+    fn unreached(e: &ast::Expr) -> bool {
+        matches!(super::strip(e), ast::Expr::TsSatisfies(s) if matches!(&*s.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword))
+    }
+
     fn declares(f: &ast::Function) -> bool {
         Self::is(&f.return_type)
     }
 
-    /// Whether `e` is a call that never returns.
+    /// Whether `f` is a function without a return type that only throws: what
+    /// it gives is `never`. That of a declared function is `void`.
+    fn throws(f: &ast::Expr) -> bool {
+        struct Returns(bool);
+        impl Visit for Returns {
+            fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
+                self.0 = true;
+            }
+            fn visit_function(&mut self, _: &ast::Function) {}
+            fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+            fn visit_class(&mut self, _: &ast::Class) {}
+        }
+        let body = match f {
+            ast::Expr::Arrow(a) if !a.is_async && a.return_type.is_none() => match &*a.body {
+                ast::ArrowFunctionBody::FunctionBody(b) => b,
+                _ => return false,
+            },
+            ast::Expr::Fn(f) if !f.function.is_async && !f.function.is_generator && f.function.return_type.is_none() => match &f.function.body {
+                Some(b) => b,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let mut returns = Returns(false);
+        body.stmts.visit_with(&mut returns);
+        !returns.0 && super::returns::ends(&body.stmts)
+    }
+
+    /// Whether `e` is a call that never returns, or `x satisfies never`, which
+    /// the program does not reach.
     fn called(&self, e: &ast::Expr) -> bool {
+        if Self::unreached(e) {
+            return true;
+        }
         let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return false };
-        match &**f {
+        match super::strip(f) {
             ast::Expr::Ident(i) => self.0.contains(&*i.sym),
+            // `x ?? (() => { throw new Error("no x"); })()`
+            f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)) => Self::throws(f),
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match &**obj {
                 ast::Expr::This(_) => self.0.contains(&format!("this.{}", p.sym)),
                 ast::Expr::Ident(o) => &*o.sym == "process" && &*p.sym == "exit",
@@ -785,7 +905,7 @@ impl Visit for Never {
                 ast::Expr::Arrow(a) => !a.is_async && Self::is(&a.return_type),
                 ast::Expr::Fn(f) => !f.function.is_async && Self::declares(&f.function),
                 _ => false,
-            };
+            } || Self::throws(super::strip(init));
             if never {
                 self.0.insert(b.id.sym.to_string());
             }
@@ -904,6 +1024,18 @@ impl VisitMut for File {
         a.visit_mut_children_with(self);
     }
 
+    // `(...a: never[]) => f(...a)` can be given anything by a cast.
+    fn visit_mut_rest_pat(&mut self, r: &mut ast::RestPat) {
+        if let Some(ast::TsType::TsArrayType(a)) = r.type_ann.as_deref_mut().map(|t| &mut *t.type_ann) {
+            if let ast::TsType::TsKeywordType(k) = &mut *a.elem_type {
+                if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword {
+                    k.kind = ast::TsKeywordTypeKind::TsUnknownKeyword;
+                }
+            }
+        }
+        r.visit_mut_children_with(self);
+    }
+
     // `const rest: never = x` holds what no type is left for, if anything.
     fn visit_mut_binding_ident(&mut self, b: &mut ast::BindingIdent) {
         if let Some(ast::TsType::TsKeywordType(k)) = b.type_ann.as_deref_mut().map(|t| &mut *t.type_ann) {
@@ -924,7 +1056,7 @@ impl VisitMut for File {
     fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
         // Nothing runs after `process.exit(1)`: a `throw` says so.
         let last = match s {
-            ast::Stmt::Expr(ast::ExprStmt { expr, .. }) => Some(expr),
+            ast::Stmt::Expr(ast::ExprStmt { expr, .. }) => Some(expr).filter(|e| !Never::unreached(e)),
             ast::Stmt::Return(ast::ReturnStmt { arg, .. }) => arg.as_mut(),
             _ => None,
         };
@@ -1131,7 +1263,27 @@ impl VisitMut for File {
         p.visit_mut_children_with(self);
     }
 
+    /// `const log = console.log`, which takes any number of arguments.
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        let bare = matches!(&d.name, ast::Pat::Ident(i) if i.type_ann.is_none());
+        if let (true, Some(init)) = (bare, d.init.as_deref_mut().filter(|e| is_console(e))) {
+            *init = console_rest(init, init.span());
+        }
+        d.visit_mut_children_with(self);
+    }
+
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `console.table?.(rows)`
+        if let ast::Expr::OptChain(o) = e {
+            if let ast::OptChainBase::Call(c) = &*o.base {
+                if is_console(&c.callee) || matches!(&*c.callee, ast::Expr::OptChain(o) if matches!(&*o.base, ast::OptChainBase::Member(m) if is_console(&ast::Expr::Member(m.clone())))) {
+                    *e = ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(match &*c.callee {
+                        ast::Expr::OptChain(o) if o.base.is_member() => Box::new(ast::Expr::Member(o.base.as_member().expect("just checked").clone())),
+                        f => Box::new(f.clone()),
+                    }), args: c.args.clone(), ..Default::default() });
+                }
+            }
+        }
         // The methods of `console` that are functions of the library.
         if let ast::Expr::Call(c) = e {
             if let ast::Callee::Expr(f) = &mut c.callee {

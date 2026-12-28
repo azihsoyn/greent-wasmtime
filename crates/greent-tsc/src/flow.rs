@@ -7,7 +7,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::records::Missing;
-use super::{leaves, strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
+use super::{strings::LoopReads, strip, Compiler, Func, Label, Slot, R, Ty};
 
 /// The variable that holds what a `switch` compares; no program can name it.
 const SWITCH: &str = "%switch";
@@ -171,13 +171,30 @@ impl<'a> Compiler<'a> {
             self.stmts(func, &c.cons)?;
             func.bounds.truncate(bounds);
             func.narrow = before.clone();
-            falls = !c.cons.last().is_some_and(leaves);
+            falls = !c.cons.last().is_some_and(|s| func.leaves(s));
             tests.clear();
+        }
+        // With a case for every value, it ends where the last case does.
+        let ends = !falls && s.cases.last().is_some_and(|c| !c.cons.is_empty()) && !s.cases.iter().flat_map(|c| &c.cons).any(super::returns::breaks);
+        if ends && (default.is_some() || self.all_cases(func, s)) {
+            func.ended.insert(s.span.lo);
         }
         func.scopes.pop();
         func.labels.pop();
         func.emit("end");
         Ok(())
+    }
+
+    /// Whether `switch (x.f)` has a case for each literal that `f` can be.
+    fn all_cases(&self, func: &Func, s: &ast::SwitchStmt) -> bool {
+        let ast::Expr::Member(m) = strip(&s.discriminant) else { return false };
+        let (Some(name), Some((key, declared))) = (super::objects::field_name(&m.prop), self.path_after(func, &[], &m.obj)) else { return false };
+        let of = match super::narrow::known(func, &[], &key).unwrap_or(declared) {
+            Ty::Union(u) => self.members(u),
+            t => vec![t],
+        };
+        let cases: Vec<String> = s.cases.iter().filter_map(|c| super::objects::literal_text(c.test.as_deref()?)).collect();
+        of.iter().all(|t| matches!(t, Ty::Obj(c) if self.classes[*c].literals.get(&name).is_some_and(|l| !l.is_empty() && l.iter().all(|l| cases.contains(l)))))
     }
 
     /// Picks the case with one jump when every case is an integer and they
@@ -291,9 +308,36 @@ impl<'a> Compiler<'a> {
         if let Some(types) = self.last_unknown(want, got) {
             return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__async_any", vec![x], &types)).map(Some);
         }
+        // `Readable.from(xs)`, which gives `any`s, as an `AsyncIterable<string>`.
+        if let (Some(item), Ty::Obj(c), false) = (self.async_item(want), got, self.assignable(want, got)) {
+            if self.classes[c].methods.contains_key("@asyncIterator") {
+                return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__takeAsync", vec![x], &[item])).map(Some);
+            }
+        }
         let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
         if self.assignable(want, got) {
             return Ok(None);
+        }
+        // `number[]` as an `Iterable<unknown>`: first one of numbers.
+        if let (Ty::Arr(k), false, true) = (got, iterator || self.in_javascript, self.is_unknown(item)) {
+            let own = match self.elem(k) {
+                Ty::Int => Ty::Num,
+                t => t,
+            };
+            // `[e]` in `catch (e)`: the type of `e` has every class, also the
+            // one that this would make, so it would make another each time.
+            if matches!(own, Ty::Union(u) if self.members(u).len() > 8) && own != item {
+                let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__array_unknowns", vec![x], &[own]))?;
+                return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
+            }
+            if own != item {
+                let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__array_iterable", vec![x], &[own]))?;
+                return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
+            }
+        }
+        if got == Ty::Str && !iterator && !self.in_javascript && self.is_unknown(item) {
+            let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__str_iterable", vec![x], &[Ty::Str]))?;
+            return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
         }
         let name = match got {
             Ty::Arr(_) if !iterator => "__array_iterable",
@@ -311,6 +355,12 @@ impl<'a> Compiler<'a> {
         let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// `T` of an `AsyncIterable<T>`.
+    pub(super) fn async_item(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = ty else { return None };
+        self.classes[c].generic.as_ref().filter(|g| g.0 == "AsyncIterable" && !self.in_javascript).map(|g| g.1[0])
     }
 
     /// The types `T`, `R` and `N` of an `AsyncGenerator<T, R, N>` that is
@@ -477,6 +527,12 @@ impl<'a> Compiler<'a> {
         let items: Vec<Ty> = self.members(u).into_iter().map(item).collect::<Option<_>>()?;
         if items.iter().any(|t| self.is_unknown(*t)) {
             return Some(self.unknown());
+        }
+        // `x instanceof Map` of an `unknown`: the entries of one of several
+        // types of maps, as `[K, V]` with what all of them have.
+        if self.members(u).iter().all(|t| matches!(t, Ty::Obj(c) if self.classes[*c].generic.as_ref().is_some_and(|g| g.0 == "Map"))) {
+            let part = |i: usize| self.union_of(items.iter().filter_map(|t| if let Ty::Obj(c) = t { self.classes[*c].fields.get(i).map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }) } else { None }).collect());
+            return self.tuple_of(swc_common::DUMMY_SP, &[part(0), part(1)]).ok();
         }
         Some(self.union_of(items.into_iter().map(|t| if t == Ty::Int { Ty::Num } else { t }).collect()))
     }

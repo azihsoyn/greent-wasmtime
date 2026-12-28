@@ -14,3 +14,10 @@ export function tmpdir(): string {
   const dir = process.env["TMPDIR"] ?? process.env["TMP"] ?? process.env["TEMP"] ?? "/tmp";
   return dir.length > 1 && dir.endsWith("/") ? dir.slice(0, -1) : dir;
 }
+// How many threads greent runs at once, and as many CPUs, of which nothing
+// else is known.
+export function availableParallelism(): number { return __parallel(); }
+export interface CpuInfo { model: string; speed: number; times: { user: number; nice: number; sys: number; idle: number; irq: number } }
+export function cpus(): CpuInfo[] {
+  return Array.from({ length: __parallel() }, (): CpuInfo => ({ model: "unknown", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }));
+}

@@ -9,6 +9,7 @@ type Encoding = { encoding?: string | null; flag?: string };
 
 // For `greent:files`.
 export function __openToRead(path: string): number { return open(path, 0, READ, false); }
+export function __openToWrite(path: string, flags: string): number { return open(path, flags === "a" ? 1 : flags === "wx" ? 1 + 4 : 1 + 8, WRITE, flags === "a"); }
 
 function open(path: string, flags: number, rights: number, append: boolean): number {
   const p = new Place(path, "open", PATH);

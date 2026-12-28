@@ -1,0 +1,34 @@
+ANN 2026 0 undefined true
+[
+  'id: expected number, got string',
+  'name: empty',
+  'role: expected "admin" | "guest"',
+  'tags.1: expected string, got number'
+]
+[ ': expected object, got null' ]
+[ 'name: missing', 'role: missing', 'joined: missing' ]
+ValidationError (root): expected object, got array 1
+[ 'Lyon', 'Tokyo', 'Osaka', 'Kyoto' ] where country in ["JP","FR"] and people > 0.4 [ { name: 'Lyon', coast: false }, { name: 'Tokyo', coast: true } ]
+3 Tokyo,Osaka,Nice
+lru [ 'b', 'a', 'f' ] 4 7 3
+lfu [ 'a', 'b', 'f' ] 4 7 3
+601080390 100
+GET /users/1 { status: 200, body: { name: 'ann', role: 'admin' } }
+GET /users/9/ { status: 404, body: 'no user 9' }
+POST /users { status: 201, body: { id: 2 }, headers: { location: '/users/2' } }
+POST /users {
+  status: 422,
+  body: [
+    { at: 'name', message: 'not a word' },
+    { at: 'role', message: 'expected "admin" | "guest"' }
+  ]
+}
+DELETE /users/1/tags/x%20y { status: 204 }
+DELETE /users/1/tags/z { status: 404 }
+POST /users/1 { status: 405 }
+GET /private/a { status: 403 }
+GET /none { status: 404 }
+GET /users?role=guest { status: 200, body: 1 }
+d26fb621
+7 true Error: no job zip
+[ 25, 25, 25, 25 ] 102 true

@@ -177,6 +177,8 @@ impl Visit for Find {
             let is = match (init.and_then(|e| self.list(e)), init.map(strip)) {
                 (Some(l), _) => Key::List(l),
                 (None, Some(e @ ast::Expr::Cond(_))) => either(e).map_or(Key::Unknown, Key::Texts),
+                (None, Some(ast::Expr::TsConstAssertion(a))) => either(&a.expr).map_or(Key::Unknown, Key::Texts),
+                (None, Some(e @ ast::Expr::Lit(ast::Lit::Str(_)))) if matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none()) => either(e).map_or(Key::Unknown, Key::Texts),
                 _ => Key::Unknown,
             };
             self.declare(&d.name, is);
@@ -224,7 +226,7 @@ impl Visit for Find {
 
 impl super::Compiler<'_> {
     /// The literals that key `e` can be; none if that is not known.
-    fn key_texts(&self, e: &ast::Expr) -> Vec<String> {
+    pub(super) fn key_texts(&self, e: &ast::Expr) -> Vec<String> {
         match strip(e) {
             ast::Expr::Ident(i) if !self.in_javascript => match self.keys.get(&i.span.lo.0) {
                 Some(Key::Type(t)) => self.literals(t, 0),
@@ -233,6 +235,33 @@ impl super::Compiler<'_> {
             },
             _ => Vec::new(),
         }
+    }
+
+    /// `{ [k]: v }` as `{ go: v }` after `const k = "go"`.
+    pub(super) fn known_names(&self, o: &ast::ObjectLit) -> Option<ast::ObjectLit> {
+        if self.in_javascript {
+            return None;
+        }
+        let name = |key: &ast::PropName| {
+            let ast::PropName::Computed(c) = key else { return None };
+            match &self.key_texts(&c.expr)[..] {
+                [t] if t.starts_with('s') => Some(ast::PropName::Str(ast::Str { span: c.span, value: t[1..].into(), raw: None })),
+                _ => None,
+            }
+        };
+        let (mut out, mut any) = (o.clone(), false);
+        for p in &mut out.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let key = match &mut **p {
+                ast::Prop::KeyValue(kv) => &mut kv.key,
+                ast::Prop::Method(m) => &mut m.key,
+                _ => continue,
+            };
+            if let Some(known) = name(key) {
+                (*key, any) = (known, true);
+            }
+        }
+        any.then_some(out)
     }
 
     /// `{ ...o, [k]: v }` of an object type: a copy whose field `k` is then

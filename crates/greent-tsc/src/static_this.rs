@@ -131,8 +131,192 @@ fn taken(c: &ast::Class) -> Option<Option<Vec<ast::TsFnParam>>> {
     Some(k.params.iter().map(one).collect())
 }
 
+/// `this` as the class itself.
+struct Class<'c>(&'c str);
+
+impl VisitMut for Class<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::This(t) = e {
+            *e = ident(self.0, t.span);
+        }
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// Whether a function gives this class, and whether it gives anything else.
+struct Gives<'c>(&'c str, bool, bool);
+
+impl Visit for Gives<'_> {
+    fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+        let this = r.arg.as_deref().is_some_and(|a| matches!(super::strip(a), ast::Expr::Ident(i) if *i.sym == *self.0));
+        self.1 |= this;
+        self.2 |= !this;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// `R.add(a).add(b)` of static methods that end with `return this`, as
+/// `(R.add(a), R).add(b)`: a class as a value has no static members.
+struct Chains(std::collections::HashSet<(String, String)>);
+
+impl Chains {
+    /// The class that `e` gives, if it is a call of such a method.
+    fn class(&self, e: &ast::Expr) -> Option<ast::Ident> {
+        let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return None };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return None };
+        let class = match super::strip(obj) {
+            ast::Expr::Ident(c) => c.clone(),
+            e => self.class(e)?,
+        };
+        self.0.contains(&(class.sym.to_string(), p.sym.to_string())).then_some(class)
+    }
+
+    /// The calls in `e`, which gives a class, one after another.
+    fn calls(&self, e: &ast::Expr, out: &mut Vec<Box<ast::Expr>>) {
+        let ast::Expr::Call(c) = super::strip(e) else { return };
+        let mut c = c.clone();
+        if let ast::Callee::Expr(f) = &mut c.callee {
+            if let ast::Expr::Member(m) = &mut **f {
+                if let Some(class) = self.class(&m.obj) {
+                    self.calls(&m.obj, out);
+                    m.obj = Box::new(ast::Expr::Ident(class));
+                }
+            }
+        }
+        out.push(Box::new(ast::Expr::Call(c)));
+    }
+}
+
+impl VisitMut for Chains {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let of = match &mut *e {
+            ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f.as_mut_member(),
+            ast::Expr::Member(m) => Some(m),
+            _ => None,
+        };
+        if let Some((m, class)) = of.and_then(|m| self.class(&m.obj).map(|c| (m, c))) {
+            let mut exprs = Vec::new();
+            self.calls(&m.obj, &mut exprs);
+            m.obj = Box::new(ast::Expr::Ident(class));
+            let span = m.span;
+            exprs.push(Box::new(e.clone()));
+            *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs })) });
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// The class and the text of `C.prototype.name = "Name"`.
+fn names_errors(s: &ast::Stmt) -> Option<(String, &ast::Expr)> {
+    let ast::Stmt::Expr(s) = s else { return None };
+    let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = &*s.expr else { return None };
+    let ast::Expr::Member(of) = &*m.obj else { return None };
+    let is = |p: &ast::MemberProp, n: &str| matches!(p, ast::MemberProp::Ident(p) if *p.sym == *n);
+    let class = of.obj.as_ident().filter(|_| is(&m.prop, "name") && is(&of.prop, "prototype") && right.is_lit())?;
+    Some((class.sym.to_string(), right))
+}
+
+/// Takes these statements out, for classes that are errors.
+struct Taken<'e> {
+    errors: &'e std::collections::HashSet<String>,
+    names: HashMap<String, ast::Expr>,
+}
+
+impl Taken<'_> {
+    fn keeps(&mut self, s: &ast::Stmt) -> bool {
+        let Some((class, name)) = names_errors(s).filter(|(c, _)| self.errors.contains(c)) else { return true };
+        self.names.insert(class, name.clone());
+        false
+    }
+}
+
+impl VisitMut for Taken<'_> {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        all.visit_mut_children_with(self);
+        all.retain(|s| self.keeps(s));
+    }
+    fn visit_mut_module_items(&mut self, all: &mut Vec<ast::ModuleItem>) {
+        all.visit_mut_children_with(self);
+        all.retain(|i| i.as_stmt().is_none_or(|s| self.keeps(s)));
+    }
+}
+
+/// Names the class in place of the `this` that is one: in static blocks, and in
+/// static methods of classes that no other class extends.
+fn classes(body: &mut Vec<ast::ModuleItem>) {
+    let of = |i: &ast::ModuleItem| {
+        let c = i.as_stmt()?.as_decl()?.as_class()?;
+        Some((c.ident.sym.to_string(), c.class.super_class.as_ref()?.as_ident()?.sym.to_string()))
+    };
+    let parents: HashMap<String, String> = body.iter().filter_map(of).collect();
+    let extended: std::collections::HashSet<String> = parents.values().cloned().collect();
+    // Others would get a field that `Object.keys` shows.
+    let errors: std::collections::HashSet<String> = (parents.keys())
+        .filter(|k| {
+            let mut at = Some(*k);
+            (0..parents.len()).any(|_| {
+                at = at.and_then(|c| parents.get(c));
+                at.is_some_and(|c| super::error_fields::ERRORS.contains(&&**c))
+            })
+        })
+        .cloned()
+        .collect();
+    let mut chains = Chains(Default::default());
+    let mut names: HashMap<String, ast::Expr> = HashMap::new();
+    for i in body.iter_mut() {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        let class = c.ident.sym.to_string();
+        for m in &mut c.class.body {
+            match m {
+                ast::ClassMember::StaticBlock(b) => {
+                    b.body.visit_mut_with(&mut Class(&class));
+                    b.body.stmts.retain(|s| match names_errors(s).filter(|(c, _)| *c == class && errors.contains(c)) {
+                        Some((_, name)) => {
+                            names.insert(class.clone(), name.clone());
+                            false
+                        }
+                        None => true,
+                    });
+                }
+                ast::ClassMember::Method(m) if m.is_static && m.function.this_param.is_none() && !extended.contains(&class) => {
+                    m.function.params.iter_mut().for_each(|p| p.visit_mut_with(&mut Class(&class)));
+                    m.function.body.visit_mut_with(&mut Class(&class));
+                    let mut gives = Gives(&class, false, false);
+                    m.function.body.visit_with(&mut gives);
+                    if let (Gives(_, true, false), ast::PropName::Ident(name)) = (gives, &m.key) {
+                        if !m.function.is_async && !m.function.is_generator {
+                            chains.0.insert((class.clone(), name.sym.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut taken = Taken { errors: &errors, names };
+    if !errors.is_empty() {
+        body.visit_mut_with(&mut taken);
+    }
+    let mut names = taken.names;
+    for i in body.iter_mut() {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        if let Some(name) = names.remove(&*c.ident.sym) {
+            let key = ast::PropName::Ident(ast::IdentName::new("name".into(), c.class.span));
+            c.class.body.push(ast::ClassMember::ClassProp(ast::ClassProp { span: c.class.span, key, value: Some(Box::new(name)), ..Default::default() }));
+        }
+    }
+    if !chains.0.is_empty() {
+        body.iter_mut().for_each(|i| i.visit_mut_with(&mut chains));
+    }
+}
+
 /// Takes these methods out of the classes of a program.
 pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) {
+    classes(body);
     let mut calls = Calls { parents: HashMap::new(), made: HashMap::new() };
     let mut functions = Vec::new();
     // What the constructor of each class takes.

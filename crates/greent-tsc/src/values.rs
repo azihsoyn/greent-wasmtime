@@ -207,6 +207,12 @@ impl<'a> Compiler<'a> {
         let left = match b.op {
             B::LogicalAnd => match l {
                 Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ty::Null,
+                // Of an `{ v: T } | undefined` only the `undefined`.
+                Ty::Union(u) if !self.is_unknown(l) && !self.in_javascript => {
+                    let all = self.members(u);
+                    let falsy: Vec<Ty> = all.iter().copied().filter(|t| !matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))).collect();
+                    if falsy.is_empty() || falsy.len() == all.len() { l } else { self.union_of(falsy) }
+                }
                 _ => l,
             },
             B::LogicalOr => self.non_nullish(self.without_false(now)),
@@ -255,15 +261,20 @@ impl<'a> Compiler<'a> {
         let none = none.then(|| super::this::call("__noMatch", Vec::new(), b.right.span()));
         let other = none.as_ref().unwrap_or(&b.right);
         self.missing_in(func, other, missing);
-        let r = self.arm(func, other, hint.or(beside).or(Some(left)));
+        // `x && { ...x, n: 1 }` is taken as another of what `x` is.
+        let like = matches!(strip(other), ast::Expr::Object(o) if o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Spread(_))));
+        let r = self.arm(func, other, hint.or(beside).or(Some(if like && left != Ty::Null { l } else { left })));
+        self.note_right(func, &b.right);
         func.narrow = state;
         self.forget_assigned(func, other);
-        let (mut r, right) = r?;
+        let (mut r, mut right) = r?;
         if super::desugar::never(&b.right).is_some() {
             r = left;
         }
         if r == Ty::Void {
-            return self.err(b.right.span(), "a void value has no result");
+            // `x && f(x)`, where `f` returns nothing.
+            right.push_str("global.get $undef\n");
+            r = Ty::Undef;
         }
         // `keep ?? (() => true)`: two functions, of which one can stand for
         // the other.
@@ -283,6 +294,9 @@ impl<'a> Compiler<'a> {
         func.emit(&format!("if (result {})", self.wt(ty)));
         if left == Ty::Null {
             func.emit("ref.null none");
+        } else if left == Ty::Undef && l != left {
+            func.emit("global.get $undef");
+            func.code.push_str(&one.map_or_else(|| Self::join_code(left, ty).to_string(), |to| self.convert(left, to)));
         } else {
             func.emit(&format!("local.get {x}"));
             if l != left {
@@ -336,6 +350,14 @@ impl<'a> Compiler<'a> {
     /// `a &&= b` and the like, as `a = a && b`: a store of the value that is
     /// there changes nothing.
     pub(super) fn logical_assign(&mut self, func: &mut Func, a: &ast::AssignExpr, op: ast::BinaryOp, keep: bool) -> R<Ty> {
+        // `(buckets[i] ??= []).push(x)`: `i` can be past the end.
+        if let (ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }), true, false) = (super::assign_target(a), op != ast::BinaryOp::LogicalAnd, self.in_javascript || func.name.starts_with("__")) {
+            if let Ok(Ty::Arr(k)) = self.type_aside(func, &obj) {
+                if k >= super::typed::STORES.len() && !self.grows(k) {
+                    self.spec.grow.insert(self.tn(Ty::Arr(k)));
+                }
+            }
+        }
         if let ast::Expr::Member(m) = super::assign_target(a) {
             if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
                 self.stored_by_key(func, &m, Some(op), &a.right);

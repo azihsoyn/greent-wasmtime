@@ -44,12 +44,19 @@ fn leads(names: &HashMap<String, HashSet<String>>, from: &str, to: &str) -> bool
 struct Lift<'a> {
     alias: &'a ast::TsTypeAliasDecl,
     made: Vec<ast::TsInterfaceDecl>,
+    /// The names of `infer E` where the condition holds.
+    parts: Vec<String>,
 }
 
 impl VisitMut for Lift<'_> {
     fn visit_mut_ts_conditional_type(&mut self, c: &mut ast::TsConditionalType) {
         c.check_type.visit_mut_with(self);
+        let mut found = Infers::default();
+        c.extends_type.visit_with(&mut found);
+        let before = self.parts.len();
+        self.parts.extend(found.0);
         c.true_type.visit_mut_with(self);
+        self.parts.truncate(before);
         c.false_type.visit_mut_with(self);
     }
 
@@ -68,7 +75,13 @@ impl VisitMut for Lift<'_> {
         if super::records::index_and_others(&l.members).is_some() {
             return t.visit_mut_children_with(self);
         }
-        let (span, params) = (l.span, &self.alias.type_params);
+        let (span, mut params) = (l.span, self.alias.type_params.clone());
+        if !self.parts.is_empty() {
+            let one = |n: &String| ast::TsTypeParam { span, name: ast::Ident::new_no_ctxt(n.as_str().into(), span), is_in: false, is_out: false, is_const: false, constraint: None, default: None };
+            let all = params.get_or_insert_with(|| Box::new(ast::TsTypeParamDecl { span, params: Vec::new() }));
+            let more: Vec<_> = self.parts.iter().filter(|n| !all.params.iter().any(|p| *p.name.sym == ***n)).map(one).collect();
+            all.params.extend(more);
+        }
         let id = ast::Ident::new_no_ctxt(format!("{}%{}", self.alias.id.sym, self.made.len()).into(), span);
         self.made.push(ast::TsInterfaceDecl {
             span,
@@ -93,12 +106,40 @@ struct Cut<'a> {
     alias: &'a str,
     names: &'a HashMap<String, HashSet<String>>,
     inside: bool,
+    /// The names of `infer E` where the condition holds.
+    parts: Vec<String>,
+}
+
+/// The names that `infer` gives.
+#[derive(Default)]
+struct Infers(Vec<String>);
+
+impl Visit for Infers {
+    fn visit_ts_infer_type(&mut self, i: &ast::TsInferType) {
+        self.0.push(i.type_param.name.sym.to_string());
+    }
 }
 
 impl VisitMut for Cut<'_> {
+    // In `T extends (infer E)[] ? R<E>[] : T`, `E` is a part of `T`, so `R<E>`
+    // ends (`Compiler::alias` has the types that do not).
+    fn visit_mut_ts_conditional_type(&mut self, c: &mut ast::TsConditionalType) {
+        c.check_type.visit_mut_with(self);
+        c.extends_type.visit_mut_with(self);
+        let mut found = Infers::default();
+        c.extends_type.visit_with(&mut found);
+        let before = self.parts.len();
+        self.parts.extend(found.0);
+        c.true_type.visit_mut_with(self);
+        self.parts.truncate(before);
+        c.false_type.visit_mut_with(self);
+    }
+
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
-        if let ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(i), .. }) = t {
-            if self.inside && (*i.sym == *self.alias || leads(self.names, &i.sym, self.alias)) {
+        if let ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(i), type_params }) = t {
+            let part = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if self.parts.iter().any(|p| *p == *i.sym));
+            let ends = type_params.as_ref().is_some_and(|p| p.params.iter().any(|t| part(t)));
+            if self.inside && !ends && (*i.sym == *self.alias || leads(self.names, &i.sym, self.alias)) {
                 *t = ast::TsType::TsKeywordType(ast::TsKeywordType { span: *span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
                 return;
             }
@@ -415,7 +456,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         // `type L = { next: L | null }` declares an object type already.
         if !matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(_)) {
             let from = t.clone();
-            let mut lift = Lift { alias: &from, made: Vec::new() };
+            let mut lift = Lift { alias: &from, made: Vec::new(), parts: Vec::new() };
             t.type_ann.visit_mut_with(&mut lift);
             made.append(&mut lift.made);
         }
@@ -427,7 +468,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         let object = matches!(super::strip_ts(&t.type_ann), ast::TsType::TsTypeLit(l) if super::records::index_and_others(&l.members).is_none());
         if !object && leads(&names, &name, &name) {
             cut.insert(name.clone());
-            t.type_ann.visit_mut_with(&mut Cut { alias: &name, names: &names, inside: false });
+            t.type_ann.visit_mut_with(&mut Cut { alias: &name, names: &names, inside: false, parts: Vec::new() });
             names.insert(name, used(t));
         }
     }

@@ -32,6 +32,17 @@ fn pair(e: &mut ast::Expr) {
     }
 }
 
+/// `[a, b]` again, where its type is known.
+pub(super) fn unpair(e: &mut ast::Expr) {
+    match e {
+        ast::Expr::Paren(p) => unpair(&mut p.expr),
+        ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "__pair")) => {
+            *e = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: c.args.drain(..).map(Some).collect() });
+        }
+        _ => {}
+    }
+}
+
 /// What a function itself returns.
 struct Returns;
 
@@ -63,6 +74,33 @@ fn mapped(e: &mut ast::Expr) {
             }
         }
         _ => {}
+    }
+}
+
+/// `xs.map((x) => [a, b] as const)` gives pairs, also if `a` and `b` have one
+/// type.
+fn fixed_pairs(c: &mut ast::CallExpr) {
+    struct Fixed;
+    impl VisitMut for Fixed {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            if let Some(e) = r.arg.as_mut().filter(|e| matches!(super::strip(e), ast::Expr::TsConstAssertion(_))) {
+                pair(e);
+            }
+        }
+        fn visit_mut_expr(&mut self, _: &mut ast::Expr) {}
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let map = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map")));
+    let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut().filter(|_| map && c.type_args.is_none()) else { return };
+    let ast::Expr::Arrow(f) = &mut **expr else { return };
+    if f.return_type.is_some() {
+        return;
+    }
+    match &mut *f.body {
+        ast::ArrowFunctionBody::Expr(e) if matches!(super::strip(e), ast::Expr::TsConstAssertion(_)) => pair(e),
+        ast::ArrowFunctionBody::Expr(_) => {}
+        ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.visit_mut_with(&mut Fixed),
     }
 }
 
@@ -491,6 +529,7 @@ impl VisitMut for Pairs {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         c.visit_mut_children_with(self);
         typed_from(c);
+        fixed_pairs(c);
     }
 
     // `const [a, b] = [x, y]` as `const a = x, b = y`.
@@ -508,15 +547,15 @@ impl VisitMut for Pairs {
         }
     }
 
-    // `(this: void, x: number) => number`: a function is not given `this`.
+    // `(this: void, x: number) => number`: such a function is not given a `this`.
     fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
         f.visit_mut_children_with(self);
-        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         m.visit_mut_children_with(self);
-        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {

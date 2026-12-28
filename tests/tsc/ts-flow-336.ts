@@ -1,0 +1,47 @@
+// `node:zlib`, `node:async_hooks`, `node:string_decoder`, `on` of `node:events`, and `for await` over any value.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { parseArgs, promisify } from "node:util";
+import { constants, crc32, createGunzip, createGzip, deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
+import { StringDecoder } from "node:string_decoder";
+import { setTimeout as sleep } from "node:timers/promises";
+import { EventEmitter, on, once } from "node:events";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { extname, join, parse, relative, resolve } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import * as zlibAll from "node:zlib";
+import zlib from "node:zlib";
+
+// Each has ended before the next one starts.
+const run = async (f: () => Promise<void>): Promise<void> => { await f(); await new Promise((r) => setTimeout(r, 20)); };
+await run(async () => { const als = new AsyncLocalStorage<{ id: number }>(); const f = async () => { await null; return als.getStore()?.id; }; console.log(await als.run({ id: 4 }, f), als.getStore()); });
+await run(async () => { const { values, positionals } = parseArgs({ args: ["-v", "--name", "x", "file"], options: { verbose: { type: "boolean", short: "v" }, name: { type: "string" } }, allowPositionals: true }); console.log(values.verbose, values.name, positionals); });
+await run(async () => { console.log(gunzipSync(gzipSync("hello")).toString()); });
+await run(async () => { const d = new StringDecoder("utf8"); console.log(d.write(Buffer.from([0xe3, 0x81])) + d.write(Buffer.from([0x82])) + d.end()); });
+await run(async () => { const t = AbortSignal.timeout(5); try { await sleep(1000, null, { signal: t }); } catch (e) { console.log((e as Error).name); } });
+await run(async () => { const e = new EventEmitter(); setTimeout(() => e.emit("x", 1, 2), 1); const [a, b] = await once(e, "x"); console.log(a, b); });
+await run(async () => { console.log(createHash("sha256").update("a").digest("hex").slice(0, 8), randomUUID().length, createHmac("sha1", "k").update("d").digest("base64")); });
+await run(async () => { const p = parse("/a/b/c.tar.gz"); console.log(p.name, p.ext, relative("/a/b", "/a/c/d"), join("a", "..", "b"), extname("x.ts")); });
+await run(async () => { const u = new URL("https://a.b/c?d=1&e=2#f"); u.searchParams.append("g", "3"); u.searchParams.delete("d"); console.log(u.href, [...u.searchParams.keys()], u.pathname); });
+await run(async () => { const te = new TextEncoder(), td = new TextDecoder(); const b = te.encode("あa"); console.log(b.length, td.decode(b.subarray(0, 3)), new Uint8Array([...b].reverse()).at(-1)); });
+await run(async () => { const ac = new AbortController(); ac.signal.addEventListener("abort", () => console.log("aborted", ac.signal.reason)); ac.abort("why"); console.log(ac.signal.aborted); });
+await run(async () => { const f = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }); console.log(f.format(1234.5), (1234567.891).toLocaleString("en-US"), new Intl.DateTimeFormat("en-US", { timeZone: "UTC" }).format(new Date(0))); });
+await run(async () => { const c = new AbortController(); setTimeout(() => c.abort(), 2); try { await sleep(1000, null, { signal: c.signal }); } catch (e) { console.log((e as Error).name); } });
+await run(async () => { const c = new AbortController(); setTimeout(() => c.abort(), 2); try { await sleep(1000, undefined, { signal: c.signal }); } catch (e) { console.log((e as Error).name, (e as Error).message); } });
+await run(async () => { console.log(await sleep(1, "a"), await sleep(1, 5)); });
+await run(async () => { const als = new AsyncLocalStorage<string>(); const log = (m: string) => console.log(als.getStore() ?? "-", m); als.run("a", () => { log("1"); setTimeout(() => log("t"), 1); queueMicrotask(() => log("m")); process.nextTick(() => log("n")); setImmediate(() => log("i")); als.run("b", () => log("2")); log("3"); als.exit(() => log("4")); }); log("5"); });
+await run(async () => { const ctx = new AsyncLocalStorage<Map<string, number>>(); const work = async (id: number) => { for (let i = 0; i < 3; i++) { await new Promise((r) => setTimeout(r, id)); const m = ctx.getStore()!; m.set("n", (m.get("n") ?? 0) + id); } return ctx.getStore()!.get("n"); }; console.log(await Promise.all([1, 2, 3].map((id) => ctx.run(new Map(), () => work(id)))), ctx.getStore()); });
+await run(async () => { const a = new AsyncLocalStorage<number>(), b = new AsyncLocalStorage<string>(); const s = a.run(1, () => b.run("x", () => AsyncLocalStorage.snapshot())); console.log(s(() => [a.getStore(), b.getStore()]), a.getStore()); a.enterWith(9); await null; console.log(a.getStore()); a.disable(); console.log(a.getStore()); });
+await run(async () => { const e = new EventEmitter(); const ac = new AbortController(); setTimeout(() => { e.emit("x", 1); e.emit("x", 2, "b"); setTimeout(() => ac.abort(), 2); }, 1); try { for await (const a of on(e, "x", { signal: ac.signal })) console.log(a); } catch (er) { console.log((er as Error).name, e.listenerCount("x")); } });
+await run(async () => { const e = new EventEmitter(); setTimeout(() => { e.emit("x", 1); e.emit("x", 2); }, 1); for await (const [n] of on(e, "x")) { console.log(n); if (n === 2) break; } console.log(e.listenerCount("x")); });
+await run(async () => { const t = "hello ".repeat(1000); const z = gzipSync(t); console.log(z.length < 100, gunzipSync(z).toString() === t, inflateSync(deflateSync(Buffer.from([1, 2, 3]))), crc32("abc")); });
+await run(async () => { try { zlib.gunzipSync(Buffer.from("nope")); } catch (e) { console.log((e as Error).message, (e as NodeJS.ErrnoException).code); } });
+await run(async () => { const gz = promisify(zlibAll.gzip), un = promisify(zlibAll.gunzip); console.log((await un(await gz("async"))).toString()); zlibAll.gunzip(zlibAll.gzipSync("cb"), (e, b) => console.log(e, String(b))); });
+await run(async () => { console.log(gunzipSync(Buffer.from("H4sIAAAAAAAAA8tIzcnJVyjPL8pJAQCFEUoNCwAAAA==", "base64")).toString()); });
+await run(async () => { const out: Buffer[] = []; await pipeline(Readable.from(["a", "b".repeat(100)]), createGzip(), createGunzip(), async (src) => { for await (const c of src) out.push(c); }); console.log(Buffer.concat(out).length); });
+await run(async () => { const out: Buffer[] = []; for await (const c of Readable.from(["a", "b".repeat(100)]).pipe(createGzip({ level: constants.Z_BEST_COMPRESSION }))) out.push(c); console.log(gunzipSync(Buffer.concat(out)).length); });
+await run(async () => { const out: string[] = []; await pipeline(Readable.from(["a", "b"]), async (src: AsyncIterable<string>) => { for await (const c of src) out.push(c); }); console.log(out); });
+await run(async () => { const out: string[] = []; await pipeline(Readable.from(["a", "b"]), async function* (src) { for await (const c of src) yield String(c).toUpperCase(); }, async (src) => { for await (const c of src) out.push(c); }); console.log(out); });
+await run(async () => { class Src { constructor() {} async *[Symbol.asyncIterator]() { yield 1; yield 2; } } const x: any = new Src(); for await (const v of x) console.log(v); for await (const v of "ab" as any) console.log(v); });
+await run(async () => { const gen = async function* () { try { yield 1; yield 2; } finally { console.log("closed"); } }; const x: any = gen(); for await (const v of x) { console.log(v); break; } });
+await run(async () => { const m: any = new Map([["a", 1]]); for await (const [k, v] of m) console.log(k, v); for await (const v of new Set([1]) as any) console.log(v); });

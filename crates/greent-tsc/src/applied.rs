@@ -85,6 +85,61 @@ impl VisitMut for Named {
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
 }
 
+/// Whether `p` is the parameter that `this` has become.
+pub(super) fn is_this(p: &ast::Pat) -> bool {
+    matches!(p, ast::Pat::Ident(i) if &*i.id.sym == THIS)
+}
+
+/// Whether a function is given a `this` of this type.
+pub(super) fn given_this(t: Option<&ast::TsTypeAnn>) -> bool {
+    use ast::TsKeywordTypeKind as K;
+    t.is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsVoidKeyword | K::TsUnknownKeyword | K::TsAnyKeyword | K::TsUndefinedKeyword)))
+}
+
+/// The function `e` with `this` as its first parameter, for a place that says
+/// what it is; `None` if it has it.
+pub(super) fn taking_this(e: &ast::Expr) -> Option<ast::Expr> {
+    let mut e = e.clone();
+    match &mut e {
+        ast::Expr::Arrow(a) if !a.params.first().is_some_and(is_this) => {
+            a.params.insert(0, ast::Pat::Ident(ast::Ident::new_no_ctxt(THIS.into(), a.span).into()));
+        }
+        ast::Expr::Fn(f) if !f.function.params.first().is_some_and(|p| is_this(&p.pat)) => {
+            let f = &mut *f.function;
+            f.params.iter_mut().for_each(|p| p.visit_mut_with(&mut Named));
+            f.body.visit_mut_with(&mut Named);
+            let pat = ast::Pat::Ident(ast::Ident::new_no_ctxt(THIS.into(), f.span).into());
+            f.params.insert(0, ast::Param { span: f.span, decorators: Vec::new(), pat });
+        }
+        _ => return None,
+    }
+    Some(e)
+}
+
+/// `function (this: T, x: X) {}` as a function with a parameter for `this`,
+/// where it is no method of a class.
+struct Taken;
+
+impl VisitMut for Taken {
+    fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
+        m.function.visit_mut_children_with(self);
+    }
+    fn visit_mut_private_method(&mut self, m: &mut ast::PrivateMethod) {
+        m.function.visit_mut_children_with(self);
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        if !f.this_param.as_ref().is_some_and(|t| given_this(t.type_ann.as_deref())) {
+            return;
+        }
+        let this = f.this_param.take().expect("just looked at");
+        f.params.iter_mut().for_each(|p| p.visit_mut_with(&mut Named));
+        f.body.visit_mut_with(&mut Named);
+        let ty = (*this.type_ann.expect("just looked at").type_ann).clone();
+        f.params.insert(0, ast::Param { span: this.span, decorators: Vec::new(), pat: param(THIS, this.span, ty, false) });
+    }
+}
+
 fn param(name: &str, span: Span, ty: ast::TsType, optional: bool) -> ast::Pat {
     let mut id = ast::Ident::new_no_ctxt(name.into(), span);
     id.optional = optional;
@@ -444,6 +499,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     let not = not.1;
     with.retain(|n, _| !not.contains(n));
     m.visit_mut_with(&mut Calls(with));
+    m.visit_mut_with(&mut Taken);
 }
 
 impl Compiler<'_> {
@@ -451,6 +507,7 @@ impl Compiler<'_> {
     /// the stack, of function type `f`, that has no `this`.
     pub(super) fn applied_call(&mut self, func: &mut Func, c: &ast::CallExpr, how: &str, f: usize) -> R<Ty> {
         let args = match c.args.split_first() {
+            Some(_) if self.sig_of(f).this => &c.args[..],
             Some((this, rest)) if this.spread.is_none() => {
                 self.effect(func, &this.expr)?;
                 rest
@@ -460,6 +517,10 @@ impl Compiler<'_> {
         };
         match how {
             "call" => return self.call_closure(func, c.span, f, "", args),
+            "apply" if self.sig_of(f).this => {
+                let args: Vec<_> = args[..1].iter().cloned().chain(spread(&args[1..])).collect();
+                return self.call_closure(func, c.span, f, "", &args);
+            }
             "apply" => return self.call_closure(func, c.span, f, "", &spread(args)),
             _ => {}
         }
@@ -480,6 +541,36 @@ impl Compiler<'_> {
         let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
         if !super::untyped::plain(&m.obj) || !m.obj.eq_ignore_span(&this.expr) {
             return Ok(None);
+        }
+        // `xs.push.bind(xs)`
+        if let ("bind", Ok(ty @ Ty::Arr(k)), []) = (how, self.type_aside(func, &m.obj), args) {
+            let (rest, of) = match &*p.sym {
+                "push" | "unshift" => (true, ty),
+                "includes" | "indexOf" | "lastIndexOf" | "at" => (false, if &*p.sym == "at" { Ty::Num } else { self.elem(k) }),
+                _ => return Ok(None),
+            };
+            let (span, own) = (c.span, "%item");
+            let ast::Pat::Ident(x) = param(own, span, super::library::type_named(own, span), false) else { unreachable!("made by `param`") };
+            let (params, given) = if rest {
+                let inner = Box::new(ast::Pat::Ident(x.id.into()));
+                (vec![ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: inner, type_ann: x.type_ann })], spread(&[arg(ident(own, span))]))
+            } else {
+                (vec![ast::Pat::Ident(x)], vec![arg(ident(own, span))])
+            };
+            let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+            env.insert(own.into(), of);
+            func.scopes.push(HashMap::new());
+            let list = format!("%f{}", func.label_ids);
+            func.label_ids += 1;
+            func.captured.insert(list.clone());
+            self.expr(func, &m.obj)?;
+            self.bind_local(func, &list, ty);
+            self.type_env.borrow_mut().push(env);
+            let method = ast::Expr::Member(ast::MemberExpr { span: m.span, obj: Box::new(ident(&list, span)), prop: m.prop.clone() });
+            let r = self.expr(func, &arrow(params, call(method, given, span), span));
+            self.type_env.borrow_mut().pop();
+            func.scopes.pop();
+            return r.map(Some);
         }
         let Ok(ty @ Ty::Obj(k)) = self.type_aside(func, &m.obj) else { return Ok(None) };
         let Some(sig) = self.classes[k].methods.get(&*p.sym).map(|m| m.0.clone()) else { return Ok(None) };
@@ -503,9 +594,12 @@ impl Compiler<'_> {
     /// `(b) => f(a, b)` for the function `f` of signature `sig` with the first
     /// arguments given.
     fn bound_call(&mut self, func: &mut Func, c: &ast::CallExpr, args: &[ast::ExprOrSpread], sig: &super::Sig, f: ast::Expr) -> R<Ty> {
-        if args.len() + sig.rest as usize > sig.params.len() || args.iter().any(|a| a.spread.is_some()) {
+        if !sig.rest && args.len() > sig.params.len() || args.iter().any(|a| a.spread.is_some()) {
             return self.err(c.span, "this use of `bind` is not supported yet");
         }
+        // Those that the rest parameter takes, as an array.
+        let more = args.len().saturating_sub(sig.params.len().saturating_sub(1));
+        let (args, more) = if sig.rest && more > 0 { args.split_at(args.len() - more) } else { (args, &[][..]) };
         let n = func.label_ids;
         func.label_ids += 1;
         let (mut params, mut all) = (Vec::new(), Vec::new());
@@ -524,7 +618,17 @@ impl Compiler<'_> {
                     env.insert(name.clone(), ty);
                     let p = param(&name, c.span, super::library::type_named(&name, c.span), false);
                     if sig.rest && i + 1 == sig.params.len() {
-                        params.push(ast::Pat::Rest(ast::RestPat { span: c.span, dot3_token: c.span, arg: Box::new(p), type_ann: None }));
+                        if !more.is_empty() {
+                            let first = format!("{name}_first");
+                            let got = self.expr_hint(func, &super::library::array_lit(more, c.span), Some(ty))?;
+                            self.coerce(func, c.span, ty, got)?;
+                            func.captured.insert(first.clone());
+                            self.bind_local(func, &first, ty);
+                            all.extend(spread(&[arg(ident(&first, c.span))]));
+                        }
+                        let ast::Pat::Ident(p) = p else { unreachable!("made by `param`") };
+                        let inner = Box::new(ast::Pat::Ident(p.id.into()));
+                        params.push(ast::Pat::Rest(ast::RestPat { span: c.span, dot3_token: c.span, arg: inner, type_ann: p.type_ann }));
                         all.extend(spread(&[arg(ident(&name, c.span))]));
                         continue;
                     }

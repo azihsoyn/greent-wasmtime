@@ -632,6 +632,7 @@ class __Iterates<T> extends __Iterable<T> {
 }
 function __iterable<T>(make: () => __Iterator<T>): __Iterable<T> { return new __Iterates<T>(make); }
 function __array_iterable<T>(a: T[]): __Iterable<T> { return new __Iterates<T>(() => new __ArrayValues<T>(a)); }
+function __array_unknowns<T>(a: T[]): __Iterable<unknown> { const all: unknown[] = []; for (const x of a) all.push(x); return __array_iterable<unknown>(all); }
 function __str_iterable<T>(s: string): __Iterable<string> { return __array_iterable<string>([...s]); }
 // Of a pattern `[a, b]`, whose iterator is closed; all for `n` = -1.
 function __iter_firsts<T>(xs: __Iterable<T>, n: number): T[] {
@@ -859,6 +860,27 @@ class Set<T> extends __Iterable<T> {
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
+type BufferEncoding = "ascii" | "utf8" | "utf-8" | "utf16le" | "utf-16le" | "ucs2" | "ucs-2" | "base64" | "base64url" | "latin1" | "binary" | "hex";
+interface ProxyHandler<T> {
+  get?(target: T, key: string | symbol, receiver: any): any;
+  set?(target: T, key: string | symbol, value: any, receiver: any): boolean;
+  apply?(target: T, self: any, args: any[]): any;
+  has?(target: T, key: string | symbol): boolean;
+  deleteProperty?(target: T, key: string | symbol): boolean;
+  ownKeys?(target: T): any;
+  construct?(target: T, args: any[], made: any): any;
+  defineProperty?(target: T, key: string | symbol, about: any): boolean;
+  getOwnPropertyDescriptor?(target: T, key: string | symbol): any;
+  getPrototypeOf?(target: T): any;
+}
+// What each proxy stands for, for `console.log` (`typed_proxies.rs`).
+//%y const __targets: WeakMap<object, unknown> = new WeakMap<object, unknown>();
+//%y function __proxied(p: unknown, t: unknown): void { __targets.set(p as object, t); }
+function __proxyRefused(key: string): void { throw new TypeError("'set' on proxy: trap returned falsish for property '" + key + "'"); }
+function __proxyTraps(): void { throw new TypeError("this trap of a Proxy is not supported yet"); }
+function __reflectSet(x: any, key: any, v: any): boolean { x[key] = v; return true; }
+function __reflectDelete(x: any, key: any): boolean { return delete x[key]; }
+interface Console { log(...a: unknown[]): void; info(...a: unknown[]): void; debug(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; }
 type ReadonlySet<T> = Set<T>;
 type Iterable<T, R = any, N = any> = __Iterable<T>;
 type Iterator<T, R = any, N = any> = __Iterator<T>;
@@ -2576,6 +2598,7 @@ class __Inspector {
     if (typeof x === "number") return x === 0 && 1 / x < 0 ? "-0" : "" + x;
     if (typeof x === "boolean") return x ? "true" : "false";
     const kind = __kind(x);
+    //%y if (kind >= 5) { const of = __targets.get(x as object); if (of !== undefined) return "Proxy(" + this.value(of, level) + ")"; }
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
     if (kind === 7 && __typeName(x) === "__Symbol") return __text(x);
@@ -2637,16 +2660,18 @@ class __Inspector {
       const n = __size(all);
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
         //%f if (name === "Buffer") { let s = "<Buffer"; for (let i = 0; i < n && i < 50; i++) { const b = __valueAt(all, i); if (typeof b === "number") s += (b < 16 ? " 0" : " ") + b.toString(16); } return s + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + ">"; }
-        //%l const more: string[] = x instanceof __List ? __keysOf(x).filter((k) => !__isIndex(k)) : [];
-        //%l if (more.length > 0) {
-        //%l   if (level > this.most) return "[" + name + "]";
-        //%l   this.indent += 2;
-        //%l   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        //%l   if (n > 100) out.push(this.rest(n - 100));
-        //%l   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
-        //%l   this.indent -= 2;
-        //%l   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
-        //%l }
+        //%M let more: string[] = [];
+        //%l if (x instanceof __List) more = __keysOf(x).filter((k) => !__isIndex(k));
+        //%L if (__isListed(x)) more = __keysOf(x).filter((k) => !__isIndex(k));
+        //%M if (more.length > 0) {
+        //%M   if (level > this.most) return "[" + name + "]";
+        //%M   this.indent += 2;
+        //%M   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        //%M   if (n > 100) out.push(this.rest(n - 100));
+        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
+        //%M   this.indent -= 2;
+        //%M   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
+        //%M }
         if (n === 0) return name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
@@ -3200,6 +3225,42 @@ class __Record<V> {
   }
 }
 
+// A proxy of a record (`typed_proxies.rs`), and the pairs of each.
+//%y const __proxyPairs: WeakMap<object, () => [string, unknown][]> = new WeakMap<object, () => [string, unknown][]>();
+//%y class __ProxiedRecord<V> extends __Record<V> {
+//%y   __proxied_of: Record<string, V>;
+//%y   __proxied_by: ProxyHandler<Record<string, V>>;
+//%y   constructor(t: Record<string, V>, h: ProxyHandler<Record<string, V>>) {
+//%y     super();
+//%y     this.__proxied_of = t;
+//%y     this.__proxied_by = h;
+//%y     __proxyPairs.set(this, () => this.__keys().map((k): [string, unknown] => [k, this.__get(k)]));
+//%y   }
+//%y   __get(key: string): V | undefined { const h = this.__proxied_by; return h.get && !__isSymbolKey(key) ? h.get!(this.__proxied_of, key, this) as V | undefined : this.__proxied_of.__get(key); }
+//%y   __getNear(key: string, name: number): V | undefined { return this.__get(key); }
+//%y   __putNear(key: string, name: number, value: V): boolean { return false; }
+//%y   __put(key: string, value: V): V {
+//%y     const h = this.__proxied_by;
+//%y     if (!h.set || __isSymbolKey(key)) this.__proxied_of.__put(key, value); else if (!h.set!(this.__proxied_of, key, value, this)) __proxyRefused(key);
+//%y     return value;
+//%y   }
+//%y   __has(key: string): boolean { const h = this.__proxied_by; return h.has && !__isSymbolKey(key) ? h.has!(this.__proxied_of, key) : this.__proxied_of.__has(key); }
+//%y   __remove(key: string): boolean {
+//%y     const h = this.__proxied_by;
+//%y     if (!h.deleteProperty) return this.__proxied_of.__remove(key);
+//%y     if (!h.deleteProperty!(this.__proxied_of, key)) throw new TypeError("'deleteProperty' on proxy: trap returned falsish for property '" + key + "'");
+//%y     return true;
+//%y   }
+//%y   __keys(): string[] { return __named(this.__all()); }
+//%y   __all(): string[] {
+//%y     const h = this.__proxied_by, own = this.__proxied_of.__all();
+//%y     if (!h.ownKeys) return own;
+//%y     const out: string[] = [];
+//%y     for (const k of h.ownKeys!(this.__proxied_of)) if (typeof k === "string" && own.includes(k)) out.push(k);
+//%y     return out;
+//%y   }
+//%y }
+
 // Whether `s` is the text of an integer that an array could have as an index:
 // such keys come first, in the order of the numbers.
 function __isIndex(s: string): boolean {
@@ -3227,6 +3288,7 @@ function __ordered(keys: string[]): string[] {
 
 // The keys and values of a record, whatever its type.
 function __pairs(x: unknown): [string, unknown][] {
+  //%y { const all = __proxyPairs.get(x as object); if (all !== undefined) return all(); }
   //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; if (r.__special) return r.__keys().map((k): [string, unknown] => [k, r.__get(k)]); }
   const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
   const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
@@ -3272,6 +3334,7 @@ function __keysOf(x: unknown): string[] {
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined) for (const k of (named as Record<string, unknown>).__keys()) out.push(k);
   //%l if (x instanceof __List) { const at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < x.__l.length; i++) out.push("" + i); }
+  //%L if (!isArray && __isListed(x)) { const l = __ownItems(x), n = l === x ? 0 : __size(l), at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < n; i++) out.push("" + i); }
   //%g const grown = __moreOf(x);
   //%g if (grown !== undefined) for (const k of grown.__keys()) out.push(k);
   return isArray ? out : __ordered(out);
@@ -3322,11 +3385,20 @@ function __fromNumbered<V>(entries: [number, V][]): Record<string, V> {
   return out;
 }
 
-function __Object_groupBy<T>(xs: T[], f: (x: T, i: number) => string): Record<string, T[]> {
+/// The same where both are numbers.
+function __fromRows<V>(entries: V[][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const e of entries) out[String(e[0]!)] = e[1]!;
+  return out;
+}
+
+function __pairsOf<V>(rows: V[][]): [V, V][] { return rows.map((r): [V, V] => [r[0]!, r[1]!]); }
+
+function __Object_groupBy<T, K>(xs: T[], f: (x: T, i: number) => K): Record<string, T[]> {
   const out: Record<string, T[]> = {};
   //%b out.__bare = true;
   for (let i = 0; i < xs.length; i++) {
-    const k = f(xs[i], i), of = out[k];
+    const k = String(f(xs[i], i)), of = out[k];
     if (of === undefined) out[k] = [xs[i]];
     else of.push(xs[i]);
   }
@@ -3362,6 +3434,8 @@ function __setProto(x: unknown, p: unknown): any {
 }
 function __errorLine(name: unknown, message: unknown): string { return __text(message) === "" ? __text(name) : __text(name) + ": " + __text(message); }
 // `new String(x)`
+/** Thrown where type arguments have too many levels (`not_too_deep`). */
+function __tooDeep(): Error { return new TypeError("the type arguments of this call have too many levels"); }
 function __notThere(name: string): any { throw new TypeError(name + " is not a function"); }
 function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
 function __noWrapper(name: string, x?: unknown): any { throw new TypeError("objects of the class " + name + " are not supported here"); }
@@ -3773,6 +3847,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   //%d if (typeof k === "number" && k < 0 && __kind(x) === 6) return __belowList(x, k);
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
+  //%L if (typeof k === "number" && __isListed(x)) { const l = __ownItems(x); if (l !== x) return k >= 0 && k < __size(l) && Math.floor(k) === k ? __valueAt(l, k) : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
@@ -3803,6 +3878,27 @@ function __takeSet<T>(x: unknown): Set<T> {
   for (const v of __itemsOf(x)) out.add(v as T);
   return out;
 }
+// An `any` that can be iterated, where the type of its items is given.
+async function* __itemsAsync<T>(x: any): AsyncGenerator<T, void, unknown> {
+  const each = __async_each(x);
+  let over = false;
+  try {
+    while (true) {
+      over = true;
+      const r = await each.next();
+      if (r.done === true) return;
+      over = false;
+      yield r.value as T;
+    }
+  } finally { if (!over) await each.return(); }
+}
+function __takePromise<T>(x: unknown): Promise<T> {
+  if (!(x instanceof __Awaited)) throw new TypeError("a value that is no promise is used as one");
+  return __promise_as<T>(x);
+}
+function __takeAsync<T>(x: unknown): AsyncIterable<T> { return __itemsAsync<T>(x); }
+function* __itemsIn<T>(x: any): Generator<T, void, unknown> { for (const v of x) yield v as T; }
+function __takeIterable<T>(x: unknown): Iterable<T> { return __itemsIn<T>(x); }
 function __takeMap<K, V>(x: unknown): Map<K, V> {
   const out = new Map<K, V>();
   for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);
@@ -4339,6 +4435,14 @@ class __Timer {
   }
 }
 
+// What `AsyncLocalStorage`s hold for what runs now, and `job` for the same.
+//%K let __context: Map<unknown, unknown> = new Map<unknown, unknown>();
+//%K function __setContext(c: Map<unknown, unknown>): void { __context = c; }
+//%K function __kept(job: () => void): () => void {
+//%K   const own = __context;
+//%K   return () => { const before = __context; __context = own; try { job(); } finally { __context = before; } };
+//%K }
+
 class __Loop {
   jobs: (() => void)[] = [];
   at: number = 0;
@@ -4356,9 +4460,17 @@ class __Loop {
   ticks: (() => void)[] = [];
   ticking: boolean = true;
 
-  add(job: () => void): void { this.jobs.push(job); }
+  add(job: () => void): void {
+    //%K job = __kept(job);
+    this.jobs.push(job);
+  }
+  tick(job: () => void): void {
+    //%K job = __kept(job);
+    this.ticks.push(job);
+  }
 
   start(job: () => void, ms: number, repeat: boolean): __Timer {
+    //%K job = __kept(job);
     const wait = ms >= 1 && ms <= 2147483647 ? ms : 1;
     const t = new __Timer(this.now + wait, this.made++, repeat ? wait : 0, job);
     this.waiting++;
@@ -4566,6 +4678,7 @@ function __go<T>(f: () => T | Promise<T>): Promise<T> {
 function __setTimeout(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, false); }
 function __setInterval(job: () => void, ms: number = 1): __Timer { return __loop.start(job, ms, true); }
 function __setImmediate(job: () => void): __Timer {
+  //%K job = __kept(job);
   const t = new __Timer(0, 0, 0, job);
   __loop.waiting++;
   __loop.soon.push(t);
@@ -4603,6 +4716,7 @@ class __Awaited {
   __any(): unknown { return undefined; }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
+    //%K job = __kept(job);
     (this.root ?? this).handled = true;
     //%4 if (this.made) { __loop.add(job); return; }
     //%4 __lock(this.home.at + 236);
@@ -4920,7 +5034,7 @@ function __settled_one<T>(p: __Awaited): PromiseSettledResult<T> {
 }
 class AggregateError extends Error {
   errors: unknown[];
-  constructor(errors: unknown[], message?: string) { super(message); this.name = "AggregateError"; this.errors = errors; }
+  constructor(errors: Iterable<unknown>, message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "AggregateError"; this.errors = [...errors]; }
 }
 function __Promise_any<T>(ps: __Awaited[]): Promise<T> {
   const out = new Promise<T>();
@@ -5038,7 +5152,7 @@ class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
   }
 }
 function __async_any<T, R, N>(from: AsyncGenerator<T, R, N>): AsyncGenerator<T> { return new __AsyncAny<T, R, N>(from); }
-interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; }
+interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; return?(): Promise<any>; }
 interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIterator<T, R, N>; }
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 

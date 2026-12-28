@@ -60,6 +60,8 @@ struct Swap {
 }
 
 impl VisitMut for Swap {
+    // The key of a member is an expression too.
+    fn visit_mut_ts_type_element(&mut self, _: &mut ast::TsTypeElement) {}
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         match e {
             ast::Expr::Ident(i) if *i.sym == *self.name => *e = ast::Expr::Member(ast::MemberExpr { span: i.span, ..self.of.clone() }),
@@ -125,5 +127,24 @@ pub(super) fn rewrite(body: &mut [ast::ModuleItem]) {
     if !generic.0.is_empty() {
         let mut all = TakenOut { generic: generic.0 };
         body.iter_mut().for_each(|i| i.visit_mut_with(&mut all));
+        // Those of the file: a function above can use them too.
+        for i in 0..body.len() {
+            for k in 0.. {
+                let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = &body[i] else { break };
+                let Some(d) = v.decls.get(k) else { break };
+                let Some(mut swap) = all.taken(d).filter(|_| v.kind != ast::VarDeclKind::Var) else { continue };
+                let mut names = Names::default();
+                body.iter().for_each(|i| i.visit_with(&mut names));
+                let count = |n: &str| names.0.iter().filter(|m| *m == n).count();
+                if count(&swap.name) != 1 || swap.of.obj.as_ident().is_none_or(|i| count(&i.sym) > 1) {
+                    continue;
+                }
+                if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = &mut body[i] {
+                    // It stays in place, so that the others keep their numbers.
+                    v.decls[k].init = Some(swap.of.obj.clone());
+                }
+                body.iter_mut().for_each(|i| i.visit_mut_with(&mut swap));
+            }
+        }
     }
 }

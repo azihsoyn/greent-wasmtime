@@ -1,0 +1,33 @@
+10 63 127 true
+"(\\w+)@(\\w+)\\.com" [ 'ann@example.com', 'bob@test.com' ] true {}
+"(\\w+)@(\\w+)\\.com" [] true undefined
+"(?<y>\\d{4})-(?<m>\\d\\d)" [ '2026-12', '2027-01' ] true { y: '2026', m: '12' }
+"(a|ab)(c|bcd)(d*)" [ 'abcd' ] true {}
+"(a+)+b" [ 'aaaab' ] true {}
+"<(.+?)>" [ '<b>', '</b>' ] true {}
+"^(?:x|y{2,3})*$" [ 'xyyxyyy' ] true {}
+"^(?:x|y{2,3})*$" [] true undefined
+"(['\"])(.*?)\\1" [ `"it's"` ] true {}
+"\\bcat\\b" [ 'cat' ] true {}
+"[^\\s,]+" [ 'a', 'b', 'c' ] true {}
+"(z)?(y)" [ 'y' ] true {}
+"(?:a|b){2,}c?" [ 'abab' ] true {}
+"(?:a|b){2,}c?" [] true undefined
+"" [ '', '', '' ] true {}
+PatternError: missing ) at 2
+PatternError: unexpected ) at 1
+PatternError: nothing to repeat at 0
+PatternError: numbers out of order at 6
+PatternError: missing ] at 3
+PatternError: a \ without anything at 2
+lee ann, ray bob a<2>b<44>
+[
+  true,  true,
+  true,  false,
+  false, false,
+  false
+] { nfa: 9, dfa: 5 }
+she eats a fish with the fork { ok: true, items: 56 }
+she eats fish { ok: false, items: 21 }
+the fork eats a fish { ok: true, items: 38 }
+240 [ '200: 87 5.95 74', '404: 87 5.91 74', '500: 66 5.86 66' ]

@@ -681,9 +681,20 @@ fn exits_match_node() {
 /// Streams of files, `node:readline` and `process.stdin`.
 #[test]
 fn input_matches_node() {
+    run_with_input("input");
+}
+
+/// `node:stream` with files, `process.stdin` and `process.stdout`.
+#[test]
+fn file_streams_match_node() {
+    run_with_input("file-streams");
+}
+
+/// Runs `node/<name>.ts` in a folder of its own, with a line of input.
+fn run_with_input(name: &str) {
     use std::io::Write;
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/input.ts");
-    let dir = std::env::temp_dir().join(format!("greent-node-input-{}", std::process::id()));
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tsc/node/{name}.ts"));
+    let dir = std::env::temp_dir().join(format!("greent-node-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut greent = Command::new(env!("CARGO_BIN_EXE_greent"));
     greent.current_dir(&dir).args(["--dir", "."]).arg(&file);
@@ -2064,7 +2075,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=68 {
+    for i in 1..=88 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2082,7 +2093,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=309 {
+    for i in 1..=339 {
         run(&format!("ts-flow-{i}"));
     }
 }

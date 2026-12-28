@@ -1,0 +1,41 @@
+a%20b [ ' ', 'a' ]
+url a%20b
+b64 YSBi
+up A B
+4 4 false 1.5
+5 2
+1 2 [ 1 ] 1
+42 false
+10
+{ a: 1, b: 2, n: { x: 1, y: 2, z: 'q' } } 3 q 1
+-x 1y
+{ meta: { id: 1, tag: 't' }, k: 2 }
+1
+2
+2 [ 3, 2 ] [ [ 'a', 'z' ], [ 'b', 'z' ] ]
+Map(2) { 'a' => 'ab', 'c' => 'c' } 2
+Map(2) { 'a' => 'a!', 'b' => 'b!' }
+Map(2) { 'a' => 'a!', 'b' => 'b!' }
+Map(2) { 'a' => 'a!', 'b' => 'b!' }
+Map(2) { 'a' => 'a!a!', 'b' => 'b!' }
+Map(2) { 'a' => 2, 'b' => 1 }
+[ 'a', 'a!', 'b', 'b!' ]
+big n [ 'small', 'm' ] 2 small-m
+1x
+1 z undefined
+{ css: { color: 'red', size: 2, bold: true } } 3
+8 a%20b 12 false
+JUMzJUE5JTIwYQ==!
+3a%20b
+3
+3.7
+[ '1?' ] 2? 3
+[ [ 1, 'a' ], [ 2, 'b' ] ] b { a: 1, b: 2 }
+[ 1, 2, 0 ]
+2
+[ { i: 0 }, { i: 1 } ]
+[ 1, 2, 'x' ]
+[ { i: 0, j: 1 }, { i: 1, j: 1 } ]
+3 3
+[ 'xx', 'yy' ]
+[ 'q' ]

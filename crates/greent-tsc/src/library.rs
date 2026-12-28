@@ -114,12 +114,30 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The array of a class that extends `Array<T>` in TypeScript.
+    pub(super) fn list_of(&self, ty: Ty) -> Option<(usize, Ty)> {
+        let Ty::Obj(mut c) = ty else { return None };
+        loop {
+            if self.classes[c].generic.as_ref().is_some_and(|g| g.0 == super::lists::LIST_OF) {
+                return self.field(c, "__l");
+            }
+            c = self.classes[c].parent?;
+        }
+    }
+
+    /// Whether class `c` has no member `name` itself.
+    pub(super) fn without(&self, c: usize, name: &str) -> bool {
+        let k = &self.classes[c];
+        self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
+    }
+
     /// What `flat(depth)` of an array of `elem` has in it.
     fn flat_elem(&mut self, elem: Ty, depth: f64) -> Option<Ty> {
         let members = |me: &Self, t: Ty| if let Ty::Union(u) = t { me.members(u) } else { vec![t] };
         let mut now = members(self, elem);
         let (mut seen, mut left) = (Vec::new(), depth);
-        while left > 0.0 && now.iter().any(|t| matches!(t, Ty::Arr(_))) {
+        let tuple = |me: &Self, t: &Ty| matches!(t, Ty::Obj(c) if me.is_tuple(*c));
+        while left > 0.0 && now.iter().any(|t| matches!(t, Ty::Arr(_)) || tuple(self, t)) {
             let mut next = Vec::new();
             for t in now {
                 match t {
@@ -129,6 +147,7 @@ impl<'a> Compiler<'a> {
                         seen.push(t);
                         next.extend(members(self, self.elem(k)));
                     }
+                    Ty::Obj(c) if self.is_tuple(c) => next.extend(self.classes[c].fields.iter().flat_map(|f| members(self, f.1))),
                     t => next.push(t),
                 }
             }
@@ -193,6 +212,24 @@ impl<'a> Compiler<'a> {
                 return self.search_missing(func, ty, name, &a.expr);
             }
         }
+        // `xs.map(f, x)`: `f` with `x` as its `this`.
+        let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");
+        if let (true, [f, this], false, false) = (calls, &args[..], spread, self.in_javascript) {
+            let expr = match super::strip(&f.expr) {
+                ast::Expr::Arrow(_) => {
+                    // Its value is not used.
+                    self.effect(func, &this.expr)?;
+                    f.expr.clone()
+                }
+                _ => {
+                    let bind = ast::MemberProp::Ident(ast::IdentName::new("bind".into(), c.span));
+                    let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: f.expr.clone(), prop: bind })));
+                    Box::new(ast::Expr::Call(ast::CallExpr { span: f.expr.span(), callee, args: vec![this.clone()], ..Default::default() }))
+                }
+            };
+            let c = ast::CallExpr { args: vec![ast::ExprOrSpread { spread: None, expr }], ..c.clone() };
+            return self.array_method(func, &c, k, name);
+        }
         match (method, args.len()) {
             ("push", 1) if !spread => return self.push(func, k, &args[0].expr),
             ("push", _) => {
@@ -238,6 +275,9 @@ impl<'a> Compiler<'a> {
                     let b = if self.is_list(got) {
                         let items = ast::Callee::Expr(Box::new(ident("__itemsOf", a.span())));
                         arg(ast::Expr::Call(ast::CallExpr { span: a.span(), callee: items, args: vec![a.clone()], ..Default::default() }))
+                    } else if self.list_of(got).is_some() {
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new("__l".into(), a.span()));
+                        arg(ast::Expr::Member(ast::MemberExpr { span: a.span(), obj: a.expr.clone(), prop }))
                     } else if matches!(got, Ty::Arr(_)) { a.clone() } else { arg(array_lit(std::slice::from_ref(a), a.span())) };
                     self.library_call(func, c.span, "__array_concat", ty, vec![b], None)?;
                 }
@@ -270,9 +310,24 @@ impl<'a> Compiler<'a> {
                 Ok(ty) => return Ok(ty),
                 Err(e) => e,
             };
-            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
             func.code.truncate(code);
             func.scopes.truncate(scopes);
+            // `{ if (c) return []; return "b"; }`: `return ["b"]`, if it is
+            // no array that is returned.
+            if let Some(f) = listed(&f.expr) {
+                if let Ok(got @ Ty::Arr(k)) = self.library_call(func, c.span, "__array_flatMap", ty, vec![arg(f)], None) {
+                    let of = match self.elem(k) {
+                        Ty::Union(u) => self.members(u),
+                        t => vec![t],
+                    };
+                    if !of.iter().any(|t| self.is_unknown(*t) || matches!(t, Ty::Arr(_) | Ty::Any)) {
+                        return Ok(got);
+                    }
+                }
+                func.code.truncate(code);
+                func.scopes.truncate(scopes);
+            }
+            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
             let call = |obj: ast::Expr, name: &str, args: Vec<ast::ExprOrSpread>| {
                 let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span));
                 let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(obj), prop })));
@@ -658,6 +713,8 @@ impl<'a> Compiler<'a> {
                 // 6 is an array or a tuple.
                 t if self.is_unknown(t) => {
                     let like: Vec<String> = ["RegExpMatchArray", super::lists::LIST].iter().filter_map(|n| self.class_ids.get(*n)).map(|&m| self.cname(m)).collect();
+                    let mut like = like;
+                    like.extend((0..self.classes.len()).filter(|&k| self.classes[k].generic.as_ref().is_some_and(|g| g.0 == super::lists::LIST_OF)).map(|k| self.cname(k)));
                     let matched = (!like.is_empty()).then(|| (like, func.temp(t)));
                     if let Some((_, x)) = &matched {
                         func.emit(&format!("local.tee {x}"));
@@ -674,7 +731,7 @@ impl<'a> Compiler<'a> {
                     let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| self.like_array(*m)).collect();
                     self.test_any(func, &arrays);
                 }
-                t => func.emit(&format!("drop\ni32.const {}", (self.like_array(t) || self.is_list(t)) as u8)),
+                t => func.emit(&format!("drop\ni32.const {}", (self.like_array(t) || self.is_list(t) || self.list_of(t).is_some()) as u8)),
             }
             return Ok(Some(Ty::Bool));
         }
@@ -729,6 +786,10 @@ impl<'a> Compiler<'a> {
         }
         let of = self.aside(func, &m.obj)?.0;
         let of = if self.loose_arrays(func) { self.non_nullish(of) } else { of };
+        let of = match (self.list_of(of), of) {
+            (Some((_, items)), Ty::Obj(c)) if self.without(c, "length") => items,
+            _ => of,
+        };
         Ok(matches!(of, Ty::Arr(k) if k >= super::typed::STORES.len()))
     }
 
@@ -864,4 +925,32 @@ fn flat_depth(args: &[ast::ExprOrSpread]) -> Option<f64> {
 pub(super) fn type_named(name: &str, span: Span) -> ast::TsType {
     let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
     ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None })
+}
+
+/// The function `f` with `return x` as `return [x]`, if it also has a
+/// `return []`; those that return an array as such stay.
+fn listed(f: &ast::Expr) -> Option<ast::Expr> {
+    #[derive(Default)]
+    struct Returns(bool, bool);
+    impl swc_ecma_visit::VisitMut for Returns {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            let Some(e) = &mut r.arg else { return };
+            match strip(e) {
+                ast::Expr::Array(a) => self.0 |= a.elems.is_empty(),
+                _ => {
+                    self.1 = true;
+                    **e = array_lit(&[arg((**e).clone())], r.span);
+                }
+            }
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let ast::Expr::Arrow(a) = strip(f) else { return None };
+    let mut a = a.clone();
+    let ast::ArrowFunctionBody::FunctionBody(b) = &mut *a.body else { return None };
+    let mut found = Returns::default();
+    swc_ecma_visit::VisitMutWith::visit_mut_with(b, &mut found);
+    (found.0 && found.1 && a.return_type.is_none()).then_some(ast::Expr::Arrow(a))
 }

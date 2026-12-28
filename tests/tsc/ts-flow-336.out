@@ -1,0 +1,52 @@
+4 undefined
+true x [ 'file' ]
+hello
+あ
+AbortError
+1 2
+ca978112 36 K5DkHnwMyOL3XAKRDDiZzEaLoxY=
+c.tar .gz ../c/d b .ts
+https://a.b/c?e=2&g=3#f [ 'e', 'g' ] /c
+4 あ 227
+aborted why
+true
+$1,234.50 1,234,567.891 1/1/1970
+AbortError
+AbortError The operation was aborted
+a 5
+a 1
+b 2
+a 3
+- 4
+- 5
+a m
+a n
+a i
+a t
+[ 3, 6, 9 ] undefined
+[ 1, 'x' ] undefined
+9
+undefined
+[ 1 ]
+[ 2, 'b' ]
+AbortError 0
+1
+2
+0
+true true <Buffer 01 02 03> 891568578
+incorrect header check Z_DATA_ERROR
+async
+null cb
+hello world
+101
+101
+[ 'a', 'b' ]
+[ 'A', 'B' ]
+1
+2
+a
+b
+1
+closed
+a 1
+1

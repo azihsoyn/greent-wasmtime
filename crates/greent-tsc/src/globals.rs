@@ -437,6 +437,10 @@ struct Aliases<'n> {
     of: HashMap<String, ast::Expr>,
     /// Variables that say whether the language has something.
     answers: HashMap<String, bool>,
+    /// In TypeScript, which says that the language has what is named.
+    typed: bool,
+    /// The classes of the file: `const B = Box` is another name for one too.
+    classes: HashSet<String>,
 }
 
 impl Aliases<'_> {
@@ -491,6 +495,10 @@ impl VisitMut for Aliases<'_> {
                             self.of.insert(i.sym.to_string(), ident(&n, i.span));
                         } else if let Some(m) = super::known::member(init, &declared) {
                             self.of.insert(i.sym.to_string(), m);
+                        } else if matches!(super::strip(init), ast::Expr::Ident(c) if self.classes.contains(&*c.sym)) {
+                            self.of.insert(i.sym.to_string(), at(init, i.span));
+                        } else if self.typed && matches!(super::strip(init), ast::Expr::Member(m) if self.has_members(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym != "prototype")) {
+                            self.of.insert(i.sym.to_string(), at(init, i.span));
                         } else if let Some(answer) = (super::known::Known { declared: &declared, answers: &self.answers, changed: false }).answer(init) {
                             self.answers.insert(i.sym.to_string(), answer);
                         }
@@ -521,6 +529,14 @@ fn at(e: &ast::Expr, span: Span) -> ast::Expr {
 struct Direct(HashMap<String, ast::Expr>);
 
 impl VisitMut for Direct {
+    // The names of members of types are expressions too.
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        p.type_ann.visit_mut_with(self);
+    }
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        m.params.visit_mut_with(self);
+        m.type_ann.visit_mut_with(self);
+    }
     fn visit_mut_var_decl(&mut self, d: &mut ast::VarDecl) {
         d.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if self.0.contains_key(&*i.sym)));
         d.visit_mut_children_with(self);
@@ -557,6 +573,7 @@ impl VisitMut for Direct {
 struct Apart {
     again: HashMap<String, usize>,
     made: usize,
+    typed: bool,
 }
 
 impl Apart {
@@ -565,7 +582,9 @@ impl Apart {
         for d in stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&v.decls) } else { None }).flatten() {
             if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
                 let builtin = |n: &str| ALIASED.contains(&n) && !self.again.contains_key(n);
-                let of_language = matches!(super::strip(init), ast::Expr::Ident(i) if builtin(&i.sym)) || super::known::member(init, &|n| self.again.contains_key(n)).is_some();
+                let of_language = matches!(super::strip(init), ast::Expr::Ident(i) if builtin(&i.sym)) || super::known::member(init, &|n| self.again.contains_key(n)).is_some()
+                    || self.typed && matches!(super::strip(init), ast::Expr::Member(m) if m.prop.is_ident() && matches!(&*m.obj, ast::Expr::Ident(i) if builtin(&i.sym)));
+                let of_language = of_language && !(self.typed && i.type_ann.is_some());
                 if of_language && self.again.contains_key(&*i.id.sym) {
                     names.push(i.id.sym.to_string());
                 }
@@ -608,8 +627,8 @@ impl VisitMut for Apart {
     }
 }
 
-/// `aliases` for a file of JavaScript before anything else looks at it.
-pub(super) fn aliases_in(module: &mut ast::Module) {
+/// The names that `module` exports.
+fn exported(module: &ast::Module) -> HashSet<String> {
     struct Exported(HashSet<String>);
     impl Visit for Exported {
         fn visit_export_decl(&mut self, e: &ast::ExportDecl) {
@@ -627,6 +646,73 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
     }
     let mut exported = Exported(HashSet::new());
     module.visit_with(&mut exported);
+    exported.0
+}
+
+/// The names of classes, and the names that types ask for with `typeof`.
+#[derive(Default)]
+struct Classes(HashSet<String>, HashSet<String>);
+
+impl Visit for Classes {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.0.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    fn visit_ts_type_query(&mut self, q: &ast::TsTypeQuery) {
+        if let ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(i)) = &q.expr_name {
+            self.1.insert(i.sym.to_string());
+        }
+    }
+}
+
+/// `const { sqrt } = Math` and `const log = console.log` in a file of
+/// TypeScript: each use is one of `Math.sqrt`. One with a type of its own
+/// keeps it.
+pub(super) fn aliases_typed(module: &mut ast::Module) {
+    let exported = exported(module);
+    struct Typed<'c>(&'c mut HashMap<String, usize>);
+    impl Visit for Typed<'_> {
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            if i.type_ann.is_some() {
+                *self.0.entry(i.id.sym.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let count = |module: &ast::Module| {
+        let mut counts = Counts::default();
+        module.visit_with(&mut counts);
+        module.visit_with(&mut Typed(&mut counts.0));
+        counts.0
+    };
+    let mut found = Aliases { counts: count(module), outside: Some(&exported), of: HashMap::new(), answers: HashMap::new(), typed: true, classes: HashSet::new() };
+    // `const { keys } = Object` as `const keys = Object.keys`, which has the
+    // name once.
+    module.visit_mut_with(&mut found);
+    found.of.clear();
+    // Two functions that each have a `const { floor } = Math`.
+    let mut again = count(module);
+    again.retain(|_, n| *n > 1);
+    module.visit_mut_with(&mut Apart { again, made: 0, typed: true });
+    found.counts = count(module);
+    let mut classes = Classes::default();
+    module.visit_with(&mut classes);
+    classes.0.retain(|n| found.counts.get(n) == Some(&1));
+    // `typeof B` and `B` in types are not looked at.
+    for n in classes.1 {
+        *found.counts.entry(n).or_default() += 1;
+    }
+    found.classes = classes.0;
+    while {
+        module.visit_mut_with(&mut found);
+        !found.of.is_empty()
+    } {
+        module.visit_mut_with(&mut Direct(std::mem::take(&mut found.of)));
+    }
+}
+
+/// `aliases` for a file of JavaScript before anything else looks at it.
+pub(super) fn aliases_in(module: &mut ast::Module) {
+    let exported = exported(module);
     let mut counts = Counts::default();
     module.visit_with(&mut counts);
     counts.0.retain(|_, n| *n > 1);
@@ -634,11 +720,11 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
     module.visit_mut_with(&mut Constant(assigned));
     if module.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
         let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut module.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
-        let mut apart = Apart { again: counts.0, made: 0 };
+        let mut apart = Apart { again: counts.0, made: 0, typed: false };
         stmts.visit_mut_with(&mut apart);
         module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
     }
-    aliases(std::slice::from_mut(module), Some(&exported.0));
+    aliases(std::slice::from_mut(module), Some(&exported));
 }
 
 fn aliases<N>(files: &mut [N], outside: Option<&HashSet<String>>)
@@ -648,7 +734,7 @@ where
 {
     let mut counts = Counts::default();
     files.iter().for_each(|f| f.visit_with(&mut counts));
-    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new() };
+    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new(), typed: false, classes: HashSet::new() };
     // One can say more about another.
     loop {
         let before = found.answers.len();

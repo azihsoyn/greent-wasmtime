@@ -62,10 +62,26 @@ pub(super) fn stored(m: &ast::Module, library: &dyn Fn(Span) -> bool) -> HashSet
 
 impl Compiler<'_> {
     /// Whether an adapter copies a `from` to give a `to`: both are the same
-    /// generic object type, and the first is one of `any`.
+    /// generic object type, and the first is one of `any`; or both are written
+    /// as `{ .. }` with the same fields, and one of the first is an `any`.
     pub(super) fn copied_instance(&self, from: Ty, to: Ty) -> bool {
         let (Ty::Obj(a), Ty::Obj(b)) = (from, to) else { return false };
         let (f, t) = (&self.classes[a], &self.classes[b]);
+        let shape = |c: &super::Class| matches!(c.object, Some(super::objects::Object::Shape(_))) && c.generic.is_none();
+        if shape(f) && shape(t) {
+            // `{ params: any; query: Query }` as `{ params: { id: string }; query: Query }`
+            let same = |(n, w): &(String, Ty)| match self.field(a, n) {
+                Some((_, g)) => g == *w || g.numeric() && w.numeric() || self.is_unknown(g) || self.copied_instance(g, *w),
+                None => false,
+            };
+            return a != b
+                && !self.is_tuple(a)
+                && !self.is_tuple(b)
+                && f.fields.len() == t.fields.len()
+                && t.fields.iter().all(same)
+                && !self.assignable(to, from)
+                && !t.fields.iter().any(|(n, _)| self.stored_fields.contains(n) || n.starts_with("get.") || n.starts_with("set."));
+        }
         let (Some((n, given)), Some((m, wanted))) = (&f.generic, &t.generic) else { return false };
         let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
         a != b

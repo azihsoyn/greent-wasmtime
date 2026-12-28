@@ -243,6 +243,20 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// After the right side of `a && b` or `a || b`: what it assigns has the
+    /// types that it has now wherever it is known that the side did run.
+    pub(super) fn note_right(&self, func: &mut Func, right: &ast::Expr) {
+        let mut rest = func.narrow.clone();
+        self.forget_in(func, &mut rest, right);
+        let assigned: State = func.narrow.iter().filter(|(k, _)| !rest.iter().any(|(r, _)| r == k)).cloned().collect();
+        let at = (right.span().lo.0, right.span().hi.0);
+        if assigned.is_empty() {
+            func.rights.remove(&at);
+        } else {
+            func.rights.insert(at, assigned);
+        }
+    }
+
     /// The key and declared type of a variable, `this`, or a field of one;
     /// of an assignment, those of what it assigns.
     pub(super) fn path(&self, func: &Func, e: &ast::Expr) -> Option<(String, Ty)> {
@@ -287,8 +301,11 @@ impl<'a> Compiler<'a> {
             }
             _ => return None,
         };
-        let (_, ty) = self.field(c, &name)?;
-        Some((format!("{key}.{name}"), ty))
+        match self.record_value(Ty::Obj(c)) {
+            // `r.a` of a `Record<string, string | undefined>`.
+            Some(v) if self.field(c, &name).is_none() && !self.in_javascript && !func.name.starts_with("__") => (matches!(v, Ty::Union(_)) && !self.is_unknown(v)).then(|| (format!("{key}.@{}", part(&name)), v)),
+            _ => Some((format!("{key}.{}", part(&name)), self.field(c, &name)?.1)),
+        }
     }
 
     /// The key of variable `k` in `o[k]`, if no other function assigns it.
@@ -489,6 +506,7 @@ impl<'a> Compiler<'a> {
             let mut all = so_far.to_vec();
             all.extend(self.narrow_more(func, l, negate, &all));
             self.forget_in(func, &mut all, r);
+            all.extend(func.rights.get(&(r.span().lo.0, r.span().hi.0)).into_iter().flatten().cloned());
             all.extend(self.narrow_more(func, r, negate, &all));
             all
         };
@@ -567,8 +585,16 @@ impl<'a> Compiler<'a> {
                 } else {
                     return self.one_string_less(func, b, negate, so_far).into_iter().collect();
                 };
-                let Some((key, kept)) = self.kept(func, x, so_far, &*keep) else { return Vec::new() };
-                vec![(key, self.union_of(kept))]
+                let mut all: Vec<(String, Ty)> = self.kept(func, x, so_far, &*keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect();
+                // `e instanceof Error && "status" in e`: `e.status` is an `unknown`.
+                if let (B::In, false, false, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, negate, self.in_javascript, strip(&b.left)) {
+                    let name = s.value.to_string_lossy();
+                    let class = |t: Ty| matches!(self.non_nullish(t), Ty::Obj(c) if self.classes[c].object.is_none() && self.record_value(Ty::Obj(c)).is_none() && self.field(c, &name).is_none());
+                    if let Some((key, _)) = self.known_path(func, so_far, x).filter(|(_, t)| class(*t)) {
+                        all.push((format!("{key}.{}", part(&name)), self.unknown()));
+                    }
+                }
+                all
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Array", "isArray") && c.args.len() == 1 && func.binding("Array").is_none() => {
                 let keep = |m: Ty| self.like_array(m) != negate;
@@ -591,7 +617,11 @@ impl<'a> Compiler<'a> {
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
-                self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect()
+                let mut all: Vec<(String, Ty)> = self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect();
+                if !func.held.is_empty() {
+                    all.extend(self.held_narrowings(func, x, negate, so_far));
+                }
+                all
             }
         }
     }
@@ -859,6 +889,19 @@ pub(super) fn keeps_elements(c: &ast::CallExpr) -> bool {
     matches!(&c.callee, ast::Callee::Expr(e) if matches!(strip(e), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if KEEP.contains(&&*p.sym)))
 }
 
+/// Whether `body` assigns one of these variables.
+pub(super) fn assigns(body: &ast::Stmt, names: &[String]) -> bool {
+    let mut a = Assigned::default();
+    body.visit_with(&mut a);
+    names.iter().any(|n| a.vars.contains(n))
+}
+
+/// The name of a member in a path, which has a `.` between its parts.
+pub(super) fn part(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains('.') { name.replace('.', "\u{1}").into() } else { name.into() }
+}
+
 fn forget_field(all: &mut State, name: &str) {
-    all.retain(|(k, _)| !k.split('.').skip(1).any(|f| f == name));
+    let name = part(name);
+    all.retain(|(k, _)| !k.split('.').skip(1).any(|f| f.strip_prefix('@').unwrap_or(f) == name));
 }

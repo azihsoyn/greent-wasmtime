@@ -12,7 +12,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith};
 use super::objects::prop_name;
 use super::records::{arg, ident};
 
-const ERRORS: [&str; 6] = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError"];
+pub(super) const ERRORS: [&str; 6] = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError"];
 
 struct Fields<'n> {
     own: &'n HashSet<String>,

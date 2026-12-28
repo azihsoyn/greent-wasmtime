@@ -1,0 +1,11 @@
+ONE
+TWO
+
+open number
+finish 6
+[ 'ONE', 'TWO', 'three', '' ]
+ENOENT ENOENT: no such file or directory, open 'none.txt'
+close true
+ANN
+last
+after

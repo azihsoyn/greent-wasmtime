@@ -243,7 +243,7 @@ impl<'a> Compiler<'a> {
             return false;
         }
         let Some(name) = name else { return !self.has_elements(Ty::Obj(c)) };
-        self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
+        self.without(c, name)
     }
 
     /// The object on the stack, of type `ty`, before its member `prop` is
@@ -251,6 +251,18 @@ impl<'a> Compiler<'a> {
     /// member becomes an `any`.
     pub(super) fn holder(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty, prop: &ast::MemberProp, sets: bool) -> R<Ty> {
         let span = right_span(of);
+        if let (Some((i, items)), Ty::Obj(c)) = (self.list_of(ty), ty) {
+            // What the class does not have itself is that of its array.
+            let own = match prop {
+                ast::MemberProp::Ident(p) => !self.without(c, &p.sym),
+                ast::MemberProp::PrivateName(_) => true,
+                ast::MemberProp::Computed(_) => field(prop).is_some_and(|n| n.starts_with('@') || !self.without(c, &n)),
+            };
+            if !own {
+                func.emit(&self.get_field(c, i));
+                return Ok(items);
+            }
+        }
         if !self.loose_arrays(func) {
             return Ok(ty);
         }
@@ -726,10 +738,15 @@ impl<'a> Compiler<'a> {
                     self.piece_return(&mut func, ty)?;
                 }
                 Some((_, sig)) if sig.infer => func.emit("unreachable"),
-                Some((f, sig)) => {
+                Some((f, mut sig)) => {
                     func.emit("local.get $p_x\nref.cast (ref null $CL)");
                     self.bind_local(&mut func, "%f", Ty::Fn(f));
-                    let args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    // Such a call says nothing of `this`.
+                    let this = sig.this.then(|| sig.params.remove(0));
+                    let mut args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    if this.is_some() {
+                        args.insert(0, arg(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: DUMMY_SP }))));
+                    }
                     let ty = self.call(&mut func, &call(ident("%f"), args))?;
                     self.piece_return(&mut func, ty)?;
                 }
@@ -1224,7 +1241,8 @@ impl<'a> Compiler<'a> {
             if self.has_closures() {
                 out.push_str("(if (ref.test (ref $CL) (local.get $x)) (then\n");
                 let of = "(struct.get $CL 1 (ref.cast (ref $CL) (local.get $x)))";
-                let types = self.fn_types.borrow().len();
+                // Of a type that is met after them, there is no value.
+                let types = (0..self.fn_types.borrow().len()).take_while(|f| d.calls_made.contains(&(*n, Some(*f)))).count();
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
             }

@@ -102,7 +102,7 @@ fn emitters(m: &mut ast::Module) {
 /// `process.stdin`, and what `node:fs` has for streams, as imports of modules
 /// of their own, so that only programs that use them hold the code for them.
 fn streams(m: &mut ast::Module, script: bool) {
-    const FILES: [&str; 2] = ["createReadStream", "ReadStream"];
+    const FILES: [&str; 4] = ["createReadStream", "ReadStream", "createWriteStream", "WriteStream"];
     const INPUT: &str = "__stdin$";
     const OF_FS: &str = "__files$";
     const EXITS: &str = "__exits$";
@@ -384,11 +384,21 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "greent:exits" => include_str!("node/exits.ts"),
         "greent:files" => include_str!("node/files.ts"),
         "greent:streams" => include_str!("node/streams.ts"),
+        "stream" => include_str!("node/stream.ts"),
+        "stream/promises" => include_str!("node/stream_promises.ts"),
         "crypto" => include_str!("node/crypto.ts"),
+        "async_hooks" => include_str!("node/async_hooks.ts"),
+        "string_decoder" => include_str!("node/string_decoder.ts"),
+        "zlib" => include_str!("node/zlib_streams.ts"),
+        "greent:zlib" => include_str!("node/zlib.ts"),
         "child_process" => include_str!("node/child_process.ts"),
         _ => return None,
     })
 }
+
+/// What is in the text of programs that need all of `node:stream` for
+/// `process.stdin` and files.
+const STREAMS: [&str; 11] = ["createG", "createDeflate", "createInflate", "createUnzip", "node:stream", "\"stream", "'stream", ".pipe(", "createReadStream", "createWriteStream", "readable"];
 
 struct Joiner<'a> {
     cm: &'a SourceMap,
@@ -415,8 +425,16 @@ struct Joiner<'a> {
     /// The files of CommonJS that run when a function first requires them.
     lazy: HashSet<PathBuf>,
     later: std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>,
+    /// Whether a file of the program uses streams in ways that need
+    /// `node:stream`, and whether one had been given less by then.
+    streams: &'a std::cell::Cell<bool>,
+    small: &'a std::cell::Cell<bool>,
     /// Whether there is a `%j`, which `console.log` writes as JSON.
     formats_json: std::cell::Cell<bool>,
+    /// Whether there is a `new Proxy` in TypeScript.
+    proxies: std::cell::Cell<bool>,
+    /// Whether it uses `node:async_hooks`.
+    contexts: std::cell::Cell<bool>,
     bigints: std::cell::RefCell<super::bigint::Used>,
 }
 
@@ -444,10 +462,14 @@ pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Lo
     let (mut whole, mut lazy) = (HashSet::new(), HashSet::new());
     let bundles = super::bundles::Bundles::new(load);
     let load: Load = &|path| bundles.read(path);
+    let (streams, small) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
     loop {
         let known = (whole.len(), lazy.len());
         let (more, later): (std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>) = Default::default();
-        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()));
+        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small));
+        if streams.get() && small.replace(false) {
+            continue;
+        }
         whole.extend(more.take());
         lazy.extend(later.take());
         if done.is_ok() || (whole.len(), lazy.len()) == known {
@@ -462,8 +484,8 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// `join`, with the files of CommonJS whose exports are used as one value, and
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
-fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special) -> R<Joined> {
-    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -502,6 +524,9 @@ impl Joiner<'_> {
         if name != "library.ts" && source.contains("%j") {
             self.formats_json.set(true);
         }
+        if name != "library.ts" && !name.starts_with("node:") && STREAMS.iter().any(|s| source.contains(s)) {
+            self.streams.set(true);
+        }
         let javascript = super::untyped::is_javascript(name);
         let has_bare = source.contains("Object.create(null)");
         let text = (name != "library.ts" && !name.starts_with("node:") && source.contains("extends")).then(|| source.clone());
@@ -534,12 +559,21 @@ impl Joiner<'_> {
             if name != "library.ts" && !name.starts_with("node:") {
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::typeofs(&mut module);
+                super::instantiated::rewrite(&mut module);
+                let mut typed = super::typed_proxies::Typed::default();
+                module.visit_mut_with(&mut typed);
+                if typed.any {
+                    self.proxies.set(true);
+                }
+                super::lists::typed(&mut module);
+                super::globals::aliases_typed(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
                 if !javascript {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
                     module.visit_mut_with(&mut super::own_name::Satisfied);
                     module.visit_mut_with(&mut super::type_maps::NoInfer);
+                    super::generic_members::name_results(&mut module.body);
                     module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
                     module.visit_mut_with(&mut super::resume::FromAsync);
@@ -588,7 +622,8 @@ impl Joiner<'_> {
             module.visit_with(&mut *self.functions.borrow_mut());
             if !javascript {
                 // Before types of functions leave them.
-                module.visit_mut_with(&mut super::queries::Queries::locals());
+                let mut queries = super::queries::Queries::locals(&module);
+                module.visit_mut_with(&mut queries);
             }
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
@@ -932,7 +967,18 @@ impl Joiner<'_> {
     /// One of the modules in `node/`.
     fn built_in(&mut self, spec: &str) -> R<Option<usize>> {
         let name = spec.strip_prefix("node:").unwrap_or(spec);
-        let Some(source) = node_module(spec) else { return Ok(None) };
+        let Some(mut source) = node_module(spec) else { return Ok(None) };
+        if name == "async_hooks" {
+            self.contexts.set(true);
+        }
+        if name == "greent:streams" && !self.streams.get() {
+            source = include_str!("node/stdin_stream.ts");
+            self.small.set(true);
+        }
+        if name == "zlib" && !self.streams.get() {
+            source = include_str!("node/zlib.ts");
+            self.small.set(true);
+        }
         // No file has this path.
         let path = PathBuf::from(format!("node:{name}"));
         if let Some(id) = self.ids.get(&(self.of, path.clone())) {
@@ -1311,6 +1357,12 @@ impl Joiner<'_> {
         }
         let mut wanted: HashSet<String> = HashSet::new();
         let mut library_text = LIBRARY.to_string();
+        if self.proxies.get() {
+            library_text = library_text.replace("//%y ", "");
+        }
+        if self.contexts.get() {
+            library_text = library_text.replace("//%K ", "");
+        }
         if self.formats_json.get() {
             let none = "function __formatJson(x: unknown): string {";
             library_text = library_text.replacen(none, &format!("{none} if (true) return __JSON_stringify(x) ?? \"undefined\";"), 1);
@@ -1565,7 +1617,10 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }
         if wanted.contains(super::lists::LIST) {
-            library_text = library_text.replace("//%l ", "") + include_str!("list.ts");
+            library_text = library_text.replace("//%l ", "").replace("//%M ", "") + include_str!("list.ts");
+        }
+        if wanted.contains(super::lists::LIST_OF) {
+            library_text = library_text.replace("//%L ", "").replace("//%M ", "") + include_str!("list_of.ts");
         }
         if super::intl::wanted(&wanted) {
             let text = include_str!("intl.ts");
@@ -1617,6 +1672,15 @@ impl Joiner<'_> {
         for name in hides {
             let new = format!("{name}%static");
             body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&name, &new)));
+            // What the library asks the classes that are values.
+            for (names, uses, _, item) in &mut items {
+                if with_setters.contains(&name) && names.iter().any(|n| super::class_values::ASKED.contains(&n.as_str())) {
+                    item.visit_mut_with(&mut super::nested::Global(&name, &new));
+                    if uses.remove(&name) {
+                        uses.insert(new.clone());
+                    }
+                }
+            }
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }
@@ -1630,6 +1694,9 @@ impl Joiner<'_> {
             }
         }
         let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, ..Needs::default() };
+        if self.proxies.get() {
+            needs.start.insert("ProxyHandler".into());
+        }
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());

@@ -1,0 +1,31 @@
+[ [ 'util' ], [ 'core', 'net' ], [ 'ui' ], [ 'app' ], [ 'tests' ] ]
+util   70c04f 10ms
+core   0e42a7 30ms
+net    39ce44 20ms
+ui     18ad6f 20ms
+app    930821 40ms
+tests  430763 10ms
+util   70c04f 10ms
+core   0e42a7 30ms
+net    TypeError: net does not compile
+ui     18ad6f 20ms
+app    waits for net
+tests  waits for app
+cycle: a -> b -> c -> a
+true no target zz
+[
+  [ 'k0', { n: 100 } ],
+  [ 'k1', { n: 100 } ],
+  [ 'k2', { n: 100 } ],
+  [ 'k3', { n: 100 } ],
+  [ 'k4', { n: 100 } ]
+] 200
+true false
+5 { n: 1, tags: [ 'new' ] } true
+src/*.ts             src/a.ts
+src/**.ts            src/a.ts src/b/c.ts src/b/c.test.ts
+**/*.{test.ts,md}    src/b/c.test.ts docs/x1.md docs/xy.md
+docs/x[0-9].md       docs/x1.md
+docs/x[!0-9].md      docs/xy.md
+?????*               README.md
+{"all":{"total":20000,"p50":128,"p99":512},"parts":[128,256,512,512]}

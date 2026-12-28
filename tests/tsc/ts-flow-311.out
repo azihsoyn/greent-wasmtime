@@ -1,0 +1,45 @@
+1
+1
+3
+{ '1': 2, '3': 4 }
+2
+{ '10': 11, '20': 21 } Map(2) { 10 => 11, 20 => 21 }
+{ '1': 'a', '2': 'b' } { '1': 'a1', '2': 'b2' }
+abc abc abc
+abc abc abc
+P1 P1 P1! P1 P1,P1
+1,2 1,2 1,2!
+[object Map] [object Set] 1,2,3 null
+D D: x
+Declined Declined: x true
+[ 'a', 'b', 'c' ] true
+[ 'a', 'b' ] b
+255 255 255-255 FF
+true 2
+1
+7 3
+B K
+Dee: x Dee true
+true 1
+true 1
+2 3
+2 3
+0
+0
+0
+0
+0
+1
+2
+3
+false undefined
+9
+2
+2
+undefined 2
+true
+[ 'a' ]
+[ 'a' ]
+[ 'a', 'b' ]
+[ 'c' ] true
+true 1
