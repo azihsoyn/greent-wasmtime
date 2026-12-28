@@ -301,6 +301,9 @@ impl<'a> Compiler<'a> {
             }
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
             env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
+            if !self.names_fit(m.type_params.as_deref(), &env) {
+                continue;
+            }
             self.type_env.borrow_mut().push(env);
             let ty = self.ts_signature(&m.params, &ret.type_ann);
             self.type_env.borrow_mut().pop();

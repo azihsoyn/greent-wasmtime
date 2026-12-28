@@ -1692,7 +1692,7 @@ impl<'a> Compiler<'a> {
         let mut hint = if what == "keys" { Ty::Str } else { elem };
         if what == "entries" {
             let of = |i: usize, ty| Member { name: i.to_string(), ty, literals: Vec::new(), strings: Vec::new(), given: false };
-            hint = self.shape(c.span, vec![of(0, Ty::Str), of(1, elem)])?;
+            hint = self.tuple_shape(c.span, vec![of(0, Ty::Str), of(1, elem)])?;
         }
         let elems = fields.iter().map(|(name, _)| {
             let value = dot(ident(&of, c.span), name, c.span);
@@ -2129,6 +2129,12 @@ impl<'a> Compiler<'a> {
                     } else {
                         m.ty = self.non_nullish_undefined(m.ty);
                     }
+                }
+                if matches!(of, Ty::Obj(c) if self.is_tuple(c)) {
+                    if name == "Partial" {
+                        all.iter_mut().for_each(|m| m.literals = vec![super::objects::LEFT_OUT.into()]);
+                    }
+                    return self.tuple_shape(span, all);
                 }
                 self.shape(span, all)
             }

@@ -382,11 +382,64 @@ impl Visit for Stored {
 
 /// Whether making the class once is the same as making it each time.
 fn once(c: &ast::Class, stored: &HashSet<String>) -> bool {
-    let constant = |value: Option<&ast::Expr>, name: Option<String>| matches!(value, Some(ast::Expr::Lit(_))) && name.is_some_and(|n| !stored.contains(&n));
+    let constant = |value: Option<&ast::Expr>, name: Option<String>| matches!(value, Some(ast::Expr::Lit(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_))) && name.is_some_and(|n| !stored.contains(&n));
     matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
         && c.body.iter().all(|m| match m {
             ast::ClassMember::ClassProp(p) if p.is_static => constant(p.value.as_deref(), super::objects::prop_name(&p.key)),
             ast::ClassMember::PrivateProp(p) if p.is_static => constant(p.value.as_deref(), Some(p.key.name.to_string())),
+            ast::ClassMember::StaticBlock(_) => false,
+            _ => true,
+        })
+}
+
+/// Whether a class whose block runs once, at the top level, can be made
+/// before that: what its static fields begin with does nothing else.
+fn once_here(c: &ast::Class, name: &str) -> bool {
+    struct Does(bool);
+    impl Visit for Does {
+        fn visit_call_expr(&mut self, _: &ast::CallExpr) {
+            self.0 = true;
+        }
+        fn visit_tagged_tpl(&mut self, _: &ast::TaggedTpl) {
+            self.0 = true;
+        }
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+            self.0 |= !matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array"));
+            n.visit_children_with(self);
+        }
+    }
+    // `static readonly zero = new Vec(0, 0)`, if the constructor only stores.
+    let plain = !c.body.iter().any(|m| match m {
+        ast::ClassMember::Constructor(k) => {
+            let mut does = Does(false);
+            k.visit_with(&mut does);
+            does.0
+        }
+        ast::ClassMember::ClassProp(p) if !p.is_static => {
+            let mut does = Does(false);
+            p.value.visit_with(&mut does);
+            does.0
+        }
+        ast::ClassMember::PrivateProp(p) if !p.is_static => {
+            let mut does = Does(false);
+            p.value.visit_with(&mut does);
+            does.0
+        }
+        _ => false,
+    });
+    let quiet = |value: Option<&ast::Expr>| {
+        let of_own = matches!(value, Some(ast::Expr::New(n)) if plain && c.super_class.is_none() && matches!(&*n.callee, ast::Expr::Ident(i) if *i.sym == *name) && n.args.iter().flatten().all(|a| matches!(&*a.expr, ast::Expr::Lit(_))));
+        let mut does = Does(false);
+        value.into_iter().for_each(|v| v.visit_with(&mut does));
+        of_own || !does.0
+    };
+    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+        && c.body.iter().all(|m| match m {
+            ast::ClassMember::ClassProp(p) if p.is_static => quiet(p.value.as_deref()),
+            ast::ClassMember::PrivateProp(p) if p.is_static => quiet(p.value.as_deref()),
             ast::ClassMember::StaticBlock(_) => false,
             _ => true,
         })
@@ -615,13 +668,21 @@ struct Lift {
     changed: HashSet<String>,
     /// The classes at the top level of a TypeScript file.
     tops: HashMap<String, ast::Class>,
+    /// Whether what is visited can run more than once.
+    again: bool,
 }
 
 impl Lift {
     fn within(&mut self, names: HashSet<String>, n: &mut impl VisitMutWith<Self>) {
         self.around.push(names);
-        n.visit_mut_children_with(self);
+        self.repeated(n);
         self.around.pop();
+    }
+
+    fn repeated(&mut self, n: &mut impl VisitMutWith<Self>) {
+        let before = std::mem::replace(&mut self.again, true);
+        n.visit_mut_children_with(self);
+        self.again = before;
     }
 
     /// Declares the classes that are values before the statement they are in.
@@ -659,13 +720,24 @@ impl Lift {
         }
         let mut found: Vec<(String, u32, HashSet<String>)> = Vec::new();
         let mut stored = Stored::default();
+        // The functions with signatures of their own go out with these.
+        let over: HashSet<String> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some(f) } else { None }).filter(|f| !self.javascript && f.function.body.is_none()).map(|f| f.ident.sym.to_string()).collect();
+        let javascript = self.javascript;
+        let function = |d: &ast::Decl| match d {
+            ast::Decl::Fn(f) if over.contains(&*f.ident.sym) => {
+                let mut this = This(false);
+                f.function.visit_children_with(&mut this);
+                (!this.0).then(|| (f.ident.sym.to_string(), f.function.span.lo.0))
+            }
+            d => generic(d, javascript),
+        };
         for s in stmts.iter() {
             let ast::Stmt::Decl(d) = s else { continue };
-            let Some((name, at)) = type_of(d).or_else(|| generic(d, self.javascript)) else { continue };
+            let Some((name, at)) = type_of(d).or_else(|| function(d)) else { continue };
             if found.is_empty() {
                 stmts.visit_with(&mut stored);
             }
-            if !matches!(d, ast::Decl::Class(c) if !once(&c.class, &stored.0)) {
+            if !matches!(d, ast::Decl::Class(c) if !once(&c.class, &stored.0) && (self.again || self.javascript || !once_here(&c.class, &c.ident.sym))) {
                 let mut own = Bound::default();
                 match d {
                     ast::Decl::TsInterface(i) => i.type_params.visit_with(&mut own),
@@ -681,9 +753,26 @@ impl Lift {
             let all: HashSet<String> = found.iter().map(|f| f.0.clone()).collect();
             let before = found.len();
             found.retain(|(_, _, uses)| !uses.iter().any(|n| !all.contains(n) && self.around.iter().any(|a| a.contains(n))));
+            let whole = |n: &String| !over.contains(n) || stmts.iter().filter(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if *f.ident.sym == **n)).count() == found.iter().filter(|f| f.0 == *n).count();
+            let broken: HashSet<String> = all.iter().filter(|n| !whole(n)).cloned().collect();
+            found.retain(|f| !broken.contains(&f.0));
             if found.len() == before {
                 break;
             }
+        }
+        // `type V = typeof m extends Map<any, infer X> ? X : never` of a
+        // variable `m` of the function: the type itself, wherever it is named.
+        for i in 0..stmts.len() {
+            let ast::Stmt::Decl(ast::Decl::TsTypeAlias(t)) = &stmts[i] else { continue };
+            let name = t.id.sym.to_string();
+            let mut free = Free::default();
+            t.type_ann.visit_with(&mut free);
+            if self.javascript || t.type_params.is_some() || free.names.contains(&name) || found.iter().any(|f| f.1 == t.id.span.lo.0 || f.0 == name) {
+                continue;
+            }
+            let (span, body) = (t.span, t.type_ann.clone());
+            stmts[i] = ast::Stmt::Empty(ast::EmptyStmt { span });
+            stmts.visit_mut_with(&mut super::type_maps::Put([(name, &*body)].into()));
         }
         for (name, at, _) in &found {
             let new = format!("{name}%{at}");
@@ -695,11 +784,16 @@ impl Lift {
         }
         let mut classes = Vec::new();
         stmts.retain(|s| {
-            let out = matches!(s, ast::Stmt::Decl(d) if type_of(d).or_else(|| generic(d, self.javascript)).is_some_and(|(_, at)| found.iter().any(|f| f.1 == at)));
+            let out = matches!(s, ast::Stmt::Decl(d) if {
+                // Its name is another one by now.
+                let at = if let ast::Decl::Fn(f) = d { Some(f.function.span.lo.0) } else { type_of(d).map(|t| t.1) };
+                found.iter().any(|f| Some(f.1) == at)
+            });
             if out {
                 classes.push(s.clone());
             }
-            !out
+            // One that uses the variables around it is only called as it is.
+            !out && !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if f.function.body.is_none() && !javascript)
         });
         // They can have classes in their methods.
         let around = std::mem::take(&mut self.around);
@@ -713,6 +807,21 @@ impl Lift {
 }
 
 impl VisitMut for Lift {
+    fn visit_mut_for_stmt(&mut self, f: &mut ast::ForStmt) {
+        self.repeated(f);
+    }
+    fn visit_mut_for_of_stmt(&mut self, f: &mut ast::ForOfStmt) {
+        self.repeated(f);
+    }
+    fn visit_mut_for_in_stmt(&mut self, f: &mut ast::ForInStmt) {
+        self.repeated(f);
+    }
+    fn visit_mut_while_stmt(&mut self, w: &mut ast::WhileStmt) {
+        self.repeated(w);
+    }
+    fn visit_mut_do_while_stmt(&mut self, w: &mut ast::DoWhileStmt) {
+        self.repeated(w);
+    }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         self.within(bound(f), f);
     }
@@ -1272,7 +1381,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
+    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), again: false, changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();

@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::desugar::shown_type;
-use super::strip_ts;
+use super::{strip_ts, Compiler, Func};
 
 enum Shown {
     Type(ast::TsType),
@@ -21,6 +21,8 @@ pub(super) struct Queries {
     depth: usize,
     /// The constants whose whole type is asked for.
     asked: HashSet<String>,
+    /// The generic classes.
+    generic: HashSet<String>,
 }
 
 fn union(span: Span, types: Vec<ast::TsType>) -> ast::TsType {
@@ -115,8 +117,8 @@ impl Queries {
     }
 
     /// For what functions and blocks declare.
-    pub(super) fn locals() -> Self {
-        Self { top: HashMap::new(), depth: 0, asked: HashSet::new() }
+    pub(super) fn locals(m: &ast::Module) -> Self {
+        Self { top: HashMap::new(), depth: 0, asked: HashSet::new(), generic: generic(m) }
     }
 
     pub(super) fn new(m: &ast::Module) -> Self {
@@ -129,7 +131,7 @@ impl Queries {
             };
             top.extend(shown(d).into_iter().filter_map(|(n, s)| Some((n, s?))));
         }
-        Self { top, depth: 0, asked: HashSet::new() }
+        Self { top, depth: 0, asked: HashSet::new(), generic: generic(m) }
     }
 
     /// `const c = { ... } as const` with `typeof c` somewhere: its own type
@@ -245,6 +247,26 @@ impl Queries {
                     }));
                 }
                 Some(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members }))
+            }
+            // `new Set(["a", "b"])`: its text does not say of what.
+            ast::Expr::New(n) if n.type_args.is_none() => {
+                let ast::Expr::Ident(c) = &*n.callee else { return None };
+                if self.generic.contains(&*c.sym) {
+                    return None;
+                }
+                let args = match (&*c.sym, n.args.as_deref()) {
+                    ("Set" | "Map", Some([a])) if a.spread.is_none() => match self.of_value(&a.expr, fixed)? {
+                        ast::TsType::TsArrayType(a) if &*c.sym == "Set" => vec![a.elem_type],
+                        ast::TsType::TsTupleType(t) if &*c.sym == "Set" && !t.elem_types.is_empty() => {
+                            vec![Box::new(union(span, t.elem_types.into_iter().map(|e| *e.ty).collect()))]
+                        }
+                        _ => return None,
+                    },
+                    ("Set" | "Map" | "WeakSet" | "WeakMap" | "Array", _) => return None,
+                    _ => return shown_type(e),
+                };
+                let type_params = Some(Box::new(ast::TsTypeParamInstantiation { span, params: args }));
+                Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(c.clone()), type_params }))
             }
             e => shown_type(e),
         }
@@ -363,5 +385,66 @@ impl VisitMut for Queries {
                 self.depth -= 1;
             }
         }
+    }
+}
+
+fn generic(m: &ast::Module) -> HashSet<String> {
+    #[derive(Default)]
+    struct Classes(HashSet<String>);
+    impl Visit for Classes {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            if c.class.type_params.is_some() {
+                self.0.insert(c.ident.sym.to_string());
+            }
+            c.class.visit_with(self);
+        }
+    }
+    let mut classes = Classes::default();
+    m.visit_with(&mut classes);
+    classes.0
+}
+
+/// The names that are left in a `typeof x`.
+pub(super) fn queried(m: &ast::Module) -> HashSet<String> {
+    #[derive(Default)]
+    struct Names(HashSet<String>);
+    impl Visit for Names {
+        fn visit_ts_type_query(&mut self, q: &ast::TsTypeQuery) {
+            if let ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(i)) = &q.expr_name {
+                self.0.insert(i.sym.to_string());
+            }
+        }
+    }
+    let mut names = Names::default();
+    m.visit_with(&mut names);
+    names.0
+}
+
+impl Compiler<'_> {
+    /// `f` where the types can name the variables that `func` has here, as in
+    /// `x as (typeof y)[]`. The others are those of the functions around it.
+    pub(super) fn with_queried<T>(&mut self, func: &mut Func, f: impl FnOnce(&mut Self, &mut Func) -> T) -> T {
+        let known: Vec<(String, super::Ty)> = self.queried.iter().filter_map(|n| Some((format!("%typeof {n}"), func.binding(n)?.1))).collect();
+        if known.is_empty() {
+            return f(self, func);
+        }
+        // Into the same one, as `literal_env` goes by their number.
+        let new = self.type_env.borrow().is_empty();
+        if new {
+            self.type_env.borrow_mut().push(Default::default());
+        }
+        let at = self.type_env.borrow().len() - 1;
+        let before: Vec<(String, Option<super::Ty>)> = known.into_iter().map(|(n, t)| (n.clone(), self.type_env.borrow_mut()[at].insert(n, t))).collect();
+        let r = f(self, func);
+        for (n, t) in before {
+            match t {
+                Some(t) => self.type_env.borrow_mut()[at].insert(n, t),
+                None => self.type_env.borrow_mut()[at].remove(&n),
+            };
+        }
+        if new {
+            self.type_env.borrow_mut().pop();
+        }
+        r
     }
 }

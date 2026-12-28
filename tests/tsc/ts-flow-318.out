@@ -1,0 +1,71 @@
+4
+8
+{ ok: true, v: 8 }
+a! bc
+a! bc
+1
+2
+8
+3 7 4
+1
+closed
+1
+closed
+1
+closed
+1
+closed
+4
+v0
+v1
+bye
+end
+1
+end
+Error: e1
+0
+0
+1
+q! rs
+q!
+q!
+q!
+q!
+q!
+0
+q!
+0
+x1,q3
+[ { x: 5, y: 10 }, [ 'k1', 'k5', 'k3' ] ]
+[ 1, 1 ] [ 'a', 'a' ]
+[ [ 'a', 1 ] ]
+[ [ 'b', 2 ] ]
+3
+1
+1
+1
+2
+tr 1
+tr 1
+2
+3
+2 2 3
+3
+3 3
+no undefined
+no undefined
+2 3
+2 10
+1
+2
+AB
+tr
+tr
+tr
+tr
+a
+b
+z 1
+13 mono [ 'editor.fontSize', 'editor.font' ]
+2 { 'a.b': { 'c.d': [ 1, 2 ] } }
+b

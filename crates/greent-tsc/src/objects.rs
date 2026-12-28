@@ -28,7 +28,11 @@ const LITERAL: char = '\u{2}';
 const KIND: &str = "%kind";
 /// Among the literals of a tuple's element: it can be left out. Those of
 /// types start with `s`, `n` or `b`.
-const LEFT_OUT: &str = "?";
+pub(super) const LEFT_OUT: &str = "?";
+
+/// How the name of the shape of `{ 0: string; 1: string }` begins, which is no
+/// tuple.
+pub(super) const NUMBERED: &str = "{#";
 
 /// What declares an object type.
 #[derive(Clone)]
@@ -110,8 +114,7 @@ pub(super) fn prop_name(k: &ast::PropName) -> Option<String> {
         ast::PropName::Ident(i) => Some(i.sym.to_string()),
         ast::PropName::Str(s) => {
             let s = s.value.to_string_lossy().into_owned();
-            // `.` is between the parts of a narrowed path.
-            (!s.is_empty() && !s.contains(|c: char| c == '.' || c.is_control())).then_some(s)
+            (!s.is_empty() && !s.contains(|c: char| c.is_control())).then_some(s)
         }
         ast::PropName::Num(n) if n.value >= 0.0 && n.value.fract() == 0.0 => Some(n.value.to_string()),
         _ => None,
@@ -271,7 +274,7 @@ impl<'a> Compiler<'a> {
         if members.is_empty() {
             return self.tuple_of(t.span, &[]);
         }
-        self.shape(t.span, members)
+        self.tuple_shape(t.span, members)
     }
 
     /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
@@ -327,7 +330,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
-        matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m))
+        matches!(&self.classes[c].object, Some(Object::Shape(m)) if tuple_members(m)) && !self.classes[c].name.starts_with("numbered__c")
     }
 
     /// How many elements a tuple of type `c` has at least: those before the
@@ -818,9 +821,19 @@ impl<'a> Compiler<'a> {
         self.shape_with(span, members, &HashSet::new())
     }
 
+    /// The type of a tuple, whose members have the names `0`, `1`, ...
+    pub(super) fn tuple_shape(&self, span: Span, members: Vec<Member>) -> R<Ty> {
+        self.shape_named("{", span, members, &HashSet::new())
+    }
+
     /// The same, where the methods in `chained` return the object itself.
     fn shape_with(&self, span: Span, members: Vec<Member>, chained: &HashSet<String>) -> R<Ty> {
-        let mut name = String::from("{");
+        let begins = if tuple_members(&members) { NUMBERED } else { "{" };
+        self.shape_named(begins, span, members, chained)
+    }
+
+    fn shape_named(&self, begins: &str, span: Span, members: Vec<Member>, chained: &HashSet<String>) -> R<Ty> {
+        let mut name = String::from(begins);
         let mut keys = Vec::new();
         for m in &members {
             name.push(FIELD);
@@ -2560,7 +2573,7 @@ impl<'a> Compiler<'a> {
                     members.push(m);
                 }
             }
-            let wide = self.shape(span, members)?;
+            let wide = if self.is_tuple(to) { self.tuple_shape(span, members)? } else { self.shape(span, members)? };
             let (got, arm) = of(self, func, k, Some(wide))?;
             let before = std::mem::replace(&mut func.code, arm);
             self.coerce(func, span, Ty::Obj(to), got)?;

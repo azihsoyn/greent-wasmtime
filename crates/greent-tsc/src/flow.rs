@@ -495,6 +495,12 @@ impl<'a> Compiler<'a> {
         if items.iter().any(|t| self.is_unknown(*t)) {
             return Some(self.unknown());
         }
+        // `x instanceof Map` of an `unknown`: the entries of one of several
+        // types of maps, as `[K, V]` with what all of them have.
+        if self.members(u).iter().all(|t| matches!(t, Ty::Obj(c) if self.classes[*c].generic.as_ref().is_some_and(|g| g.0 == "Map"))) {
+            let part = |i: usize| self.union_of(items.iter().filter_map(|t| if let Ty::Obj(c) = t { self.classes[*c].fields.get(i).map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }) } else { None }).collect());
+            return self.tuple_of(swc_common::DUMMY_SP, &[part(0), part(1)]).ok();
+        }
         Some(self.union_of(items.into_iter().map(|t| if t == Ty::Int { Ty::Num } else { t }).collect()))
     }
 

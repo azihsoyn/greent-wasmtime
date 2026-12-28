@@ -1196,6 +1196,17 @@ impl VisitMut for File {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `console.table?.(rows)`
+        if let ast::Expr::OptChain(o) = e {
+            if let ast::OptChainBase::Call(c) = &*o.base {
+                if is_console(&c.callee) || matches!(&*c.callee, ast::Expr::OptChain(o) if matches!(&*o.base, ast::OptChainBase::Member(m) if is_console(&ast::Expr::Member(m.clone())))) {
+                    *e = ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(match &*c.callee {
+                        ast::Expr::OptChain(o) if o.base.is_member() => Box::new(ast::Expr::Member(o.base.as_member().expect("just checked").clone())),
+                        f => Box::new(f.clone()),
+                    }), args: c.args.clone(), ..Default::default() });
+                }
+            }
+        }
         // The methods of `console` that are functions of the library.
         if let ast::Expr::Call(c) = e {
             if let ast::Callee::Expr(f) = &mut c.callee {

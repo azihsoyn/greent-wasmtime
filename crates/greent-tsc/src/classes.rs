@@ -304,6 +304,12 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsUnionOrIntersectionType(
                 ast::TsUnionOrIntersectionType::TsIntersectionType(t),
             ) => self.intersection(t),
+            // Of one in a function: `Compiler::with_queried`.
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None, .. })
+                if self.type_env.borrow().last().is_some_and(|env| env.contains_key(&format!("%typeof {}", x.sym))) =>
+            {
+                Ok(self.type_env.borrow().last().expect("just checked")[&format!("%typeof {}", x.sym)])
+            }
             // `typeof x` of a variable whose value does not show its type.
             ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None }) if self.top_vars.contains_key(&*x.sym) => {
                 if let Some(ty) = self.globals.get(&*x.sym).copied().or_else(|| self.named_guess(&x.sym)) {
@@ -1591,7 +1597,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let ret = if sigs.iter().any(|s| s.ret == Ty::Void) { Ty::Void } else { sigs.iter().map(|s| s.ret).reduce(|a, b| self.joined(a, b))? };
-        let to = self.fn_type(super::Sig { params: longest.params.clone(), ret, rest: false, infer: false });
+        let to = self.fn_type(super::Sig { params: longest.params.clone(), ret, rest: false, infer: false, tells: None });
         all.iter().all(|t| self.assignable(to, *t)).then_some(to)
     }
 
@@ -1965,7 +1971,7 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Undef);
             }
             // After `"status" in e`, for a class that does not say so.
-            let told = self.path(func, &m.obj).and_then(|(key, _)| func.narrowed(&format!("{key}.{name}")));
+            let told = self.path(func, &m.obj).and_then(|(key, _)| func.narrowed(&format!("{key}.{}", super::narrow::part(&name))));
             if told.is_some_and(|t| self.is_unknown(t)) && !self.in_javascript {
                 let unknown = self.unknown();
                 self.coerce(func, m.span, unknown, obj)?;

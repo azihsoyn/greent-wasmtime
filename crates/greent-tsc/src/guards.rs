@@ -115,6 +115,9 @@ pub(super) struct Guards {
     members: HashMap<String, Option<Source>>,
     /// The types that are guards, by name.
     types: HashSet<String>,
+    /// Whether the program asks what a function tells, with a conditional
+    /// type such as `F extends Guard<infer T> ? T : never`.
+    asked: bool,
     around: Vec<Span>,
 }
 
@@ -132,6 +135,9 @@ impl Guards {
             }
         }
         module.visit_with(&mut all);
+        let mut asks = Asks(&all.types, false);
+        module.visit_with(&mut asks);
+        all.asked = asks.1;
         all.names.retain(|_, all| all.iter().any(|s| s.1.is_some()));
         all
     }
@@ -175,6 +181,32 @@ impl Guards {
         self.around.push(span);
         f(self);
         self.around.pop();
+    }
+}
+
+/// Whether a conditional type asks what a guard tells.
+struct Asks<'g>(&'g HashSet<String>, bool);
+
+impl Visit for Asks<'_> {
+    fn visit_ts_conditional_type(&mut self, t: &ast::TsConditionalType) {
+        struct Names<'g>(&'g HashSet<String>, bool, bool);
+        impl Visit for Names<'_> {
+            fn visit_ts_type_predicate(&mut self, p: &ast::TsTypePredicate) {
+                self.1 = true;
+                p.visit_children_with(self);
+            }
+            fn visit_ts_type_ref(&mut self, r: &ast::TsTypeRef) {
+                self.1 |= r.type_name.as_ident().is_some_and(|n| self.0.contains(&*n.sym));
+                r.visit_children_with(self);
+            }
+            fn visit_ts_infer_type(&mut self, _: &ast::TsInferType) {
+                self.2 = true;
+            }
+        }
+        let mut names = Names(self.0, false, false);
+        t.extends_type.visit_with(&mut names);
+        self.1 |= names.1 && names.2;
+        t.visit_children_with(self);
     }
 }
 
@@ -249,6 +281,17 @@ impl Visit for Guards {
 }
 
 impl<'a> Compiler<'a> {
+    /// `T` of the result `x is T`, where `first` is the name of the first
+    /// parameter, for `Sig::tells`.
+    pub(super) fn tells_of(&self, ret: &ast::TsType, first: Option<&str>) -> R<Option<Ty>> {
+        let ast::TsType::TsTypePredicate(p) = ret else { return Ok(None) };
+        let named = matches!(&p.param_name, ast::TsThisTypeOrIdent::Ident(i) if first == Some(&*i.sym));
+        match &p.type_ann {
+            Some(t) if self.guards.asked && named && !p.asserts && !self.in_javascript => self.ty(&t.type_ann).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The argument that the call `c` tells about, and the guard that it calls.
     fn told_by<'c>(&self, func: &Func, c: &'c ast::CallExpr) -> Option<(&'c ast::Expr, Guard)> {
         let ast::Callee::Expr(callee) = &c.callee else { return None };
@@ -323,6 +366,19 @@ impl<'a> Compiler<'a> {
 
     /// What the function `e`, a guard, tells of its argument.
     fn tells(&mut self, func: &mut Func, e: &ast::Expr) -> Option<Ty> {
+        if let Some(t) = self.tells_as_written(func, e) {
+            return Some(t);
+        }
+        if !self.guards.asked {
+            return None;
+        }
+        match self.type_aside(func, e) {
+            Ok(Ty::Fn(f)) => self.sig_of(f).tells,
+            _ => None,
+        }
+    }
+
+    fn tells_as_written(&mut self, func: &mut Func, e: &ast::Expr) -> Option<Ty> {
         let guard = match strip(e) {
             ast::Expr::Arrow(_) | ast::Expr::Fn(_) => self.guard_from(&Source::value(e)?)?,
             ast::Expr::Ident(i) => {
@@ -430,7 +486,15 @@ impl<'a> Compiler<'a> {
 
     /// What the call `c` tells when it is true, or with `negate` when false.
     pub(super) fn guard_narrowing(&self, func: &Func, c: &ast::CallExpr, negate: bool, now: impl Fn(&ast::Expr) -> Option<(String, Ty)>) -> Option<(String, Ty)> {
-        let (x, f) = self.told_by(func, c)?;
+        let Some((x, f)) = self.told_by(func, c) else {
+            // `const isUser = object({ .. })`: its type tells.
+            let (ast::Callee::Expr(callee), Some(x)) = (&c.callee, c.args.first().filter(|a| a.spread.is_none())) else { return None };
+            let (key, ty) = self.path(func, callee)?;
+            let Ty::Fn(f) = func.narrowed(&key).unwrap_or(ty) else { return None };
+            let want = self.sig_of(f).tells?;
+            let (key, ty) = now(&x.expr)?;
+            return self.told(ty, want, negate).filter(|t| *t != ty).map(|t| (key, t));
+        };
         let (key, ty) = now(x)?;
         let told = match &f.of.says.type_ann {
             // `t is Extract<Token, { kind: K }>` for a `kind: K` that is given

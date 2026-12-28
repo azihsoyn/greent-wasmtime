@@ -1,0 +1,20 @@
+fib: 610 in 19731
+loop: 332833500,1000 in 15014
+bad: ReferenceError: y is not defined in main
+worse: SyntaxError: line 3: unexpected "$" at 20
+arity: TypeError: f/2 is not a function
+open: SyntaxError: line 1: expected a name
+{ owner: 'Ann', cents: 5979, open: true } { owner: 'Bob', cents: 4530, open: false }
+Error: b is closed
+RangeError: a has only 5979
+Error: z is unknown
+34 true { opened: 2, deposited: 30, withdrawn: 1, closed: 1 }
+n 0, x   6 14.250 4.5 [ 'c "q"', 'a', 'b' ]
+n 1, x   6 14.650 8 [ 'a', 'b', 'c "q"' ]
+n 2, x   6 13.708 2.5 [ 'c "q"', 'a', 'b' ]
+[
+  [ '1234567_8', 1, 1 ],
+  [ '123_46758', 3, 3 ],
+  [ '1234_5786', 2, 2 ],
+  [ '_12345678', 12, 22 ]
+]

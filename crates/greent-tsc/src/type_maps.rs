@@ -20,7 +20,7 @@ use super::{strip_ts, Compiler, R, Ty};
 type Env = HashMap<String, Ty>;
 
 /// What the `infer`s of a type stand for, and their literals.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Found {
     types: Env,
     literals: HashMap<String, Vec<String>>,
@@ -82,7 +82,7 @@ impl VisitMut for NoInfer {
 }
 
 /// Writes types in the place of type parameters.
-struct Put<'t>(HashMap<String, &'t ast::TsType>);
+pub(super) struct Put<'t>(pub(super) HashMap<String, &'t ast::TsType>);
 
 impl VisitMut for Put<'_> {
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
@@ -753,6 +753,12 @@ impl<'a> Compiler<'a> {
                 out.push(m);
             }
         }
+        // `{ [K in keyof T]: ... }` of a tuple.
+        if let (ast::TsType::TsTypeOperator(o), None) = (strip_ts(over), &t.name_type) {
+            if matches!(self.ty(&o.type_ann), Ok(Ty::Obj(c)) if self.is_tuple(c)) {
+                return self.tuple_shape(t.span, out);
+            }
+        }
         self.shape(t.span, out)
     }
 
@@ -901,7 +907,25 @@ impl<'a> Compiler<'a> {
                         return Ok(true);
                     }
                 }
-                return Ok(false);
+                // `{ ok: true; v: infer T } | { ok: false }`: each member of
+                // the union for itself.
+                let Ty::Union(all) = ty else { return Ok(false) };
+                let mut each = found.clone();
+                for m in self.members(all) {
+                    let mut fits = false;
+                    for t in &u.types {
+                        let mut one = each.clone();
+                        if self.extends(m, &[], t, &mut one)? {
+                            (each, fits) = (one, true);
+                            break;
+                        }
+                    }
+                    if !fits {
+                        return Ok(false);
+                    }
+                }
+                *found = each;
+                return Ok(true);
             }
             // `{ required: true } | { default: unknown }`
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))
@@ -939,6 +963,12 @@ impl<'a> Compiler<'a> {
                         if infers(&t.type_ann) && !self.extends(*p, &[], &t.type_ann, found)? {
                             return Ok(false);
                         }
+                    }
+                }
+                // `(x: unknown) => x is infer T`
+                if let ast::TsType::TsTypePredicate(p) = &*f.type_ann.type_ann {
+                    if let Some(t) = p.type_ann.as_ref().filter(|t| infers(&t.type_ann)) {
+                        return sig.tells.map_or(Ok(false), |of| self.extends(of, &[], &t.type_ann, found));
                     }
                 }
                 return self.extends(sig.ret, &[], &f.type_ann.type_ann, found);
@@ -1133,7 +1163,7 @@ impl<'a> Compiler<'a> {
             return Ok(self.array(self.unknown()));
         }
         let of = |(i, t): (usize, &Ty)| Member { name: i.to_string(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false };
-        self.shape(span, types.iter().enumerate().map(of).collect())
+        self.tuple_shape(span, types.iter().enumerate().map(of).collect())
     }
 
     /// `Exclude`, `Extract`, `Parameters` and `InstanceType`; `None` for others.

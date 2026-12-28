@@ -230,6 +230,38 @@ impl<'a> Compiler<'a> {
         self.with_value(func, e.span(), ty, |this, func, x| this.library_of(func, e.span(), name, vec![x], &[item]))
     }
 
+    /// The iterator `got` on the stack as an `AsyncIterator` of its values,
+    /// the same for each member of a union.
+    fn as_async(&mut self, func: &mut Func, span: Span, got: Ty) -> R<Ty> {
+        let of = |c: usize| match self.classes[c].methods.get("next") {
+            Some((sig, _)) => Some(sig.ret),
+            None => match self.field(c, "next") {
+                Some((_, Ty::Fn(f))) => Some(self.sig_of(f).ret),
+                _ => None,
+            },
+        };
+        let result = if let Ty::Obj(c) = got { of(c).and_then(|p| self.promise_item(p)) } else { None };
+        let all = match result {
+            Some(Ty::Union(u)) => self.members(u),
+            t => t.into_iter().collect(),
+        };
+        // That of `{ value: T; done: false }`.
+        let goes_on = all.iter().find_map(|t| match t {
+            Ty::Obj(c) if self.classes[*c].generic.as_ref().is_none_or(|g| g.0 != "__Done") => self.field(*c, "value").map(|f| f.1),
+            _ => None,
+        });
+        let Some(item) = goes_on else { return self.err(span, format!("{} cannot be iterated yet", self.tn(got))) };
+        let mut env = self.env();
+        env.insert("%item".into(), item);
+        let mut t = super::library::type_named("AsyncIterator", span);
+        if let ast::TsType::TsTypeRef(r) = &mut t {
+            r.type_params = Some(Box::new(ast::TsTypeParamInstantiation { span, params: vec![Box::new(super::library::type_named("%item", span))] }));
+        }
+        let want = self.with_types(env, Default::default(), || self.ty(&t))?;
+        self.coerce(func, span, want, got)?;
+        Ok(want)
+    }
+
     /// The calls that `resume.rs` makes, the functions of `Promise`, and
     /// timers with arguments for their function. `hint` is the type that is
     /// expected of the call.
@@ -263,6 +295,16 @@ impl<'a> Compiler<'a> {
             "__async_iterator" => {
                 let e = &c.args[0].expr;
                 let ty = self.expr(func, e)?;
+                // `AsyncIterable<T> | Iterable<T>`
+                if let (Ty::Union(u), false, false) = (ty, self.is_unknown(ty), self.in_javascript) {
+                    let all = self.members(u);
+                    if !all.iter().any(|t| t.nullish()) {
+                        return self.each_member(func, span, ty, all, |this, func, one, _| {
+                            let got = this.expr(func, &call(ident("__async_iterator", span), vec![arg(one)], span))?;
+                            this.as_async(func, span, got)
+                        }).map(Some);
+                    }
+                }
                 let own = matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("@asyncIterator") || self.field(k, "@asyncIterator").is_some());
                 if own {
                     return self.accessor(func, span, ty, "@asyncIterator", Vec::new()).map(Some);
@@ -306,6 +348,14 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &c.args[0].expr)?;
                 if matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("return") || matches!(self.field(k, "return"), Some((_, Ty::Fn(_))))) {
                     return self.accessor(func, span, ty, "return", Vec::new()).map(Some);
+                }
+                // `AsyncIterator<T>`, whose `return` can be missing.
+                if matches!(ty, Ty::Obj(k) if matches!(self.field(k, "return"), Some((_, Ty::Union(_))))) && !self.in_javascript {
+                    return self.with_value(func, span, ty, |this, func, x| {
+                        let callee = ast::MemberExpr { span, obj: Box::new(x), prop: ast::MemberProp::Ident(ast::IdentName::new("return".into(), span)) };
+                        let call = ast::OptCall { span, callee: Box::new(ast::Expr::Member(callee)), ..Default::default() };
+                        this.expr(func, &ast::Expr::OptChain(ast::OptChainExpr { span, optional: true, base: Box::new(ast::OptChainBase::Call(call)) }))
+                    }).map(Some);
                 }
                 if self.is_unknown(ty) && self.loose_arrays(func) {
                     return self.library_call(func, span, "__asyncReturn", ty, Vec::new(), None).map(Some);
@@ -398,7 +448,7 @@ impl<'a> Compiler<'a> {
                 Some(t) => t,
                 None => {
                     let members = items.iter().enumerate().map(|(i, t)| Member { name: i.to_string(), ty: *t, literals: Vec::new(), strings: Vec::new(), given: false });
-                    self.shape(span, members.collect())?
+                    self.tuple_shape(span, members.collect())?
                 }
             };
             let value = |i: usize| {
@@ -429,7 +479,7 @@ impl<'a> Compiler<'a> {
                 let ty = ty?.0;
                 members.push(Member { name: i.to_string(), ty, literals: Vec::new(), strings: Vec::new(), given: false });
             }
-            let mut types = vec![self.shape(span, members)?];
+            let mut types = vec![self.tuple_shape(span, members)?];
             let value = |i: usize| {
                 let n = ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }));
                 let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(n) });

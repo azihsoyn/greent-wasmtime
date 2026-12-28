@@ -256,6 +256,7 @@ impl<'a> Compiler<'a> {
         let other = none.as_ref().unwrap_or(&b.right);
         self.missing_in(func, other, missing);
         let r = self.arm(func, other, hint.or(beside).or(Some(left)));
+        self.note_right(func, &b.right);
         func.narrow = state;
         self.forget_assigned(func, other);
         let (mut r, mut right) = r?;
@@ -338,6 +339,14 @@ impl<'a> Compiler<'a> {
     /// `a &&= b` and the like, as `a = a && b`: a store of the value that is
     /// there changes nothing.
     pub(super) fn logical_assign(&mut self, func: &mut Func, a: &ast::AssignExpr, op: ast::BinaryOp, keep: bool) -> R<Ty> {
+        // `(buckets[i] ??= []).push(x)`: `i` can be past the end.
+        if let (ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }), true, false) = (super::assign_target(a), op != ast::BinaryOp::LogicalAnd, self.in_javascript || func.name.starts_with("__")) {
+            if let Ok(Ty::Arr(k)) = self.type_aside(func, &obj) {
+                if k >= super::typed::STORES.len() && !self.grows(k) {
+                    self.spec.grow.insert(self.tn(Ty::Arr(k)));
+                }
+            }
+        }
         if let ast::Expr::Member(m) = super::assign_target(a) {
             if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
                 self.stored_by_key(func, &m, Some(op), &a.right);

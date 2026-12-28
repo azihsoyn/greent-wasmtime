@@ -202,8 +202,10 @@ impl<'a> Compiler<'a> {
     /// The type of functions with these parameters and return type.
     pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
         let (params, rest) = self.ts_params(list)?;
+        let first = list.first().and_then(|p| if let ast::TsFnParam::Ident(b) = p { Some(&*b.id.sym) } else { None });
+        let tells = self.tells_of(ret, first)?;
         let ret = self.ty(ret)?;
-        Ok(self.fn_type(Sig { params, ret, rest, infer: false }))
+        Ok(self.fn_type(Sig { params, ret, rest, infer: false, tells }))
     }
 
     /// The parameters of a function type, and whether the last is a rest
@@ -257,7 +259,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn fn_type_name(&self, i: usize) -> String {
         let sig = self.sig_of(i);
         let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("{}p{k}: {}", if sig.rest && k + 1 == sig.params.len() { "..." } else { "" }, self.tn(*t))).collect();
-        format!("({}) => {}", params.join(", "), self.tn(sig.ret))
+        format!("({}) => {}", params.join(", "), if let Some(t) = sig.tells { format!("p0 is {}", self.tn(t)) } else { self.tn(sig.ret) })
     }
 
     /// Whether a function of type `got` can be called as one of type `want`.
@@ -773,6 +775,7 @@ impl<'a> Compiler<'a> {
 
     /// `any`: `unknown`, if the parameters without a type are of any type.
     fn closure_with(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Sig>, any: Option<Ty>, (span, pats, body, ret_ann): (Span, Vec<&ast::Pat>, Body, Option<&ast::TsTypeAnn>)) -> R<Ty> {
+        let told = hint.as_ref().and_then(|h| h.tells);
         let mut params = Vec::new();
         for (k, p) in pats.iter().enumerate() {
             let (name, ann) = self.binding(p)?;
@@ -983,7 +986,13 @@ impl<'a> Compiler<'a> {
                 ret
             }
         };
-        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false };
+        // What an arrow without a predicate tells, its place says.
+        let tells = match (ret_ann, pats.first()) {
+            (Some(t), Some(p)) => self.tells_of(&t.type_ann, p.as_ident().map(|b| &*b.id.sym))?,
+            (None, _) => told,
+            _ => None,
+        };
+        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false, tells };
         let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
         let first = caps.len() + this.is_some() as usize;
         let (kept, zeros) = if resumable { self.finish_resumable(&mut inner, n, first) } else { Default::default() };

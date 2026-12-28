@@ -244,6 +244,9 @@ struct Sig {
     /// Whether `ret` is not known yet: the source does not give it
     /// (`returns.rs`).
     infer: bool,
+    /// `T` of `(x: unknown) => x is T`, if the program asks for it with
+    /// `infer` (`Guards::asked`).
+    tells: Option<Ty>,
 }
 
 /// The WebAssembly text for `source`. What it imports is read from files
@@ -358,6 +361,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             top_groups: Vec::new(),
             steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
             last_casts: last_uses::last_casts(module),
+            queried: queries::queried(module),
             empties: empties::types(module),
             stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
             no_class: &no_class,
@@ -727,6 +731,8 @@ struct Compiler<'a> {
     steady: HashSet<u32>,
     /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
     last_casts: HashSet<u32>,
+    /// The variables that a `typeof x` in a type names.
+    queried: HashSet<String>,
     /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
     empties: HashMap<u32, Box<ast::TsType>>,
     /// The fields that the program stores into (`instances.rs`).
@@ -1053,6 +1059,9 @@ struct Func {
     /// The constants (by their keys) that are never `true`: of
     /// `const m = ok && re.exec(s)`, only `false` is left of `ok`.
     never_true: HashSet<String>,
+    /// What the right sides of `&&` and `||`, by their places, assign, as it
+    /// is after them (`Compiler::note_right`).
+    rights: HashMap<(u32, u32), narrow::State>,
     /// Variables that can hold `undefined` only because they were read past
     /// the end of an array: TypeScript takes them for elements.
     past_end: HashSet<String>,
@@ -1127,6 +1136,7 @@ impl Func {
             perhaps: HashSet::new(),
             copies: MOST_COPIES,
             never_true: HashSet::new(),
+            rights: HashMap::new(),
             past_end: HashSet::new(),
             callee: None,
             each_of: Vec::new(),
@@ -1497,8 +1507,10 @@ impl<'a> Compiler<'a> {
                 // `Handler<string>` as a `Handler<any>`, can need adapters,
                 // and these can need more of what is above.
                 if !self.in_javascript && !self.accesses.borrow().is_empty() {
+                    let sizes = |this: &Self| (this.fn_types.borrow().len(), this.arrays.borrow().len(), this.classes.len());
+                    let before = sizes(self);
                     self.access_funcs()?;
-                    if taken < self.takes.borrow().len() {
+                    if taken < self.takes.borrow().len() || sizes(self) != before {
                         continue;
                     }
                 }
@@ -1745,7 +1757,11 @@ impl<'a> Compiler<'a> {
             None => Ty::Void,
         };
         let rest = matches!(f.params.last(), Some(p) if matches!(p.pat, ast::Pat::Rest(_)));
-        Ok(Sig { params, ret, rest, infer: f.return_type.is_none() })
+        let tells = match (&f.return_type, f.params.first()) {
+            (Some(t), Some(p)) => self.tells_of(&t.type_ann, p.pat.as_ident().map(|b| &*b.id.sym))?,
+            _ => None,
+        };
+        Ok(Sig { params, ret, rest, infer: f.return_type.is_none(), tells })
     }
 
     fn pure(&self, name: &str) -> bool {
@@ -2249,7 +2265,7 @@ impl<'a> Compiler<'a> {
         func.dead = false;
         // What a read in the statement before was asked for ends there.
         func.missing = records::Missing::Trap;
-        let mut r = self.stmt_in(func, s);
+        let mut r = self.with_queried(func, |this, func| this.stmt_in(func, s));
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled() && !self.unlearned.get(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
@@ -2745,6 +2761,7 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.const 1\nelse");
             }
             self.cond(func, &b.right)?;
+            self.note_right(func, &b.right);
             func.narrow = before;
             self.forget_assigned(func, &b.right);
             if b.op == B::LogicalAnd {
@@ -3466,7 +3483,7 @@ impl<'a> Compiler<'a> {
                 self.expr(func, &E::TsAs(ast::TsAsExpr { type_ann: Box::new(record.clone()), ..a.clone() }))
             }
             E::TsAs(a) => {
-                let want = self.ty(&a.type_ann)?;
+                let want = self.with_queried(func, |this, _| this.ty(&a.type_ann))?;
                 if self.json_read(func, &a.expr, want)? {
                     return Ok(want);
                 }
@@ -3523,6 +3540,14 @@ impl<'a> Compiler<'a> {
                     self.coerce(func, a.span, unknown, got)?;
                     self.take(func, want);
                     return Ok(want);
+                }
+                // `(hooks[k] as (A | B)[]).push(f)` of an `A[] | B[]`: it stays
+                // what it is, as a new array would lose what is pushed.
+                if let (Ty::Arr(k), Ty::Union(u), false) = (want, got, self.in_javascript || self.is_unknown(got)) {
+                    let elems: Option<Vec<Ty>> = self.members(u).iter().map(|t| if let Ty::Arr(k) = t { Some(self.elem(*k)) } else { None }).collect();
+                    if elems.is_some_and(|e| !self.assignable(want, got) && self.union_of(e) == self.elem(k)) {
+                        return Ok(got);
+                    }
                 }
                 self.cast(func, a.span, want, got)
             }
@@ -3725,10 +3750,14 @@ impl<'a> Compiler<'a> {
             Ty::Int | Ty::Num => 1,
             Ty::Str => 2,
             Ty::Bool => 3,
+            // `v !== 0` with a `v` of `[...x]`, where `x instanceof Map` told
+            // more of `x` than TypeScript knows.
+            Ty::Arr(_) | Ty::Fn(_) => 4,
+            Ty::Obj(_) if !self.is_bigint(t) && !self.is_symbol(t) => 4,
             _ => 0,
         };
         let differ = kind(l) != kind(r) && kind(l) != 0 && kind(r) != 0;
-        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && (self.one_of > 0 || self.type_env.borrow().last().is_some_and(|e| !e.is_empty()))
+        differ && matches!(b.op, B::EqEqEq | B::NotEqEq) && (kind(l) == 4 || kind(r) == 4 || self.one_of > 0 || self.type_env.borrow().last().is_some_and(|e| !e.is_empty()))
     }
 
     /// Whether `want` is a record of functions, and object type `got` has
@@ -4392,6 +4421,7 @@ impl<'a> Compiler<'a> {
             let before = func.narrow.clone();
             func.narrow_to(self.narrowings(func, &b.left, b.op == B::LogicalOr));
             let right = self.aside(func, &b.right);
+            self.note_right(func, &b.right);
             func.narrow = before;
             self.forget_assigned(func, &b.right);
             let (r, right) = right?;

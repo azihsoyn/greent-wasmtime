@@ -5047,7 +5047,7 @@ class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
   }
 }
 function __async_any<T, R, N>(from: AsyncGenerator<T, R, N>): AsyncGenerator<T> { return new __AsyncAny<T, R, N>(from); }
-interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; }
+interface AsyncIterator<T, R = any, N = any> { next(): Promise<IteratorResult<T, R>>; return?(): Promise<any>; }
 interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIterator<T, R, N>; }
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 

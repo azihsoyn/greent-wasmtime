@@ -32,6 +32,8 @@ pub(super) enum TyKey {
     Arr(Box<TyKey>),
     /// Parameters, whether the last is a rest parameter, and the result.
     Fn(Vec<TyKey>, bool, Box<TyKey>),
+    /// A function, and what it tells of its argument (`Sig::tells`).
+    Tells(Box<TyKey>, Box<TyKey>),
     Union(Vec<TyKey>),
 }
 
@@ -130,7 +132,11 @@ impl<'a> Compiler<'a> {
             Ty::Arr(a) => TyKey::Arr(Box::new(self.ty_key(self.elem(a)))),
             Ty::Fn(f) => {
                 let sig = self.sig_of(f);
-                TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), sig.rest, Box::new(self.ty_key(sig.ret)))
+                let f = TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), sig.rest, Box::new(self.ty_key(sig.ret)));
+                match sig.tells {
+                    Some(t) => TyKey::Tells(Box::new(f), Box::new(self.ty_key(t))),
+                    None => f,
+                }
             }
             Ty::Union(u) => TyKey::Union(self.members(u).into_iter().map(|t| self.ty_key(t)).collect()),
         }
@@ -154,7 +160,11 @@ impl<'a> Compiler<'a> {
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {
                 let params = params.iter().map(|t| self.key_ty(t)).collect();
-                self.fn_type(Sig { params, ret: self.key_ty(ret), rest: *rest, infer: false })
+                self.fn_type(Sig { params, ret: self.key_ty(ret), rest: *rest, infer: false, tells: None })
+            }
+            TyKey::Tells(f, t) => {
+                let Ty::Fn(f) = self.key_ty(f) else { unreachable!("it is of a function") };
+                self.fn_type(Sig { tells: Some(self.key_ty(t)), ..self.sig_of(f) })
             }
             TyKey::Union(m) => self.union_of(m.iter().map(|t| self.key_ty(t)).collect()),
         }
@@ -175,7 +185,9 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let members = Self::shape_members(&name, &args);
-                self.add_object(format!("shape__c{i}"), shown, Object::Shape(members), None);
+                // `is_tuple` goes by this name.
+                let class = if name.starts_with(super::objects::NUMBERED) { "numbered__c" } else { "shape__c" };
+                self.add_object(format!("{class}{i}"), shown, Object::Shape(members), None);
                 continue;
             }
             let shown = match name.as_str() {
@@ -698,13 +710,25 @@ impl<'a> Compiler<'a> {
     fn method_envs(&self, id: usize, root: usize, name: &str, tps: &[String]) -> Vec<(String, HashMap<String, Ty>)> {
         let root = &self.classes[root].name;
         let all = self.spec.method_instances.iter().enumerate();
+        let of = self.method_decl(id, name).and_then(|f| f.type_params.as_deref());
         all.filter(|(_, (c, m, k))| (c == root || c == super::generic_members::ANY_CLASS && k.len() == tps.len()) && m == name)
-            .map(|(i, (_, _, keys))| {
+            .filter_map(|(i, (c, _, keys))| {
                 let mut env = self.classes[id].env.clone();
                 env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
-                (format!("{name}__g{i}"), env)
+                (c == root || self.names_fit(of, &env)).then(|| (format!("{name}__g{i}"), env))
             })
             .collect()
+    }
+
+    /// Whether the names that type parameters stand for are among those of
+    /// `K extends keyof Events`. Other types can have a method of the same
+    /// name for the names of theirs.
+    pub(super) fn names_fit(&self, of: Option<&ast::TsTypeParamDecl>, env: &HashMap<String, Ty>) -> bool {
+        of.into_iter().flat_map(|d| &d.params).all(|p| {
+            let (Some(c), Some(Ty::Lit(i))) = (&p.constraint, env.get(&*p.name.sym)) else { return true };
+            let names = self.with_types(env.clone(), Default::default(), || self.literals(c, 0));
+            names.is_empty() || names.contains(&format!("s{}", self.texts.borrow()[*i]))
+        })
     }
 
     /// The versions to compile of method `name` that class `id` declares:
@@ -929,9 +953,9 @@ impl<'a> Compiler<'a> {
                 let hint = match of {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) => {
                         let params = self.ts_params(&ft.params);
-                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false }))
+                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, tells: None }))
                     }
-                    ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false })),
+                    ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, tells: None })),
                     _ => None,
                 };
                 self.type_env.borrow_mut().pop();

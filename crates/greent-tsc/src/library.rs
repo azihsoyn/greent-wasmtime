@@ -270,9 +270,24 @@ impl<'a> Compiler<'a> {
                 Ok(ty) => return Ok(ty),
                 Err(e) => e,
             };
-            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
             func.code.truncate(code);
             func.scopes.truncate(scopes);
+            // `{ if (c) return []; return "b"; }`: `return ["b"]`, if it is
+            // no array that is returned.
+            if let Some(f) = listed(&f.expr) {
+                if let Ok(got @ Ty::Arr(k)) = self.library_call(func, c.span, "__array_flatMap", ty, vec![arg(f)], None) {
+                    let of = match self.elem(k) {
+                        Ty::Union(u) => self.members(u),
+                        t => vec![t],
+                    };
+                    if !of.iter().any(|t| self.is_unknown(*t) || matches!(t, Ty::Arr(_) | Ty::Any)) {
+                        return Ok(got);
+                    }
+                }
+                func.code.truncate(code);
+                func.scopes.truncate(scopes);
+            }
+            // `xs.flatMap((x) => x.a ?? [])`: `xs.map(..).flat()`.
             let call = |obj: ast::Expr, name: &str, args: Vec<ast::ExprOrSpread>| {
                 let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span));
                 let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(obj), prop })));
@@ -864,4 +879,32 @@ fn flat_depth(args: &[ast::ExprOrSpread]) -> Option<f64> {
 pub(super) fn type_named(name: &str, span: Span) -> ast::TsType {
     let type_name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(name.into(), span));
     ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name, type_params: None })
+}
+
+/// The function `f` with `return x` as `return [x]`, if it also has a
+/// `return []`; those that return an array as such stay.
+fn listed(f: &ast::Expr) -> Option<ast::Expr> {
+    #[derive(Default)]
+    struct Returns(bool, bool);
+    impl swc_ecma_visit::VisitMut for Returns {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            let Some(e) = &mut r.arg else { return };
+            match strip(e) {
+                ast::Expr::Array(a) => self.0 |= a.elems.is_empty(),
+                _ => {
+                    self.1 = true;
+                    **e = array_lit(&[arg((**e).clone())], r.span);
+                }
+            }
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let ast::Expr::Arrow(a) = strip(f) else { return None };
+    let mut a = a.clone();
+    let ast::ArrowFunctionBody::FunctionBody(b) = &mut *a.body else { return None };
+    let mut found = Returns::default();
+    swc_ecma_visit::VisitMutWith::visit_mut_with(b, &mut found);
+    (found.0 && found.1 && a.return_type.is_none()).then_some(ast::Expr::Arrow(a))
 }

@@ -1224,7 +1224,8 @@ impl<'a> Compiler<'a> {
             if self.has_closures() {
                 out.push_str("(if (ref.test (ref $CL) (local.get $x)) (then\n");
                 let of = "(struct.get $CL 1 (ref.cast (ref $CL) (local.get $x)))";
-                let types = self.fn_types.borrow().len();
+                // Of a type that is met after them, there is no value.
+                let types = (0..self.fn_types.borrow().len()).take_while(|f| d.calls_made.contains(&(*n, Some(*f)))).count();
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
             }

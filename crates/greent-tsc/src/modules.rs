@@ -588,7 +588,8 @@ impl Joiner<'_> {
             module.visit_with(&mut *self.functions.borrow_mut());
             if !javascript {
                 // Before types of functions leave them.
-                module.visit_mut_with(&mut super::queries::Queries::locals());
+                let mut queries = super::queries::Queries::locals(&module);
+                module.visit_mut_with(&mut queries);
             }
             self.lifted.borrow_mut().extend(super::nested::lift(&mut module, javascript));
             module.visit_mut_with(&mut *self.bigints.borrow_mut());
