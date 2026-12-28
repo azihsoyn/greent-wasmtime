@@ -1517,10 +1517,9 @@ function __str_toWellFormed(s: string): string {
 }
 
 function __str_codePointAt(s: string, i: number = 0): number | undefined {
-  if (!(i >= 0 && i < s.length)) return undefined;
   const c = s.charCodeAt(i);
-  if (c < 0xD800 || c > 0xDBFF || i + 1 >= s.length) return c;
-  const d = s.charCodeAt(i + 1);
+  if (!(c >= 0xD800 && c <= 0xDBFF)) return c === c ? c : undefined;
+  const d = s.charCodeAt((Math.trunc(i) || 0) + 1);
   return d >= 0xDC00 && d <= 0xDFFF ? (c - 0xD800) * 1024 + d - 0xDC00 + 65536 : c;
 }
 

@@ -780,6 +780,11 @@ impl<'a> Compiler<'a> {
     /// The value of type `ty` on the stack as one that is neither `null` nor
     /// `undefined`; traps if it is.
     pub(super) fn non_null(&self, func: &mut Func, ty: Ty) -> Ty {
+        if ty == Ty::Opt {
+            let x = func.temp(Ty::Num);
+            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\n{}\ni64.reinterpret_f64\ni64.eq\nif\nunreachable\nend\nlocal.get {x}", super::opt::UNDEFINED));
+            return Ty::Num;
+        }
         let rest = self.non_nullish(ty);
         if rest != ty {
             self.from_union(func, rest);

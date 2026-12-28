@@ -33,6 +33,7 @@ use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
 mod aliases;
+mod units;
 mod arms;
 mod assigns;
 mod auto_or;
@@ -1081,6 +1082,10 @@ struct Func {
     /// While a closure's body is compiled only to learn its return type:
     /// the type of its first `return`, once seen.
     infer_ret: Option<Option<Ty>>,
+    /// The locals that hold the code unit of a character (`units.rs`), and
+    /// where such variables are declared.
+    units: HashSet<String>,
+    unit_decls: HashSet<swc_common::BytePos>,
     /// Whether that is only from `return []`, which says no type of elements.
     empty_ret: bool,
     /// Whether all that it returned so far are object literals, and whether
@@ -1178,6 +1183,8 @@ impl Func {
             captured: HashSet::new(),
             fixed: HashSet::new(),
             infer_ret: None,
+            units: HashSet::new(),
+            unit_decls: HashSet::new(),
             empty_ret: false,
             literal_ret: (true, false),
             narrow: Vec::new(),
@@ -2399,6 +2406,9 @@ impl<'a> Compiler<'a> {
                 for d in &v.decls {
                     let (name, ann) = self.binding(&d.name)?;
                     let var = v.kind == ast::VarDeclKind::Var;
+                    if self.unit_decl(func, d, &name)? {
+                        continue;
+                    }
                     if var && self.var_declared(func, &name) {
                         if let Some(init) = &d.init {
                             self.assign_var(func, d.span, &name, (**init).clone())?;
@@ -3717,7 +3727,7 @@ impl<'a> Compiler<'a> {
                 if let ast::Expr::Call(c) = strip(&n.expr) {
                     func.non_null = matches!(&c.callee, ast::Callee::Expr(e) if matches!(&**e, ast::Expr::Member(_)));
                 }
-                let ty = self.expr(func, &n.expr);
+                let ty = self.expr_opt(func, &n.expr);
                 func.non_null = false;
                 Ok(self.non_null(func, ty?))
             }
@@ -4563,6 +4573,9 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         let hint = func.hint.take();
         let missing = std::mem::replace(&mut func.arms_missing, records::Missing::Trap);
+        if self.unit_test(func, b)? {
+            return Ok(Ty::Bool);
+        }
         if matches!(b.op, B::LogicalAnd | B::LogicalOr) {
             if let Some(l) = self.decided(func, &b.left) {
                 if l == (b.op == B::LogicalOr) {
@@ -4688,12 +4701,6 @@ impl<'a> Compiler<'a> {
             self.operand32(func, &b.right)?;
             func.emit(bit_op(b.op));
             return Ok(self.from_int32(func, b.op == B::ZeroFillRShift));
-        }
-        if matches!(b.op, B::EqEqEq | B::EqEq | B::NotEqEq | B::NotEq) && (self.is_unit(func, &b.left, &b.right)? || self.is_unit(func, &b.right, &b.left)?) {
-            if matches!(b.op, B::NotEqEq | B::NotEq) {
-                func.emit("i32.eqz");
-            }
-            return Ok(Ty::Bool);
         }
         if let Some(ty) = self.beside_string(func, b)? {
             return Ok(ty);

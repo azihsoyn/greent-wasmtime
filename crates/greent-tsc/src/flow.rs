@@ -107,7 +107,11 @@ impl<'a> Compiler<'a> {
         if guarded {
             Self::guard(func);
         }
-        self.stmt(func, &ast::Stmt::Decl(ast::Decl::Var(Box::new(decl))))?;
+        // `switch (s[i])` with a character in each case.
+        let of_unit = self.unit_var(func, &s.discriminant).is_some();
+        if guarded || !super::units::all_units(s) || !self.bind_unit(func, SWITCH, &s.discriminant)? {
+            self.stmt(func, &ast::Stmt::Decl(ast::Decl::Var(Box::new(decl))))?;
+        }
         if guarded {
             Self::unguard(func);
         }
@@ -156,7 +160,7 @@ impl<'a> Compiler<'a> {
                 falls |= c.test.is_none();
                 continue;
             }
-            if narrows && !falls {
+            if narrows && !of_unit && !falls {
                 let known = match &c.test {
                     Some(_) => or(tests.clone()).map(|t| self.narrowings(func, &t, false)),
                     None if tests.is_empty() => {
@@ -204,7 +208,8 @@ impl<'a> Compiler<'a> {
         let mut cases = Vec::new();
         for (i, c) in s.cases.iter().enumerate() {
             let Some(test) = &c.test else { continue };
-            match self.const_value(func, test) {
+            let value = if func.units.contains(&x) { super::units::unit(test).map(|u| u as f64) } else { self.const_value(func, test) };
+            match value {
                 Some(v) if v.fract() == 0.0 && v.abs() < 1e9 => cases.push((v as i64, i)),
                 _ => return false,
             }

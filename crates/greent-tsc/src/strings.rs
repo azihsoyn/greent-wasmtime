@@ -347,6 +347,11 @@ impl Compiler<'_> {
             }
         }
         let c = texts.as_ref().unwrap_or(c);
+        if method == "codePointAt" {
+            if let Some(ty) = self.code_point_at(func, c)? {
+                return Ok(ty);
+            }
+        }
         let (min, max) = match method {
             "charAt" | "repeat" => (1, 1),
             "slice" | "substring" => (0, 2),
