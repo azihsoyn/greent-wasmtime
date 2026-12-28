@@ -381,7 +381,9 @@ impl Compiler<'_> {
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return Ok(got) };
         // `Object.entries(o)`
         let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values");
-        if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) && !listed {
+        // `Array.from({ length: 3 }, (_, i) => ({ i }))` as an `unknown[]`
+        let from = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Array") && matches!(&*p.sym, "from" | "of");
+        if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) && !listed && !from {
             return Ok(got);
         }
         let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
@@ -400,7 +402,7 @@ impl Compiler<'_> {
         };
         // `plugins.filter(Boolean) as Plugin[]` of a `(Plugin | false)[]`
         let fewer = cast && matches!(got, Ty::Arr(g) if matches!(self.elem(g), Ty::Union(_)) && !self.is_unknown(self.elem(g)) && self.elem(g) != self.elem(k) && self.assignable(self.elem(g), self.elem(k)));
-        if !(self.copies_items((to, got)) || pairs || fewer || cast && listed) || !listed && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
+        if !(self.copies_items((to, got)) || pairs || fewer || cast && listed) || !listed && !from && !matches!(self.type_aside(func, obj), Ok(Ty::Arr(_))) {
             return Ok(got);
         }
         self.same_items(to, got);
@@ -470,6 +472,10 @@ impl Compiler<'_> {
         }
         if let Some((_, to, from)) = self.collections(want, got) {
             return to.iter().zip(&from).all(|(t, f)| self.assignable(*t, *f));
+        }
+        // `f(pair)`, where `f` takes a `readonly string[]`.
+        if let (Ty::Arr(to), Ty::Obj(c)) = (want, got) {
+            return self.is_tuple(c) && !self.classes[c].fields.is_empty() && self.classes[c].fields.iter().all(|f| self.assignable(self.elem(to), f.1));
         }
         let (Ty::Arr(to), Ty::Arr(from)) = (want, got) else { return false };
         let (to, from) = (self.elem(to), self.elem(from));
@@ -636,7 +642,7 @@ impl Compiler<'_> {
         if func.name.starts_with("__") || !self.copies_items((want, got)) {
             return Ok(false);
         }
-        let array = matches!((want, got), (Ty::Arr(_), Ty::Arr(_))) && !self.assignable(want, got);
+        let array = matches!((want, got), (Ty::Arr(_), Ty::Arr(_) | Ty::Obj(_))) && !self.assignable(want, got);
         if !array && (self.record_value(want).is_none() || self.record_value(got).is_some()) {
             return Ok(false);
         }
@@ -696,6 +702,14 @@ impl Compiler<'_> {
             })?;
             return Ok(());
         };
+        if let Ty::Obj(c) = got {
+            func.scopes.push(Default::default());
+            self.bind_local(func, "%tuple", got);
+            let items = self.tuple_items("%tuple", c, span);
+            let made = self.expr_hint(func, &items, Some(want));
+            func.scopes.pop();
+            return self.coerce(func, span, want, made?);
+        }
         self.library_call_as(func, span, "__array_filterAs", got, Vec::new(), self.elem(to))?;
         Ok(())
     }

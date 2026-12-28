@@ -197,6 +197,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `many(): Parser<T[]>` を持つ `Parser<T>` は、`Parser<T[]>`、`Parser<T[][]>`…と終わりなく増える。型引数が 8 段を超えたら、その宣言と、それを名指しする宣言を `Spec::shallow` に入れてやり直す。`shallow` にある宣言の型引数は 2 段までで、それより深い所は `unknown` になる。いちばん深い版の中でコンパイルできない文は、`TypeError` を投げる文になる（`not_too_deep`、`deepest`）
 - 自分を呼ぶ関数がオブジェクトを返し、その中にジェネリックなメソッドがあると、結果の型は自分を名指しする（`const lazy = <T,>(xs: T[]) => ({ map: <U,>(f: (x: T) => U) => lazy(xs.map(f)) })`）。結果にインターフェイスを付ける（`name_results`）。関数がブロックの外へ出る前に付ける
 - `get: <K extends keyof S>(k: K) => …` のように結果がキーで決まるメソッドは、キーごとに版を持つ（`BY_KEY`）
+- `const f = encodeURIComponent` のように、グローバル関数を値として使うと、それを呼ぶ型付きの関数になる（`global_value`）
+- `{ opts: A } & { opts: B }` の `opts` は、両方のメンバーを持つオブジェクトになる（`objects_joined`）
+- `xs.map((x) => [a, b] as const)` は、`a` と `b` の型が同じでも組の配列になる（`fixed_pairs`）。組を配列の引数に渡すと、関数がその引数を読むだけのときは写しが渡る（`copy_as`）
+- `{ [K in keyof T]: Schema<T[K]> }` に渡した値からは、フィールドごとに `T[K]` を読み取って `T` を決める（`unmapped`）。`...ps: { [K in keyof T]: P<T[K]> }` では、引数の 1 つずつが組 `T` の要素になる（`of_each`）
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない

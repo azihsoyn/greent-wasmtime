@@ -776,6 +776,9 @@ impl<'a> Compiler<'a> {
                         // `return xs.reduce((a, b) => ...)` of a `number[]` where
                         // a `number | null` is expected.
                         Some(_) if !self.in_javascript && matches!(&*name, "__array_reduce1" | "__array_reduceRight1") => false,
+                        // `xs.map((n) => ({ n, more: 1 }))` where a `{ n: string }[]`
+                        // is expected has all of the fields (`fresh_as`).
+                        Some(&Ty::Obj(g)) if literal && matches!(&*name, "__array_map" | "__array_make") && matches!(w, Ty::Obj(c) if self.has_more(g, c)) => false,
                         // The elements of the array whose method this is. The
                         // new array becomes another one later (`fresh_as`).
                         Some(Ty::Obj(_)) if !self.in_javascript && matches!(w, Ty::Obj(_)) && name.starts_with("__array_") && matches!(super::ctors::annotation(&f.params[0].pat).map(super::strip_ts), Some(ast::TsType::TsArrayType(a)) if bare_name(&a.elem_type) == Some(&p)) => false,
@@ -1052,11 +1055,19 @@ impl<'a> Compiler<'a> {
                 _ => None,
             }
         }
+        // `...ps: { [K in keyof T]: P<T[K]> }`: each argument is a `P` of one
+        // element of the tuple `T`.
+        let given = |i: usize| args.get(i..).filter(|a| typed && !a.is_empty() && a.iter().all(|a| a.spread.is_none())).unwrap_or_default().len();
+        let each = params.last().filter(|p| matches!(p, ast::Pat::Rest(_))).and_then(|p| of_each(ann(p)?, tps, given(params.len() - 1)));
+        let items: Vec<String> = each.iter().flat_map(|(_, all)| (0..all.len()).map(item_name)).collect();
+        let whole = tps;
+        let tps = &[tps, &items[..]].concat()[..];
         let mut pairs: Vec<(&ast::TsType, &ast::ExprOrSpread)> = Vec::new();
         let mut gathered = None;
         for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
             match (p, super::strip_ts(t)) {
+                (ast::Pat::Rest(_), _) if each.is_some() => pairs.extend(each.iter().flat_map(|e| &e.1).zip(&args[i..])),
                 // Each argument is an element, but one that is spread.
                 (ast::Pat::Rest(_), ast::TsType::TsArrayType(of)) => {
                     pairs.extend(args.iter().skip(i).map(|a| (if a.spread.is_some() { t } else { &*of.elem_type }, a)));
@@ -1124,7 +1135,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let is_closure = |a: &ast::ExprOrSpread| is_closure(a) || calls.contains(&swc_common::Spanned::span(&a.expr));
-        if let Some(e) = late.filter(|_| calls.is_empty() && !tps.iter().all(|p| env.contains_key(p))) {
+        if let Some(e) = late.filter(|_| calls.is_empty() && !whole.iter().all(|p| env.contains_key(p))) {
             result = Err(e);
         }
         for (t, o) in objects {
@@ -1174,6 +1185,12 @@ impl<'a> Compiler<'a> {
                         break;
                     }
                 }
+            }
+        }
+        if let Some((p, all)) = each {
+            let types: Vec<Option<Ty>> = items.iter().map(|n| env.remove(n)).collect();
+            if let (Some(types), false, true) = (types.into_iter().collect::<Option<Vec<Ty>>>(), env.contains_key(&p), result.is_ok()) {
+                env.insert(p, self.tuple_of(swc_common::Spanned::span(&all[0]), &types)?);
             }
         }
         if let (Some((name, i, t)), true) = (gathered.filter(|g| !env.contains_key(&g.0)), result.is_ok()) {
@@ -1601,6 +1618,13 @@ impl<'a> Compiler<'a> {
                 }
             }
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
+            (ts @ ast::TsType::TsMappedType(_), got) if !self.in_javascript => {
+                if let Some((p, of)) = self.unmapped(ts, got, tps) {
+                    if matches!(env.get(&p), None | Some(Ty::Null)) {
+                        env.insert(p, of);
+                    }
+                }
+            }
             // `T | Promise<T>`, for a value or a promise of one.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
                 if matches!(&u.types[..], [t, p] if is_promise_of(p, t) || is_promise_of(t, p)) =>
@@ -1730,6 +1754,45 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Whether the object type `g` is a `c` with more fields.
+    fn has_more(&self, g: usize, c: usize) -> bool {
+        let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
+        let more = |f: &(String, Ty)| self.field(c, &f.0).is_none() && !self.classes[c].methods.contains_key(&f.0);
+        plain(g) && plain(c) && self.assignable(Ty::Obj(c), Ty::Obj(g)) && self.classes[g].fields.iter().any(more)
+    }
+
+    /// For `ts`, a `{ [K in keyof T]: Schema<T[K]> }`, `T` and what it is
+    /// where a `got` is given: each field of `got` says what `T[K]` is.
+    fn unmapped(&self, ts: &ast::TsType, got: Ty, tps: &[String]) -> Option<(String, Ty)> {
+        const ITEM: &str = "%item";
+        let (key, ast::TsType::TsTypeOperator(o), of) = mapped_over(ts)? else { return None };
+        let p = bare_name(&o.type_ann).filter(|n| o.op == ast::TsTypeOperatorOp::KeyOf && tps.iter().any(|p| p == n))?;
+        let mut of = of.clone();
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut of, &mut ItemAs { object: p, key, name: ITEM });
+        let names = [ITEM.to_string()];
+        let one = |ty: Ty| {
+            let mut env = HashMap::new();
+            self.unify(&of, ty, &names, &mut env);
+            env.remove(ITEM)
+        };
+        let made = match got {
+            Ty::Arr(k) => self.array(one(self.elem(k))?),
+            Ty::Obj(c) if self.is_tuple(c) => {
+                let types: Option<Vec<Ty>> = self.classes[c].fields.iter().map(|f| one(f.1)).collect();
+                self.tuple_of(swc_common::Spanned::span(ts), &types?).ok()?
+            }
+            Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(got).is_none() => {
+                let mut members = self.members_of(c, swc_common::Spanned::span(ts)).ok()?;
+                for m in &mut members {
+                    (m.ty, m.literals, m.strings) = (one(m.ty)?, Vec::new(), Vec::new());
+                }
+                self.shape(swc_common::Spanned::span(ts), members).ok()?
+            }
+            _ => return None,
+        };
+        Some((p.to_string(), made))
     }
 
     /// Whether union `u` in TypeScript is a type parameter, a type and its
@@ -1910,6 +1973,43 @@ where
 fn mapped_over(t: &ast::TsType) -> Option<(&str, &ast::TsType, &ast::TsType)> {
     let ast::TsType::TsMappedType(m) = super::strip_ts(t) else { return None };
     Some((&m.type_param.name.sym, super::strip_ts(m.type_param.constraint.as_ref()?), m.type_ann.as_ref()?))
+}
+
+/// The name of the type of argument `i` in `of_each`.
+fn item_name(i: usize) -> String {
+    format!("%item{i}")
+}
+
+/// `T` of `{ [K in keyof T]: P<T[K]> }`, and `P<%item0>`, `P<%item1>`, ... for
+/// `count` arguments that are the tuple `T`.
+fn of_each(ts: &ast::TsType, tps: &[String], count: usize) -> Option<(String, Vec<ast::TsType>)> {
+    let (key, ast::TsType::TsTypeOperator(o), of) = mapped_over(ts)? else { return None };
+    let p = bare_name(&o.type_ann).filter(|n| count > 0 && o.op == ast::TsTypeOperatorOp::KeyOf && tps.iter().any(|p| p == n))?;
+    let one = |i: usize| {
+        let mut of = of.clone();
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut of, &mut ItemAs { object: p, key, name: &item_name(i) });
+        of
+    };
+    Some((p.to_string(), (0..count).map(one).collect()))
+}
+
+/// Puts the type `name` for `object[key]`.
+struct ItemAs<'n> {
+    object: &'n str,
+    key: &'n str,
+    name: &'n str,
+}
+
+impl swc_ecma_visit::VisitMut for ItemAs<'_> {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        if let ast::TsType::TsIndexedAccessType(i) = super::strip_ts(t) {
+            if bare_name(&i.obj_type) == Some(self.object) && bare_name(&i.index_type) == Some(self.key) {
+                *t = super::library::type_named(self.name, i.span);
+                return;
+            }
+        }
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(t, self);
+    }
 }
 
 /// Puts the literal type `"name"` for type parameter `key`.

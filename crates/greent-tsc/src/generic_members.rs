@@ -638,7 +638,16 @@ impl<'a> Compiler<'a> {
         // `totals(rows, total)`, where `total` reads objects with some of the
         // fields that `rows` have.
         if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
-            if let Some(own) = self.fns.get(&*i.sym).filter(|_| func.binding(&i.sym).is_none() && !i.sym.starts_with("__")).cloned() {
+            // Also one that a `const` of a block holds.
+            let named = self.named_functions;
+            let own = match func.binding(&i.sym) {
+                Some(b) => match b.1 {
+                    Ty::Fn(g) if matches!(named.get(&*i.sym), Some(Some(_))) => Some(self.sig_of(g)),
+                    _ => None,
+                },
+                None => self.fns.get(&*i.sym).filter(|_| !i.sym.starts_with("__")).cloned(),
+            };
+            if let Some(own) = own {
                 let given = self.sig_of(f).params;
                 let copies = |(want, got): (&Ty, &Ty)| !self.assignable(*want, *got) && self.copies_items((*want, *got));
                 if !own.rest && own.params.len() <= given.len() && own.params.iter().zip(&given).any(copies) {
@@ -649,8 +658,11 @@ impl<'a> Compiler<'a> {
         // `text: (k: K) => string = String`
         if let (ast::Expr::Ident(i), Some(Ty::Fn(f)), false) = (e, hint, self.in_javascript) {
             let ours = func.binding(&i.sym).is_some() || self.globals.contains_key(&*i.sym) || self.class_ids.contains_key(&*i.sym) || self.fns.contains_key(&*i.sym) || self.generics.contains_key(&*i.sym);
-            if matches!(&*i.sym, "String" | "Number" | "Boolean") && !ours && !self.sig_of(f).params.is_empty() {
-                return self.closure(func, &super::desugar::passing_all(e, 1), hint).map(Some);
+            if let (Some(takes), false) = (super::desugar::global_takes(&i.sym), ours) {
+                let given = self.sig_of(f).params.len();
+                if given > 0 {
+                    return self.closure(func, &super::desugar::passing_all(e, takes.min(given)), hint).map(Some);
+                }
             }
         }
         // `same: (a: T, b: T) => boolean = Object.is`

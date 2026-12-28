@@ -184,6 +184,40 @@ pub(super) fn passing_all(f: &ast::Expr, count: usize) -> ast::Expr {
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() })
 }
 
+/// What the global function `name` takes and gives, where it is a value.
+fn global_function(name: &str) -> Option<(&'static [ast::TsKeywordTypeKind], ast::TsKeywordTypeKind)> {
+    use ast::TsKeywordTypeKind::{TsBooleanKeyword as B, TsNumberKeyword as N, TsStringKeyword as S, TsUnknownKeyword as U};
+    Some(match name {
+        "Number" => (&[U], N),
+        "String" => (&[U], S),
+        "Boolean" => (&[U], B),
+        "parseInt" => (&[S, N], N),
+        "parseFloat" => (&[S], N),
+        "isNaN" | "isFinite" => (&[N], B),
+        "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "escape" | "unescape" | "atob" | "btoa" => (&[S], S),
+        _ => return None,
+    })
+}
+
+/// How many arguments the global function `name` takes, if it can be a value.
+pub(super) fn global_takes(name: &str) -> Option<usize> {
+    global_function(name).map(|(takes, _)| takes.len())
+}
+
+/// `(x0: string, x1?: number): number => parseInt(x0, x1)`
+pub(super) fn global_value(i: &ast::Ident) -> Option<ast::Expr> {
+    let (takes, gives) = global_function(&i.sym)?;
+    let typed = |kind| Box::new(ast::TsTypeAnn { span: i.span, type_ann: Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: i.span, kind })) });
+    let ast::Expr::Arrow(mut a) = passing_all(&ast::Expr::Ident(i.clone()), takes.len()) else { return None };
+    for (at, (p, kind)) in a.params.iter_mut().zip(takes).enumerate() {
+        let ast::Pat::Ident(p) = p else { return None };
+        p.type_ann = Some(typed(*kind));
+        p.id.optional = at > 0;
+    }
+    a.return_type = Some(typed(gives));
+    Some(ast::Expr::Arrow(a))
+}
+
 /// Whether `m` is one of the functions of `built_in`.
 pub(super) fn names_built_in(m: &ast::MemberExpr) -> bool {
     matches!((&*m.obj, &m.prop), (ast::Expr::Ident(of), ast::MemberProp::Ident(p)) if built_in(&of.sym, &p.sym).is_some())

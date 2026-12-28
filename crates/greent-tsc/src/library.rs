@@ -119,7 +119,8 @@ impl<'a> Compiler<'a> {
         let members = |me: &Self, t: Ty| if let Ty::Union(u) = t { me.members(u) } else { vec![t] };
         let mut now = members(self, elem);
         let (mut seen, mut left) = (Vec::new(), depth);
-        while left > 0.0 && now.iter().any(|t| matches!(t, Ty::Arr(_))) {
+        let tuple = |me: &Self, t: &Ty| matches!(t, Ty::Obj(c) if me.is_tuple(*c));
+        while left > 0.0 && now.iter().any(|t| matches!(t, Ty::Arr(_)) || tuple(self, t)) {
             let mut next = Vec::new();
             for t in now {
                 match t {
@@ -129,6 +130,7 @@ impl<'a> Compiler<'a> {
                         seen.push(t);
                         next.extend(members(self, self.elem(k)));
                     }
+                    Ty::Obj(c) if self.is_tuple(c) => next.extend(self.classes[c].fields.iter().flat_map(|f| members(self, f.1))),
                     t => next.push(t),
                 }
             }

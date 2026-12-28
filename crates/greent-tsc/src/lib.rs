@@ -3465,6 +3465,11 @@ impl<'a> Compiler<'a> {
                 Some(ty) => Ok(ty),
                 None => self.closure(func, e, None),
             },
+            // `const f = encodeURIComponent`
+            E::Ident(i) if !self.in_javascript && desugar::global_takes(&i.sym).is_some() && self.is_unknown_name(func, &i.sym) => {
+                let f = desugar::global_value(i).expect("it is a function");
+                self.closure(func, &f, None)
+            }
             E::Ident(i) if func.binding(&i.sym).is_none() && self.is_absent(func, &i.sym) => {
                 if i.optional {
                     // `globalThis.x`
@@ -4033,7 +4038,8 @@ impl<'a> Compiler<'a> {
                 Ok(want)
             }
             // `xs.map(f) as [number, number]`: a tuple of the elements.
-            (Ty::Obj(c), Ty::Arr(_)) if self.is_tuple(c) => {
+            (Ty::Obj(c), Ty::Arr(k)) if self.is_tuple(c) => {
+                let casts = !self.in_javascript && matches!(self.elem(k), Ty::Union(_)) && self.classes[c].fields.iter().any(|f| !self.assignable(f.1, self.elem(k)));
                 let from = format!("%list{}", func.label_ids);
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
@@ -4041,10 +4047,18 @@ impl<'a> Compiler<'a> {
                 let element = |i: usize| {
                     let index = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None })));
                     let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: index });
-                    Some(records::arg(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(records::ident(&from, span)), prop })))
+                    let expr = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(records::ident(&from, span)), prop }));
+                    // One of a `(number | string)[]` is the type that it has
+                    // in the tuple.
+                    let type_ann = Box::new(library::type_named(&format!("%cast{i}"), span));
+                    Some(records::arg(if casts { ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann }) } else { *expr }))
                 };
                 let elems = (0..self.classes[c].fields.len()).map(element).collect();
+                let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
+                env.extend(self.classes[c].fields.iter().enumerate().map(|(i, f)| (format!("%cast{i}"), if f.1 == Ty::Int { Ty::Num } else { f.1 })));
+                self.type_env.borrow_mut().push(env);
                 let ty = self.expr_hint(func, &ast::Expr::Array(ast::ArrayLit { span, elems }), Some(want));
+                self.type_env.borrow_mut().pop();
                 func.scopes.pop();
                 self.coerce(func, span, want, ty?)?;
                 Ok(want)

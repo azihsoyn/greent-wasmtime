@@ -77,6 +77,33 @@ fn mapped(e: &mut ast::Expr) {
     }
 }
 
+/// `xs.map((x) => [a, b] as const)` gives pairs, also if `a` and `b` have one
+/// type.
+fn fixed_pairs(c: &mut ast::CallExpr) {
+    struct Fixed;
+    impl VisitMut for Fixed {
+        fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+            if let Some(e) = r.arg.as_mut().filter(|e| matches!(super::strip(e), ast::Expr::TsConstAssertion(_))) {
+                pair(e);
+            }
+        }
+        fn visit_mut_expr(&mut self, _: &mut ast::Expr) {}
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+        fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    }
+    let map = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map")));
+    let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut().filter(|_| map && c.type_args.is_none()) else { return };
+    let ast::Expr::Arrow(f) = &mut **expr else { return };
+    if f.return_type.is_some() {
+        return;
+    }
+    match &mut *f.body {
+        ast::ArrowFunctionBody::Expr(e) if matches!(super::strip(e), ast::Expr::TsConstAssertion(_)) => pair(e),
+        ast::ArrowFunctionBody::Expr(_) => {}
+        ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.visit_mut_with(&mut Fixed),
+    }
+}
+
 pub(super) struct Pairs {
     /// The names that only `const` declares.
     consts: std::collections::HashSet<String>,
@@ -502,6 +529,7 @@ impl VisitMut for Pairs {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         c.visit_mut_children_with(self);
         typed_from(c);
+        fixed_pairs(c);
     }
 
     // `const [a, b] = [x, y]` as `const a = x, b = y`.

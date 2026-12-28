@@ -727,7 +727,7 @@ impl<'a> Compiler<'a> {
                     (None, Some(_)) => continue,
                     _ => self.members_of(c, t.span)?,
                 };
-                members = self.with_members(members, &own).or_else(|(name, _)| self.err(t.span, format!("`{name}` has two types")))?;
+                members = self.with_members(t.span, members, &own, &mut Vec::new())?.or_else(|(name, _)| self.err(t.span, format!("`{name}` has two types")))?;
             }
             return self.named_record(t.span, parts.iter().filter_map(|p| self.record_value(*p)).collect(), members);
         }
@@ -751,7 +751,7 @@ impl<'a> Compiler<'a> {
                     _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
                 };
                 for members in &all {
-                    match self.with_members(members.clone(), &own) {
+                    match self.with_members(t.span(), members.clone(), &own, &mut Vec::new())? {
                         Ok(m) => next.push(m),
                         // `{ kind: "a" } & { kind: "b" }` in a union is nothing.
                         Err((_, true)) if union => {}
@@ -779,10 +779,33 @@ impl<'a> Compiler<'a> {
         (!both.is_empty()).then(|| self.union_of(both))
     }
 
+    /// `a & b`, where each has one object type: `{ opts: { a: number } } &
+    /// { opts?: { b: string } }`. `within` has the types that are being joined.
+    fn objects_joined(&self, span: Span, a: Ty, b: Ty, within: &mut Vec<(Ty, Ty)>) -> R<Option<Ty>> {
+        let split = |t: Ty| {
+            let all = if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
+            all.into_iter().partition::<Vec<Ty>, _>(|t| matches!(t, Ty::Obj(_)))
+        };
+        let ((x, more), (y, others)) = (split(a), split(b));
+        let ([Ty::Obj(x)], [Ty::Obj(y)]) = (&x[..], &y[..]) else { return Ok(None) };
+        let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
+        let pair = (Ty::Obj(*x), Ty::Obj(*y));
+        if x == y || !plain(*x) || !plain(*y) || within.contains(&pair) {
+            return Ok(None);
+        }
+        within.push(pair);
+        let members = self.with_members(span, self.object_members(*x, span)?, &self.object_members(*y, span)?, within)?;
+        within.pop();
+        let Ok(members) = members else { return Ok(None) };
+        let mut all = vec![self.shape(span, members)?];
+        all.extend(more.into_iter().filter(|t| others.contains(t)));
+        Ok(Some(self.union_of(all)))
+    }
+
     /// `members` and those of another type that is joined with `&`; if a name
     /// is in both with different types, that name and whether these are
     /// literals that have none in common.
-    fn with_members(&self, mut members: Vec<Member>, own: &[Member]) -> Result<Vec<Member>, (String, bool)> {
+    fn with_members(&self, span: Span, mut members: Vec<Member>, own: &[Member], within: &mut Vec<(Ty, Ty)>) -> R<Result<Vec<Member>, (String, bool)>> {
         for m in own {
             members.iter_mut().filter(|o| o.name == m.name).for_each(|o| o.given |= m.given);
             match members.iter_mut().find(|o| o.name == m.name) {
@@ -794,25 +817,25 @@ impl<'a> Compiler<'a> {
                 Some(o) if o.ty == m.ty => {
                     o.literals.retain(|l| m.literals.contains(l));
                     if o.literals.is_empty() {
-                        return Err((m.name.clone(), true));
+                        return Ok(Err((m.name.clone(), true)));
                     }
                 }
                 // `{ note?: string } & { note: string }`: what both allow.
-                Some(o) => match self.common(o.ty, m.ty) {
+                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)) {
                     Some(ty) => {
                         o.ty = ty;
                         if o.literals.is_empty() {
                             o.literals = m.literals.clone();
                         }
                     }
-                    None => return Err((m.name.clone(), false)),
+                    None => return Ok(Err((m.name.clone(), false))),
                 },
                 // The function comes first (`Inspector.value`).
                 None if m.name == CALL => members.insert(0, m.clone()),
                 None => members.push(m.clone()),
             }
         }
-        Ok(members)
+        Ok(Ok(members))
     }
 
     /// The object type with these fields. If there is none, the next compile

@@ -3332,11 +3332,11 @@ function __fromRows<V>(entries: V[][]): Record<string, V> {
 
 function __pairsOf<V>(rows: V[][]): [V, V][] { return rows.map((r): [V, V] => [r[0]!, r[1]!]); }
 
-function __Object_groupBy<T>(xs: T[], f: (x: T, i: number) => string): Record<string, T[]> {
+function __Object_groupBy<T, K>(xs: T[], f: (x: T, i: number) => K): Record<string, T[]> {
   const out: Record<string, T[]> = {};
   //%b out.__bare = true;
   for (let i = 0; i < xs.length; i++) {
-    const k = f(xs[i], i), of = out[k];
+    const k = String(f(xs[i], i)), of = out[k];
     if (of === undefined) out[k] = [xs[i]];
     else of.push(xs[i]);
   }

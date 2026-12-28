@@ -1,0 +1,16 @@
+items 3
+Map(6) {
+  'a' => 2,
+  'and' => 2,
+  'cat' => 3,
+  'dog' => 2,
+  'end' => 1,
+  'the' => 4
+}
+items 3
+acdet end
+[ 0, 9, 13, 17, 21 ] true
+fig,pear,apple
+10 1^2=1 2^2=4 3^2=9 4^2=16 5^2=25 6^2=36 7^2=49 8^2=64 9^2=81 10^2=100
+rejected RangeError: worker
+fulfilled 5
