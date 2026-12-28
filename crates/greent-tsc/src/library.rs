@@ -278,6 +278,14 @@ impl<'a> Compiler<'a> {
                     } else if self.list_of(got).is_some() {
                         let prop = ast::MemberProp::Ident(ast::IdentName::new("__l".into(), a.span()));
                         arg(ast::Expr::Member(ast::MemberExpr { span: a.span(), obj: a.expr.clone(), prop }))
+                    } else if let (true, Ty::Arr(k)) = (got != ty && !self.in_javascript, got) {
+                        // The new array holds the elements as its own type.
+                        if self.assignable(elem, self.elem(k)) {
+                            let all = ast::ExprOrSpread { spread: Some(a.span()), expr: a.expr.clone() };
+                            arg(array_lit(&[all], a.span()))
+                        } else {
+                            a.clone()
+                        }
                     } else if matches!(got, Ty::Arr(_)) { a.clone() } else { arg(array_lit(std::slice::from_ref(a), a.span())) };
                     self.library_call(func, c.span, "__array_concat", ty, vec![b], None)?;
                 }

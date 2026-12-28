@@ -245,8 +245,125 @@ impl VisitMut for Taken<'_> {
     }
 }
 
+/// What a static method does with its `this`.
+#[derive(Default)]
+struct Uses {
+    this: bool,
+    /// `new this()`, or something that a copy for a subclass would do to
+    /// another variable: `this.#x`, `this.n = 1`, `super.make()`.
+    other: bool,
+}
+
+impl Visit for Uses {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.this = true;
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        self.other |= matches!(super::strip(&n.callee), ast::Expr::This(_));
+        n.visit_children_with(self);
+    }
+    fn visit_private_name(&mut self, _: &ast::PrivateName) {
+        self.other = true;
+    }
+    fn visit_super_prop_expr(&mut self, _: &ast::SuperPropExpr) {
+        self.other = true;
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        let mut left = Uses::default();
+        a.left.visit_with(&mut left);
+        self.other |= left.this;
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        let mut arg = Uses::default();
+        u.arg.visit_with(&mut arg);
+        self.other |= arg.this;
+        u.visit_children_with(self);
+    }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        let mut arg = Uses::default();
+        u.arg.visit_with(&mut arg);
+        self.other |= u.op == ast::UnaryOp::Delete && arg.this;
+        u.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// Gives each class its own copy of the static methods that it takes from
+/// another one and that use `this`, which is the class that they are called
+/// on. The names of the methods for which that was done, by class.
+fn copies(body: &mut [ast::ModuleItem], parents: &HashMap<String, String>) -> std::collections::HashSet<(String, String)> {
+    let mut found: HashMap<String, Vec<ast::ClassMethod>> = HashMap::new();
+    let mut own: std::collections::HashSet<(String, String)> = Default::default();
+    // Classes whose static methods call those of the one above with `super`.
+    let mut above = false;
+    let mut order = Vec::new();
+    for i in body.iter() {
+        let Some(c) = i.as_stmt().and_then(|s| s.as_decl()).and_then(|d| d.as_class()) else { continue };
+        let class = c.ident.sym.to_string();
+        order.push(class.clone());
+        for m in &c.class.body {
+            let (key, m) = match m {
+                ast::ClassMember::Method(m) if m.is_static => (&m.key, Some(m)),
+                ast::ClassMember::ClassProp(p) if p.is_static => (&p.key, None),
+                _ => continue,
+            };
+            let Some(name) = super::objects::prop_name(key) else { continue };
+            own.insert((class.clone(), name));
+            let Some(m) = m else { continue };
+            struct Super(bool);
+            impl Visit for Super {
+                fn visit_super_prop_expr(&mut self, _: &ast::SuperPropExpr) {
+                    self.0 = true;
+                }
+            }
+            let mut calls = Super(false);
+            m.function.body.visit_with(&mut calls);
+            above |= calls.0;
+            let mut uses = Uses::default();
+            m.function.params.iter().for_each(|p| p.visit_with(&mut uses));
+            m.function.body.visit_with(&mut uses);
+            // One of a getter and a setter would hide the other.
+            let alone = m.kind == ast::MethodKind::Method || m.kind == ast::MethodKind::Getter && !c.class.body.iter().any(|o| matches!(o, ast::ClassMember::Method(o) if o.is_static && o.kind == ast::MethodKind::Setter && super::objects::prop_name(&o.key) == super::objects::prop_name(&m.key)));
+            if uses.this && !uses.other && m.function.this_param.is_none() && alone {
+                found.entry(class.clone()).or_default().push(m.clone());
+            }
+        }
+    }
+    let mut done = std::collections::HashSet::new();
+    if above || found.is_empty() {
+        return done;
+    }
+    done.extend(found.iter().flat_map(|(c, all)| all.iter().filter_map(|m| Some((c.clone(), super::objects::prop_name(&m.key)?)))));
+    let mut added: HashMap<String, Vec<ast::ClassMethod>> = HashMap::new();
+    let declared = own.clone();
+    for class in &order {
+        let mut at = parents.get(class);
+        for _ in 0..parents.len() {
+            let Some(above) = at else { break };
+            for m in found.get(above).into_iter().flatten() {
+                let Some(name) = super::objects::prop_name(&m.key) else { continue };
+                if own.insert((class.clone(), name.clone())) {
+                    done.insert((class.clone(), name));
+                    added.entry(class.clone()).or_default().push(m.clone());
+                }
+            }
+            // What stands between hides what is above it.
+            let names: Vec<String> = declared.iter().filter(|(c, _)| c == above).map(|(_, n)| n.clone()).collect();
+            own.extend(names.into_iter().map(|n| (class.clone(), n)));
+            at = parents.get(above);
+        }
+    }
+    for i in body.iter_mut() {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        c.class.body.extend(added.remove(&*c.ident.sym).into_iter().flatten().map(ast::ClassMember::Method));
+    }
+    done
+}
+
 /// Names the class in place of the `this` that is one: in static blocks, and in
-/// static methods of classes that no other class extends.
+/// static methods of classes that no other class extends, or that have copies.
 fn classes(body: &mut Vec<ast::ModuleItem>) {
     let of = |i: &ast::ModuleItem| {
         let c = i.as_stmt()?.as_decl()?.as_class()?;
@@ -265,6 +382,8 @@ fn classes(body: &mut Vec<ast::ModuleItem>) {
         })
         .cloned()
         .collect();
+    let copied = copies(body, &parents);
+    let has_copy = |class: &str, key: &ast::PropName| super::objects::prop_name(key).is_some_and(|n| copied.contains(&(class.to_string(), n)));
     let mut chains = Chains(Default::default());
     let mut names: HashMap<String, ast::Expr> = HashMap::new();
     for i in body.iter_mut() {
@@ -282,7 +401,7 @@ fn classes(body: &mut Vec<ast::ModuleItem>) {
                         None => true,
                     });
                 }
-                ast::ClassMember::Method(m) if m.is_static && m.function.this_param.is_none() && !extended.contains(&class) => {
+                ast::ClassMember::Method(m) if m.is_static && m.function.this_param.is_none() && (!extended.contains(&class) || has_copy(&class, &m.key)) => {
                     m.function.params.iter_mut().for_each(|p| p.visit_mut_with(&mut Class(&class)));
                     m.function.body.visit_mut_with(&mut Class(&class));
                     let mut gives = Gives(&class, false, false);

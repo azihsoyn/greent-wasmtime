@@ -1245,7 +1245,16 @@ impl<'a> Compiler<'a> {
         self.tuple_shape(span, types.iter().enumerate().map(of).collect())
     }
 
-    /// `Exclude`, `Extract`, `Parameters` and `InstanceType`; `None` for others.
+    /// The parameters of `typeof f` for a function that is declared, whose
+    /// result need not be known.
+    fn declared_params(&self, t: &ast::TsType) -> R<Option<Vec<Ty>>> {
+        let ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(f)), .. }) = strip_ts(t) else { return Ok(None) };
+        let Some(d) = self.decls.get(&*f.sym).filter(|d| !self.in_javascript && d.type_params.is_none() && !d.params.iter().any(|p| matches!(p.pat, ast::Pat::Rest(_)))) else { return Ok(None) };
+        d.params.iter().map(|p| Ok(self.binding(&p.pat)?.1)).collect()
+    }
+
+    /// `Exclude`, `Extract`, `Parameters`, `ConstructorParameters` and
+    /// `InstanceType`; `None` for others.
     pub(super) fn picked_type(&self, span: Span, name: &str, args: &[Box<ast::TsType>]) -> R<Option<Ty>> {
         Ok(Some(match (name, args) {
             ("Exclude" | "Extract", [t, u]) => {
@@ -1264,6 +1273,34 @@ impl<'a> Compiler<'a> {
                 }
                 if out.is_empty() { Ty::Void } else { self.union_of(out) }
             }
+            ("Parameters", [t]) if self.declared_params(t)?.is_some() => {
+                let params = self.declared_params(t)?.expect("just checked");
+                self.tuple_of(span, &params)?
+            }
+            ("ConstructorParameters", [t]) => match strip_ts(t) {
+                ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(c)), .. }) => {
+                    let mut at = Some(self.class_named(c, None)?);
+                    let make = |k: usize| self.classes[k].decl.body.iter().find_map(|m| if let ast::ClassMember::Constructor(m) = m { m.body.is_some().then_some(m) } else { None });
+                    while let Some(k) = at.filter(|k| make(*k).is_none()) {
+                        at = self.classes[k].parent;
+                    }
+                    let mut params = Vec::new();
+                    for p in at.and_then(make).iter().flat_map(|m| &m.params) {
+                        match p {
+                            ast::ParamOrTsParamProp::Param(p) if !matches!(p.pat, ast::Pat::Rest(_)) => params.push(self.binding(&p.pat)?.1),
+                            _ => return self.err(span, "`ConstructorParameters` of this class is not supported yet"),
+                        }
+                    }
+                    match params.into_iter().collect::<Option<Vec<Ty>>>() {
+                        Some(all) => self.tuple_of(span, &all)?,
+                        None => return self.err(span, "`ConstructorParameters` needs types for the parameters"),
+                    }
+                }
+                t => match self.ty(t)? {
+                    Ty::Fn(f) if !self.sig_of(f).rest => self.tuple_of(span, &self.sig_of(f).params)?,
+                    t => return self.err(span, format!("{} is not a class", self.tn(t))),
+                },
+            },
             ("Parameters", [t]) => match self.ty(t)? {
                 Ty::Fn(f) => {
                     let sig = self.sig_of(f);

@@ -809,6 +809,10 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // The elements of a `null[]`.
                 Some(Ty::Null) if name.starts_with("__array_") => args.push(Ty::Null),
+                // What an `async` function gives, as long as only its `return
+                // null` has been read.
+                Some(Ty::Null) if c.type_args.is_some() && name == "__async_new" => args.push(self.unknown()),
+                Some(Ty::Null) if c.type_args.is_some() => args.push(Ty::Null),
                 // `keys.map((k) => [k, null])`
                 Some(Ty::Null) if name == "__pair" => args.push(Ty::Null),
                 Some(Ty::Null) if matches!(&*name, "__Object_fromEntries" | "__recordAs") => args.push(self.unknown()),
@@ -1173,6 +1177,10 @@ impl<'a> Compiler<'a> {
                         let params = self.ts_params(&ft.params);
                         params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None }))
                     }
+                    ast::TsType::TsTypeRef(r) if self.lifted(r).is_some() => {
+                        let params = self.lifted_params(r);
+                        params.map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None }))
+                    }
                     ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None })),
                     _ => None,
                 };
@@ -1187,7 +1195,10 @@ impl<'a> Compiler<'a> {
                 self.hint_params_only = false;
                 match got {
                     Ok((got, _)) => {
-                        self.unify(of, got, tps, env);
+                        match of {
+                            ast::TsType::TsTypeRef(r) if self.lifted(r).is_some() => self.unify_lifted(r, got, tps, env),
+                            _ => self.unify(of, got, tps, env),
+                        }
                         self.widen(func, of, got, &pairs, env);
                     }
                     // What it gives may need the types that the others gave,
@@ -1236,6 +1247,47 @@ impl<'a> Compiler<'a> {
         let params = self.ts_params(&ft.params);
         self.type_env.borrow_mut().pop();
         params.ok()
+    }
+
+    /// The function of `G<T, U>`, which stands for a parameter's type such as
+    /// `<K extends keyof T>(v: T[K], k: K) => U` (`generic_members.rs`).
+    fn lifted(&self, r: &ast::TsTypeRef) -> Option<(Vec<String>, &'a ast::TsMethodSignature)> {
+        let ast::TsEntityName::Ident(i) = &r.type_name else { return None };
+        let d = self.generic_objects.get(&*i.sym).filter(|_| !self.in_javascript)?;
+        let [ast::TsTypeElement::TsMethodSignature(m)] = d.members else { return None };
+        let call = m.type_params.is_some() && matches!(&*m.key, ast::Expr::Ident(k) if &*k.sym == super::objects::CALL);
+        call.then(|| (Self::type_param_names(d.type_params), m))
+    }
+
+    /// Its parameters, as far as the types are known: its own type parameters
+    /// are any of what they extend.
+    fn lifted_params(&self, r: &ast::TsTypeRef) -> Option<(Vec<Ty>, bool)> {
+        let (names, m) = self.lifted(r)?;
+        let given = r.type_params.iter().flat_map(|g| &g.params).map(|t| self.ty(t).ok());
+        let env = names.into_iter().zip(given).filter_map(|(n, t)| Some((n, t?))).collect();
+        self.type_env.borrow_mut().push(env);
+        for p in m.type_params.iter().flat_map(|t| &t.params) {
+            let ty = p.constraint.as_ref().and_then(|c| self.ty(c).ok()).unwrap_or_else(|| self.unknown());
+            if let Some(known) = self.type_env.borrow_mut().last_mut() {
+                known.insert(p.name.sym.to_string(), ty);
+            }
+        }
+        let params = self.ts_params(&m.params);
+        self.type_env.borrow_mut().pop();
+        params.ok()
+    }
+
+    /// What the result of a `got` for it tells of the type arguments.
+    fn unify_lifted(&self, r: &ast::TsTypeRef, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let (Some((names, m)), Ty::Fn(f)) = (self.lifted(r), got) else { return };
+        let Some(ret) = &m.type_ann else { return };
+        let mut inner = HashMap::new();
+        self.unify(&ret.type_ann, self.sig_of(f).ret, &names, &mut inner);
+        for (name, t) in names.iter().zip(r.type_params.iter().flat_map(|g| &g.params)) {
+            if let Some(got) = inner.get(name) {
+                self.unify(t, *got, tps, env);
+            }
+        }
     }
 
     /// In JavaScript a closure's parameter has the type of all that comes into
@@ -1643,6 +1695,13 @@ impl<'a> Compiler<'a> {
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
             (ts @ ast::TsType::TsMappedType(_), got) if !self.in_javascript => {
                 if let Some((p, of)) = self.unmapped(ts, got, tps) {
+                    // `A` of `{ [K in keyof S]: Reducer<S[K], A> }`
+                    let others: Vec<String> = tps.iter().filter(|t| **t != p).cloned().collect();
+                    if let (ast::TsType::TsMappedType(ast::TsMappedType { type_ann: Some(value), .. }), Ty::Obj(c), false) = (ts, got, others.is_empty()) {
+                        for (_, t) in self.classes[c].fields.clone() {
+                            self.unify(value, t, &others, env);
+                        }
+                    }
                     if matches!(env.get(&p), None | Some(Ty::Null)) {
                         env.insert(p, of);
                     }

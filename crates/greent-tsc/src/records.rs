@@ -2211,6 +2211,9 @@ impl<'a> Compiler<'a> {
         // What a getter gives.
         let gives = |n: &String| self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret);
         picked.extend(names.iter().filter_map(gives));
+        // A method of a class.
+        let method = |n: &String| self.classes[c].methods.get(&n[1..]).filter(|m| !m.0.infer && !self.in_javascript).map(|m| self.fn_type(m.0.clone()));
+        picked.extend(names.iter().filter_map(method));
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
         }

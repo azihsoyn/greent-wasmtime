@@ -57,7 +57,7 @@ fn arrow(param: &str, body: ast::Expr, span: Span) -> ast::Expr {
 
 impl<'a> Compiler<'a> {
     /// `T` of a `Promise<T>`.
-    fn promise_item(&self, ty: Ty) -> Option<Ty> {
+    pub(super) fn promise_item(&self, ty: Ty) -> Option<Ty> {
         let Ty::Obj(c) = ty else { return None };
         let mut c = Some(c);
         while let Some(k) = c {

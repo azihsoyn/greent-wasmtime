@@ -223,11 +223,22 @@ impl<'a> Compiler<'a> {
                                 let found = |sig: &super::Sig| !sig.infer;
                                 match self.fns.get(&*f.sym) {
                                     // Found by this compile, for the next one.
-                                    sig if !self.in_javascript && self.decls.get(&*f.sym).is_some_and(|d| d.return_type.is_none()) && !sig.is_some_and(found) => Ok(self.named_guess(&format!("%returns {}", f.sym)).unwrap_or_else(|| {
-                                        self.asked_returns.borrow_mut().insert(f.sym.to_string());
-                                        self.unknown()
-                                    })),
+                                    sig if !self.in_javascript && self.decls.get(&*f.sym).is_some_and(|d| d.return_type.is_none()) && !sig.is_some_and(found) => {
+                                        let known = self.named_guess(&format!("%returns {}", f.sym));
+                                        // That of an `async` function grows while the
+                                        // values that it gives are being found.
+                                        if known.is_none_or(|t| self.promise_item(t).is_some()) {
+                                            self.asked_returns.borrow_mut().insert(f.sym.to_string());
+                                        }
+                                        Ok(known.unwrap_or_else(|| self.unknown()))
+                                    }
                                     Some(sig) => Ok(sig.ret),
+                                    // A constant, such as an `async` arrow function.
+                                    None if !self.in_javascript => match self.ty(t) {
+                                        Ok(Ty::Fn(f)) => Ok(self.sig_of(f).ret),
+                                        Ok(_) => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
+                                        Err(e) => Err(e),
+                                    },
                                     None => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
                                 }
                             }
@@ -1710,6 +1721,10 @@ impl<'a> Compiler<'a> {
         }
         Ok(match all {
             None | Some(Ty::Null | Ty::Undef | Ty::Void) => self.array(Ty::Num),
+            Some(t @ Ty::Union(_)) if !self.spec.above.is_empty() => {
+                let above = self.spec.above.get(&self.ty_key(t)).cloned();
+                self.array(above.map_or(t, |k| self.key_ty(&k)))
+            }
             Some(t) => self.array(t),
         })
     }

@@ -340,6 +340,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             shape_strings: RefCell::default(),
             mixed_strings: RefCell::default(),
             left_out: RefCell::default(),
+            above: RefCell::default(),
             promise_casts: RefCell::default(),
             alias_args: RefCell::default(),
             begun_aliases: RefCell::default(),
@@ -547,6 +548,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.num_fields = c.spec.num_fields;
             continue;
         }
+        // Or that `[new Square(), new Circle()]` goes where a `Shape[]` is
+        // expected.
+        c.spec.above.extend(c.above.take());
+        if out.is_err() && c.spec.above != spec.above {
+            spec.above = c.spec.above;
+            continue;
+        }
+        c.spec.above = spec.above.clone();
         if out.is_err() && c.spec.left_out != spec.left_out {
             spec.left_out = c.spec.left_out;
             continue;
@@ -611,6 +620,9 @@ struct Spec {
     /// Fields of object types (by name) that some object does not have:
     /// `undefined` in one of the others is one that is there.
     left_out: HashSet<(String, String)>,
+    /// Unions of classes, and the class above them whose array an array
+    /// literal of them is.
+    above: HashMap<generics::TyKey, generics::TyKey>,
     /// The types, and their fields, of which some object starts without the
     /// field: `{} as T` (`begun.rs`).
     begun: HashSet<(String, String)>,
@@ -828,6 +840,8 @@ struct Compiler<'a> {
     shape_strings: RefCell<HashMap<(usize, String), Vec<String>>>,
     mixed_strings: RefCell<HashSet<(String, String)>>,
     left_out: RefCell<HashSet<(String, String)>>,
+    /// What to add to `Spec::above`.
+    above: RefCell<HashMap<generics::TyKey, generics::TyKey>>,
     /// See `Spec::promise_casts`.
     promise_casts: RefCell<Vec<Ty>>,
     /// The type arguments that made each type of a generic alias; `None` if
@@ -2082,6 +2096,14 @@ impl<'a> Compiler<'a> {
                     self.partial[1].set(true);
                 }
                 self.merge(want, got);
+                if let (Ty::Arr(w), Ty::Arr(g)) = (want, got) {
+                    if let (Ty::Obj(b), Ty::Union(u)) = (self.elem(w), self.elem(g)) {
+                        let under = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_none() && self.subclass(*c, b));
+                        if self.classes[b].object.is_none() && self.members(u).iter().all(under) {
+                            self.above.borrow_mut().insert(self.ty_key(Ty::Union(u)), self.ty_key(Ty::Obj(b)));
+                        }
+                    }
+                }
             }
             self.err(
                 span,

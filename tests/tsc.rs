@@ -2093,7 +2093,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=339 {
+    for i in 1..=341 {
         run(&format!("ts-flow-{i}"));
     }
 }
