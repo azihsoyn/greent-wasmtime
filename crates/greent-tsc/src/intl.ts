@@ -629,35 +629,41 @@ class __Intl_Locale {
 
 class __Intl_Collator {
   __numeric: boolean;
-  __base: boolean;
+  __how: string;
   compare: (a: unknown, b: unknown) => number;
   constructor(locales?: unknown, options?: unknown) {
     __localeOf(locales);
     this.__numeric = __truthy(__option(options, "numeric"));
     const how = __choice(options, "sensitivity", "base accent case variant");
-    if (how === "case") throw new RangeError("the sensitivity case is not supported yet");
-    this.__base = how === "base" || how === "accent";
+    this.__how = how;
     this.compare = (a: unknown, b: unknown): number => this.__compare(__text(a), __text(b));
   }
   __compare(a: string, b: string): number {
-    const x = a.toLowerCase(), y = b.toLowerCase();
-    const first = this.__numeric ? this.__numbers(x, y) : x.localeCompare(y);
-    // Case decides only between strings that are else the same.
-    return first !== 0 || this.__base ? first : a.localeCompare(b);
+    const x = new __Collated(a), y = new __Collated(b), how = this.__how;
+    const first = this.__numeric ? this.__numbers(x.letters, y.letters) : __firstOther(x.letters, y.letters);
+    if (first !== 0 || how === "base") return first;
+    // Accents, then case, decide only between strings that are else the same.
+    const accents = how === "case" ? 0 : __firstOther(x.accents, y.accents);
+    return accents !== 0 || how === "accent" ? accents : __firstOther(x.forms, y.forms);
   }
-  __numbers(x: string, y: string): number {
-    const digit = (s: string, i: number): boolean => i < s.length && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57;
+  // As `__firstOther`, but each number in the texts counts as one letter.
+  __numbers(x: number[], y: number[]): number {
+    const zero = __asciiRank(48), digit = (s: number[], i: number): boolean => i < s.length && s[i] >= zero && s[i] <= zero + 9;
     let i = 0, j = 0;
     while (i < x.length && j < y.length) {
-      const number = digit(x, i);
-      if (number !== digit(y, j)) return x.slice(i).localeCompare(y.slice(j));
-      let p = i, q = j;
-      while (p < x.length && digit(x, p) === number) p++;
-      while (q < y.length && digit(y, q) === number) q++;
-      const s = x.slice(i, p), t = y.slice(j, q), d = number ? Number(s) - Number(t) : s.localeCompare(t);
-      if (d !== 0) return d < 0 ? -1 : 1;
-      i = p;
-      j = q;
+      if (digit(x, i) && digit(y, j)) {
+        while (i < x.length && x[i] === zero) i++;
+        while (j < y.length && y[j] === zero) j++;
+        let p = i, q = j;
+        while (digit(x, p)) p++;
+        while (digit(y, q)) q++;
+        if (p - i !== q - j) return p - i < q - j ? -1 : 1;
+        for (; i < p; i++, j++) if (x[i] !== y[j]) return x[i] < y[j] ? -1 : 1;
+        continue;
+      }
+      if (x[i] !== y[j]) return x[i] < y[j] ? -1 : 1;
+      i++;
+      j++;
     }
     return i < x.length ? 1 : j < y.length ? -1 : 0;
   }
@@ -682,6 +688,7 @@ function __toLocale(x: unknown, needs: number, locales?: unknown, options?: unkn
   if (typeof x === "number") return new __Intl_NumberFormat(locales, options).format(x);
   // For programs with classes that have a `toLocaleString`.
   //%y if (kind > 6) return __text((x as any).toLocaleString(locales, options));
+  //%n if (x instanceof __BigInt) { if (options === undefined) return x.toLocaleString(); throw new TypeError("options for the format of a bigint are not supported yet"); }
   if (kind !== 6) return __text(x);
   let out = "";
   for (let i = 0; i < __size(x); i++) {

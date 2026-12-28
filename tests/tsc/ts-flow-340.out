@@ -1,0 +1,97 @@
+[ 16, 'unit' ]
+v
+err
+b
+err
+v
+err
+b
+err
+x 1
+none
+2 undefined
+[ 3, undefined ]
+4
+5 undefined
+a!
+bb
+1 s!
+[ 5, -1, 7, -1 ]
+a
+undefined
+true
+{ n: 6, c: 1 }
+[ 'a', 'b' ] [ 'b' ] [ 'a0' ]
+[ 'q?' ]
+before 1
+after
+{ num: 6, log: [ 'inc', 'add' ] }
+1
+5
+{ n: 6 }
+{ name: 'empty', age: 'neg' } {}
+{ a: 'a=1', b: 'b=x' }
+1 { a: 5, b: 'q' }
+10 20
+3 undefined
+[ { k: 'num', v: '1' }, { k: 'op', v: '+' }, { k: 'num', v: '23' } ]
+{ a: 'a=1', b: 'b=x' }
+a 1
+b 2
+x string
+y boolean
+[ 1, 'a' ]
+[ 'number', 'string' ]
+1z
+1z
+1
+q
+5
+{ a: 1, b: '2' } { a: 3, b: '3' }
+{ ok: false }
+{ id: 1, deep: true }
+{ id: 2, deep: false }
+Pt { x: 3 }
+3
+3
+{ add: 1, neg: 2 }
+{ ok: false } { ok: true }
+{ ok: false } { ok: true }
+2
+[ { id: 1, tags: [ 'a' ] } ]
+2
+{ ok: false }
+[ 1, 5 ]
+v
+v
+2
+[ 'n1', 'n2' ]
+[ { id: 1, name: 'n1' }, null, { id: 2, name: 'n2' } ]
+[ 'a' ]
+n2
+2
+n2
+{ id: 2 }
+{ id: 2, name: 'n2' }
+{ id: 2 }
+{ id: 2 }
+n2
+{ id: 2, name: 'n2' }
+{ id: 2, name: 'n2' }
+null
+true
+null
+{ x: null }
+{ id: 1, next: [ 2 ] } null
+{ k: 'a', n: 1 } null
+n1
+2
+[ 'n1', 'n2' ]
+2
+1
+n1
+2
+1
+1
+[ 'n1' ]
+2

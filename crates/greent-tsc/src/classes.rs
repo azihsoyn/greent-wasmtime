@@ -223,11 +223,22 @@ impl<'a> Compiler<'a> {
                                 let found = |sig: &super::Sig| !sig.infer;
                                 match self.fns.get(&*f.sym) {
                                     // Found by this compile, for the next one.
-                                    sig if !self.in_javascript && self.decls.get(&*f.sym).is_some_and(|d| d.return_type.is_none()) && !sig.is_some_and(found) => Ok(self.named_guess(&format!("%returns {}", f.sym)).unwrap_or_else(|| {
-                                        self.asked_returns.borrow_mut().insert(f.sym.to_string());
-                                        self.unknown()
-                                    })),
+                                    sig if !self.in_javascript && self.decls.get(&*f.sym).is_some_and(|d| d.return_type.is_none()) && !sig.is_some_and(found) => {
+                                        let known = self.named_guess(&format!("%returns {}", f.sym));
+                                        // That of an `async` function grows while the
+                                        // values that it gives are being found.
+                                        if known.is_none_or(|t| self.promise_item(t).is_some()) {
+                                            self.asked_returns.borrow_mut().insert(f.sym.to_string());
+                                        }
+                                        Ok(known.unwrap_or_else(|| self.unknown()))
+                                    }
                                     Some(sig) => Ok(sig.ret),
+                                    // A constant, such as an `async` arrow function.
+                                    None if !self.in_javascript => match self.ty(t) {
+                                        Ok(Ty::Fn(f)) => Ok(self.sig_of(f).ret),
+                                        Ok(_) => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
+                                        Err(e) => Err(e),
+                                    },
                                     None => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
                                 }
                             }
@@ -1417,6 +1428,7 @@ impl<'a> Compiler<'a> {
             }
             return self.expr(func, e);
         };
+        let mut free = false;
         let ty = match hint {
             Some(t @ Ty::Arr(_)) => t,
             Some(Ty::Obj(c)) if self.is_tuple(c) => return self.tuple_lit(func, a, c),
@@ -1427,7 +1439,10 @@ impl<'a> Compiler<'a> {
                 self.array(item)
             }
             // Without a hint, what every element is.
-            _ => self.elements_type(func, a)?,
+            _ => {
+                free = !self.in_javascript && !func.name.starts_with("__");
+                self.elements_type(func, a)?
+            }
         };
         let Ty::Arr(k) = ty else { unreachable!() };
         if a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
@@ -1442,7 +1457,15 @@ impl<'a> Compiler<'a> {
                     "holes and spreads in array literals are not supported yet",
                 );
             };
-            let got = self.expr_hint(func, &el.expr, Some(elem))?;
+            // `[a, { x: 2, y: 3 }]` for an `a` that is an `{ x: number }`.
+            let more = match elem {
+                Ty::Obj(c) if free && super::strip(&el.expr).is_object() => match self.type_aside(func, &el.expr) {
+                    Ok(Ty::Obj(d)) => d != c && self.classes[d].fields.iter().any(|f| self.field(c, &f.0).is_none()),
+                    _ => false,
+                },
+                _ => false,
+            };
+            let got = self.expr_hint(func, &el.expr, Some(elem).filter(|_| !more))?;
             self.coerce(func, el.span(), elem, got)?;
         }
         if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
@@ -1627,6 +1650,12 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether it is one of several types of arrays, or nothing.
+    fn lists_or_none(&self, u: usize) -> bool {
+        let (none, some): (Vec<Ty>, Vec<Ty>) = self.members(u).into_iter().partition(|t| t.nullish());
+        !none.is_empty() && some.len() > 1 && some.iter().all(|t| matches!(t, Ty::Arr(_)))
+    }
+
     /// A type for all of these functions: it takes what they all take, and
     /// gives what any of them does.
     pub(super) fn joined_fns(&self, all: &[Ty]) -> Option<Ty> {
@@ -1664,6 +1693,8 @@ impl<'a> Compiler<'a> {
             return Ok(self.array(self.unknown()));
         }
         let mut all: Option<Ty> = None;
+        let mut literals = !self.in_javascript && !func.name.starts_with("__");
+        let mut wider = false;
         let mut seen = Vec::new();
         // `[{ tags: [] }, { tags: ["x"] }]`: what is in the first `tags` is
         // seen in the second.
@@ -1697,6 +1728,15 @@ impl<'a> Compiler<'a> {
             if !seen.contains(&ty) {
                 seen.push(ty);
             }
+            literals &= el.spread.is_none() && super::strip(&el.expr).is_object();
+            // `[{ v: 1 }, { v: 2, kids: [] }]`
+            if let (true, Some(so_far)) = (literals, all) {
+                if let Some(t) = self.with_literal(el.span(), so_far, ty, wider)? {
+                    wider = true;
+                    all = Some(t);
+                    continue;
+                }
+            }
             all = Some(match all {
                 Some(t) if t == ty => t,
                 Some(t) => self.joined(t, ty),
@@ -1709,7 +1749,15 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(match all {
+            Some(Ty::Null | Ty::Undef) if !self.in_javascript && !func.name.starts_with("__") => {
+                // `[undefined]` alone: nothing says what else is in it.
+                self.array(self.unknown())
+            }
             None | Some(Ty::Null | Ty::Undef | Ty::Void) => self.array(Ty::Num),
+            Some(t @ Ty::Union(_)) if !self.spec.above.is_empty() => {
+                let above = self.spec.above.get(&self.ty_key(t)).cloned();
+                self.array(above.map_or(t, |k| self.key_ty(&k)))
+            }
             Some(t) => self.array(t),
         })
     }
@@ -2148,6 +2196,13 @@ impl<'a> Compiler<'a> {
                     Some(ty) => Ok(ty),
                     None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
                 }
+            }
+            // And of one that may be `undefined`, as `x?.length` elsewhere says.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.lists_or_none(u) => {
+                let rest = self.non_nullish(obj);
+                self.from_union(func, rest);
+                let missing = if missing == Missing::Flag { Missing::Undefined } else { missing };
+                self.with_value(func, m.span, rest, |this, func, x| this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() }), missing))
             }
             // `x[i]` of a `number[] | string[]`.
             (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_))) => {
@@ -2767,7 +2822,14 @@ local.set $x
         let name = self.method_called(func, c, cid, p)?;
         let Some((sig, _)) = self.classes[cid].methods.get(&name).cloned() else {
             // Some methods of the language's classes are functions.
-            let of = if self.classes[cid].name == "Set" || self.classes[cid].generic.as_ref().is_some_and(|g| g.0 == "Set") {
+            let above = std::iter::successors(Some(cid), |&k| self.classes[k].parent);
+            let mut names = above.map(|k| self.classes[k].generic.as_ref().map_or(&*self.classes[k].name, |g| &*g.0));
+            let whose = names.find(|n| matches!(*n, "Map" | "Uint8Array"));
+            let of = if whose == Some("Map") {
+                Some("map")
+            } else if whose.is_some() {
+                Some("u8")
+            } else if self.classes[cid].name == "Set" || self.classes[cid].generic.as_ref().is_some_and(|g| g.0 == "Set") {
                 Some("set")
             } else {
                 let (mut at, mut found) = (Some(cid), None);

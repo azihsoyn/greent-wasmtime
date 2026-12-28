@@ -96,6 +96,8 @@ impl<'a> Compiler<'a> {
             "__ownPrimitive" => ("$v_primitive", self.unknown()),
             // Its `[Symbol.toStringTag]`, or null.
             "__ownTag" => ("$v_tag", self.unknown()),
+            // What its `[util.inspect.custom](depth)` gives, or itself.
+            "__ownCustom" => ("$v_custom", self.unknown()),
             // What its `toJSON()` gives, or itself.
             "__ownJson" => ("$v_json", self.unknown()),
             // Writes the text of it, if that takes no code of the program.
@@ -131,7 +133,7 @@ impl<'a> Compiler<'a> {
             self.spec.array_ids = true;
         }
         self.quick_json |= name == "__jsonQuick";
-        self.primitives |= matches!(name, "__ownPrimitive" | "__ownTag");
+        self.primitives |= matches!(name, "__ownPrimitive" | "__ownTag" | "__ownCustom");
         self.views = true;
         func.emit(&format!("call {f}"));
         if ret == Ty::Int {
@@ -487,7 +489,7 @@ impl<'a> Compiler<'a> {
 
     /// `$v_primitive` and `$v_tag`, for typed code; see `primitives.rs`.
     fn primitive_funcs(&mut self, out: &mut String, count: usize, id: &str) {
-        use super::primitives::{HINTS, TAG, TO_PRIMITIVE};
+        use super::primitives::{CUSTOM, HINTS, TAG, TO_PRIMITIVE};
         // The method or function `name` of class `c`, given `$v` and `arg`.
         let call = |this: &Self, c: usize, name: &str, arg: &str| -> Option<String> {
             let n = this.cname(c);
@@ -534,6 +536,23 @@ impl<'a> Compiler<'a> {
             _ => call(self, c, &getter, "").unwrap_or_default(),
         });
         out.push_str("))\n(ref.null none))\n");
+        out.push_str("(func $v_custom (param $v eqref) (param $depth i32) (result eqref)\n(local $id i32)\n");
+        out.push_str(id);
+        out.push_str(OBJECT);
+        Self::by_number(out, count, "(local.get $id)", &mut |c| {
+            let Some((sig, d)) = self.made_method(c, CUSTOM) else { return String::new() };
+            // The options and `inspect` are not given.
+            let given: Option<Vec<String>> = sig.params.iter().enumerate().map(|(i, p)| match p {
+                Ty::Int if i == 0 => Some("(local.get $depth)".into()),
+                Ty::Num | Ty::Opt if i == 0 => Some("(f64.convert_i32_s (local.get $depth))".into()),
+                p if self.is_unknown(*p) => Some("(global.get $undef)".into()),
+                _ => None,
+            }).collect();
+            let (Some(given), true) = (given, sig.ret != Ty::Void) else { return String::new() };
+            let to = unions::to_union_code(sig.ret).replace('\n', " ");
+            format!("(return (call $m_{}_{CUSTOM} (ref.cast (ref ${}) (local.get $v)) {}) {to})", self.classes[*d].name, self.cname(*d), given.join(" "))
+        });
+        out.push_str("))\n(local.get $v))\n");
     }
 
     fn copy_funcs(&self, out: &mut String, arrays: &[(usize, bool)], id: &str) {

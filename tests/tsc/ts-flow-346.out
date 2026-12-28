@@ -1,0 +1,195 @@
+h 2 { features: [ 'a', 'b' ], nested: { on: true } }
+h { host: 'z', port: 2 }
+[ '3.5', '1.0' ] 4.5
+9
+8 false
+undefined
+3 { a: { b: [ 3 ] } }
+false {}
+none none q1
+1d 5d 1w
+[
+  { at: 0, kind: 'a' },
+  { at: 1, kind: 'b', payload: { x: 1 } },
+  { at: 2, kind: 'c', payload: 0 }
+]
+Point { x: 1, y: 9 }
+{ min: 1, max: 9, mean: 3.875, median: 3.5, sd: 2.5708704751503917 }
+[ 1, 2, 3, 4 ] 4 [ 1, 4, 9, 16 ]
+1 [ 2, 3, 4 ]
+2024 1 15
+15/01/2024T10:20:30Z <2024>-01-15T10:20:30Z [ [ '10', 11 ], [ '20', 14 ], [ '30', 17 ] ]
+3 1
+[ [ 0, 3, 6 ], [ 1, 4, 7 ], [ 2, 5, 8 ] ] 0 1 2
+3 4 5
+6 7 8 [ 1, 3, 5, 7 ] 8
+true false [ 'idle', 'busy' ]
+r [ '1', '2', 'e', 'f' ]
+[ 1, 'two' ]
+12345.6 1000 1,234.5 0.3000000000 -0 3 0.30000000000000004 0.3333333333333333 1e+301 4294967291 2 -3 1 -2147483648
+3 {
+  name: '/',
+  dirs: [ { name: 'a', files: [Array] }, { name: 'b', files: [] } ]
+}
+1 undefined
+undefined 2
+3 4
+[ { a: 1 }, { b: 2 }, { a: 3, b: 4 } ]
+a 1
+b 1
+c null
+{ a: 1 } 1
+[ { i: 0 }, { i: 1, odd: true }, { i: 2 } ] 1
+cccc 4
+3
+{ kind: 'a', n: 1 } { kind: 'b', s: 'x' } null 1 1
+E q
+5 { x: '1' } [ 1 ] [ 'retries', 'onError', 'headers', 'extra' ]
+g px 405
+2 A
+3 B
+[ { x: 2 }, { y: 4 } ] { x: 2, y: 4 }
+6
+0 { inc: [Function: inc], reset: [Function: reset], value: [Getter] }
+[ 3, 2, 1 ]
+2
+3
+3
+4
+null
+undefined
+true
+d null 2 undefined
+a
+n
+{"a":{"b":[1,{"c":"d"}],"new":5},"n":null}
+[ 'X', '?', 'Y' ] C [ 'B', 'A', 'C' ]
+{ x: 1 } [ { x: 1 }, { x: 2, y: 3 } ] 3
+{ a: true, b: true } true false
+A
+{ USD: 10, EUR: 14 }
+[ [ 1, 2 ], 2, [] ] [ [ 1 ], 5, [ 'x', 'y' ] ]
+undefined 3 { x: 1 }
+1 undefined
+undefined 2
+3 4
+1 undefined
+undefined 2
+[ { a: 1 }, { b: 2 } ]
+3 4
+1 undefined
+undefined 2
+1 undefined
+undefined 2
+3 4
+[ { x: 1 }, { x: 2, y: 3 } ] 2
+n
+2
+n
+2
+1
+undefined 1 2
+1 undefined undefined
+undefined 2 undefined
+5 undefined 4
+[ { b: 1, c: 2 }, { a: 1 }, { b: 2 }, { c: 4, a: 5 } ] [{"b":1,"c":2},{"a":1},{"b":2},{"c":4,"a":5}]
+2
+{ t: 'err' }
+{ x: 7 } true [{"x":7},{"x":2,"y":3}]
+1 4 undefined
+undefined 6 5
+[ { cpu: 1, mem: 4 }, { disk: 5, mem: 6 } ]
+1 undefined undefined
+undefined 2 undefined
+3 4 undefined
+undefined 6 5
+[ { cpu: 1 }, { mem: 2 }, { cpu: 3, mem: 4 }, { disk: 5, mem: 6 } ]
+C [ undefined, '1' ]
+C [ undefined, undefined, '1' ]
+{ y: 1, x: 2 } { y: 3, x: 4 } [{"y":1,"x":2}]
+{ city: 'Q' } true [ 'Q', 'Y' ]
+1 undefined
+2 x
+undefined 3 { at: { c: 2, d: 3 } }
+[ undefined, 3 ] [ { a: { b: [Object] } }, { a: { b: [Object] } } ]
+undefined
+5
+3
+1
+undefined
+x
+1
+undefined
+x
+undefined
+x
+1
+undefined
+x
+1
+x
+1
+x { a: 2, b: 'x' }
+1
+- x
+[ '-', 'y' ]
+1
+undefined
+x
+[ 1 ]
+1 undefined
+2 x
+5
+1 undefined
+2 x
+undefined
+1 undefined
+2 x
+5
+1 undefined
+2 x
+a
+1 undefined
+2 x
+{ x: 1 }
+1 undefined
+2 x
+1 undefined
+2 x
+x
+undefined
+x
+undefined
+x
+x
+x
+undefined
+x
+undefined
+x
+[ [ { a: 9 } ], [ { a: 9, b: 'x' } ] ] 9
+true true
+[ [ { a: 9 } ], [ { a: 9, b: 'x' } ] ] 9
+x
+{ k: 'c', r: 1 } 1 -
+{ k: 's', r: 1, q: 2 } 1 2
+{ k: 'z' } - -
+{ a: 1, c: 5 }
+3
+1 undefined undefined false undefined true undefined
+2 x x true 1 false string
+1
+f3 3
+undefined
+x
+null empty 2 3
+[ 1, 2 ] 2
+string:["a"]
+number:[1,2]
+object:[{"a":1}]
+boolean:[true]
+empty
+[ 'a' ] [ [ 'b' ] ] []
+2 3 { rows: [ 3, 4 ] }
+[ 'a', 1 ]
+move 3

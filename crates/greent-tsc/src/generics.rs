@@ -30,7 +30,7 @@ const DEEP: usize = 5;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum TyKey {
     Plain(&'static str),
     /// A string literal.
@@ -809,6 +809,10 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Null) | None if self.in_javascript => args.push(self.unknown()),
                 // The elements of a `null[]`.
                 Some(Ty::Null) if name.starts_with("__array_") => args.push(Ty::Null),
+                // What an `async` function gives, as long as only its `return
+                // null` has been read.
+                Some(Ty::Null) if c.type_args.is_some() && name == "__async_new" => args.push(self.unknown()),
+                Some(Ty::Null) if c.type_args.is_some() => args.push(Ty::Null),
                 // `keys.map((k) => [k, null])`
                 Some(Ty::Null) if name == "__pair" => args.push(Ty::Null),
                 Some(Ty::Null) if matches!(&*name, "__Object_fromEntries" | "__recordAs") => args.push(self.unknown()),
@@ -1072,6 +1076,20 @@ impl<'a> Compiler<'a> {
         // element of the tuple `T`.
         let given = |i: usize| args.get(i..).filter(|a| typed && !a.is_empty() && a.iter().all(|a| a.spread.is_none())).unwrap_or_default().len();
         let each = params.last().filter(|p| matches!(p, ast::Pat::Rest(_))).and_then(|p| of_each(ann(p)?, tps, given(params.len() - 1)));
+        // `ps: [...T]` and `ps: [...{ [K in keyof T]: P<T[K]> }]` say that a
+        // literal is a tuple: the same for its elements.
+        let listed = (params.iter().zip(args).enumerate()).find_map(|(i, (p, a))| {
+            let ast::TsType::TsTupleType(t) = super::strip_ts(ann(p).filter(|_| typed && a.spread.is_none())?) else { return None };
+            let [ast::TsTupleElement { ty, .. }] = &t.elem_types[..] else { return None };
+            let ast::TsType::TsRestType(r) = &**ty else { return None };
+            let elems: Option<Vec<&ast::ExprOrSpread>> = match super::strip(&a.expr) {
+                ast::Expr::Array(l) => l.elems.iter().map(|e| e.as_ref().filter(|e| e.spread.is_none())).collect(),
+                _ => None,
+            };
+            Some((i, &*r.type_ann, elems.filter(|e| !e.is_empty())))
+        });
+        let in_list = each.is_none();
+        let each = each.or_else(|| listed.as_ref().and_then(|(_, t, elems)| of_each(t, tps, elems.as_ref()?.len())));
         let items: Vec<String> = each.iter().flat_map(|(_, all)| (0..all.len()).map(item_name)).collect();
         let whole = tps;
         let tps = &[tps, &items[..]].concat()[..];
@@ -1079,6 +1097,14 @@ impl<'a> Compiler<'a> {
         let mut gathered = None;
         for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
+            if let Some((_, of, elems)) = listed.as_ref().filter(|l| l.0 == i && in_list) {
+                match (&each, elems) {
+                    (Some(e), Some(elems)) => pairs.extend(e.1.iter().zip(elems.iter().copied())),
+                    (None, Some(_)) => {}
+                    _ => pairs.push((*of, &args[i])),
+                }
+                continue;
+            }
             match (p, super::strip_ts(t)) {
                 (ast::Pat::Rest(_), _) if each.is_some() => pairs.extend(each.iter().flat_map(|e| &e.1).zip(&args[i..])),
                 // Each argument is an element, but one that is spread.
@@ -1173,6 +1199,10 @@ impl<'a> Compiler<'a> {
                         let params = self.ts_params(&ft.params);
                         params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None }))
                     }
+                    ast::TsType::TsTypeRef(r) if self.lifted(r).is_some() => {
+                        let params = self.lifted_params(r);
+                        params.map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None }))
+                    }
                     ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None })),
                     _ => None,
                 };
@@ -1187,7 +1217,10 @@ impl<'a> Compiler<'a> {
                 self.hint_params_only = false;
                 match got {
                     Ok((got, _)) => {
-                        self.unify(of, got, tps, env);
+                        match of {
+                            ast::TsType::TsTypeRef(r) if self.lifted(r).is_some() => self.unify_lifted(r, got, tps, env),
+                            _ => self.unify(of, got, tps, env),
+                        }
                         self.widen(func, of, got, &pairs, env);
                     }
                     // What it gives may need the types that the others gave,
@@ -1204,6 +1237,15 @@ impl<'a> Compiler<'a> {
             let types: Vec<Option<Ty>> = items.iter().map(|n| env.remove(n)).collect();
             if let (Some(types), false, true) = (types.into_iter().collect::<Option<Vec<Ty>>>(), env.contains_key(&p), result.is_ok()) {
                 env.insert(p, self.tuple_of(swc_common::Spanned::span(&all[0]), &types)?);
+            }
+        }
+        if let (Some((_, of, Some(elems))), true) = (&listed, in_list && result.is_ok()) {
+            if let Some(name) = bare_name(of).filter(|n| tps.iter().any(|p| p == n) && !env.contains_key(*n)) {
+                let mut types = Vec::new();
+                for a in elems {
+                    types.push(self.aside(func, &a.expr)?.0);
+                }
+                env.insert(name.to_string(), self.tuple_of(swc_common::Spanned::span(*of), &types)?);
             }
         }
         if let (Some((name, i, t)), true) = (gathered.filter(|g| !env.contains_key(&g.0)), result.is_ok()) {
@@ -1236,6 +1278,47 @@ impl<'a> Compiler<'a> {
         let params = self.ts_params(&ft.params);
         self.type_env.borrow_mut().pop();
         params.ok()
+    }
+
+    /// The function of `G<T, U>`, which stands for a parameter's type such as
+    /// `<K extends keyof T>(v: T[K], k: K) => U` (`generic_members.rs`).
+    fn lifted(&self, r: &ast::TsTypeRef) -> Option<(Vec<String>, &'a ast::TsMethodSignature)> {
+        let ast::TsEntityName::Ident(i) = &r.type_name else { return None };
+        let d = self.generic_objects.get(&*i.sym).filter(|_| !self.in_javascript)?;
+        let [ast::TsTypeElement::TsMethodSignature(m)] = d.members else { return None };
+        let call = m.type_params.is_some() && matches!(&*m.key, ast::Expr::Ident(k) if &*k.sym == super::objects::CALL);
+        call.then(|| (Self::type_param_names(d.type_params), m))
+    }
+
+    /// Its parameters, as far as the types are known: its own type parameters
+    /// are any of what they extend.
+    fn lifted_params(&self, r: &ast::TsTypeRef) -> Option<(Vec<Ty>, bool)> {
+        let (names, m) = self.lifted(r)?;
+        let given = r.type_params.iter().flat_map(|g| &g.params).map(|t| self.ty(t).ok());
+        let env = names.into_iter().zip(given).filter_map(|(n, t)| Some((n, t?))).collect();
+        self.type_env.borrow_mut().push(env);
+        for p in m.type_params.iter().flat_map(|t| &t.params) {
+            let ty = p.constraint.as_ref().and_then(|c| self.ty(c).ok()).unwrap_or_else(|| self.unknown());
+            if let Some(known) = self.type_env.borrow_mut().last_mut() {
+                known.insert(p.name.sym.to_string(), ty);
+            }
+        }
+        let params = self.ts_params(&m.params);
+        self.type_env.borrow_mut().pop();
+        params.ok()
+    }
+
+    /// What the result of a `got` for it tells of the type arguments.
+    fn unify_lifted(&self, r: &ast::TsTypeRef, got: Ty, tps: &[String], env: &mut HashMap<String, Ty>) {
+        let (Some((names, m)), Ty::Fn(f)) = (self.lifted(r), got) else { return };
+        let Some(ret) = &m.type_ann else { return };
+        let mut inner = HashMap::new();
+        self.unify(&ret.type_ann, self.sig_of(f).ret, &names, &mut inner);
+        for (name, t) in names.iter().zip(r.type_params.iter().flat_map(|g| &g.params)) {
+            if let Some(got) = inner.get(name) {
+                self.unify(t, *got, tps, env);
+            }
+        }
     }
 
     /// In JavaScript a closure's parameter has the type of all that comes into
@@ -1643,6 +1726,13 @@ impl<'a> Compiler<'a> {
             (ast::TsType::TsTypeLit(l), got) => self.unify_members(&l.members, got, tps, env),
             (ts @ ast::TsType::TsMappedType(_), got) if !self.in_javascript => {
                 if let Some((p, of)) = self.unmapped(ts, got, tps) {
+                    // `A` of `{ [K in keyof S]: Reducer<S[K], A> }`
+                    let others: Vec<String> = tps.iter().filter(|t| **t != p).cloned().collect();
+                    if let (ast::TsType::TsMappedType(ast::TsMappedType { type_ann: Some(value), .. }), Ty::Obj(c), false) = (ts, got, others.is_empty()) {
+                        for (_, t) in self.classes[c].fields.clone() {
+                            self.unify(value, t, &others, env);
+                        }
+                    }
                     if matches!(env.get(&p), None | Some(Ty::Null)) {
                         env.insert(p, of);
                     }

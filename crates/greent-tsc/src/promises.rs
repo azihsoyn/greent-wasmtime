@@ -57,7 +57,7 @@ fn arrow(param: &str, body: ast::Expr, span: Span) -> ast::Expr {
 
 impl<'a> Compiler<'a> {
     /// `T` of a `Promise<T>`.
-    fn promise_item(&self, ty: Ty) -> Option<Ty> {
+    pub(super) fn promise_item(&self, ty: Ty) -> Option<Ty> {
         let Ty::Obj(c) = ty else { return None };
         let mut c = Some(c);
         while let Some(k) = c {
@@ -414,6 +414,24 @@ impl<'a> Compiler<'a> {
             }
             "all" | "allSettled" | "race" | "any" => {}
             _ => return Ok(None),
+        }
+        // `Promise.all(ps)` of a tuple: `Promise.all([ps[0], ps[1]])`.
+        if !strip(e).is_array() && !self.in_javascript {
+            let ty = self.type_aside(func, e)?;
+            let many = if let Ty::Obj(k) = ty { self.classes[k].fields.len() } else { 0 };
+            if many > 0 && matches!(ty, Ty::Obj(k) if self.is_tuple(k)) {
+                let ty = self.expr(func, e)?;
+                return self.with_value(func, span, ty, |this, func, x| {
+                    let of = |i: usize| {
+                        let expr = Box::new(ast::Expr::Lit(ast::Lit::Num((i as f64).into())));
+                        let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr });
+                        Some(arg(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(x.clone()), prop })))
+                    };
+                    let all = ast::Expr::Array(ast::ArrayLit { span, elems: (0..many).map(of).collect() });
+                    let made = this.promise_static(func, &ast::CallExpr { args: vec![arg(all)], ..c.clone() }, name, hint)?;
+                    Ok(made.expect("one of those above"))
+                }).map(Some);
+            }
         }
         let library = format!("__Promise_{name}");
         let promise = |e: &ast::Expr| call(ident("__promise", span), vec![arg(e.clone())], span);

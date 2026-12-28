@@ -1,0 +1,84 @@
+A B true
+1 2
+42 str
+aX1bX3 aBc
+6
+T { a: 1, b: 'x' } x
+[ 1, 'x' ]
+1z
+q
+[ 1, 3 ] a
+[ 1, 2, 3 ]
+true false
+{ a: 1, c: true }
+Err: m Err [object Error]
+258 770 6 [ 2, 4, 6 ] 010203
+1
+6
+2 1
+1 2
+2 1
+1 {"a":1,"c1":3}
+2 3 {"b":2,"c":3}
+A B
+1 2 true
+true
+3
+[ 'a', 'b' ]
+3 u 1
+hi A hi B hi cB hi cD
+[ 'a', 'c' ] [ 'b' ] [ 'a', 'c' ]
+2 1
+x beta
+2 3
+A A
+A
+A A
+2 10
+Map(3) { 'x' => 0, 'y' => 1, 'z' => 2 } true
+2
+2
+1 x
+1
+3.30 {"m":"3.30"}
+[ 'Sq:4.0', 'Ci:3.1' ] 7.142
+$.a[0] 1
+$.c x
+3 3 3 2
+in a
+hi 3
+{ out: { x: '1', y: '2', z: true, w: true }, rest: [ 'a' ] }
+[ 'a', 'c' ] undefined
+[ 6, 2, 4 ]
+3
+gave up TypeError
+{ s: 'busy', id: 1 }
+{ s: 'busy', id: 2 }
+{ s: 'busy', id: 3 }
+{ s: 'done', out: [ '3' ] }
+{ s: 'done', out: [ '3' ] }
+{ s: 'done', out: [ '3' ] }
+[ { a: '1', b: 'x,y' }, { a: '2', b: 'z' } ]
+[ 'a', 'b', '-a' ]
+{ odd: [ 1, 3 ], even: [ 2, 4 ] } [Object: null prototype] { '1': [ 'a', 'c' ], '2': [ 'bb' ] }
+a
+bc
+d
+7
+2
+3
+4 [ 1, 1, 1, 1 ]
+2 B { n: 1, b: 2 }
+2 1
+2
+1
+1
+2
+0
+1
+[ 1 ]
+1
+[ 3, 1 ]
+3 [ 1, 1, 3 ]
+[ 1, 'x' ] [ 1, 'x', 2, 'y' ]
+done 3

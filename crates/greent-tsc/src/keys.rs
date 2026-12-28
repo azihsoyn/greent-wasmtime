@@ -17,6 +17,8 @@ pub(super) enum Key {
     Texts(Vec<String>),
     /// The variable is a list of these.
     List(Vec<String>),
+    /// The variable is a `{ go: "go", .. } as const`: the texts by field.
+    Object(HashMap<String, Vec<String>>),
     Unknown,
 }
 
@@ -50,7 +52,10 @@ impl Find {
         let scope = self.scopes.last_mut().expect("never empty");
         match p {
             ast::Pat::Ident(i) => {
+                let object = matches!(alone, Key::Object(_)).then(|| alone.clone());
                 let is = i.type_ann.as_ref().map_or(alone, |t| Key::Type(Rc::new((*t.type_ann).clone())));
+                // The type of a constant with `as const` tells less than its value.
+                let is = if let (Some(_), Some(o)) = (&i.type_ann, object) { o } else { is };
                 scope.insert(i.id.sym.to_string(), is);
             }
             ast::Pat::Array(a) => a.elems.iter().flatten().for_each(|p| self.declare(p, Key::Unknown)),
@@ -72,6 +77,15 @@ impl Find {
     }
 
     fn key(&mut self, e: &ast::Expr) {
+        // `x[KEYS.go]`
+        if let ast::Expr::Member(ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(p) }) = strip(e) {
+            let ast::Expr::Ident(o) = strip(obj) else { return };
+            let Key::Object(fields) = self.known(&o.sym) else { return };
+            if let Some(l) = fields.get(&*p.sym) {
+                self.found.insert(span.lo.0, Key::Texts(l.clone()));
+            }
+            return;
+        }
         let ast::Expr::Ident(i) = strip(e) else { return };
         if let k @ (Key::Type(_) | Key::Texts(_)) = self.known(&i.sym) {
             self.found.insert(i.span.lo.0, k);
@@ -92,6 +106,23 @@ impl Find {
             _ => None,
         }
     }
+}
+
+/// The strings in `{ go: "go", stop: "stop" } as const`.
+fn texts(e: &ast::Expr) -> Option<HashMap<String, Vec<String>>> {
+    let ast::Expr::TsConstAssertion(a) = (match strip(e) {
+        ast::Expr::TsSatisfies(s) => strip(&s.expr),
+        e => e,
+    }) else { return None };
+    let ast::Expr::Object(o) = strip(&a.expr) else { return None };
+    let field = |p: &ast::PropOrSpread| {
+        let ast::Prop::KeyValue(kv) = &**p.as_prop()? else { return None };
+        Some((super::objects::prop_name(&kv.key)?, either(&kv.value)?))
+    };
+    if o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Spread(_))) {
+        return None;
+    }
+    Some(o.props.iter().filter_map(field).collect())
 }
 
 /// The strings that `row ? "w" : "h"` can be.
@@ -177,6 +208,7 @@ impl Visit for Find {
             let is = match (init.and_then(|e| self.list(e)), init.map(strip)) {
                 (Some(l), _) => Key::List(l),
                 (None, Some(e @ ast::Expr::Cond(_))) => either(e).map_or(Key::Unknown, Key::Texts),
+                (None, _) if init.and_then(texts).is_some() => Key::Object(init.and_then(texts).unwrap_or_default()),
                 (None, Some(ast::Expr::TsConstAssertion(a))) => either(&a.expr).map_or(Key::Unknown, Key::Texts),
                 (None, Some(e @ ast::Expr::Lit(ast::Lit::Str(_)))) if matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none()) => either(e).map_or(Key::Unknown, Key::Texts),
                 _ => Key::Unknown,
@@ -230,6 +262,10 @@ impl super::Compiler<'_> {
         match strip(e) {
             ast::Expr::Ident(i) if !self.in_javascript => match self.keys.get(&i.span.lo.0) {
                 Some(Key::Type(t)) => self.literals(t, 0),
+                Some(Key::Texts(l)) => l.clone(),
+                _ => Vec::new(),
+            },
+            ast::Expr::Member(m) if !self.in_javascript => match self.keys.get(&m.span.lo.0) {
                 Some(Key::Texts(l)) => l.clone(),
                 _ => Vec::new(),
             },

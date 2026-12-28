@@ -1804,22 +1804,99 @@ function __str_normalize(s: string, form: string = "NFC"): string {
   return text;
 }
 
-// The order of a dictionary, for the characters of ASCII: signs, digits,
-// then letters, small ones first where nothing else differs.
-function __str_localeCompare(a: string, b: string): number {
-  const rank = (c: number): number => {
-    if (c >= 128) return c + 1000;
-    const at = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz".indexOf(String.fromCharCode(c >= 65 && c <= 90 ? c + 32 : c));
-    return at < 0 ? c - 200 : at;
-  };
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const d = rank(a.charCodeAt(i)) - rank(b.charCodeAt(i));
-    if (d !== 0) return d < 0 ? -1 : 1;
+// What letters from U+00C0 to U+017F are for a dictionary: the plain letter,
+// and which accent it has.
+const __PLAIN: string = "abaaadaiagaf  ckebeaedegibiaidigdmnioboaodoiog  omubuaudugya    abaaadaiagaf  ckebeaedegibiaidigdmnioboaodoiog  omubuaudugya  ygananacacalalcacacdcdcjcjcecedededmdmenenececejejeleleeeegdgdgcgcgjgjgkgkhdhdhmhmiiiiininicicililij      jdjdkkkk  lalalklklelelololmlmnananknknene      ononococohoh    rararkrkreresasasdsdsksksesetktktete    uiuiununucucufufuhuhululwdwdydydygzazazjzjzezesm";
+// The accents from U+0300 to U+0328.
+const __ACCENTS: string = "badin cjg fhe                          kl";
+// The order of a character of ASCII: signs, digits, then letters.
+function __asciiRank(c: number): number {
+  const at = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz".indexOf(String.fromCharCode(c >= 65 && c <= 90 ? c + 32 : c));
+  return at < 0 ? c - 200 : at;
+}
+// Three numbers for each letter of a text: which one it is, its accent, and
+// its form (small, large and so on). The first that differs decides, but a
+// later letter comes before an accent.
+class __Collated {
+  letters: number[] = [];
+  accents: number[] = [];
+  forms: number[] = [];
+  constructor(s: string) {
+    for (let i = 0; i < s.length; i++) this.one(s.charCodeAt(i));
   }
-  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
-  for (let i = 0; i < n; i++) if (a.charCodeAt(i) !== b.charCodeAt(i)) return a.charCodeAt(i) > b.charCodeAt(i) ? -1 : 1;
-  return 0;
+  add(letter: number, accent: number, form: number): void {
+    this.letters.push(letter);
+    this.accents.push(accent);
+    this.forms.push(form);
+  }
+  one(c: number): void {
+    if (c < 128) { this.add(__asciiRank(c), 0, c >= 65 && c <= 90 ? 2 : 0); return; }
+    if (c >= 0xff01 && c <= 0xff5e) { const a = c - 0xfee0; this.add(__asciiRank(a), 0, a >= 65 && a <= 90 ? 3 : 1); return; }
+    if (c >= 0x300 && c <= 0x328 && this.accents.length > 0) {
+      const at = __ACCENTS.charCodeAt(c - 0x300) - 96;
+      if (at > 0) { const last = this.accents.length - 1; this.accents[last] = this.accents[last] * 32 + at; return; }
+    }
+    if (c >= 0xc0 && c < 0x180) { this.latin(c); return; }
+    if (c >= 0x391 && c <= 0x3a9) { this.add(1000 + c + 32, 0, 2); return; }
+    if (c >= 0x400 && c <= 0x42f) { this.one(c < 0x410 ? c + 80 : c + 32); this.forms[this.forms.length - 1] = 2; return; }
+    if (c === 0x451) { this.add(1000 + 0x435, 7, 0); return; }
+    if (c >= 0x3041 && c <= 0x3096) { this.kana(c, 0); return; }
+    if (c >= 0x30a1 && c <= 0x30f6) { this.kana(c - 0x60, 2); return; }
+    if (c >= 0xac00 && c <= 0xd7a3) { this.add(1000 + 0x2f00 + (c - 0xac00) / 65536, 0, 0); return; }
+    this.add(1000 + c, 0, 0);
+  }
+  latin(c: number): void {
+    const at = (c - 0xc0) * 2, plain = __PLAIN.charCodeAt(at);
+    const large = c < 0xdf || (c >= 0x100 && (c >= 0x139 && c <= 0x148 || c >= 0x179 ? c % 2 === 1 : c === 0x178 || (c % 2 === 0 && c !== 0x138)));
+    if (plain !== 32) { this.add(__asciiRank(plain), c === 0x17f ? 0 : __PLAIN.charCodeAt(at + 1) - 96, c === 0x17f ? 3 : large ? 2 : 0); return; }
+    const two = c === 0xc6 || c === 0xe6 ? "ae" : c === 0xdf ? "ss" : c === 0x132 || c === 0x133 ? "ij" : c === 0x152 || c === 0x153 ? "oe" : "";
+    if (two !== "") {
+      this.add(__asciiRank(two.charCodeAt(0)), c === 0xc6 || c === 0xe6 || c === 0x152 || c === 0x153 ? 15 : 0, large ? 2 : 1);
+      this.add(__asciiRank(two.charCodeAt(1)), 0, large ? 2 : 1);
+      return;
+    }
+    if (c === 0x149) { this.add(__asciiRank(122) + 0.7, 0, 0); this.add(__asciiRank(110), 0, 0); return; }
+    const after = c === 0xde || c === 0xfe ? 122 : c === 0x131 ? 105 : c === 0x138 ? 113 : c === 0x14a || c === 0x14b ? 110 : c === 0x166 || c === 0x167 ? 116 : 0;
+    if (after > 0) this.add(__asciiRank(after) + 0.5, 0, large ? 2 : 0);
+    else this.add(__asciiRank(36) + 0.5, c, 0);
+  }
+  // Hiragana, or katakana with the form 2.
+  kana(c: number, form: number): void {
+    const small = "\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308e".includes(String.fromCharCode(c));
+    let at = small ? c + 1 : c, voiced = 0;
+    if (c === 0x3095) at = 0x304b;
+    else if (c === 0x3096) at = 0x3051;
+    else if (c === 0x3094) { at = 0x3046; voiced = 1; }
+    else if (at >= 0x304b && at <= 0x3062) voiced = (at - 0x304b) % 2;
+    else if (at >= 0x3064 && at <= 0x3069) voiced = (at - 0x3064) % 2;
+    else if (at >= 0x306f && at <= 0x307d) voiced = (at - 0x306f) % 3;
+    this.add(1000 + at - (c === 0x3094 ? 0 : voiced), voiced, form + (small || c >= 0x3095 ? 0 : 1));
+  }
+}
+function __firstOther(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+// The order of a dictionary: small letters come first where nothing else
+// differs.
+function __str_localeCompare(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0, form = 0;
+  for (; i < n; i++) {
+    const c = a.charCodeAt(i), d = b.charCodeAt(i);
+    if (c >= 128 || d >= 128) break;
+    if (c === d) continue;
+    const x = __asciiRank(c), y = __asciiRank(d);
+    if (x !== y) return x < y ? -1 : 1;
+    if (form === 0) form = c > d ? -1 : 1;
+  }
+  // Only what is not of ASCII can be an accent.
+  if (i === n && (i === a.length || a.charCodeAt(i) < 128) && (i === b.length || b.charCodeAt(i) < 128)) {
+    return a.length !== b.length ? (a.length < b.length ? -1 : 1) : form;
+  }
+  const x = new __Collated(a), y = new __Collated(b);
+  return __firstOther(x.letters, y.letters) || __firstOther(x.accents, y.accents) || __firstOther(x.forms, y.forms);
 }
 
 class __ArrayEntries<T> extends __Iterator<[number, T]> {
@@ -2589,8 +2666,13 @@ class __Inspector {
   // How deep it looks, and how long a line can be.
   most: number = 2;
   width: number = 80;
+  //%O items: number = 100;
+  //%O chars: number = Infinity;
+  //%O sorted: boolean = false;
+  //%O tight: boolean = false;
 
   value(x: unknown, level: number): string {
+    //%O if (typeof x === "string" && x.length > this.chars) { const n = x.length - this.chars; return this.quoted(x.slice(0, this.chars)) + "... " + n + " more character" + (n > 1 ? "s" : ""); }
     if (typeof x === "string") return this.quoted(x);
     //%p if (x instanceof __Proxy) return x.__made ? this.value(x.__t, level) : "Proxy(" + this.value(x.__t, level) + ")";
     //%p if (x instanceof __Defined) return x.__get === undefined ? "[Setter]" : x.__set === undefined ? "[Getter]" : "[Getter/Setter]";
@@ -2634,8 +2716,8 @@ class __Inspector {
       const groups = __valueAt(x, 0), index = __valueAt(x, 1), n = __size(groups);
       if (level > this.most) return "[Array]";
       this.indent += 2;
-      for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(groups, i), level + 1));
-      if (n > 100) out.push(this.rest(n - 100));
+      for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(groups, i), level + 1));
+      if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
       if (typeof index === "number" && index >= 0) {
         out.push("index: " + index);
         out.push("input: " + this.value(__valueAt(x, 2), level + 1));
@@ -2666,8 +2748,8 @@ class __Inspector {
         //%M if (more.length > 0) {
         //%M   if (level > this.most) return "[" + name + "]";
         //%M   this.indent += 2;
-        //%M   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        //%M   if (n > 100) out.push(this.rest(n - 100));
+        //%M   for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        //%M   if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
         //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
         //%M   this.indent -= 2;
         //%M   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
@@ -2675,10 +2757,10 @@ class __Inspector {
         if (n === 0) return name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
-        for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        if (n > 100) out.push(this.rest(n - 100));
+        for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
         this.indent -= 2;
-        return this.joined(out.length > 6 ? this.grouped(out, n > 100, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
+        return this.joined(out.length > 6 ? this.grouped(out, n > 100/*items*/, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
       }
       if (level > this.most) return "[" + name + "]";
       const bytes: string[] = [];
@@ -2750,12 +2832,12 @@ class __Inspector {
     this.depth = level;
     this.indent += 2;
     if (isArray) {
-      for (let i = 0; i < size && i < 100; i++) {
+      for (let i = 0; i < size && i < 100/*items*/; i++) {
         const v = __valueAt(x, i);
         if (typeof v !== "number") numbers = false;
         out.push(this.value(v, level + 1));
       }
-      if (size > 100) { more = true; out.push(this.rest(size - 100)); }
+      if (size > 100/*items*/) { more = true; out.push(this.rest(size - 100/*items*/)); }
       //%r for (const k of onX) { numbers = false; out.push((__isIndex(k.slice(1)) && k.startsWith("-") ? "'" + k + "'" : this.key(k)) + ": " + this.value(__onList(x, k), level + 1)); }
     } else if (table !== null) {
       const keys = __valueAt(table, 0), n = __size(keys);
@@ -2763,7 +2845,7 @@ class __Inspector {
       for (let i = 0; i < n; i++) {
         const hash = __valueAt(hashes, i);
         if (typeof hash === "number" && hash < 0) continue;
-        if (out.length === 100) { left++; continue; }
+        if (out.length === 100/*items*/) { left++; continue; }
         const k = this.value(__valueAt(keys, i), level + 1);
         out.push(items === null ? k : k + " => " + this.value(__valueAt(items, i), level + 1));
       }
@@ -2778,6 +2860,7 @@ class __Inspector {
       }
       //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
     }
+    //%O if (this.sorted && !isArray) out.sort();
     this.indent -= 2;
     this.seen.pop();
     const at = this.circular.indexOf(x);
@@ -2807,6 +2890,7 @@ class __Inspector {
   // On one line if it is short and not too deep.
   joined(out: string[], entries: number, base: string, open: string, close: string, level: number): string {
     const before = (base === "" ? "" : base + " ") + open;
+    //%O if (this.tight) return before + " " + out.join(", ") + " " + close;
     if (this.depth - level < 3 && entries === out.length) {
       let total = out.length + (out.length + this.indent + open.length + base.length + 10);
       let fits = total + out.length <= this.width;
@@ -2819,6 +2903,7 @@ class __Inspector {
 
   // Many short elements in columns.
   grouped(out: string[], more: boolean, numbers: boolean): string[] {
+    //%O if (this.tight) return out;
     const n = more ? out.length - 1 : out.length;
     let total = 0, longest = 0;
     const sizes: number[] = [];
@@ -3060,6 +3145,246 @@ type PropertyKey = string | number;
 interface ErrorOptions { cause?: unknown }
 interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
+
+// --- The own properties of an object, for typed code.
+function __Object_getOwnPropertyNames(x: unknown): string[] {
+  const out = __namesOf(x);
+  if (__kind(x) === 6) out.push("length");
+  return out;
+}
+interface PropertyDescriptor { value?: any; writable?: boolean; get?: () => any; set?: (v: any) => void; enumerable?: boolean; configurable?: boolean }
+type TypedPropertyDescriptor<T> = PropertyDescriptor;
+type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
+function __Object_getOwnPropertyDescriptor(x: unknown, k: unknown): PropertyDescriptor | undefined {
+  const name = "" + k;
+  if (!__namesOf(x).includes(name)) return undefined;
+  const o = x as any;
+  if (__kind(x) === 7) for (let i = 0; i < __size(x); i++) {
+    const how = __keyAt(x, i) === name ? __accessorAt(x, i) : 0;
+    if (how > 0) return { get: () => o[name], set: how === 2 ? (v: any) => { o[name] = v; } : undefined, enumerable: true, configurable: true };
+  }
+  return { value: o[name], writable: !Object.isFrozen(x), enumerable: true, configurable: !Object.isSealed(x) };
+}
+function __Object_getOwnPropertyDescriptors(x: unknown): Record<string, PropertyDescriptor> {
+  const out: Record<string, PropertyDescriptor> = {};
+  for (const k of __namesOf(x)) { const d = __Object_getOwnPropertyDescriptor(x, k); if (d !== undefined) out[k] = d; }
+  return out;
+}
+
+// --- Newer functions of the language, and stacks for `using`.
+function __map_getOrInsert<K, V>(m: Map<K, V>, key: K, value: V): V {
+  if (m.has(key)) return m.get(key)!;
+  m.set(key, value);
+  return value;
+}
+function __map_getOrInsertComputed<K, V>(m: Map<K, V>, key: K, f: (key: K) => V): V {
+  if (m.has(key)) return m.get(key)!;
+  const value = f(key);
+  m.set(key, value);
+  return value;
+}
+
+function __Error_isError(x: unknown): boolean { return x instanceof Error; }
+
+function __hex2(n: number): string { return (n < 16 ? "0" : "") + n.toString(16); }
+function __RegExp_escape(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i), x = s.charAt(i);
+    const digit = c >= 48 && c <= 57, letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if (i === 0 && (digit || letter)) out += "\\x" + __hex2(c);
+    else if ("^$\\.*+?()[]{}|/".includes(x)) out += "\\" + x;
+    else if (c >= 9 && c <= 13) out += "\\" + "tnvfr".charAt(c - 9);
+    else if (",-=<>#&!%:;@~'`\" \u00a0".includes(x)) out += "\\x" + __hex2(c);
+    else if (c === 0xfeff || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000) out += "\\u" + c.toString(16).padStart(4, "0");
+    else if (c >= 0xd800 && c <= 0xdfff) {
+      const next = c < 0xdc00 && i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) out += x + s.charAt(++i);
+      else out += "\\u" + c.toString(16);
+    } else out += x;
+  }
+  return out;
+}
+
+// The bytes of an `Uint8Array` as text.
+function __u8_toHex(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.length; i++) out += __hex2(b[i]);
+  return out;
+}
+function __Uint8Array_fromHex(s: string): Uint8Array {
+  if (s.length % 2 !== 0) throw new SyntaxError("Input string must contain hex characters in even length");
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const hi = __hexValue(s.charCodeAt(i * 2)), lo = __hexValue(s.charCodeAt(i * 2 + 1));
+    if (hi < 0 || lo < 0) throw new SyntaxError("Input string must contain hex characters in even length");
+    out[i] = hi * 16 + lo;
+  }
+  return out;
+}
+function __hexValue(c: number): number {
+  return c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1;
+}
+interface __Base64Options { alphabet?: string; omitPadding?: boolean }
+function __u8_toBase64(b: Uint8Array, options?: __Base64Options): string {
+  const url = options?.alphabet === "base64url", bare = options?.omitPadding === true;
+  const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" + (url ? "-_" : "+/");
+  let out = "";
+  for (let i = 0; i < b.length; i += 3) {
+    const left = b.length - i, n = (b[i] << 16) | (left > 1 ? b[i + 1] << 8 : 0) | (left > 2 ? b[i + 2] : 0);
+    out += digits.charAt(n >> 18) + digits.charAt((n >> 12) & 63);
+    if (left > 1) out += digits.charAt((n >> 6) & 63); else if (!bare) out += "=";
+    if (left > 2) out += digits.charAt(n & 63); else if (!bare) out += "=";
+  }
+  return out;
+}
+function __Uint8Array_fromBase64(s: string, options?: __Base64Options): Uint8Array {
+  const url = options?.alphabet === "base64url", all: number[] = [];
+  let bits = 0, have = 0, digits = 0, ends = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) continue;
+    if (c === 61) { ends++; continue; }
+    const v = c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === (url ? 45 : 43) ? 62 : c === (url ? 95 : 47) ? 63 : -1;
+    if (v < 0 || ends > 0) throw new SyntaxError("Found a character that cannot be part of a valid base64 string.");
+    digits++;
+    bits = ((bits << 6) | v) & 0xffff;
+    have += 6;
+    if (have >= 8) { have -= 8; all.push((bits >> have) & 255); }
+  }
+  if (ends > 0 && (ends > 2 || (digits + ends) % 4 !== 0)) throw new SyntaxError("Found a character that cannot be part of a valid base64 string.");
+  if (digits % 4 === 1) throw new SyntaxError("The base64 input terminates with a single character, excluding padding (=).");
+  return new Uint8Array(all);
+}
+
+// `DisposableStack`: what is disposed of last to first.
+class DisposableStack {
+  disposed: boolean = false;
+  __all: (() => void)[] = [];
+  __open(): void { if (this.disposed) throw new ReferenceError("Cannot add values to a disposed stack!"); }
+  use<T extends Disposable | null | undefined>(x: T): T {
+    this.__open();
+    if (x) { const it = x as Disposable; this.__all.push(() => { it[Symbol.dispose](); }); }
+    return x;
+  }
+  adopt<T>(x: T, f: (x: T) => void): T {
+    this.__open();
+    this.__all.push(() => { f(x); });
+    return x;
+  }
+  defer(f: () => void): void {
+    this.__open();
+    this.__all.push(f);
+  }
+  move(): DisposableStack {
+    this.__open();
+    const to = new DisposableStack();
+    to.__all = this.__all;
+    this.__all = [];
+    this.disposed = true;
+    return to;
+  }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = this.__all;
+    this.__all = [];
+    let failed = false, error: unknown = undefined;
+    while (all.length > 0) {
+      const f = all.pop()!;
+      try { f(); } catch (e) { if (!failed) { failed = true; error = e; } }
+    }
+    if (failed) throw error;
+  }
+  [Symbol.dispose](): void { this.dispose(); }
+}
+class AsyncDisposableStack {
+  disposed: boolean = false;
+  __all: (() => unknown)[] = [];
+  __open(): void { if (this.disposed) throw new ReferenceError("Cannot add values to a disposed stack!"); }
+  use<T extends AsyncDisposable | null | undefined>(x: T): T {
+    this.__open();
+    if (x) { const it = x as AsyncDisposable; this.__all.push(() => it[Symbol.asyncDispose]()); }
+    return x;
+  }
+  adopt<T>(x: T, f: (x: T) => unknown): T {
+    this.__open();
+    this.__all.push(() => f(x));
+    return x;
+  }
+  defer(f: () => unknown): void {
+    this.__open();
+    this.__all.push(f);
+  }
+  async disposeAsync(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = this.__all;
+    this.__all = [];
+    let failed = false, error: unknown = undefined;
+    while (all.length > 0) {
+      const f = all.pop()!;
+      try { await f(); } catch (e) { if (!failed) { failed = true; error = e; } }
+    }
+    if (failed) throw error;
+  }
+  [Symbol.asyncDispose](): Promise<void> { return this.disposeAsync(); }
+}
+
+// --- `performance`, besides `now`.
+class PerformanceEntry {
+  name: string;
+  entryType: string;
+  startTime: number;
+  duration: number;
+  detail: unknown;
+  constructor(name: string, entryType: string, startTime: number, duration: number, detail: unknown) {
+    this.name = name;
+    this.entryType = entryType;
+    this.startTime = startTime;
+    this.duration = duration;
+    this.detail = detail;
+  }
+}
+interface __MeasureOptions { start?: number | string; end?: number | string; duration?: number; detail?: unknown }
+class __Performance {
+  timeOrigin: number = Date.now() - performance.now();
+  __all: PerformanceEntry[] = [];
+  now(): number { return performance.now(); }
+  __add(e: PerformanceEntry): PerformanceEntry {
+    let i = this.__all.length;
+    while (i > 0 && this.__all[i - 1].startTime > e.startTime) i--;
+    this.__all.splice(i, 0, e);
+    return e;
+  }
+  __at(x: number | string): number {
+    if (typeof x === "number") return x;
+    for (let i = this.__all.length - 1; i >= 0; i--) { const e = this.__all[i]; if (e.name === x && e.entryType === "mark") return e.startTime; }
+    throw new SyntaxError("The \"" + x + "\" performance mark has not been set");
+  }
+  mark(name: string, options?: { startTime?: number; detail?: unknown }): PerformanceEntry {
+    return this.__add(new PerformanceEntry(name, "mark", options?.startTime ?? performance.now(), 0, options?.detail ?? null));
+  }
+  measure(name: string, from?: string | __MeasureOptions, to?: string): PerformanceEntry {
+    let start = 0, end = 0, detail: unknown = null;
+    if (from === undefined || typeof from === "string") {
+      end = to === undefined ? performance.now() : this.__at(to);
+      if (from !== undefined) start = this.__at(from);
+    } else {
+      detail = from.detail ?? null;
+      const { start: a, end: b, duration: d } = from;
+      end = b !== undefined ? this.__at(b) : a !== undefined && d !== undefined ? this.__at(a) + d : performance.now();
+      start = a !== undefined ? this.__at(a) : d !== undefined ? end - d : 0;
+    }
+    return this.__add(new PerformanceEntry(name, "measure", start, end - start, detail));
+  }
+  getEntries(): PerformanceEntry[] { return [...this.__all]; }
+  getEntriesByName(name: string, type?: string): PerformanceEntry[] { return this.__all.filter((e) => e.name === name && (type === undefined || e.entryType === type)); }
+  getEntriesByType(type: string): PerformanceEntry[] { return this.__all.filter((e) => e.entryType === type); }
+  clearMarks(name?: string): void { this.__all = this.__all.filter((e) => e.entryType !== "mark" || (name !== undefined && e.name !== name)); }
+  clearMeasures(name?: string): void { this.__all = this.__all.filter((e) => e.entryType !== "measure" || (name !== undefined && e.name !== name)); }
+}
+const __performance = new __Performance();
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
@@ -3343,6 +3668,11 @@ function __keysOf(x: unknown): string[] {
 // `key in x`
 function __within(x: unknown, key: string): boolean {
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
+}
+function __everyItem(xs: unknown, fits: (x: unknown) => boolean): boolean {
+  const items = xs as unknown[];
+  for (let i = 0; i < items.length; i++) if (!fits(items[i])) return false;
+  return true;
 }
 function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
@@ -5738,19 +6068,98 @@ class TextEncoder {
     const s = text ?? "";
     return __u8(__bytes(s), __size8(s));
   }
+  encodeInto(s: string, to: Uint8Array): { read: number; written: number } {
+    let read = 0, written = 0;
+    while (read < s.length) {
+      const units = s.codePointAt(read)! > 0xffff ? 2 : 1, b = this.encode(s.slice(read, read + units));
+      if (written + b.length > to.length) break;
+      to.set(b, written);
+      written += b.length;
+      read += units;
+    }
+    return { read, written };
+  }
 }
 
+// The class that `assert.throws` expects (`node_forms.rs`).
+class __Thrown {
+  name: string;
+  fits: (e: unknown) => boolean;
+  constructor(name: string, fits: (e: unknown) => boolean) { this.name = name; this.fits = fits; }
+}
+
+// How many bytes at the end begin a character that is not whole.
+function __cutOff(b: Uint8Array): number {
+  const n = b.length;
+  for (let k = 1; k <= 3 && k <= n; k++) {
+    const c = b[n - k];
+    if ((c & 0xc0) === 0x80) continue;
+    return k < (c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 1) ? k : 0;
+  }
+  return 0;
+}
+const __CP1252: string = "\u20ac\x81\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\x8d\u017d\x8f\x90\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\x9d\u017e\u0178";
 class TextDecoder {
   encoding: string = "utf-8";
-  constructor(label?: string) {
-    const l = (label ?? "utf-8").toLowerCase();
-    if (l !== "utf-8" && l !== "utf8") throw new RangeError("The \"" + label + "\" encoding is not supported");
+  fatal: boolean = false;
+  ignoreBOM: boolean = false;
+  // What is left of the last part, and whether something came before.
+  __rest: Uint8Array | null = null;
+  __begun: boolean = false;
+  constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }) {
+    const l = (label ?? "utf-8").trim().toLowerCase();
+    if (l === "utf-16le" || l === "utf-16" || l === "ucs-2") this.encoding = "utf-16le";
+    else if (l === "latin1" || l === "iso-8859-1" || l === "ascii" || l === "us-ascii" || l === "windows-1252") this.encoding = "windows-1252";
+    else if (l !== "utf-8" && l !== "utf8") throw new RangeError("The \"" + label + "\" encoding is not supported");
+    if (options !== undefined) {
+      this.fatal = options.fatal ?? false;
+      this.ignoreBOM = options.ignoreBOM ?? false;
+    }
   }
-  decode(from?: Uint8Array | ArrayBuffer): string {
-    if (from === undefined) return "";
-    const given = from instanceof ArrayBuffer ? new Uint8Array(from) : from, n = given.length;
-    const b = given.direct === n ? given : new Uint8Array(given), mark = n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
-    return __utf8(b.data, b.start + mark, b.start + n);
+  decode(from?: Uint8Array | ArrayBuffer, options?: { stream?: boolean }): string {
+    const stream = options !== undefined && options.stream === true, rest = this.__rest;
+    if (from === undefined && rest === null) { if (!stream) this.__begun = false; return ""; }
+    const given = from === undefined ? new Uint8Array(0) : from instanceof ArrayBuffer ? new Uint8Array(from) : from;
+    let b = given.direct === given.length ? given : new Uint8Array(given);
+    if (rest !== null) {
+      const all = new Uint8Array(rest.length + b.length);
+      all.set(rest);
+      all.set(b, rest.length);
+      b = all;
+      this.__rest = null;
+    }
+    let n = b.length;
+    if (stream) {
+      const more = this.encoding === "utf-8" ? __cutOff(b) : this.encoding === "utf-16le" ? n % 2 + (n % 2 === 0 && n > 1 && (b[n - 1] & 0xfc) === 0xd8 ? 2 : 0) : 0;
+      if (more > 0) { n -= more; this.__rest = b.slice(n); }
+    }
+    const first = !this.__begun;
+    this.__begun = stream && (first ? n > 0 : true);
+    if (this.encoding === "utf-8") {
+      const mark = first && !this.ignoreBOM && n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+      const s = __utf8(b.data, b.start + mark, b.start + n);
+      if (this.fatal && s.includes("\ufffd")) {
+        let own = 0, all = 0;
+        for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 0xfffd) all++;
+        for (let i = 2; i < n; i++) if (b[i] === 0xbd && b[i - 1] === 0xbf && b[i - 2] === 0xef) own++;
+        if (all > own) this.__fail();
+      }
+      return s;
+    }
+    let out = "";
+    if (this.encoding === "utf-16le") {
+      for (let i = first && !this.ignoreBOM && n >= 2 && b[0] === 0xff && b[1] === 0xfe ? 2 : 0; i + 1 < n; i += 2) out += String.fromCharCode(b[i] | (b[i + 1] << 8));
+      if (n % 2 === 1) out += "\ufffd";
+      if (this.fatal && (n % 2 === 1 || !out.isWellFormed())) this.__fail();
+      return out.toWellFormed();
+    }
+    for (let i = 0; i < n; i++) out += b[i] >= 0x80 && b[i] < 0xa0 ? __CP1252.charAt(b[i] - 0x80) : String.fromCharCode(b[i]);
+    return out;
+  }
+  __fail(): void {
+    this.__rest = null;
+    this.__begun = false;
+    throw new TypeError("The encoded data was not valid for encoding " + this.encoding);
   }
 }
 
@@ -6611,6 +7020,8 @@ class __Symbol {
   toString(): string { return "Symbol(" + (this.description ?? "") + ")"; }
   valueOf(): __Symbol { return this; }
 }
+/// What the program keeps in `globalThis`.
+const __globals: Record<string, unknown> = {};
 let __symbolCount = 0;
 const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {

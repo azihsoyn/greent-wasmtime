@@ -27,6 +27,11 @@ export class Process {
   platform: string = "wasi";
   arch: string = "wasm32";
   pid: number = 1;
+  title: string = "greent";
+  // The Node that the modules here follow.
+  version: string = "v26.0.0";
+  versions: { node: string } = { node: "26.0.0" };
+  execPath: string = "greent";
   stdout: WriteStream = new WriteStream(1);
   stderr: WriteStream = new WriteStream(2);
   private code: number | undefined = undefined;

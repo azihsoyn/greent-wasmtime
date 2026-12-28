@@ -407,21 +407,63 @@ impl<'a> Compiler<'a> {
     /// The record that the object literal of a variable without a type is, as
     /// it is used as one (`Spec::record_vars`).
     pub(super) fn record_var(&self, name: &str, d: &ast::VarDeclarator) -> Option<Ty> {
-        let key = self.spec.record_vars.get(name)?;
-        matches!(strip(d.init.as_deref()?), ast::Expr::Object(_)).then(|| self.key_ty(key))
+        let all = self.spec.record_vars.get(name)?;
+        let init = match strip(d.init.as_deref()?) {
+            ast::Expr::TsConstAssertion(c) => strip(&c.expr),
+            e => e,
+        };
+        // Other variables can have the same name.
+        let fits = |o: &ast::ObjectLit, t: Ty| {
+            let Ty::Obj(c) = t else { return false };
+            let name = |p: &ast::PropOrSpread| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::Shorthand(i) => Some(i.sym.to_string()),
+                    ast::Prop::KeyValue(kv) => super::objects::prop_name(&kv.key),
+                    ast::Prop::Method(m) => super::objects::prop_name(&m.key),
+                    _ => None,
+                },
+                ast::PropOrSpread::Spread(_) => None,
+            };
+            self.record_value(t).is_some() || o.props.iter().filter_map(name).all(|n| self.field(c, &n).is_some() || self.classes[c].methods.contains_key(&n))
+        };
+        all.iter().map(|k| self.key_ty(k)).find(|t| match (init, t) {
+            (ast::Expr::Object(o), t) => fits(o, *t),
+            (ast::Expr::Array(a), Ty::Arr(k)) => a.elems.iter().flatten().all(|e| !matches!(strip(&e.expr), ast::Expr::Object(o) if !fits(o, self.elem(*k)))),
+            _ => false,
+        })
     }
 
     /// Notes that the variable `e` goes where a record is expected.
     pub(super) fn wants_record(&self, func: &Func, e: &ast::Expr, want: Ty) {
         let ast::Expr::Ident(i) = strip(e) else { return };
-        let one = self.non_nullish(want);
-        if self.in_javascript || func.name.starts_with("__") || self.record_value(one).is_none() {
+        let mut one = self.non_nullish(want);
+        if self.in_javascript || func.name.starts_with("__") {
             return;
         }
         let Some(ty) = func.binding(&i.sym).map(|b| b.1).or_else(|| self.globals.get(&*i.sym).copied()) else { return };
+        if self.record_value(one).is_none() {
+            // `{ tag: "a", kids: [{ tag: "b", kids: [] }] }` is no `Node` by
+            // itself, as its parts have types of their own.
+            let named = |t: Ty| matches!(t, Ty::Obj(c) if matches!(self.classes[c].object, Some(super::objects::Object::Decl(..))));
+            if let Ty::Union(u) = one {
+                let all: Vec<Ty> = self.members(u).into_iter().filter(|t| matches!(t, Ty::Obj(_))).collect();
+                let [t] = all[..] else { return };
+                one = t;
+            }
+            let own = |t: Ty| matches!(t, Ty::Obj(c) if self.classes[c].object.is_some() && !self.is_tuple(c));
+            let fits = match (one, ty) {
+                (Ty::Arr(a), Ty::Arr(b)) => named(self.elem(a)) && own(self.elem(b)),
+                (a, b) => named(a) && own(b),
+            };
+            if fits && !self.assignable(want, ty) {
+                let key = self.ty_key(one);
+                self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert(key);
+            }
+            return;
+        }
         if self.record_value(ty).is_none() && matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && !self.is_tuple(c)) {
             let key = self.ty_key(one);
-            self.record_vars.borrow_mut().entry(i.sym.to_string()).or_insert(key);
+            self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert(key);
         }
     }
 
@@ -2211,6 +2253,9 @@ impl<'a> Compiler<'a> {
         // What a getter gives.
         let gives = |n: &String| self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret);
         picked.extend(names.iter().filter_map(gives));
+        // A method of a class.
+        let method = |n: &String| self.classes[c].methods.get(&n[1..]).filter(|m| !m.0.infer && !self.in_javascript).map(|m| self.fn_type(m.0.clone()));
+        picked.extend(names.iter().filter_map(method));
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
         }

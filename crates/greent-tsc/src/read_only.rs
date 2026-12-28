@@ -490,6 +490,13 @@ impl Compiler<'_> {
         if matches!((to, from), (Ty::Obj(_), Ty::Obj(_))) && self.assignable(to, from) {
             return true;
         }
+        // `(Square | Circle)[]` for a `Shape[]`.
+        if let (Ty::Obj(b), Ty::Union(f)) = (to, from) {
+            let under = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_none() && self.subclass(*c, b));
+            if self.classes[b].object.is_none() && self.members(f).iter().all(under) {
+                return true;
+            }
+        }
         self.is_unknown(to) || self.is_unknown(from) || matches!(to, Ty::Union(u) if match from {
             Ty::Union(f) => self.members(f).iter().all(|m| self.members(u).contains(m) || matches!(m, Ty::Obj(_)) && self.members(u).iter().any(|w| matches!(w, Ty::Obj(_)) && self.assignable(*w, *m))),
             Ty::Obj(_) => self.members(u).iter().any(|m| *m == from || matches!(m, Ty::Obj(_)) && self.assignable(*m, from)),

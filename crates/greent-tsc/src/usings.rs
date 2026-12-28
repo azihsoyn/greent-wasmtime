@@ -41,11 +41,37 @@ fn list(stmts: &mut Vec<ast::Stmt>) {
     stmts.append(&mut rest);
 }
 
-/// For the blocks of a file. At its top level, where the functions and classes
-/// that follow would end up in a block, `using` is not supported.
+/// At the top level of a file, what follows `using` ends up in a block too. So
+/// it cannot export anything from there on, and imports stay outside.
+fn top(m: &mut ast::Module) {
+    let using = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Using(_))));
+    let Some(at) = m.body.iter().position(using) else { return };
+    let empty = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(e)) if e.specifiers.is_empty() && e.src.is_none());
+    let import = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(_)));
+    if m.body[at..].iter().any(|i| !i.is_stmt() && !empty(i) && !import(i)) {
+        return;
+    }
+    let mut stmts = Vec::new();
+    let mut others = Vec::new();
+    for i in m.body.split_off(at) {
+        match i {
+            ast::ModuleItem::Stmt(s) => stmts.push(s),
+            i => others.push(i),
+        }
+    }
+    list(&mut stmts);
+    m.body.extend(others);
+    m.body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
+}
+
+/// For the blocks of a file.
 pub(super) struct Usings;
 
 impl VisitMut for Usings {
+    fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        top(m);
+        m.visit_mut_children_with(self);
+    }
     fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
         list(&mut b.stmts);
         b.visit_mut_children_with(self);

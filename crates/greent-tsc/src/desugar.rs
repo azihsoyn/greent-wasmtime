@@ -967,6 +967,18 @@ impl VisitMut for File {
             };
             let ([d], ast::VarDeclKind::Const) = (v.decls.as_slice(), v.kind) else { continue };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+            // `const f = function <T>(x: T): T { ... f(x) ... }`
+            if let ast::Expr::Fn(f @ ast::FnExpr { ident: None, .. }) = &**init {
+                if b.type_ann.is_none() && f.function.type_params.is_some() && !uses_this(&f.function) {
+                    let f = ast::Decl::Fn(ast::FnDecl { ident: b.id.clone(), declare: false, function: f.function.clone() });
+                    match item {
+                        ast::ModuleItem::Stmt(s) => *s = ast::Stmt::Decl(f),
+                        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => e.decl = f,
+                        _ => unreachable!(),
+                    }
+                }
+                continue;
+            }
             let ast::Expr::Arrow(a) = &**init else { continue };
             let typed = a.params.iter().all(|p| match p {
                 ast::Pat::Ident(b) => b.type_ann.is_some(),
@@ -1244,6 +1256,25 @@ impl VisitMut for File {
     /// `get x() {}` and `set x(v) {}` of an object literal are methods with
     /// names of their own, as those of classes are.
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        // `["c"]: 1` is `c: 1`.
+        let key = match p {
+            ast::Prop::KeyValue(kv) => Some(&mut kv.key),
+            ast::Prop::Method(m) => Some(&mut m.key),
+            ast::Prop::Getter(g) => Some(&mut g.key),
+            ast::Prop::Setter(s) => Some(&mut s.key),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if let ast::PropName::Computed(c) = &*key {
+                if let ast::Expr::Lit(ast::Lit::Str(t)) = super::strip(&c.expr) {
+                    let name = t.value.to_string_lossy().to_string();
+                    let plain = |(i, c): (usize, char)| c == '_' || c == '$' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit();
+                    if !name.is_empty() && name != "__proto__" && name.chars().enumerate().all(plain) {
+                        *key = ast::PropName::Ident(ast::IdentName::new(name.into(), c.span));
+                    }
+                }
+            }
+        }
         let named = |key: &ast::PropName, of: &str| match key {
             ast::PropName::Ident(k) => Some(ast::PropName::Ident(ast::IdentName::new(format!("{of}{}", k.sym).into(), k.span))),
             _ => None,
@@ -1487,6 +1518,10 @@ impl File {
 pub(super) struct Program {
     /// Classes with static members, and those members.
     statics: HashMap<String, HashSet<String>>,
+    /// Those that are variables.
+    static_vars: HashSet<String>,
+    /// What the classes extend.
+    parents: HashMap<String, String>,
     /// Those that are getters or setters, by the names of `static_name`.
     accessors: HashSet<String>,
     /// Enums' members and their values.
@@ -1506,13 +1541,46 @@ fn static_name(class: &str, member: &str) -> String {
 }
 
 impl Program {
+    /// The variable for `Kid.x`, where `x` is a static field of a class that
+    /// `Kid` extends.
+    fn inherited(&self, class: &str, member: &str) -> Option<String> {
+        let own = |c: &str| self.statics.get(c).is_some_and(|s| s.contains(member));
+        let mut at = class;
+        for _ in 0..self.parents.len() {
+            if own(at) {
+                break;
+            }
+            at = self.parents.get(at)?;
+        }
+        Some(static_name(at, member)).filter(|n| at != class && own(at) && self.static_vars.contains(n))
+    }
+
+    /// `Kid.count = 1` gives `Kid` a variable of its own.
+    fn stored(&mut self, m: &ast::MemberExpr) {
+        let ast::MemberProp::Ident(p) = &m.prop else { return };
+        let class = match (&*m.obj, &self.this) {
+            (ast::Expr::Ident(i), _) => Some(i.sym.to_string()),
+            (ast::Expr::This(_), Some(c)) => Some(c.clone()),
+            _ => None,
+        };
+        if class.is_some_and(|c| self.inherited(&c, &p.sym).is_some()) {
+            self.fail(m.span, "a static field of the class above cannot be changed through this class yet");
+        }
+    }
+
     pub(super) fn run(&mut self, m: &mut ast::Module) {
         for item in &m.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item else { continue };
             match d {
                 ast::Decl::Class(c) => {
                     let names: HashSet<String> = c.class.body.iter().filter_map(static_member).collect();
+                    if let Some(ast::Expr::Ident(p)) = c.class.super_class.as_deref() {
+                        self.parents.insert(c.ident.sym.to_string(), p.sym.to_string());
+                    }
                     for m in &c.class.body {
+                        if let (Some(n), ast::ClassMember::ClassProp(_)) = (static_member(m), m) {
+                            self.static_vars.insert(static_name(&c.ident.sym, &n));
+                        }
                         if let (Some(n), ast::ClassMember::Method(f)) = (static_member(m), m) {
                             if f.kind != ast::MethodKind::Method {
                                 self.accessors.insert(static_name(&c.ident.sym, &n));
@@ -1882,8 +1950,16 @@ impl VisitMut for Program {
         self.this = this;
     }
 
+    fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
+        if let ast::Expr::Member(m) = super::strip(&u.arg) {
+            self.stored(m);
+        }
+        u.visit_mut_children_with(self);
+    }
+
     fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
         if let ast::SimpleAssignTarget::Member(m) = t {
+            self.stored(m);
             let mut e = ast::Expr::Member(m.clone());
             self.visit_mut_expr(&mut e);
             *t = match e {
@@ -1935,6 +2011,10 @@ impl VisitMut for Program {
                     ast::MemberProp::Ident(p) => {
                         if self.statics.get(&class).is_some_and(|s| s.contains(&*p.sym)) {
                             *e = ident(&static_name(&class, &p.sym), m.span);
+                            return;
+                        }
+                        if let Some(n) = self.inherited(&class, &p.sym) {
+                            *e = ident(&n, m.span);
                             return;
                         }
                         // `this.name` in a static member
@@ -2000,4 +2080,19 @@ pub(super) fn stored_each(head: &mut ast::ForHead, body: &mut ast::Stmt, t: &str
     let rest = std::mem::replace(body, ast::Stmt::Empty(ast::EmptyStmt { span }));
     *body = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![set, rest], ..Default::default() });
     Ok(())
+}
+
+/// Whether a function has a `this` of its own that it uses.
+fn uses_this(f: &ast::Function) -> bool {
+    struct This(bool);
+    impl Visit for This {
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let mut found = This(false);
+    f.visit_children_with(&mut found);
+    found.0
 }

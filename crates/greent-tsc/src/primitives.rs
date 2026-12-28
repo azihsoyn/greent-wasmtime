@@ -75,6 +75,12 @@ pub(super) fn typed(mut text: String, body: &[ast::ModuleItem]) -> String {
         text = text.replace("//%t ", "")
             + "function __tagOf(x: unknown): string { const tag: unknown = __kind(x) !== 7 ? null : __ownTag(x); return typeof tag === \"string\" ? tag : \"\"; }\n";
     }
+    let mut custom = Tags(CUSTOM, false);
+    body.iter().for_each(|i| i.visit_with(&mut custom));
+    if custom.1 && !text.contains("function __ownInspect(") {
+        text = text.replace("//%k ", "")
+            + "function __ownInspect(x: unknown, level: number): string | null { const v: unknown = __ownCustom(x, 2 - level); return v === x ? null : v !== null && typeof v === \"object\" ? __inspect(v) : __text(v); }\n";
+    }
     text
 }
 

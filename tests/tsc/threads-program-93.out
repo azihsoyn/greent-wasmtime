@@ -1,0 +1,1 @@
+{ cpu: 1199980024, mem: 2400000072, disk: 30 } [ { cpu: 1 }, { mem: 2 }, { cpu: 3, mem: 4 }, { disk: 5, mem: 6 } ] { cpu: 5, mem: 10 }
