@@ -5,6 +5,8 @@ W, *servers = sys.argv[1:]
 servers = dict(s.split("=", 1) for s in servers)
 SECS = 6
 ROUNDS = int(os.environ.get('ROUNDS', 3))
+# The loads to run, all by default.
+ONLY = os.environ.get('LOADS', 'one four sixteen busy mixed mixed1 pair sparse after500').split()
 TICK = os.sysconf("SC_CLK_TCK")
 def unit(s):
     n, u = re.match(r"([\d.]+)(us|ms|s|m)", s).groups()
@@ -64,32 +66,40 @@ for _ in range(ROUNDS):
                 time.sleep(0.05)
         result(wrk("/", 16, 1))
         for what, conns in [("one", 1), ("four", 4), ("sixteen", 16), ("busy", 64)]:
+            if what not in ONLY:
+                continue
             c, w = cpu(s.pid), switches(s.pid)
             rps, p50, p99 = result(wrk("/", conns))
             if what in ("one", "four"):
                 SWITCHES.setdefault((what, name), []).append((switches(s.pid) - w) / (rps * SECS))
             rows.setdefault((what, name), []).append((rps, p50, p99, (cpu(s.pid) - c) / (rps * SECS) * 1e6))
-        long = wrk("/fib/32", 6)
-        time.sleep(0.5)
-        short = result(wrk("/", 4, SECS - 1))
-        rows.setdefault(("mixed", name), []).append((*short, result(long)[0]))
-        long = wrk("/fib/32", 6)
-        time.sleep(0.5)
-        short = result(wrk("/", 1, SECS - 1))
-        rows.setdefault(("mixed1", name), []).append((*short, result(long)[0]))
-        long = wrk("/fib/32", 1)
-        time.sleep(0.5)
-        short = result(wrk("/", 1, SECS - 1))
-        rows.setdefault(("pair", name), []).append((*short, result(long)[0]))
-        c = cpu(s.pid)
-        time.sleep(2)
-        idle = (cpu(s.pid) - c) / 2 * 1e3
-        rows.setdefault(("sparse", name), []).append((*sparse(4), idle))
-        # Resident memory a while after 500 requests at once.
-        many = result(wrk("/fib/25", 500, 4))
-        time.sleep(1)
-        rows.setdefault(("after500", name), []).append((*many, int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024))
-        rows[("mixed", name)][-1] += (int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024,)
+        if 'mixed' in ONLY:
+            long = wrk("/fib/32", 6)
+            time.sleep(0.5)
+            short = result(wrk("/", 4, SECS - 1))
+            rows.setdefault(("mixed", name), []).append((*short, result(long)[0]))
+        if 'mixed1' in ONLY:
+            long = wrk("/fib/32", 6)
+            time.sleep(0.5)
+            short = result(wrk("/", 1, SECS - 1))
+            rows.setdefault(("mixed1", name), []).append((*short, result(long)[0]))
+        if 'pair' in ONLY:
+            long = wrk("/fib/32", 1)
+            time.sleep(0.5)
+            short = result(wrk("/", 1, SECS - 1))
+            rows.setdefault(("pair", name), []).append((*short, result(long)[0]))
+        if 'sparse' in ONLY:
+            c = cpu(s.pid)
+            time.sleep(2)
+            idle = (cpu(s.pid) - c) / 2 * 1e3
+            rows.setdefault(("sparse", name), []).append((*sparse(4), idle))
+        if 'after500' in ONLY:
+            # Resident memory a while after 500 requests at once.
+            many = result(wrk("/fib/25", 500, 4))
+            time.sleep(1)
+            rows.setdefault(("after500", name), []).append((*many, int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024))
+        if 'mixed' in ONLY:
+            rows[("mixed", name)][-1] += (int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024,)
         s.kill()
         s.wait()
 for (what, name), r in sorted(rows.items()):

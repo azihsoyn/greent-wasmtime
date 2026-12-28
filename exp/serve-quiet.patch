@@ -138,7 +138,7 @@ index a8969d5f..7fd39602 100644
 +        alarm.period.store(period, Ordering::Relaxed);
 +        // Without a worker waiting for I/O, ticks see to it that one does.
 +        let idle = s.idle.busy() == 0 && io.held.load(Ordering::SeqCst);
-+        alarm.set(if idle { IDLE_TICK.as_nanos() as u64 } else { period });
++        alarm.set(if idle { std::env::var("GREENT_X_IDLE_MS").map_or(IDLE_TICK.as_nanos() as u64, |v| v.parse::<u64>().unwrap() * 1_000_000) } else { period });
 +        alarm.moved.store(0, Ordering::Relaxed);
 +        alarm.on.store(true, Ordering::Relaxed);
 +        // Pairs with the fence in `task_starts`.
