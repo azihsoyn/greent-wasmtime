@@ -336,42 +336,57 @@ fn end_request() -> Option<Duration> {
 }
 
 /// Requests that take this long to compute gain from running in one go: the
-/// ticker would stop most of them once, and stopping one at once helps
-/// nobody when those that wait take as long.
+/// ticker would stop most of them once, which helps nobody when those that
+/// wait take as long.
 const EVEN: std::ops::Range<Duration> = Duration::from_micros(250)..Duration::from_micros(1500);
 /// Ticks such a request may run.
 const EVEN_SLICE: u32 = 2;
+/// Not for this many ticks after a shorter one: it would wait behind all of
+/// them, while a stopped request lets those that came later pass.
+const SHORT_TICKS: u32 = 256;
 
-/// How long recent requests took to compute.
+/// How many requests took how long to compute.
 #[derive(Default)]
 struct Lengths {
+    short: AtomicU64,
     even: AtomicU64,
-    other: AtomicU64,
+    long: AtomicU64,
 }
 
 impl Lengths {
     fn add(&self, d: Duration) {
-        let n = if EVEN.contains(&d) { &self.even } else { &self.other };
+        let n = if d < EVEN.start {
+            &self.short
+        } else if d < EVEN.end {
+            &self.even
+        } else {
+            &self.long
+        };
         n.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// The ticker's view of `Lengths`: sums that halve in about 11 ticks.
+/// The ticker's view of `Lengths`.
 #[derive(Default)]
 struct Recent {
-    seen: (u64, u64),
+    seen: [u64; 3],
+    /// Ticks left since a short one.
+    short: u32,
+    /// Sums that halve in about 11 ticks.
     even: f64,
-    other: f64,
+    long: f64,
 }
 
 impl Recent {
     /// For every tick: how many ticks a task may run while others wait.
     fn slice(&mut self, l: &Lengths) -> u32 {
-        let now = (l.even.load(Ordering::Relaxed), l.other.load(Ordering::Relaxed));
-        self.even += (now.0 - self.seen.0) as f64 - self.even / 16.0;
-        self.other += (now.1 - self.seen.1) as f64 - self.other / 16.0;
+        let now = [&l.short, &l.even, &l.long].map(|n| n.load(Ordering::Relaxed));
+        let new = |i: usize| (now[i] - self.seen[i]) as f64;
+        self.short = if new(0) > 0.0 { SHORT_TICKS } else { self.short.saturating_sub(1) };
+        self.even += new(1) - self.even / 16.0;
+        self.long += new(2) - self.long / 16.0;
         self.seen = now;
-        if self.even > 1.0 && self.even > 7.0 * self.other { EVEN_SLICE } else { 0 }
+        if self.short == 0 && self.even > 1.0 && self.even > 7.0 * self.long { EVEN_SLICE } else { 0 }
     }
 }
 
