@@ -44,6 +44,10 @@ pub trait Events {
     fn parking(&mut self) {}
     /// This worker woke a sleeper.
     fn woke_one(&mut self) {}
+    /// How often to look for work before sleeping, at most `rounds` times.
+    fn spin(&self, rounds: u32) -> u32 {
+        rounds
+    }
     /// Waits for `woken` in place of parking.
     fn wait(&mut self, _woken: &AtomicBool) -> Wait {
         Wait::Park
@@ -185,7 +189,7 @@ impl Idle {
                 }
             }
             if *spinning {
-                let spun = (0..spin_rounds).find_map(|_| {
+                let spun = (0..events.spin(spin_rounds)).find_map(|_| {
                     spin_loop();
                     find(false, true)
                 });

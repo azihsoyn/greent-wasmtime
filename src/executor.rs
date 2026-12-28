@@ -61,6 +61,9 @@ const HANDOFF_LIMIT: u32 = FAIRNESS_INTERVAL;
 /// Rounds of re-checking every queue before a worker sleeps; avoids a sleep/wake
 /// syscall pair when work shows up within a few microseconds.
 const SPIN_ROUNDS: u32 = 64;
+/// The same with `Executor::drive_io`, while other workers are awake: new work
+/// comes from I/O, which nobody may look at until a worker sleeps.
+const SPIN_ROUNDS_IO: u32 = 8;
 /// How long a thief leaves another worker's non-empty local queue alone. A
 /// notify that wakes several threads (a channel's waiters, say) queues them
 /// there while the waker keeps running: stolen at once, each ran on another
@@ -1502,6 +1505,12 @@ impl idle::Events for Counters<'_> {
     }
     fn woke_one(&mut self) {
         inc(&self.0.wakes_sent);
+    }
+    fn spin(&self, rounds: u32) -> u32 {
+        // A worker that is alone keeps the longer spin: with one connection
+        // the shorter one was slower on Neoverse N2.
+        let exec = &self.1.exec;
+        if exec.io.get().is_some() && exec.idle.busy() > 1 { SPIN_ROUNDS_IO } else { rounds }
     }
     fn wait(&mut self, woken: &crate::sync::AtomicBool) -> idle::Wait {
         let ctx = self.1;
