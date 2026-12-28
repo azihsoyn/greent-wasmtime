@@ -534,6 +534,8 @@ impl Joiner<'_> {
             if name != "library.ts" && !name.starts_with("node:") {
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::typeofs(&mut module);
+                super::instantiated::rewrite(&mut module);
+                super::globals::aliases_typed(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
                 if !javascript {

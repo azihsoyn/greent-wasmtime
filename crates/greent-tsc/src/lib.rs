@@ -134,6 +134,7 @@ mod infer;
 mod json;
 mod set_protos;
 mod instances;
+mod instantiated;
 mod intl;
 mod opt;
 mod phantom;
@@ -338,6 +339,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             left_out: RefCell::default(),
             promise_casts: RefCell::default(),
             alias_args: RefCell::default(),
+            begun_aliases: RefCell::default(),
+            itself: RefCell::default(),
             wide_maps: RefCell::default(),
             partial: Default::default(),
             record_vars: RefCell::default(),
@@ -827,6 +830,12 @@ struct Compiler<'a> {
     /// The type arguments that made each type of a generic alias; `None` if
     /// others made the same type.
     alias_args: RefCell<HashMap<String, Vec<(Ty, Option<Vec<Ty>>)>>>,
+    /// The generic aliases whose types are being made, with the types and
+    /// literals that their parameters stand for.
+    begun_aliases: RefCell<Vec<(String, Vec<Ty>, HashMap<String, Vec<String>>)>>,
+    /// What such an alias is in itself: its argument, if that was tried and
+    /// asked for (`Compiler::alias`).
+    itself: RefCell<Vec<(usize, bool)>>,
     /// See `Spec::wide_maps`.
     wide_maps: RefCell<HashSet<u32>>,
     /// Whether there is a `Partial` of a record, and whether some value did not
@@ -3461,6 +3470,18 @@ impl<'a> Compiler<'a> {
                 Some(ty) => Ok(ty),
                 None => self.err(i.span, format!("`{}` is not declared", i.sym)),
             },
+            // `{ log: console.log }`, which takes any number of arguments.
+            E::Arrow(ast::ArrowExpr { span, params, body, .. })
+                if !self.in_javascript && matches!((&params[..], &**body), ([ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(b)) if p.id.sym.starts_with(desugar::CONSOLE) && b.is_call()) =>
+            {
+                let ast::ArrowFunctionBody::Expr(b) = &**body else { unreachable!("looked at above") };
+                let ast::Callee::Expr(log) = &b.as_call().expect("looked at above").callee else { unreachable!("a function of `console`") };
+                self.closure(func, &desugar::console_rest(log, *span), None)
+            }
+            // `const logger: Logger = console`
+            E::Ident(i) if !self.in_javascript && &*i.sym == "console" && self.is_unknown_name(func, "console") => {
+                self.expr(func, &ast::Expr::Object(desugar::console_object(i.span, &desugar::LOGS)))
+            }
             E::Arrow(_) | E::Fn(_) => match self.generic_value(func, e, None)? {
                 Some(ty) => Ok(ty),
                 None => self.closure(func, e, None),
@@ -3923,6 +3944,13 @@ impl<'a> Compiler<'a> {
                 self.from_union(func, fit);
                 self.coerce(func, span, want, fit)?;
                 func.emit("end");
+                Ok(want)
+            }
+            // `v as object` of a `number | { c: number } | number[]`.
+            (Ty::Any, Ty::Union(_)) if !self.in_javascript && !func.name.starts_with("__") && !self.is_unknown(got) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
                 Ok(want)
             }
             (want, Ty::Union(_)) if self.assignable(got, want) => {

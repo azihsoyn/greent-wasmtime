@@ -1295,6 +1295,22 @@ impl<'a> Compiler<'a> {
     }
 
     fn expr_hinted(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        // `logger: Logger = console`: with what a `Logger` has.
+        if let (ast::Expr::Ident(i), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
+            if &*i.sym == "console" && self.is_unknown_name(func, "console") {
+                let of = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
+                let mut names = Vec::new();
+                for m in of {
+                    if let (Ty::Obj(c), true) = (m, self.record_value(m).is_none()) {
+                        let all = self.members_of(c, i.span)?;
+                        names.extend(super::desugar::LOGS.into_iter().filter(|n| all.iter().any(|m| m.name == *n)));
+                    }
+                }
+                if !names.is_empty() {
+                    return self.expr_hint(func, &ast::Expr::Object(super::desugar::console_object(i.span, &names)), hint);
+                }
+            }
+        }
         match super::strip(e) {
             ast::Expr::Cond(c) => return self.conditional(func, c, hint),
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => {
@@ -1353,10 +1369,13 @@ impl<'a> Compiler<'a> {
             h => h,
         };
         if let (ast::Expr::Arrow(a), Some(Ty::Fn(f))) = (super::strip(e), hint) {
-            let n = self.sig_of(f).params.len();
-            if let ([ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(body), true) = (&a.params[..], &*a.body, n > 1) {
+            let (n, rest) = (self.sig_of(f).params.len(), self.sig_of(f).rest);
+            if let ([ast::Pat::Ident(p)], ast::ArrowFunctionBody::Expr(body), true) = (&a.params[..], &*a.body, n > 1 || rest) {
                 if let (true, ast::Expr::Call(c)) = (p.id.sym.starts_with(super::desugar::CONSOLE), &**body) {
                     let ast::Callee::Expr(log) = &c.callee else { unreachable!() };
+                    if rest && n == 1 {
+                        return self.closure(func, &super::desugar::console_rest(log, a.span), hint);
+                    }
                     return self.closure(func, &super::desugar::console_value(log, n, a.span), hint);
                 }
             }

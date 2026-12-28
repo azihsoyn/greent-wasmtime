@@ -100,6 +100,31 @@ pub(super) fn console_value(log: &ast::Expr, n: usize, span: Span) -> ast::Expr 
     ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() })
 }
 
+/// `(...a) => log(...a)` for `console.log`.
+pub(super) fn console_rest(log: &ast::Expr, span: Span) -> ast::Expr {
+    let all = name(&format!("{CONSOLE}s"), span);
+    let elem_type = Box::new(keyword(ast::TsKeywordTypeKind::TsUnknownKeyword, span));
+    let list = ann(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type }));
+    let arg = Box::new(ast::Pat::Ident(ast::BindingIdent { id: all.clone(), type_ann: None }));
+    let params = vec![ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg, type_ann: Some(list) })];
+    let args = vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(all)) }];
+    let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(log.clone())), args, ..Default::default() };
+    ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(ast::Expr::Call(call)))), ..Default::default() })
+}
+
+/// The methods of `console` that its object has where it is a value.
+pub(super) const LOGS: [&str; 5] = ["log", "info", "debug", "warn", "error"];
+
+/// `{ log: console.log }` for `console`, with those of `names`.
+pub(super) fn console_object(span: Span, names: &[&str]) -> ast::ObjectLit {
+    let one = |n: &&str| {
+        let key = ast::IdentName::new((*n).into(), span);
+        let log = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident("console", span)), prop: ast::MemberProp::Ident(key.clone()) });
+        ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(key), value: Box::new(console_value(&log, 1, span)) })))
+    };
+    ast::ObjectLit { span, props: names.iter().map(one).collect() }
+}
+
 /// `__loop.ticking = false`
 pub(super) fn ticks_later() -> ast::Stmt {
     let span = Span::default();
@@ -1236,6 +1261,15 @@ impl VisitMut for File {
             *p = ast::Prop::Method(m);
         }
         p.visit_mut_children_with(self);
+    }
+
+    /// `const log = console.log`, which takes any number of arguments.
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        let bare = matches!(&d.name, ast::Pat::Ident(i) if i.type_ann.is_none());
+        if let (true, Some(init)) = (bare, d.init.as_deref_mut().filter(|e| is_console(e))) {
+            *init = console_rest(init, init.span());
+        }
+        d.visit_mut_children_with(self);
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {

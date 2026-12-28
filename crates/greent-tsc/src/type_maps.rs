@@ -1070,6 +1070,19 @@ impl<'a> Compiler<'a> {
                     match all.iter().find(|m| *m.name == *i.sym) {
                         Some(m) if self.extends(m.ty, &m.literals, &t, found)? => {}
                         None if optional => {}
+                        // `{ toJSON(): infer R }` of a class with that method.
+                        None => {
+                            let Some((sig, _)) = self.classes[c].methods.get(&*i.sym) else { return Ok(false) };
+                            let mut sig = sig.clone();
+                            // The one of a date without a time is `null`, which
+                            // its type does not say.
+                            if self.classes[c].name == "Date" && &*i.sym == "toJSON" {
+                                sig.ret = Ty::Str;
+                            }
+                            if !self.extends(self.fn_type(sig), &[], &t, found)? {
+                                return Ok(false);
+                            }
+                        }
                         _ => return Ok(false),
                     }
                 }

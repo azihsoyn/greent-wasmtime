@@ -573,7 +573,62 @@ impl<'a> Compiler<'a> {
             }
         }
         let args: Vec<Ty> = Self::type_param_names(&t.type_params).iter().filter_map(|n| env.get(n).copied()).collect();
-        let got = self.with_types(env, literals, || self.ty(&t.type_ann));
+        // `R<Node | undefined>` of a `T extends ...` is `R<Node> | R<undefined>`.
+        if let ([Ty::Union(u)], ast::TsType::TsConditionalType(c), true, false) = (&args[..], super::strip_ts(&t.type_ann), literals.is_empty(), self.in_javascript) {
+            let param = &t.type_params.as_ref().expect("it has one").params[0].name.sym;
+            let own = matches!(super::strip_ts(&c.check_type), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(n), type_params: None, .. }) if n.sym == *param);
+            let all = self.members(*u);
+            if own && !self.is_unknown(args[0]) && all.iter().any(|m| matches!(m, Ty::Obj(_))) {
+                let name = "%member";
+                let of = ast::TsTypeParamInstantiation { span: i.span, params: vec![Box::new(super::library::type_named(name, i.span))] };
+                let one = |m: Ty| {
+                    let mut env = self.env();
+                    env.insert(name.into(), m);
+                    self.with_types(env, HashMap::new(), || self.alias(i, Some(&of))).expect("it is an alias")
+                };
+                let made: R<Vec<Ty>> = all.into_iter().map(one).collect();
+                return Some(made.map(|all| {
+                    let all: Vec<Ty> = all.into_iter().filter(|t| *t != Ty::Void).collect();
+                    if all.is_empty() { Ty::Void } else { self.union_of(all) }
+                }));
+            }
+        }
+        // `R<Node>`, where a `Node` has a `Node[]`: `R<Node>` in itself.
+        let begun = (i.sym.to_string(), args.clone(), literals.clone());
+        // Text that a type takes apart (`Params<"/a/:id">`) has an end.
+        let holds = |t: &Ty| match t {
+            Ty::Obj(_) | Ty::Arr(_) => true,
+            Ty::Union(u) => self.members(*u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_))),
+            _ => false,
+        };
+        let again = args.iter().any(holds) && !self.in_javascript;
+        if let Some(at) = self.begun_aliases.borrow().iter().position(|b| again && *b == begun) {
+            let mut itself = self.itself.borrow_mut();
+            let tried = itself.iter_mut().find(|t| t.0 == at);
+            return Some(Ok(match (tried, &args[..]) {
+                (Some(t), [arg]) => {
+                    t.1 = true;
+                    *arg
+                }
+                _ => self.unknown(),
+            }));
+        }
+        let at = self.begun_aliases.borrow().len();
+        self.begun_aliases.borrow_mut().push(begun);
+        let mut got = None;
+        // A `Readonly` of all levels is the type itself: if `R<Node>` in
+        // itself is taken for a `Node`, a `Node` comes out.
+        if let (&[of @ Ty::Obj(c)], false) = (&args[..], self.in_javascript) {
+            self.itself.borrow_mut().push((at, false));
+            let ty = self.with_types(env.clone(), literals.clone(), || self.ty(&t.type_ann));
+            let (_, asked) = self.itself.borrow_mut().pop().expect("pushed above");
+            got = Some(match ty {
+                Ok(ty) if asked => if self.same_members(ty, c, i.span) { Some(Ok(of)) } else { None },
+                ty => Some(ty),
+            }).flatten();
+        }
+        let got = got.unwrap_or_else(|| self.with_types(env, literals, || self.ty(&t.type_ann)));
+        self.begun_aliases.borrow_mut().pop();
         if let (Ok(ty @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_))), false, false) = (&got, args.is_empty(), self.in_javascript) {
             let mut all = self.alias_args.borrow_mut();
             let made = all.entry(i.sym.to_string()).or_default();
@@ -584,6 +639,13 @@ impl<'a> Compiler<'a> {
             }
         }
         Some(got)
+    }
+
+    /// Whether `ty` is an object type with the members of `c`.
+    fn same_members(&self, ty: Ty, c: usize, span: Span) -> bool {
+        let Ty::Obj(t) = ty else { return false };
+        let (Ok(a), Ok(b)) = (self.members_of(t, span), self.members_of(c, span)) else { return false };
+        t == c || self.classes[c].object.is_some() && a.len() == b.len() && a.iter().all(|m| b.iter().any(|o| o.name == m.name && o.ty == m.ty && o.literals == m.literals))
     }
 
     /// `keyof T` of an object without properties, which is `never`.
@@ -3076,7 +3138,16 @@ impl<'a> Compiler<'a> {
                 return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
             }
             self.type_env.borrow_mut().push(env.clone());
-            let c = self.class_named(i, e.type_args.as_deref());
+            let args = e.type_args.as_deref().map_or(&[][..], |t| &t.params);
+            // `implements Pick<Logger, "log">`
+            let c = if Self::makes_type(&i.sym, args.len()) && !self.class_ids.contains_key(&*i.sym) {
+                self.made_type(e.span, &i.sym, args).and_then(|t| match t {
+                    Ty::Obj(c) => Ok(c),
+                    t => self.err(e.span, format!("a class cannot implement {}", self.tn(t))),
+                })
+            } else {
+                self.class_named(i, e.type_args.as_deref())
+            };
             self.type_env.borrow_mut().pop();
             let c = c?;
             for (name, ty) in &self.classes[c].fields {

@@ -201,6 +201,10 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `{ opts: A } & { opts: B }` の `opts` は、両方のメンバーを持つオブジェクトになる（`objects_joined`）
 - `xs.map((x) => [a, b] as const)` は、`a` と `b` の型が同じでも組の配列になる（`fixed_pairs`）。組を配列の引数に渡すと、関数がその引数を読むだけのときは写しが渡る（`copy_as`）
 - `{ [K in keyof T]: Schema<T[K]> }` に渡した値からは、フィールドごとに `T[K]` を読み取って `T` を決める（`unmapped`）。`...ps: { [K in keyof T]: P<T[K]> }` では、引数の 1 つずつが組 `T` の要素になる（`of_each`）
+- `type R<T> = T extends (infer U)[] ? readonly R<U>[] : T extends object ? { readonly [K in keyof T]: R<T[K]> } : T` の `R<Node>` は、`Node` が自分を含むとき、中でもう一度同じ `R<Node>` になる。メンバーが変わらない写像なら `R<Node>` は `Node` そのもので、変わるなら 2 度目は `unknown` になる（`begun_aliases`）。ユニオンの引数は、メンバーごとに分けてから合わせる
+- `const { sqrt } = Math`、`const log = console.log`、`const B = Box`（クラス）は、使っている所をそれぞれ `Math.sqrt`、`console.log`、`Box` に置き換える（`aliases_typed`）。型を付けた変数と、代入される変数はそのまま
+- `const l: Logger = console` は、`Logger` が持つ名前（`log`・`info`・`debug`・`warn`・`error`）の関数を持つオブジェクトになる（`console_object`）
+- `id<number>` を値として使うと、同じファイルの関数なら `(x: number) => id<number>(x)` になる（`instantiated.rs`）
 - `namespace N { ... }`（`namespaces.rs`）の宣言は、`N%x` のような名前でトップレベルに移す。`N` は、それらを export するファイルを `import * as N` したものとして扱うので、型・入れ子・ほかのファイルへの export は import と同じしくみで動く。名前空間そのものを値として使うことと、同じ名前のクラスや関数に足すことは、まだできない
 - TypeScript で値として使うクラスは、インスタンスを作る関数 `C%new` になる（`ctors.rs`）。`new (...) => T` と `typeof C` はその関数の型で、変数 `c` の `new c()` はその呼び出しになる。`===`・`instanceof`・`name`・`console.log` はクラスとして働く。型引数のあるクラス、抽象クラス、ライブラリのクラス（`Map` など）を値にすることと、値を通した静的メンバーの読み書きは、まだできない
 - `console.group` や `console.table` などは、ライブラリの関数（`__console_group` など）になる。`console.group` を使うプログラムだけ、`console.log` の行に字下げを付ける。オブジェクトリテラルの `get x()` と `set x(v)` は、`get.x` と `set.x` というフィールドの関数になる。タグ付きテンプレートは、文字列の配列を最初の引数にした呼び出しになる。`s.raw` は JavaScript のファイルだけで使える。イテレーターの `map`・`take`・`toArray` など、`Set` の `union` などもライブラリの関数（`__iter_map`・`__set_union`）で、呼ばないプログラムには入らない

@@ -56,6 +56,15 @@ impl VisitMut for Names {
         p.visit_mut_children_with(self);
     }
 
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        match p {
+            ast::Prop::Getter(g) => self.methods.extend(member(&mut g.key, g.span)),
+            ast::Prop::Setter(s) => self.methods.extend(member(&mut s.key, s.span)),
+            _ => {}
+        }
+        p.visit_mut_children_with(self);
+    }
+
     fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
         self.methods.extend(member(&mut m.key, m.span));
         m.visit_mut_children_with(self);

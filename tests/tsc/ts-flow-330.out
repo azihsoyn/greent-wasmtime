@@ -1,0 +1,54 @@
+DOG: woof, CAT: meow 2 true
+1 e1
+2 e2
+3
+TypeError x
+[ 2, 3 ] x true
+{ t: 3, v: 'c', i: 2 } { t: 3, v: 'c' } [ 'z', 'b', 'c' ] b 2
+6 -4 1.5
+hello world dlröw olléh Héllo Wörld 1 23 [ 'é', 'ö' ]
+aBcDe a_bc_de
+[ 'a', 'b', 'c' ]
+cycle at x
+[ [ 1, 4 ], [ 2, 5 ], [ 3, 6 ] ] [ [ 14, 32 ], [ 32, 77 ] ]
+{
+  flags: { x: '1', color: false, out: 'f', v: true },
+  rest: [ 'a', '--y' ]
+}
+{ code: 'A B', log: [ 'start', 'end', 'clean' ] }
+[ 3, 3, 2 ] 2
+bad false
+false 2
+h true 1
+[ '1', '2:/x', '4' ]
+twice
+{ n: 12.5, u: 'px' } { n: 6, u: 'em' }
+onClick c
+onKey k
+[ 1, 2, 3, 4 ] 4 [ 2, 4, 6, 8 ]
+1 3
+Vec2 { x: 6, y: 8 } 10 0
+9
+a=42 {"b":[1]} 100%
+1.41421356 17
+1 -> 2
+2 -> 20
+0 b
+3ab2cd true
+kxrkgi attack
+42
+ReferenceError: q
+5 5 5
+true false 1
+true 2
+[ 2, 3, 5, 7, 11 ] [ 2, 3, 5 ] [ 25, 169 ]
+[ 'total 0', 'total 3', 'total 7' ] { value: 12, done: true } { value: undefined, done: true }
+1
+[ 'a' ] [ [ 'a', 1 ] ]
+4 [ 1, 2 ]
+4 true
+5 10 6 { count: 5, double: [Getter/Setter], 'quoted-name': [Getter] }
+A B
+1 5 [ 3, 4 ]
+hi
+[ 'a' ] [ [ 'b', 2 ] ]

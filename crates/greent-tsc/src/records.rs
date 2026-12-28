@@ -1628,7 +1628,9 @@ impl<'a> Compiler<'a> {
         if self.record_value(ty).is_some() {
             return self.accessor(func, c.span, ty, &format!("__{what}"), Vec::new()).map(Some);
         }
-        if matches!(ty, Ty::Union(_)) && !self.is_unknown(ty) && self.loose_arrays(func) {
+        // Of one of several objects or arrays, they can have any type.
+        let several = |u: usize| self.members(u).iter().all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Any));
+        if matches!(ty, Ty::Union(u) if !self.is_unknown(ty) && (self.loose_arrays(func) || !func.name.starts_with("__") && several(u))) {
             let unknown = self.unknown();
             self.coerce(func, c.span, unknown, ty)?;
             ty = unknown;
@@ -2173,6 +2175,10 @@ impl<'a> Compiler<'a> {
     /// `T["a"]`, `T[K]` and `T[number]`.
     pub(super) fn indexed_type(&self, t: &ast::TsIndexedAccessType) -> R<Ty> {
         let of = self.ty(&t.obj_type)?;
+        // `T[typeof k]`, where `T` is `object`.
+        if !self.in_javascript && (of == Ty::Any || self.is_unknown(of)) {
+            return Ok(self.unknown());
+        }
         if let Ty::Arr(k) = of {
             return Ok(self.elem(k));
         }

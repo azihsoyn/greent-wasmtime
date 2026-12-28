@@ -860,6 +860,7 @@ class Set<T> extends __Iterable<T> {
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
+interface Console { log(...a: unknown[]): void; info(...a: unknown[]): void; debug(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; }
 type ReadonlySet<T> = Set<T>;
 type Iterable<T, R = any, N = any> = __Iterable<T>;
 type Iterator<T, R = any, N = any> = __Iterator<T>;
