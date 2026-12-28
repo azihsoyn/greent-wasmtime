@@ -45,7 +45,7 @@ index d4833466..0fb08ef9 100644
      /// used while a stopped run still has green threads running wasm.
      #[cfg(unix)]
 diff --git a/src/serve.rs b/src/serve.rs
-index e337eed0..d1c194ce 100644
+index e337eed0..a5eca652 100644
 --- a/src/serve.rs
 +++ b/src/serve.rs
 @@ -3,10 +3,11 @@
@@ -61,7 +61,7 @@ index e337eed0..d1c194ce 100644
  use std::task::{Context, Poll};
  use std::time::{Duration, Instant};
  
-@@ -302,8 +303,81 @@ impl WasiHttpView for Host {
+@@ -302,8 +303,96 @@ impl WasiHttpView for Host {
      }
  }
  
@@ -98,42 +98,57 @@ index e337eed0..d1c194ce 100644
 +}
 +
 +/// Requests that take this long to compute gain from running in one go: the
-+/// ticker would stop most of them once, and stopping one at once helps
-+/// nobody when those that wait take as long.
++/// ticker would stop most of them once, which helps nobody when those that
++/// wait take as long.
 +const EVEN: std::ops::Range<Duration> = Duration::from_micros(250)..Duration::from_micros(1500);
 +/// Ticks such a request may run.
 +const EVEN_SLICE: u32 = 2;
++/// Not for this many ticks after a shorter one: it would wait behind all of
++/// them, while a stopped request lets those that came later pass.
++const SHORT_TICKS: u32 = 256;
 +
-+/// How long recent requests took to compute.
++/// How many requests took how long to compute.
 +#[derive(Default)]
 +struct Lengths {
++    short: AtomicU64,
 +    even: AtomicU64,
-+    other: AtomicU64,
++    long: AtomicU64,
 +}
 +
 +impl Lengths {
 +    fn add(&self, d: Duration) {
-+        let n = if EVEN.contains(&d) { &self.even } else { &self.other };
++        let n = if d < EVEN.start {
++            &self.short
++        } else if d < EVEN.end {
++            &self.even
++        } else {
++            &self.long
++        };
 +        n.fetch_add(1, Ordering::Relaxed);
 +    }
 +}
 +
-+/// The ticker's view of `Lengths`: sums that halve in about 11 ticks.
++/// The ticker's view of `Lengths`.
 +#[derive(Default)]
 +struct Recent {
-+    seen: (u64, u64),
++    seen: [u64; 3],
++    /// Ticks left since a short one.
++    short: u32,
++    /// Sums that halve in about 11 ticks.
 +    even: f64,
-+    other: f64,
++    long: f64,
 +}
 +
 +impl Recent {
 +    /// For every tick: how many ticks a task may run while others wait.
 +    fn slice(&mut self, l: &Lengths) -> u32 {
-+        let now = (l.even.load(Ordering::Relaxed), l.other.load(Ordering::Relaxed));
-+        self.even += (now.0 - self.seen.0) as f64 - self.even / 16.0;
-+        self.other += (now.1 - self.seen.1) as f64 - self.other / 16.0;
++        let now = [&l.short, &l.even, &l.long].map(|n| n.load(Ordering::Relaxed));
++        let new = |i: usize| (now[i] - self.seen[i]) as f64;
++        self.short = if new(0) > 0.0 { SHORT_TICKS } else { self.short.saturating_sub(1) };
++        self.even += new(1) - self.even / 16.0;
++        self.long += new(2) - self.long / 16.0;
 +        self.seen = now;
-+        if self.even > 1.0 && self.even > 7.0 * self.other { EVEN_SLICE } else { 0 }
++        if self.short == 0 && self.even > 1.0 && self.even > 7.0 * self.long { EVEN_SLICE } else { 0 }
 +    }
 +}
 +
@@ -143,7 +158,7 @@ index e337eed0..d1c194ce 100644
      /// Instances yield every `YIELD_EVERY`.
      preempt: bool,
      /// Instances yield every `YIELD_EVERY` (to tokio) only so that timeouts
-@@ -384,13 +458,19 @@ impl HandlerState for Server {
+@@ -384,13 +473,19 @@ impl HandlerState for Server {
                  max_reuse: self.max_reuse,
                  max_concurrent_reuse: self.max_concurrent_reuse,
                  request_timeout: request,
@@ -164,7 +179,7 @@ index e337eed0..d1c194ce 100644
      }
  }
  
-@@ -425,11 +505,26 @@ struct Worker {
+@@ -425,11 +520,26 @@ struct Worker {
      max_reuse: usize,
      max_concurrent_reuse: usize,
      request_timeout: Duration,
@@ -191,7 +206,7 @@ index e337eed0..d1c194ce 100644
  impl WorkerState for Worker {
      type StoreData = Host;
      type RequestData = ();
-@@ -450,11 +545,13 @@ impl WorkerState for Worker {
+@@ -450,11 +560,13 @@ impl WorkerState for Worker {
          _request: (),
          _task_group: TaskGroupId,
      ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
@@ -205,7 +220,7 @@ index e337eed0..d1c194ce 100644
          if let Err(e) = result {
              eprintln!("greent serve: instance failed: {e:?}");
          }
-@@ -570,11 +667,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+@@ -570,11 +682,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
      // wakes a thread so cheaply that it gains nothing.
      let worker_io = async_preemption
          && std::env::var("GREENT_SERVE_WORKER_IO").map_or(cfg!(target_os = "linux"), |v| v != "false");
@@ -219,7 +234,7 @@ index e337eed0..d1c194ce 100644
              exec.preempt_for_wakes(PREEMPT_AFTER);
              if worker_io {
                  exec.defer_wakes_when_alone();
-@@ -586,14 +684,19 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+@@ -586,14 +699,19 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
              let exec = exec.clone();
              std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
                  let mut ticks: u128 = 0;
@@ -240,7 +255,7 @@ index e337eed0..d1c194ce 100644
                      }
                  }
              })?;
-@@ -604,6 +707,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+@@ -604,6 +722,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
      };
      let handler = ProxyHandler::new(Server {
          spawner: spawner.clone(),

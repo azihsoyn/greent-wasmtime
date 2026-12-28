@@ -1,6 +1,6 @@
 """greent serve against wasmtime serve: slice.py COMPONENT NAME=COMMAND... (each command gets --addr and the component)
 The servers run on CPUs 0-2, the clients (wrk) on CPU 3."""
-import os, random, re, shlex, socket, statistics as st, subprocess, sys, time
+import http.client, os, random, re, shlex, socket, statistics as st, subprocess, sys, time
 W, *servers = sys.argv[1:]
 servers = dict(s.split("=", 1) for s in servers)
 SECS = 4
@@ -52,6 +52,18 @@ for _ in range(ROUNDS):
         mixed("mixmid", 4, "/fib/28", 6)
         mixed("mixeven", 4, "/fib/32", 6, "/fib/25")
         mixed("mixrare", 1, "/fib/25", 64)
+        # One short request every 0.4 s among even ones.
+        long = wrk("/fib/25", 64)
+        time.sleep(0.5)
+        c, took = http.client.HTTPConnection("127.0.0.1", PORT), []
+        for _ in range(7):
+            t = time.perf_counter()
+            c.request("GET", "/")
+            c.getresponse().read()
+            took.append((time.perf_counter() - t) * 1e3)
+            time.sleep(0.4)
+        c.close()
+        rows.setdefault(("mixprobe", name), []).append((1 / 0.4, st.median(took), max(took), result(long)[0]))
         load("fib25x16", "/fib/25", 16)
         load("fib25x500", "/fib/25", 500)
         rows[("fib25x500", name)][-1] += (int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{s.pid}/status").read())[1]) / 1024,)
