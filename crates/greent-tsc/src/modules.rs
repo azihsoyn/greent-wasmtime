@@ -565,6 +565,7 @@ impl Joiner<'_> {
                 if typed.any {
                     self.proxies.set(true);
                 }
+                super::lists::typed(&mut module);
                 super::globals::aliases_typed(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
@@ -1616,7 +1617,10 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%f ", "") + include_str!("buffer.ts");
         }
         if wanted.contains(super::lists::LIST) {
-            library_text = library_text.replace("//%l ", "") + include_str!("list.ts");
+            library_text = library_text.replace("//%l ", "").replace("//%M ", "") + include_str!("list.ts");
+        }
+        if wanted.contains(super::lists::LIST_OF) {
+            library_text = library_text.replace("//%L ", "").replace("//%M ", "") + include_str!("list_of.ts");
         }
         if super::intl::wanted(&wanted) {
             let text = include_str!("intl.ts");

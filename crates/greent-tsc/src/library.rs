@@ -114,6 +114,23 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The array of a class that extends `Array<T>` in TypeScript.
+    pub(super) fn list_of(&self, ty: Ty) -> Option<(usize, Ty)> {
+        let Ty::Obj(mut c) = ty else { return None };
+        loop {
+            if self.classes[c].generic.as_ref().is_some_and(|g| g.0 == super::lists::LIST_OF) {
+                return self.field(c, "__l");
+            }
+            c = self.classes[c].parent?;
+        }
+    }
+
+    /// Whether class `c` has no member `name` itself.
+    pub(super) fn without(&self, c: usize, name: &str) -> bool {
+        let k = &self.classes[c];
+        self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
+    }
+
     /// What `flat(depth)` of an array of `elem` has in it.
     fn flat_elem(&mut self, elem: Ty, depth: f64) -> Option<Ty> {
         let members = |me: &Self, t: Ty| if let Ty::Union(u) = t { me.members(u) } else { vec![t] };
@@ -195,6 +212,24 @@ impl<'a> Compiler<'a> {
                 return self.search_missing(func, ty, name, &a.expr);
             }
         }
+        // `xs.map(f, x)`: `f` with `x` as its `this`.
+        let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");
+        if let (true, [f, this], false, false) = (calls, &args[..], spread, self.in_javascript) {
+            let expr = match super::strip(&f.expr) {
+                ast::Expr::Arrow(_) => {
+                    // Its value is not used.
+                    self.effect(func, &this.expr)?;
+                    f.expr.clone()
+                }
+                _ => {
+                    let bind = ast::MemberProp::Ident(ast::IdentName::new("bind".into(), c.span));
+                    let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: c.span, obj: f.expr.clone(), prop: bind })));
+                    Box::new(ast::Expr::Call(ast::CallExpr { span: f.expr.span(), callee, args: vec![this.clone()], ..Default::default() }))
+                }
+            };
+            let c = ast::CallExpr { args: vec![ast::ExprOrSpread { spread: None, expr }], ..c.clone() };
+            return self.array_method(func, &c, k, name);
+        }
         match (method, args.len()) {
             ("push", 1) if !spread => return self.push(func, k, &args[0].expr),
             ("push", _) => {
@@ -240,6 +275,9 @@ impl<'a> Compiler<'a> {
                     let b = if self.is_list(got) {
                         let items = ast::Callee::Expr(Box::new(ident("__itemsOf", a.span())));
                         arg(ast::Expr::Call(ast::CallExpr { span: a.span(), callee: items, args: vec![a.clone()], ..Default::default() }))
+                    } else if self.list_of(got).is_some() {
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new("__l".into(), a.span()));
+                        arg(ast::Expr::Member(ast::MemberExpr { span: a.span(), obj: a.expr.clone(), prop }))
                     } else if matches!(got, Ty::Arr(_)) { a.clone() } else { arg(array_lit(std::slice::from_ref(a), a.span())) };
                     self.library_call(func, c.span, "__array_concat", ty, vec![b], None)?;
                 }
@@ -675,6 +713,8 @@ impl<'a> Compiler<'a> {
                 // 6 is an array or a tuple.
                 t if self.is_unknown(t) => {
                     let like: Vec<String> = ["RegExpMatchArray", super::lists::LIST].iter().filter_map(|n| self.class_ids.get(*n)).map(|&m| self.cname(m)).collect();
+                    let mut like = like;
+                    like.extend((0..self.classes.len()).filter(|&k| self.classes[k].generic.as_ref().is_some_and(|g| g.0 == super::lists::LIST_OF)).map(|k| self.cname(k)));
                     let matched = (!like.is_empty()).then(|| (like, func.temp(t)));
                     if let Some((_, x)) = &matched {
                         func.emit(&format!("local.tee {x}"));
@@ -691,7 +731,7 @@ impl<'a> Compiler<'a> {
                     let arrays: Vec<Ty> = self.members(u).into_iter().filter(|m| self.like_array(*m)).collect();
                     self.test_any(func, &arrays);
                 }
-                t => func.emit(&format!("drop\ni32.const {}", (self.like_array(t) || self.is_list(t)) as u8)),
+                t => func.emit(&format!("drop\ni32.const {}", (self.like_array(t) || self.is_list(t) || self.list_of(t).is_some()) as u8)),
             }
             return Ok(Some(Ty::Bool));
         }
@@ -746,6 +786,10 @@ impl<'a> Compiler<'a> {
         }
         let of = self.aside(func, &m.obj)?.0;
         let of = if self.loose_arrays(func) { self.non_nullish(of) } else { of };
+        let of = match (self.list_of(of), of) {
+            (Some((_, items)), Ty::Obj(c)) if self.without(c, "length") => items,
+            _ => of,
+        };
         Ok(matches!(of, Ty::Arr(k) if k >= super::typed::STORES.len()))
     }
 

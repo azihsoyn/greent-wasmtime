@@ -1607,6 +1607,9 @@ impl<'a> Compiler<'a> {
             out.insert_str(RUNTIME.len(), NO_CHAR);
         }
         system::add(&mut out);
+        if out.contains("call $greent_parallel") {
+            out.insert_str(0, "(import \"greent\" \"available_parallelism\" (func $greent_parallel (result i32)))\n");
+        }
         if out.contains("call $rt_sleep") {
             out.insert_str(0, promises::SLEEP_IMPORT);
             out.push_str(promises::SLEEP);
@@ -2158,6 +2161,19 @@ impl<'a> Compiler<'a> {
                 && self.record_value(got).is_some_and(|v| fields.iter().all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
             {
                 return self.fields_of_record(func, span, c, got);
+            }
+        }
+        // A `Stack<T>`, which extends `Array<T>`, as a `T[]`.
+        if let (Ty::Arr(_), Ty::Obj(c), Some((i, items))) = (want, got, self.list_of(got)) {
+            func.emit(&self.get_field(c, i));
+            return self.coerce(func, span, want, items);
+        }
+        // The same for a `string | T[]`.
+        if let (Ty::Union(u), Ty::Obj(c), Some((i, items)), false) = (want, got, self.list_of(got), self.is_unknown(want)) {
+            let all = self.members(u);
+            if all.contains(&items) && !all.iter().any(|t| matches!(t, Ty::Obj(_)) && self.assignable(*t, got)) {
+                func.emit(&self.get_field(c, i));
+                return self.coerce(func, span, want, items);
             }
         }
         match (want, got) {

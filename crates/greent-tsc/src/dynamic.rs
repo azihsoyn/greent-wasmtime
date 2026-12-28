@@ -243,7 +243,7 @@ impl<'a> Compiler<'a> {
             return false;
         }
         let Some(name) = name else { return !self.has_elements(Ty::Obj(c)) };
-        self.field(c, name).is_none() && !["", "get.", "set."].iter().any(|p| k.methods.contains_key(&format!("{p}{name}")) || k.generic_methods.contains_key(&format!("{p}{name}")))
+        self.without(c, name)
     }
 
     /// The object on the stack, of type `ty`, before its member `prop` is
@@ -251,6 +251,18 @@ impl<'a> Compiler<'a> {
     /// member becomes an `any`.
     pub(super) fn holder(&mut self, func: &mut Func, of: &ast::Expr, ty: Ty, prop: &ast::MemberProp, sets: bool) -> R<Ty> {
         let span = right_span(of);
+        if let (Some((i, items)), Ty::Obj(c)) = (self.list_of(ty), ty) {
+            // What the class does not have itself is that of its array.
+            let own = match prop {
+                ast::MemberProp::Ident(p) => !self.without(c, &p.sym),
+                ast::MemberProp::PrivateName(_) => true,
+                ast::MemberProp::Computed(_) => field(prop).is_some_and(|n| n.starts_with('@') || !self.without(c, &n)),
+            };
+            if !own {
+                func.emit(&self.get_field(c, i));
+                return Ok(items);
+            }
+        }
         if !self.loose_arrays(func) {
             return Ok(ty);
         }

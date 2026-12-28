@@ -118,6 +118,7 @@ impl<'a> Compiler<'a> {
                 (Ty::Opt, Ty::Union(u)) => self.members(u).iter().all(|m| matches!(m, Ty::Num | Ty::Undef)),
                 (Ty::Opt, Ty::Num | Ty::Int | Ty::Undef) | (Ty::Num, Ty::Opt) => true,
                 (Ty::Any, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) => true,
+                (Ty::Arr(_), Ty::Obj(_)) => self.list_of(got).is_some_and(|(_, items)| items == want),
                 (Ty::Fn(w), Ty::Fn(g)) => self.fn_fits(w, g),
                 (Ty::Fn(_), Ty::Obj(_)) => self.call_type(got).is_some_and(|f| self.assignable(want, f)),
                 _ => false,
@@ -199,6 +200,10 @@ impl<'a> Compiler<'a> {
                     if let Some(k) = super::typed::STORES.iter().position(|s| *s.0 == *i.sym) {
                         self.stores.set(true);
                         return Ok(Ty::Arr(k));
+                    }
+                    // Any function, which only a call as the program runs checks.
+                    if &*i.sym == "Function" && !self.aliases.contains_key("Function") && !self.class_ids.contains_key("Function") {
+                        return Ok(self.unknown());
                     }
                     self.alias(i, None).unwrap_or_else(|| self.class_named(i, None).map(Ty::Obj))
                 }
@@ -979,6 +984,14 @@ impl<'a> Compiler<'a> {
         let Some(p) = func.this.and_then(|id| self.classes[id].parent) else {
             return self.err(s.span, "`super` outside a subclass");
         };
+        if let (Some((i, items)), true) = (self.list_of(Ty::Obj(p)), self.without(p, &m.sym)) {
+            self.this(func, s.span)?;
+            func.emit(&self.get_field(p, i));
+            return self.with_value(func, s.span, items, |this, func, x| {
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: s.span, obj: Box::new(x), prop: ast::MemberProp::Ident(m.clone()) })));
+                this.expr(func, &ast::Expr::Call(ast::CallExpr { callee, ..c.clone() }))
+            });
+        }
         let name = self.method_called(func, c, p, m)?;
         let Some((sig, d)) = self.classes[p].methods.get(&name).cloned() else {
             return self.err(m.span, format!("`{}` has no method `{}`", self.classes[p].shown, m.sym));
@@ -2933,7 +2946,17 @@ local.set $x
                 _ => ty,
             }
         };
-        let obj = if matches!(&*m.obj, ast::Expr::This(_)) {
+        // `this[i] = x` in a class that extends `Array<T>`.
+        let list = match (self.list_of(ty), ty, &*m.obj) {
+            (Some((i, items)), Ty::Obj(c), ast::Expr::This(_)) if matches!(m.prop, ast::MemberProp::Computed(_)) && field_name(&m.prop).is_none_or(|n| self.without(c, &n)) => Some((self.get_field(c, i), items)),
+            _ => None,
+        };
+        let ty = list.as_ref().map_or(ty, |l| l.1);
+        let obj = if let Some((get, _)) = list {
+            let t = func.temp(ty);
+            func.emit(&format!("{get}\nlocal.set {t}"));
+            format!("local.get {t}")
+        } else if matches!(&*m.obj, ast::Expr::This(_)) {
             func.code
                 .truncate(func.code.len() - "local.get $this\n".len());
             "local.get $this".to_string()

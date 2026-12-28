@@ -1,0 +1,26 @@
+2 2 true true true
+1
+2
+[ 1, 2 ] 2
+ccc a-ccc-bb 2 ccc
+zzzz zzzz,ccc,bb ["zzzz","ccc","bb"]
+3 3 3
+6 6 3
+4
+[ 1, 2, 3 ] 3
+1 2 2
+1
+S(1) [ 1 ]
+E2(1) [ 'a', tag: 'x' ]
+[ '0', 'tag' ]
+E2(1) [ 'a', tag: 'x' ]
+true ["a"] [ '0', 'tag' ] true
+E2(1) [ 'a', tag: 'x' ] [ E2(1) [ 'a', tag: 'x' ] ] { e: E2(1) [ 'a', tag: 'x' ] }
+14 P(2) [ [ 1, 2 ], [ 3, 4 ] ]
+41
+Z 1 [ 'z' ] true
+[ 2, 3 ] 2 true 2
+2 2
+2 1 undefined
+1 q 3 [ 'a', 'q' ]
+q s

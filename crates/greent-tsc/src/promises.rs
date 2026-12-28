@@ -292,6 +292,11 @@ impl<'a> Compiler<'a> {
                 func.emit(if self.threaded() { "call $rt_wait" } else { "call $rt_sleep" });
                 Ok(Some(Ty::Void))
             }
+            // How many threads can run at once.
+            "__parallel" => {
+                func.emit("call $greent_parallel\nf64.convert_i32_s");
+                Ok(Some(Ty::Num))
+            }
             "__async_iterator" => {
                 let e = &c.args[0].expr;
                 let ty = self.expr(func, e)?;

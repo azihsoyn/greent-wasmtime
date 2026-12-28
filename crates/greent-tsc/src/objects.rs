@@ -242,6 +242,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if t.elem_types.len() > 1 {
+            if let Some(all) = self.tuple_with_array(t)? {
+                return Ok(all);
+            }
+        }
         let mut members = Vec::new();
         for e in &t.elem_types {
             let (ty, optional) = match &*e.ty {
@@ -275,6 +280,30 @@ impl<'a> Compiler<'a> {
             return self.tuple_of(t.span, &[]);
         }
         self.tuple_shape(t.span, members)
+    }
+
+    /// `[string, ...number[]]` and `[...string[], number]`: an array of what
+    /// any of its elements can be.
+    fn tuple_with_array(&self, t: &ast::TsTupleType) -> R<Option<Ty>> {
+        let (mut all, mut found) = (Vec::new(), false);
+        for e in &t.elem_types {
+            match &*e.ty {
+                ast::TsType::TsRestType(r) => match self.ty(&r.type_ann)? {
+                    Ty::Arr(k) => {
+                        found = true;
+                        all.push(self.elem(k));
+                    }
+                    Ty::Obj(c) if self.is_tuple(c) => all.extend(self.members_of(c, r.span)?.into_iter().map(|m| m.ty)),
+                    _ => return Ok(None),
+                },
+                ast::TsType::TsOptionalType(_) => return Ok(None),
+                ty => all.push(self.ty(ty)?),
+            }
+        }
+        if !found || all.iter().any(|t| self.is_unknown(*t)) {
+            return Ok(None);
+        }
+        Ok(Some(self.array(self.union_of(all))))
     }
 
     /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
@@ -1449,6 +1478,19 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Union(_), Ty::Union(_)) => String::new(),
             (Ty::Obj(_), _) if self.promise_goes(to, from).is_some() => self.promise_as(self.promise_goes(to, from).expect("just checked")),
+            // `get(a: A)` read as `get?: (a: A, b: B) => R`.
+            (Ty::Fn(_), Ty::Union(w)) if !self.in_javascript => {
+                let to = self.members(w);
+                let want = to.iter().copied().find(|t| matches!(t, Ty::Fn(_)) && self.assignable(*t, from));
+                want.filter(|_| !to.contains(&from)).map_or(String::new(), |t| self.convert(from, t))
+            }
+            // A `Stack<T>`, which extends `Array<T>`, as a `string | T[]`.
+            (Ty::Obj(c), Ty::Union(w))
+                if self.list_of(from).is_some_and(|(_, items)| self.members(w).contains(&items)) && !self.is_unknown(to) && !self.members(w).iter().any(|t| matches!(t, Ty::Obj(_)) && self.assignable(*t, from)) =>
+            {
+                let (i, items) = self.list_of(from).expect("just checked");
+                format!("{}\n{}", self.get_field(c, i), self.convert(items, to))
+            }
             (from, Ty::Union(_)) => unions::to_union_code(from).into(),
             (Ty::Union(_), to) => {
                 let mut f = Func::new("", Kind::Plain, Ty::Void);
@@ -1463,6 +1505,7 @@ impl<'a> Compiler<'a> {
                 let (c, idx, f) = self.call_field(from).expect("just checked");
                 format!("{}\n{}", self.get_field(c, idx), self.convert(Ty::Fn(f), to))
             }
+            (Ty::Obj(c), Ty::Arr(_)) if self.list_of(from).is_some() => format!("{}\n", self.get_field(c, self.list_of(from).expect("just checked").0)),
             (Ty::Obj(a), Ty::Obj(b)) if !self.open(b) && !self.subclass(a, b) => format!("ref.cast {}\n", self.wt(to)),
             // A `(b: boolean) => void` that is taken for a `(n: number) =>
             // void`: calling it with a number is an error of the program.

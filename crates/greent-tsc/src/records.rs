@@ -1662,7 +1662,7 @@ impl<'a> Compiler<'a> {
             _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
         let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
-        if !self.plain_keys(ty) && self.loose_arrays(func) {
+        if !self.plain_keys(ty) && self.loose_arrays(func) || self.list_of(ty).is_some() {
             let unknown = self.unknown();
             self.coerce(func, x.span(), unknown, ty)?;
             return self.library_call(func, c.span, &format!("__{what}Of"), unknown, Vec::new(), None).map(Some);
@@ -1912,6 +1912,7 @@ impl<'a> Compiler<'a> {
         let Ty::Obj(c) = ty else { return false };
         let index = |n: &str| n.starts_with(|c: char| c.is_ascii_digit());
         !self.is_list(ty)
+            && self.list_of(ty).is_none()
             && !self.open(c)
             && self.leaf(c)
             && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0) || self.begun(c, &f.0))

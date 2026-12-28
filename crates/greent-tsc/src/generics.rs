@@ -833,10 +833,16 @@ impl<'a> Compiler<'a> {
                     // `K` of `f<K extends Kind>(s: Extract<Shape, { kind: K }>)`
                     // is any `Kind`: a type that is chosen tells nothing.
                     let chosen = env.get(p).is_none() && !self.in_javascript && !name.starts_with("__");
+                    // `S` of `filter<S extends T>(f: (x: T) => x is S)`, where
+                    // `f` is no guard: another version of the method takes it.
+                    let nowhere = nowhere || chosen && f.params.iter().filter(|q| names_type(&q.pat, p)).all(|q| tells_by_guard(&q.pat, p));
                     let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && !self.literals(c, 0).is_empty()))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
-                    self.type_env.borrow_mut().push(tps.iter().cloned().zip(args.iter().copied()).collect());
+                    let mut known = env.clone();
+                    known.retain(|n, _| !tps.contains(n));
+                    known.extend(tps.iter().cloned().zip(args.iter().copied()));
+                    self.type_env.borrow_mut().push(known);
                     let ty = self.ty(default);
                     self.type_env.borrow_mut().pop();
                     let ty = ty?;
@@ -1550,6 +1556,16 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // A `Stack<T>`, which extends `Array<T>`, where a `T[]` is expected.
+        let array = |t: &ast::TsType| match super::strip_ts(t) {
+            ast::TsType::TsArrayType(_) => true,
+            ast::TsType::TsTypeRef(r) => matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Array" | "ReadonlyArray")),
+            _ => false,
+        };
+        let got = match self.list_of(got) {
+            Some((_, items)) if array(ts) => items,
+            _ => got,
+        };
         match (super::strip_ts(ts), got) {
             // `Tree<T>` of a `Tree<number> | undefined`.
             (ast::TsType::TsTypeRef(ast::TsTypeRef { type_params: Some(_), type_name: ast::TsEntityName::Ident(i), .. }), Ty::Union(_))
@@ -1964,6 +1980,13 @@ impl swc_ecma_visit::Visit for Names<'_> {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.1 |= *i.sym == *self.0;
     }
+}
+
+/// Whether it is a `(x: T) => x is p`, with `p` nowhere else.
+fn tells_by_guard(q: &ast::Pat, p: &str) -> bool {
+    let ast::Pat::Ident(ast::BindingIdent { type_ann: Some(t), .. }) = q else { return false };
+    let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) = super::strip_ts(&t.type_ann) else { return false };
+    matches!(&*f.type_ann.type_ann, ast::TsType::TsTypePredicate(g) if g.type_ann.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if &*i.sym == p))))
 }
 
 /// Whether the type of parameter `p` names `t`.

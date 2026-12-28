@@ -10,6 +10,48 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 pub(super) const LIST: &str = "__List";
 
+/// The same for the classes of TypeScript (`list_of.ts`).
+pub(super) const LIST_OF: &str = "__ListOf";
+
+/// `class L<T> extends Array<T>` of a TypeScript file.
+struct Typed;
+
+/// `x instanceof Array`, for these too, as `Array.isArray(x)`.
+fn is_array(e: &mut ast::Expr) {
+    let ast::Expr::Bin(b) = e else { return };
+    if b.op != ast::BinaryOp::InstanceOf || !matches!(&*b.right, ast::Expr::Ident(i) if &*i.sym == "Array") {
+        return;
+    }
+    let span = b.span;
+    let prop = ast::MemberProp::Ident(ast::IdentName::new("isArray".into(), span));
+    let f = ast::Expr::Member(ast::MemberExpr { span, obj: b.right.clone(), prop });
+    let args = vec![ast::ExprOrSpread { spread: None, expr: b.left.clone() }];
+    *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+}
+
+impl VisitMut for Typed {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        is_array(e);
+    }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        if let (Some(ast::Expr::Ident(p)), Some(_)) = (c.super_class.as_deref_mut(), &c.super_type_params) {
+            if &*p.sym == "Array" {
+                p.sym = LIST_OF.into();
+            }
+        }
+    }
+}
+
+pub(super) fn typed(m: &mut ast::Module) {
+    let mut found = Classes::default();
+    m.visit_with(&mut found);
+    if !found.1 && found.0.iter().any(|(_, p)| p == "Array") {
+        m.visit_mut_with(&mut Typed);
+    }
+}
+
 /// The classes that a program declares, with what they extend.
 #[derive(Default)]
 struct Classes(Vec<(String, String)>, bool);
@@ -134,16 +176,7 @@ impl VisitMut for Extend {
     }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
-        // `x instanceof Array`, for these too.
-        let ast::Expr::Bin(b) = e else { return };
-        if b.op != ast::BinaryOp::InstanceOf || !matches!(&*b.right, ast::Expr::Ident(i) if &*i.sym == "Array") {
-            return;
-        }
-        let span = b.span;
-        let prop = ast::MemberProp::Ident(ast::IdentName::new("isArray".into(), span));
-        let f = ast::Expr::Member(ast::MemberExpr { span, obj: b.right.clone(), prop });
-        let args = vec![ast::ExprOrSpread { spread: None, expr: b.left.clone() }];
-        *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+        is_array(e);
     }
 }
 

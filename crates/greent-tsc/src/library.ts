@@ -2660,16 +2660,18 @@ class __Inspector {
       const n = __size(all);
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
         //%f if (name === "Buffer") { let s = "<Buffer"; for (let i = 0; i < n && i < 50; i++) { const b = __valueAt(all, i); if (typeof b === "number") s += (b < 16 ? " 0" : " ") + b.toString(16); } return s + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + ">"; }
-        //%l const more: string[] = x instanceof __List ? __keysOf(x).filter((k) => !__isIndex(k)) : [];
-        //%l if (more.length > 0) {
-        //%l   if (level > this.most) return "[" + name + "]";
-        //%l   this.indent += 2;
-        //%l   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
-        //%l   if (n > 100) out.push(this.rest(n - 100));
-        //%l   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
-        //%l   this.indent -= 2;
-        //%l   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
-        //%l }
+        //%M let more: string[] = [];
+        //%l if (x instanceof __List) more = __keysOf(x).filter((k) => !__isIndex(k));
+        //%L if (__isListed(x)) more = __keysOf(x).filter((k) => !__isIndex(k));
+        //%M if (more.length > 0) {
+        //%M   if (level > this.most) return "[" + name + "]";
+        //%M   this.indent += 2;
+        //%M   for (let i = 0; i < n && i < 100; i++) out.push(this.value(__valueAt(all, i), level + 1));
+        //%M   if (n > 100) out.push(this.rest(n - 100));
+        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
+        //%M   this.indent -= 2;
+        //%M   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
+        //%M }
         if (n === 0) return name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
@@ -3332,6 +3334,7 @@ function __keysOf(x: unknown): string[] {
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined) for (const k of (named as Record<string, unknown>).__keys()) out.push(k);
   //%l if (x instanceof __List) { const at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < x.__l.length; i++) out.push("" + i); }
+  //%L if (!isArray && __isListed(x)) { const l = __ownItems(x), n = l === x ? 0 : __size(l), at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < n; i++) out.push("" + i); }
   //%g const grown = __moreOf(x);
   //%g if (grown !== undefined) for (const k of grown.__keys()) out.push(k);
   return isArray ? out : __ordered(out);
@@ -3844,6 +3847,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   //%d if (typeof k === "number" && k < 0 && __kind(x) === 6) return __belowList(x, k);
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
+  //%L if (typeof k === "number" && __isListed(x)) { const l = __ownItems(x); if (l !== x) return k >= 0 && k < __size(l) && Math.floor(k) === k ? __valueAt(l, k) : undefined; }
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
