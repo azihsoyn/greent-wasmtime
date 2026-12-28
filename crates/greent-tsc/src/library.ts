@@ -3146,6 +3146,31 @@ interface ErrorOptions { cause?: unknown }
 interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
+// --- The own properties of an object, for typed code.
+function __Object_getOwnPropertyNames(x: unknown): string[] {
+  const out = __namesOf(x);
+  if (__kind(x) === 6) out.push("length");
+  return out;
+}
+interface PropertyDescriptor { value?: any; writable?: boolean; get?: () => any; set?: (v: any) => void; enumerable?: boolean; configurable?: boolean }
+type TypedPropertyDescriptor<T> = PropertyDescriptor;
+type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
+function __Object_getOwnPropertyDescriptor(x: unknown, k: unknown): PropertyDescriptor | undefined {
+  const name = "" + k;
+  if (!__namesOf(x).includes(name)) return undefined;
+  const o = x as any;
+  if (__kind(x) === 7) for (let i = 0; i < __size(x); i++) {
+    const how = __keyAt(x, i) === name ? __accessorAt(x, i) : 0;
+    if (how > 0) return { get: () => o[name], set: how === 2 ? (v: any) => { o[name] = v; } : undefined, enumerable: true, configurable: true };
+  }
+  return { value: o[name], writable: !Object.isFrozen(x), enumerable: true, configurable: !Object.isSealed(x) };
+}
+function __Object_getOwnPropertyDescriptors(x: unknown): Record<string, PropertyDescriptor> {
+  const out: Record<string, PropertyDescriptor> = {};
+  for (const k of __namesOf(x)) { const d = __Object_getOwnPropertyDescriptor(x, k); if (d !== undefined) out[k] = d; }
+  return out;
+}
+
 // --- Newer functions of the language, and stacks for `using`.
 function __map_getOrInsert<K, V>(m: Map<K, V>, key: K, value: V): V {
   if (m.has(key)) return m.get(key)!;

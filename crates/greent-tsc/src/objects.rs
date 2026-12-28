@@ -2871,10 +2871,17 @@ impl<'a> Compiler<'a> {
         let y = self.type_aside(func, b);
         func.narrow = before;
         let (Ty::Obj(x), Ty::Obj(y)) = (x?, y?) else { return Ok(None) };
+        self.with_optional(a.span(), x, y, false)
+    }
+
+    /// The type of `{ a: 1 }` and `{ a: 2, b: 3 }`, which are literals:
+    /// `{ a: number; b?: number }`. `None` if neither has all the fields of the
+    /// other, or both have the same ones and not `same`.
+    pub(super) fn with_optional(&self, span: Span, x: usize, y: usize, same: bool) -> R<Option<Ty>> {
         let (many, few) = if self.classes[x].fields.len() > self.classes[y].fields.len() { (x, y) } else { (y, x) };
         let plain = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let own = |f: &(String, Ty)| f.0.starts_with("get.") || f.0.starts_with("set.");
-        if !plain(x) || !plain(y) || self.classes[many].fields.len() == self.classes[few].fields.len() || self.classes[many].fields.iter().any(own) {
+        if !plain(x) || !plain(y) || !same && self.classes[many].fields.len() == self.classes[few].fields.len() || self.classes[many].fields.iter().any(own) {
             return Ok(None);
         }
         if self.classes[few].fields.iter().any(|f| self.field(many, &f.0).is_none()) {
@@ -2886,7 +2893,7 @@ impl<'a> Compiler<'a> {
             Member { name: name.clone(), ty: self.union_of(vec![wide(*ty), other]), literals: Vec::new(), strings: Vec::new(), given: false }
         };
         let members = self.classes[many].fields.iter().map(member).collect();
-        self.shape(a.span(), members).map(Some)
+        self.shape(span, members).map(Some)
     }
 
     /// `{ ...o }` for an `o` that can be `undefined`, as `{ ...(o ? { ...o } : {}) }`.

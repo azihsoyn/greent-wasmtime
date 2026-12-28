@@ -967,6 +967,18 @@ impl VisitMut for File {
             };
             let ([d], ast::VarDeclKind::Const) = (v.decls.as_slice(), v.kind) else { continue };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { continue };
+            // `const f = function <T>(x: T): T { ... f(x) ... }`
+            if let ast::Expr::Fn(f @ ast::FnExpr { ident: None, .. }) = &**init {
+                if b.type_ann.is_none() && f.function.type_params.is_some() && !uses_this(&f.function) {
+                    let f = ast::Decl::Fn(ast::FnDecl { ident: b.id.clone(), declare: false, function: f.function.clone() });
+                    match item {
+                        ast::ModuleItem::Stmt(s) => *s = ast::Stmt::Decl(f),
+                        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => e.decl = f,
+                        _ => unreachable!(),
+                    }
+                }
+                continue;
+            }
             let ast::Expr::Arrow(a) = &**init else { continue };
             let typed = a.params.iter().all(|p| match p {
                 ast::Pat::Ident(b) => b.type_ann.is_some(),
@@ -2068,4 +2080,19 @@ pub(super) fn stored_each(head: &mut ast::ForHead, body: &mut ast::Stmt, t: &str
     let rest = std::mem::replace(body, ast::Stmt::Empty(ast::EmptyStmt { span }));
     *body = ast::Stmt::Block(ast::BlockStmt { span, stmts: vec![set, rest], ..Default::default() });
     Ok(())
+}
+
+/// Whether a function has a `this` of its own that it uses.
+fn uses_this(f: &ast::Function) -> bool {
+    struct This(bool);
+    impl Visit for This {
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let mut found = This(false);
+    f.visit_children_with(&mut found);
+    found.0
 }

@@ -623,6 +623,7 @@ impl Joiner<'_> {
             if !javascript {
                 super::global_this::rewrite(&mut module);
                 super::node_forms::rewrite(&mut module);
+                super::rest_overrides::rewrite(&mut module);
                 // Before types of functions leave them.
                 let mut queries = super::queries::Queries::locals(&module);
                 module.visit_mut_with(&mut queries);

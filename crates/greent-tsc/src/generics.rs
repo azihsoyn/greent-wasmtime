@@ -30,7 +30,7 @@ const DEEP: usize = 5;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum TyKey {
     Plain(&'static str),
     /// A string literal.

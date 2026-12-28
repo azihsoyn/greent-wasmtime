@@ -73,6 +73,7 @@ mod generic_props;
 mod generics;
 mod global_this;
 mod node_forms;
+mod rest_overrides;
 mod globals;
 mod grown;
 mod own_methods;
@@ -531,11 +532,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // Or that a variable with an object literal goes where a record is
         // expected.
         if out.is_err() {
-            let before = spec.record_vars.len();
+            let count = |s: &Spec| s.record_vars.values().map(|t| t.len()).sum::<usize>();
+            let before = count(&spec);
             for (name, t) in c.record_vars.take() {
-                spec.record_vars.entry(name).or_insert(t);
+                spec.record_vars.entry(name).or_default().extend(t);
             }
-            if spec.record_vars.len() != before {
+            if count(&spec) != before {
                 continue;
             }
         }
@@ -690,8 +692,9 @@ struct Spec {
     /// Whether a `Partial<Record<string, V>>` is a record of `V | undefined`,
     /// for programs that store an `undefined` in one.
     partial_records: bool,
-    /// The variables without a type whose object literals are records.
-    record_vars: HashMap<String, TyKey>,
+    /// The variables without a type whose object literals are records or have
+    /// a named type, by their names.
+    record_vars: HashMap<String, BTreeSet<TyKey>>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -864,7 +867,7 @@ struct Compiler<'a> {
     /// (`type_maps.rs`).
     any_templates: RefCell<HashSet<u32>>,
     /// See `Spec::record_vars`.
-    record_vars: RefCell<HashMap<String, TyKey>>,
+    record_vars: RefCell<HashMap<String, BTreeSet<TyKey>>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -1080,6 +1083,9 @@ struct Func {
     infer_ret: Option<Option<Ty>>,
     /// Whether that is only from `return []`, which says no type of elements.
     empty_ret: bool,
+    /// Whether all that it returned so far are object literals, and whether
+    /// some of them have more fields than others.
+    literal_ret: (bool, bool),
     /// The unions narrowed here (`narrow.rs`), whether the next read gives
     /// the union all the same, and the variables that closures assign.
     narrow: narrow::State,
@@ -1173,6 +1179,7 @@ impl Func {
             fixed: HashSet::new(),
             infer_ret: None,
             empty_ret: false,
+            literal_ret: (true, false),
             narrow: Vec::new(),
             literal_this: None,
             hint: None,
@@ -2510,8 +2517,15 @@ impl<'a> Compiler<'a> {
                 };
                 let empty = !self.in_javascript && matches!(r.arg.as_deref().map(strip), Some(ast::Expr::Array(a)) if a.elems.is_empty());
                 let before = std::mem::replace(&mut func.empty_ret, empty);
+                func.literal_ret.0 &= !self.in_javascript && !func.name.starts_with("__") && r.arg.as_deref().is_some_and(|e| strip(e).is_object());
+                let wider = match (func.literal_ret, func.infer_ret.flatten(), ty) {
+                    ((true, same), Some(Ty::Obj(x)), Ty::Obj(y)) => self.with_optional(r.span, x, y, same)?,
+                    _ => None,
+                };
+                func.literal_ret.1 |= wider.is_some();
                 let all = match func.infer_ret.flatten() {
                     None => ty,
+                    Some(_) if wider.is_some() => wider.expect("just checked"),
                     Some(t @ Ty::Arr(_)) if empty => {
                         func.empty_ret = before;
                         t

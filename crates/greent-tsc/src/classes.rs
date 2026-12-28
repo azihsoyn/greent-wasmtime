@@ -1675,6 +1675,8 @@ impl<'a> Compiler<'a> {
             return Ok(self.array(self.unknown()));
         }
         let mut all: Option<Ty> = None;
+        let mut literals = !self.in_javascript && !func.name.starts_with("__");
+        let mut wider = false;
         let mut seen = Vec::new();
         // `[{ tags: [] }, { tags: ["x"] }]`: what is in the first `tags` is
         // seen in the second.
@@ -1707,6 +1709,15 @@ impl<'a> Compiler<'a> {
             let ty = if ty == Ty::Int { Ty::Num } else { ty };
             if !seen.contains(&ty) {
                 seen.push(ty);
+            }
+            literals &= el.spread.is_none() && super::strip(&el.expr).is_object();
+            // `[{ v: 1 }, { v: 2, kids: [] }]`
+            if let (true, Some(Ty::Obj(x)), Ty::Obj(y)) = (literals, all, ty) {
+                if let Some(t) = self.with_optional(el.span(), x, y, wider)? {
+                    wider = true;
+                    all = Some(t);
+                    continue;
+                }
             }
             all = Some(match all {
                 Some(t) if t == ty => t,
