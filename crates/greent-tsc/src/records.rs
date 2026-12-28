@@ -14,6 +14,8 @@ use super::{strip, Compiler, Func, R, Ty};
 
 const RECORD: &str = "__Record";
 const NAMED: &str = "__Named";
+/// A proxy of a record (`typed_proxies.rs`).
+pub(super) const PROXIED: &str = "__ProxiedRecord";
 
 /// What a read of an element or key that may not be there gives.
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -77,7 +79,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__special" | "__bare" | "__behind" | "__under"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__bare" | "__behind" | "__under"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -310,7 +312,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn record_value(&self, ty: Ty) -> Option<Ty> {
         let Ty::Obj(c) = ty else { return None };
         match &self.classes[c].generic {
-            Some((g, args)) if g == RECORD || g == NAMED => args.first().copied(),
+            Some((g, args)) if g == RECORD || g == NAMED || g == PROXIED => args.first().copied(),
             _ => None,
         }
     }
@@ -1199,6 +1201,10 @@ impl<'a> Compiler<'a> {
                     ast::Prop::Shorthand(i) => self.type_aside(func, &ast::Expr::Ident(i.clone()))?,
                     // Not a getter or setter (`desugar.rs`).
                     ast::Prop::Method(m) if self.loose_arrays(func) && !matches!(&m.key, ast::PropName::Ident(k) if k.sym.starts_with("get.") || k.sym.starts_with("set.")) => self.unknown(),
+                    // Its type is that of the function.
+                    ast::Prop::Method(m) if !self.in_javascript && m.key.is_computed() && !super::closures::own_this(o) => {
+                        self.type_aside(func, &ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function.clone() }))?
+                    }
                     p => return self.err(p.span(), "this is not supported in a record yet"),
                 },
             };

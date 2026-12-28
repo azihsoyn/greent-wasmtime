@@ -123,6 +123,7 @@ mod this;
 mod begun;
 mod big_typed;
 mod typed;
+mod typed_proxies;
 mod undeclared;
 mod usings;
 mod defaults;
@@ -3691,6 +3692,17 @@ impl<'a> Compiler<'a> {
                 None => self.expr(func, arm),
             };
         }
+        // `{ c: { d = 9 } = {} }` of an object that always has a `c`: the `{}`,
+        // which has no `d`, is not used.
+        if let (false, ast::Expr::Bin(t), ast::Expr::Object(o), ast::Expr::Member(m)) = (self.in_javascript || func.name.starts_with("__"), &*c.test, &*c.cons, &*c.alt) {
+            if o.props.is_empty() && t.op == ast::BinaryOp::EqEqEq && *t.left == *c.alt && matches!(m.prop, ast::MemberProp::Ident(_)) {
+                let of = self.type_aside(func, &m.obj)?;
+                let ty = self.type_aside(func, &c.alt)?;
+                if matches!((of, ty), (Ty::Obj(o), Ty::Obj(_)) if self.classes[o].object.is_some() && self.record_value(of).is_none()) && self.record_value(ty).is_none() && !self.takes_undefined(ty) {
+                    return self.expr(func, &c.alt);
+                }
+            }
+        }
         // `ok ? xs[i] : undefined`
         let nothing = |e: &ast::Expr| matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined");
         let mut missing = std::mem::replace(&mut func.arms_missing, records::Missing::Trap);
@@ -4066,6 +4078,13 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr_hint(func, &copy, Some(want));
                 func.scopes.pop();
                 self.coerce(func, span, want, ty?)?;
+                Ok(want)
+            }
+            // `p as Promise<number>` of a `Promise<number | string>`
+            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && [w, g].iter().all(|c| self.classes[*c].generic.as_ref().is_some_and(|x| x.0 == "Promise")) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
                 Ok(want)
             }
             // `xs.map(f) as [number, number]`: a tuple of the elements.

@@ -237,6 +237,33 @@ impl super::Compiler<'_> {
         }
     }
 
+    /// `{ [k]: v }` as `{ go: v }` after `const k = "go"`.
+    pub(super) fn known_names(&self, o: &ast::ObjectLit) -> Option<ast::ObjectLit> {
+        if self.in_javascript {
+            return None;
+        }
+        let name = |key: &ast::PropName| {
+            let ast::PropName::Computed(c) = key else { return None };
+            match &self.key_texts(&c.expr)[..] {
+                [t] if t.starts_with('s') => Some(ast::PropName::Str(ast::Str { span: c.span, value: t[1..].into(), raw: None })),
+                _ => None,
+            }
+        };
+        let (mut out, mut any) = (o.clone(), false);
+        for p in &mut out.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let key = match &mut **p {
+                ast::Prop::KeyValue(kv) => &mut kv.key,
+                ast::Prop::Method(m) => &mut m.key,
+                _ => continue,
+            };
+            if let Some(known) = name(key) {
+                (*key, any) = (known, true);
+            }
+        }
+        any.then_some(out)
+    }
+
     /// `{ ...o, [k]: v }` of an object type: a copy whose field `k` is then
     /// stored. Without an expected type it has that of `o`, if `k` is known to
     /// be one of its fields.

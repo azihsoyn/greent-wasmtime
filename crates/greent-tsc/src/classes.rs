@@ -1724,6 +1724,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.new_proxy(func, n)? {
                 return Ok(ty);
             }
+            if !self.loose_arrays(func) && !self.class_ids.contains_key("Proxy") {
+                return self.typed_proxy(func, n, hint);
+            }
         }
         // `new Map(x)` and `new Set(x)` take anything that can be iterated.
         let spread;
@@ -2734,6 +2737,19 @@ local.set $x
                 });
             }
             return self.call_closure(func, c.span, f, &code, &c.args);
+        }
+        let getter = format!("get.{}", p.sym);
+        if !self.classes[cid].methods.contains_key(&*p.sym) && self.has_accessor(cid, &getter) {
+            // The function that a getter gives.
+            let ty = self.accessor(func, p.span, obj, &getter, Vec::new())?;
+            if self.is_unknown(ty) {
+                return self.any_call(func, c.span, &c.args);
+            }
+            if self.either_fn(func, ty) {
+                return self.either_call(func, c.span, ty, &c.args);
+            }
+            let Ty::Fn(f) = self.as_function(func, ty) else { return self.err(p.span, format!("{} cannot be called", self.tn(ty))) };
+            return self.call_closure(func, c.span, f, "", &c.args);
         }
         let name = self.method_called(func, c, cid, p)?;
         let Some((sig, _)) = self.classes[cid].methods.get(&name).cloned() else {

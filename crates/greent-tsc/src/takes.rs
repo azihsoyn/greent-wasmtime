@@ -153,8 +153,14 @@ impl<'a> Compiler<'a> {
         if let Ty::Fn(f) = ty {
             return self.build_function(func, ty, f);
         }
+        let promised = match ty {
+            Ty::Obj(c) => self.classes[c].generic.as_ref().filter(|g| g.0 == "Promise" && !self.in_javascript).map(|g| g.1[0]),
+            _ => None,
+        };
         let iterable = self.iteration(ty).filter(|i| !i.0 && !self.in_javascript).map(|i| i.1);
         let (f, part) = match (ty, self.record_value(ty)) {
+            // A promise of the same value as a `T`.
+            _ if promised.is_some() => ("__takePromise", promised.expect("just looked at")),
             _ if self.async_item(ty).is_some() => ("__takeAsync", self.async_item(ty).expect("just looked at")),
             _ if iterable.is_some() => ("__takeIterable", iterable.expect("just looked at")),
             // The memory of a typed array is not made of anything else.

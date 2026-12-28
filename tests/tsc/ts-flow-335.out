@@ -1,0 +1,46 @@
+7 x
+8 1
+16
+hi11
+function
+1 x undefined
+true 4 true [ 'a', 'b' ]
+1 x
+{ a: 4, b: 'x' }
+call add [ 1, 2 ]
+call name []
+3 n
+3 y [ 'get a', 'set a', 'set s', 'get a', 'get s' ]
+'set' on proxy: trap returned falsish for property 'age'
+4 Proxy({ age: 4 })
+30
+1 none
+changed n Proxy({ n: 1, t: 'a' })
+changed t Proxy({ n: 1, t: 'b' })
+{"a":1,"b":{"c":5}} [ 'a', 'b' ] { c: 5 }
+1 2 { a: 1, b: 2 } [ 'a', 'b', 'a', 'b' ]
+1 z
+<a> <b>
+9 9 1
+1 [ '$.a' ]
+read only 1
+begin find
+end find
+begin find
+end find
+{ id: 1 } undefined
+begin save
+saved { id: 4 }
+end save
+80
+missing HOST
+[ 'open()', 'msg(a,2)' ]
+2 4 0
+6 4 0 [ 'a', 'b' ] {"a":6,"b":4} Proxy({ a: 6, b: 4 })
+true false
+delete a
+[] false
+[ [ 'x', [ '1', '2' ] ], [ 'y', [ '3' ] ] ] { x: [ '1', '2' ], y: [ '3' ] }
+1 10 [ 10 ] [ [ 'a', 10 ] ]
+v_HOME
+'set' on proxy: trap returned falsish for property 'X'

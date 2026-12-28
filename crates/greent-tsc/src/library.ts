@@ -861,6 +861,25 @@ class Set<T> extends __Iterable<T> {
 
 type ReadonlyMap<K, V> = Map<K, V>;
 type BufferEncoding = "ascii" | "utf8" | "utf-8" | "utf16le" | "utf-16le" | "ucs2" | "ucs-2" | "base64" | "base64url" | "latin1" | "binary" | "hex";
+interface ProxyHandler<T> {
+  get?(target: T, key: string | symbol, receiver: any): any;
+  set?(target: T, key: string | symbol, value: any, receiver: any): boolean;
+  apply?(target: T, self: any, args: any[]): any;
+  has?(target: T, key: string | symbol): boolean;
+  deleteProperty?(target: T, key: string | symbol): boolean;
+  ownKeys?(target: T): any;
+  construct?(target: T, args: any[], made: any): any;
+  defineProperty?(target: T, key: string | symbol, about: any): boolean;
+  getOwnPropertyDescriptor?(target: T, key: string | symbol): any;
+  getPrototypeOf?(target: T): any;
+}
+// What each proxy stands for, for `console.log` (`typed_proxies.rs`).
+//%y const __targets: WeakMap<object, unknown> = new WeakMap<object, unknown>();
+//%y function __proxied(p: unknown, t: unknown): void { __targets.set(p as object, t); }
+function __proxyRefused(key: string): void { throw new TypeError("'set' on proxy: trap returned falsish for property '" + key + "'"); }
+function __proxyTraps(): void { throw new TypeError("this trap of a Proxy is not supported yet"); }
+function __reflectSet(x: any, key: any, v: any): boolean { x[key] = v; return true; }
+function __reflectDelete(x: any, key: any): boolean { return delete x[key]; }
 interface Console { log(...a: unknown[]): void; info(...a: unknown[]): void; debug(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; }
 type ReadonlySet<T> = Set<T>;
 type Iterable<T, R = any, N = any> = __Iterable<T>;
@@ -2579,6 +2598,7 @@ class __Inspector {
     if (typeof x === "number") return x === 0 && 1 / x < 0 ? "-0" : "" + x;
     if (typeof x === "boolean") return x ? "true" : "false";
     const kind = __kind(x);
+    //%y if (kind >= 5) { const of = __targets.get(x as object); if (of !== undefined) return "Proxy(" + this.value(of, level) + ")"; }
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
     if (kind === 7 && __typeName(x) === "__Symbol") return __text(x);
@@ -3203,6 +3223,42 @@ class __Record<V> {
   }
 }
 
+// A proxy of a record (`typed_proxies.rs`), and the pairs of each.
+//%y const __proxyPairs: WeakMap<object, () => [string, unknown][]> = new WeakMap<object, () => [string, unknown][]>();
+//%y class __ProxiedRecord<V> extends __Record<V> {
+//%y   __proxied_of: Record<string, V>;
+//%y   __proxied_by: ProxyHandler<Record<string, V>>;
+//%y   constructor(t: Record<string, V>, h: ProxyHandler<Record<string, V>>) {
+//%y     super();
+//%y     this.__proxied_of = t;
+//%y     this.__proxied_by = h;
+//%y     __proxyPairs.set(this, () => this.__keys().map((k): [string, unknown] => [k, this.__get(k)]));
+//%y   }
+//%y   __get(key: string): V | undefined { const h = this.__proxied_by; return h.get && !__isSymbolKey(key) ? h.get!(this.__proxied_of, key, this) as V | undefined : this.__proxied_of.__get(key); }
+//%y   __getNear(key: string, name: number): V | undefined { return this.__get(key); }
+//%y   __putNear(key: string, name: number, value: V): boolean { return false; }
+//%y   __put(key: string, value: V): V {
+//%y     const h = this.__proxied_by;
+//%y     if (!h.set || __isSymbolKey(key)) this.__proxied_of.__put(key, value); else if (!h.set!(this.__proxied_of, key, value, this)) __proxyRefused(key);
+//%y     return value;
+//%y   }
+//%y   __has(key: string): boolean { const h = this.__proxied_by; return h.has && !__isSymbolKey(key) ? h.has!(this.__proxied_of, key) : this.__proxied_of.__has(key); }
+//%y   __remove(key: string): boolean {
+//%y     const h = this.__proxied_by;
+//%y     if (!h.deleteProperty) return this.__proxied_of.__remove(key);
+//%y     if (!h.deleteProperty!(this.__proxied_of, key)) throw new TypeError("'deleteProperty' on proxy: trap returned falsish for property '" + key + "'");
+//%y     return true;
+//%y   }
+//%y   __keys(): string[] { return __named(this.__all()); }
+//%y   __all(): string[] {
+//%y     const h = this.__proxied_by, own = this.__proxied_of.__all();
+//%y     if (!h.ownKeys) return own;
+//%y     const out: string[] = [];
+//%y     for (const k of h.ownKeys!(this.__proxied_of)) if (typeof k === "string" && own.includes(k)) out.push(k);
+//%y     return out;
+//%y   }
+//%y }
+
 // Whether `s` is the text of an integer that an array could have as an index:
 // such keys come first, in the order of the numbers.
 function __isIndex(s: string): boolean {
@@ -3230,6 +3286,7 @@ function __ordered(keys: string[]): string[] {
 
 // The keys and values of a record, whatever its type.
 function __pairs(x: unknown): [string, unknown][] {
+  //%y { const all = __proxyPairs.get(x as object); if (all !== undefined) return all(); }
   //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; if (r.__special) return r.__keys().map((k): [string, unknown] => [k, r.__get(k)]); }
   const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
   const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
@@ -3830,6 +3887,10 @@ async function* __itemsAsync<T>(x: any): AsyncGenerator<T, void, unknown> {
       yield r.value as T;
     }
   } finally { if (!over) await each.return(); }
+}
+function __takePromise<T>(x: unknown): Promise<T> {
+  if (!(x instanceof __Awaited)) throw new TypeError("a value that is no promise is used as one");
+  return __promise_as<T>(x);
 }
 function __takeAsync<T>(x: unknown): AsyncIterable<T> { return __itemsAsync<T>(x); }
 function* __itemsIn<T>(x: any): Generator<T, void, unknown> { for (const v of x) yield v as T; }

@@ -262,7 +262,7 @@ impl<'a> Compiler<'a> {
         let names: Vec<String> = self
             .classes
             .iter()
-            .map(|c| if c.object.is_some() { String::new() } else { c.generic.as_ref().map_or(c.shown.clone(), |g| g.0.clone()) })
+            .map(|c| if c.object.is_some() { String::new() } else { c.generic.as_ref().map_or(c.shown.clone(), |g| if g.0 == super::records::PROXIED { "__Record".into() } else { g.0.clone() }) })
             .map(|n| self.own.get(&n).cloned().unwrap_or(n))
             .collect();
         let mut lits: Vec<usize> = names.iter().map(|n| self.lit_index(n.encode_utf16().collect())).collect();

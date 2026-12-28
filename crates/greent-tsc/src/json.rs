@@ -447,6 +447,10 @@ impl Compiler<'_> {
     /// Writes a table (`__Record` in `library.ts`), unless it has numbers for
     /// names, which come first, or names that JSON does not show.
     fn json_record(&self, out: &mut String, c: usize, to_json: usize) -> Option<()> {
+        // What a proxy's handler says is not known here.
+        if self.classes[c].generic.as_ref().is_some_and(|g| g.0 == super::records::PROXIED) {
+            return None;
+        }
         let list = |c: usize, name: &str| match self.field(c, name)? {
             (i, Ty::Arr(a)) if self.grows(a) => Some((self.get_field(c, i), a)),
             _ => None,

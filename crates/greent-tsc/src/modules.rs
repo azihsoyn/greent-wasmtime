@@ -427,6 +427,8 @@ struct Joiner<'a> {
     small: &'a std::cell::Cell<bool>,
     /// Whether there is a `%j`, which `console.log` writes as JSON.
     formats_json: std::cell::Cell<bool>,
+    /// Whether there is a `new Proxy` in TypeScript.
+    proxies: std::cell::Cell<bool>,
     bigints: std::cell::RefCell<super::bigint::Used>,
 }
 
@@ -477,7 +479,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
-    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -552,6 +554,11 @@ impl Joiner<'_> {
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
+                let mut typed = super::typed_proxies::Typed::default();
+                module.visit_mut_with(&mut typed);
+                if typed.any {
+                    self.proxies.set(true);
+                }
                 super::globals::aliases_typed(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
@@ -1336,6 +1343,9 @@ impl Joiner<'_> {
         }
         let mut wanted: HashSet<String> = HashSet::new();
         let mut library_text = LIBRARY.to_string();
+        if self.proxies.get() {
+            library_text = library_text.replace("//%y ", "");
+        }
         if self.formats_json.get() {
             let none = "function __formatJson(x: unknown): string {";
             library_text = library_text.replacen(none, &format!("{none} if (true) return __JSON_stringify(x) ?? \"undefined\";"), 1);
@@ -1664,6 +1674,9 @@ impl Joiner<'_> {
             }
         }
         let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, ..Needs::default() };
+        if self.proxies.get() {
+            needs.start.insert("ProxyHandler".into());
+        }
         for (names, uses, start, item) in items {
             if start {
                 needs.start.extend(names.iter().cloned());

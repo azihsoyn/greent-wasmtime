@@ -1721,6 +1721,24 @@ impl<'a> Compiler<'a> {
                         _ => "unreachable\n".into(),
                     });
                 }
+                if let (false, Some(f)) = (self.classes[id].methods.contains_key(&name), self.fn_member(want).filter(|_| self.has_accessor(id, &format!("get.{name}")))) {
+                    // The function that a getter gives.
+                    let get = self.accessor_arm(id, &format!("get.{name}"), None, Ty::Fn(f), locals)?;
+                    let t = format!("$got{f}");
+                    if !locals.contains(&format!("(local {t} ")) {
+                        let _ = writeln!(locals, "(local {t} (ref null $CL))");
+                    }
+                    let mut s = format!("{get}\nlocal.tee {t}\n");
+                    for i in 0..params.len() {
+                        let _ = writeln!(s, "local.get $a{i}");
+                    }
+                    if self.takes_this() {
+                        self.wanted.borrow_mut().insert("__giveThis".into());
+                        let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
+                    }
+                    let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
+                    return Ok(s);
+                }
                 let Some((sig, d)) = self.classes[id].methods.get(&name).cloned() else {
                     // An optional method that is not there; the call was guarded.
                     return Ok("unreachable\n".into());
@@ -2010,6 +2028,8 @@ impl<'a> Compiler<'a> {
         }
         let without = self.cast_without_over(func, o);
         let o = without.as_ref().unwrap_or(o);
+        let named = self.known_names(o);
+        let o = named.as_ref().unwrap_or(o);
         if let Some((o, types)) = self.typed_setters(o, hint).filter(|_| !self.in_javascript) {
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
             env.extend(types);

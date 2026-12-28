@@ -286,7 +286,7 @@ impl<'a> Compiler<'a> {
         let gathered = |i: usize, t: &Ty| gathers && i + 1 == got.params.len() && matches!(t, Ty::Arr(k) if want.params.iter().skip(i).all(|w| self.assignable(self.elem(*k), *w)));
         let both = |i: usize, t: &Ty| want.rest && got.rest && i + 1 == got.params.len() && want.params.get(i).is_some_and(|w| self.other_rest(*w, *t));
         let params = got.params.iter().enumerate().all(|(i, t)| gathered(i, t) || both(i, t) || match &given(i) {
-            Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
+            Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t) || matches!(t, Ty::Obj(_)) && self.other_rest(*w, *t),
             None => self.takes_undefined(*t),
         });
         params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.fits_by_strings(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
@@ -336,6 +336,10 @@ impl<'a> Compiler<'a> {
     /// `(...ns: number[]) => ...` where a `(...args: any[]) => ...` is wanted:
     /// each call makes a new array, so it can become another one.
     fn other_rest(&self, want: Ty, got: Ty) -> bool {
+        // `(args: [number, string]) => ...` for an `(args: any[]) => ...`
+        if let (Ty::Arr(w), Ty::Obj(c)) = (want, got) {
+            return !self.in_javascript && self.is_tuple(c) && self.is_unknown(self.elem(w));
+        }
         let (Ty::Arr(w), Ty::Arr(g)) = (want, got) else { return false };
         !self.in_javascript && w != g && self.is_unknown(self.elem(w)) && !self.is_unknown(self.elem(g))
     }
@@ -842,7 +846,11 @@ impl<'a> Compiler<'a> {
                 params.push((format!("%rest{k}"), *t));
             }
         }
+        // `{ set() { throw new TypeError("read only"); } }`: `desugar.rs` says
+        // that it gives nothing.
+        let throws = |t: &ast::TsTypeAnn, b: &ast::FunctionBody| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.span == span && k.kind == ast::TsKeywordTypeKind::TsVoidKeyword) && matches!(b.stmts.last(), Some(ast::Stmt::Throw(_)));
         let ret = match (ret_ann, &hint, &body) {
+            (Some(t), Some(h), Body::Block(b)) if !self.in_javascript && throws(t, b) => Some(h.ret),
             (Some(t), _, _) => Some(self.ty(&t.type_ann)?),
             (None, Some(_), _) if self.hint_params_only => None,
             (None, Some(h), _) => Some(h.ret),
