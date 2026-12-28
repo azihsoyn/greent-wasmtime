@@ -782,6 +782,9 @@ impl ExprSpan for ast::ExprOrSpread {
 }
 
 const RUNTIME: &str = r#"
+;; What is called through this table is not inlined: work that few calls do,
+;; which would only make the callers larger.
+(table $rare funcref (elem $str_flatten))
 ;; The code units of $s. Only the test is here, so that callers which inline
 ;; this stay small.
 (func $str_flat (param $s (ref null $S)) (result (ref $U))
@@ -790,7 +793,8 @@ const RUNTIME: &str = r#"
     struct.get $S 1
     br_on_non_null $done
     local.get $s
-    call $str_flatten
+    i32.const 0
+    call_indirect $rare (param (ref null $S)) (result (ref $U))
   end)
 
 ;; Flattens $s: a walk with a stack of its own, so ropes of any depth flatten,
@@ -985,8 +989,12 @@ const RUNTIME: &str = r#"
   block $rope
     (local.set $x (br_on_null $rope (struct.get $S 1 (local.get $a))))
     (local.set $y (br_on_null $rope (struct.get $S 1 (local.get $b))))
+    (if (ref.eq (local.get $x) (local.get $y)) (then (return (i32.const 1))))
     loop $l
-      (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 1))))
+      (if (i32.ge_u (local.get $i) (local.get $n))
+        ;; From now on they share the units, which never change: a word that is
+        ;; looked up again is compared at once.
+        (then (struct.set $S 1 (local.get $b) (local.get $x)) (return (i32.const 1))))
       (if (i32.ne (array.get_u $U (local.get $x) (local.get $i)) (array.get_u $U (local.get $y) (local.get $i)))
         (then (return (i32.const 0))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))

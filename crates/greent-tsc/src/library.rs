@@ -839,9 +839,14 @@ const HASHES: &str = r#"
   ;; The low bits, which the index takes, need the high ones of the product.
   (i32.and (i32.wrap_i64 (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 29)))) (i32.const 0x3FFFFFFF)))
 (func $hash_str (param $s (ref null $S)) (result i32)
+  (local $k eqref)
+  (local.set $k (struct.get $S 2 (local.get $s)))
+  (if (result i32) (ref.test (ref i31) (local.get $k))
+    (then (i31.get_u (ref.cast (ref i31) (local.get $k))))
+    (else (call_indirect $rare_hash (param (ref null $S)) (result i32) (local.get $s) (i32.const 0)))))
+(table $rare_hash funcref (elem $hash_new))
+(func $hash_new (param $s (ref null $S)) (result i32)
   (local $u (ref null $U)) (local $i i32) (local $n i32) (local $h i32)
-  (if (ref.test (ref i31) (struct.get $S 2 (local.get $s)))
-    (then (return (i31.get_u (ref.cast (ref i31) (struct.get $S 2 (local.get $s)))))))
   (local.set $n (struct.get $S 0 (local.get $s)))
   (local.set $u (call $str_flat (local.get $s)))
   (block (loop

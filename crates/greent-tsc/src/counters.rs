@@ -4,6 +4,7 @@
 //! the loop's test compares with an int32 can stay an i32: once it is past
 //! int32 the test is false, so the loop ends there and then.
 
+use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
 use super::{int_literal, strip, Compiler, Func, Kind, Slot, Ty, R};
@@ -218,6 +219,68 @@ impl<'a> Compiler<'a> {
         Ok((ty == Ty::Int).then(|| (format!("{code}i64.extend_i32_s\n"), 31)))
     }
 
+    /// How many bits the value of `e` may have, if it is made with `+`, `-` and
+    /// `*` by a constant from int32s, `Math.imul` and codes of characters, and no
+    /// step can round it in f64. Its low 32 bits are then those of the same
+    /// operations on i32s. Only a code past the end makes it NaN.
+    pub(super) fn sum_bits(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<u32>> {
+        use ast::BinaryOp as B;
+        let e = strip(e);
+        let bits = match e {
+            ast::Expr::Bin(b) if b.op == B::Mul => {
+                let (of, by) = if int_literal(&b.right).is_some() { (&b.left, &b.right) } else { (&b.right, &b.left) };
+                let Some(by) = int_literal(by) else { return Ok(None) };
+                self.sum_bits(func, of)?.map(|m| m + 64 - by.unsigned_abs().leading_zeros())
+            }
+            ast::Expr::Bin(b) if matches!(b.op, B::Add | B::Sub) => {
+                let Some(m) = self.sum_bits(func, &b.left)? else { return Ok(None) };
+                self.sum_bits(func, &b.right)?.map(|n| m.max(n) + 1)
+            }
+            ast::Expr::Call(c) if super::is_member(&c.callee, "Math", "imul") && c.args.len() == 2 => Some(32),
+            e if code_of(e).is_some() => (self.type_aside(func, code_of(e).expect("just checked")) == Ok(Ty::Str)).then_some(21),
+            e => self.int_sum(func, e).then_some(32),
+        };
+        Ok(bits.filter(|b| *b <= 53))
+    }
+
+    /// The low 32 bits of an `e` that has `sum_bits`: 0 if it is NaN.
+    pub(super) fn low_bits(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
+        let nan = func.temp(Ty::Int);
+        let at = func.code.len();
+        if !self.low_part(func, e, &nan)? {
+            return Ok(());
+        }
+        func.code.insert_str(at, &format!("i32.const 0\nlocal.set {nan}\n"));
+        func.emit(&format!("i32.const 0\nlocal.get {nan}\ni32.eqz\nselect"));
+        Ok(())
+    }
+
+    /// The same without that; whether `nan` may be set.
+    fn low_part(&mut self, func: &mut Func, e: &ast::Expr, nan: &str) -> R<bool> {
+        match strip(e) {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul) => {
+                let l = self.low_part(func, &b.left, nan)?;
+                let r = self.low_part(func, &b.right, nan)?;
+                func.emit(match b.op {
+                    ast::BinaryOp::Add => "i32.add",
+                    ast::BinaryOp::Sub => "i32.sub",
+                    _ => "i32.mul",
+                });
+                Ok(l || r)
+            }
+            e if code_of(e).is_some() => {
+                let got = self.expr_opt(func, super::opt::sure(e))?;
+                if !matches!(got, Ty::Num | Ty::Opt) {
+                    self.coerce(func, e.span(), Ty::Opt, got)?;
+                }
+                let x = func.temp(Ty::Num);
+                func.emit(&format!("local.tee {x}\nlocal.get {x}\nf64.ne\nlocal.get {nan}\ni32.or\nlocal.set {nan}\nlocal.get {x}\ni32.trunc_sat_f64_u"));
+                Ok(true)
+            }
+            e => self.operand32(func, e).map(|()| false),
+        }
+    }
+
     /// An index such as `y * w + x`, computed in integers; `false` if it is
     /// not made of them.
     pub(super) fn int_index(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
@@ -237,4 +300,12 @@ impl<'a> Compiler<'a> {
         func.emit(&format!("{code}local.tee {wide}\ni64.const 0xFFFFFFFF\ni64.gt_u\nif\nunreachable\nend\nlocal.get {wide}\ni32.wrap_i64"));
         Ok(true)
     }
+}
+
+/// `s` of `s.charCodeAt(i)` and `s.codePointAt(i)!`.
+fn code_of(e: &ast::Expr) -> Option<&ast::Expr> {
+    let ast::Expr::Call(c) = super::opt::sure(e) else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = strip(f) else { return None };
+    (matches!(&*p.sym, "charCodeAt" | "codePointAt") && c.args.len() == 1 && c.args[0].spread.is_none()).then_some(obj)
 }

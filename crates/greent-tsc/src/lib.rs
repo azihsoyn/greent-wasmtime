@@ -4473,6 +4473,8 @@ impl<'a> Compiler<'a> {
                 func.emit(if b.op == ast::BinaryOp::Add { "i32.add" } else { "i32.sub" });
                 Ok(())
             }
+            // `h * 31 + s.charCodeAt(i)`
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul) && self.sum_bits(func, e)?.is_some() => self.low_bits(func, e),
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde && (!self.has_bigints(func) || self.only_numbers(func, e)) => {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");
