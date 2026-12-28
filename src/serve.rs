@@ -3,10 +3,11 @@
 //! thread, and instances run in parallel, as the component model intends:
 //! components cannot share memory between threads.
 
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -302,8 +303,96 @@ impl WasiHttpView for Host {
     }
 }
 
+thread_local! {
+    /// When the poll of an instance running here began, and how long earlier
+    /// polls took for the request it computes.
+    static POLLED: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
+
+/// Measures the time an instance is polled (`end_request`).
+struct Timed<F> {
+    spent: Duration,
+    fut: Pin<Box<F>>,
+}
+
+impl<F: Future<Output = ()>> Future for Timed<F> {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        POLLED.set(Some((Instant::now(), self.spent)));
+        let r = self.fut.as_mut().poll(cx);
+        if let Some((start, spent)) = POLLED.take() {
+            self.spent = spent + start.elapsed();
+        }
+        r
+    }
+}
+
+/// The time the running instance was polled since the last call.
+fn end_request() -> Option<Duration> {
+    let (start, spent) = POLLED.get()?;
+    let now = Instant::now();
+    POLLED.set(Some((now, Duration::ZERO)));
+    Some(spent + (now - start))
+}
+
+/// Requests that take this long to compute gain from running in one go: the
+/// ticker would stop most of them once, which helps nobody when those that
+/// wait take as long.
+const EVEN: std::ops::Range<Duration> = Duration::from_micros(250)..Duration::from_micros(1500);
+/// Ticks such a request may run.
+const EVEN_SLICE: u32 = 2;
+/// Not for this many ticks after a shorter one: it would wait behind all of
+/// them, while requests that are stopped let the later ones pass.
+const SHORT_TICKS: u32 = 256;
+
+/// How many requests took how long to compute.
+#[derive(Default)]
+struct Lengths {
+    short: AtomicU64,
+    even: AtomicU64,
+    long: AtomicU64,
+}
+
+impl Lengths {
+    fn add(&self, d: Duration) {
+        let n = if d < EVEN.start {
+            &self.short
+        } else if d < EVEN.end {
+            &self.even
+        } else {
+            &self.long
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The ticker's view of `Lengths`.
+#[derive(Default)]
+struct Recent {
+    seen: [u64; 3],
+    /// Ticks left since a short one.
+    short: u32,
+    /// Sums that halve in about 11 ticks.
+    even: f64,
+    long: f64,
+}
+
+impl Recent {
+    /// For every tick: how many ticks a task may run while others wait.
+    fn slice(&mut self, l: &Lengths) -> u32 {
+        let now = [&l.short, &l.even, &l.long].map(|n| n.load(Ordering::Relaxed));
+        let new = |i: usize| (now[i] - self.seen[i]) as f64;
+        self.short = if new(0) > 0.0 { SHORT_TICKS } else { self.short.saturating_sub(1) };
+        self.even += new(1) - self.even / 16.0;
+        self.long += new(2) - self.long / 16.0;
+        self.seen = now;
+        if self.short == 0 && self.even > 1.0 && self.even > 7.0 * self.long { EVEN_SLICE } else { 0 }
+    }
+}
+
 struct Server {
     spawner: Spawner,
+    lengths: Option<Arc<Lengths>>,
     /// Instances yield every `YIELD_EVERY`.
     preempt: bool,
     /// Instances yield every `YIELD_EVERY` (to tokio) only so that timeouts
@@ -384,13 +473,19 @@ impl HandlerState for Server {
                 max_reuse: self.max_reuse,
                 max_concurrent_reuse: self.max_concurrent_reuse,
                 request_timeout: request,
+                lengths: self.lengths.clone(),
+                began: Default::default(),
                 _slot: slot,
             },
         })
     }
 
     fn spawn_worker(&self, worker: impl Future<Output = ()> + Send + 'static) {
-        self.spawner.spawn(worker);
+        if self.lengths.is_some() {
+            self.spawner.spawn(Timed { spent: Duration::ZERO, fut: Box::pin(worker) });
+        } else {
+            self.spawner.spawn(worker);
+        }
     }
 }
 
@@ -425,9 +520,24 @@ struct Worker {
     max_reuse: usize,
     max_concurrent_reuse: usize,
     request_timeout: Duration,
+    lengths: Option<Arc<Lengths>>,
+    /// Whether it got a request.
+    began: AtomicBool,
     /// Its place in the pool, given back after `WorkerState::drop` has
     /// dropped the store.
     _slot: OwnedSemaphorePermit,
+}
+
+impl Worker {
+    /// Counts the request that was running, if any.
+    fn count(&self) {
+        if let Some(l) = &self.lengths
+            && let Some(d) = end_request()
+            && self.began.swap(true, Ordering::Relaxed)
+        {
+            l.add(d);
+        }
+    }
 }
 
 impl WorkerState for Worker {
@@ -450,11 +560,13 @@ impl WorkerState for Worker {
         _request: (),
         _task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+        self.count();
         // `Expiration` enforces the same limit when this cannot be polled.
         Box::pin(tokio::time::sleep(self.request_timeout))
     }
 
     fn drop(&self, store: Store<Host>, result: wasmtime::Result<()>) {
+        self.count();
         if let Err(e) = result {
             eprintln!("greent serve: instance failed: {e:?}");
         }
@@ -570,11 +682,12 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     // wakes a thread so cheaply that it gains nothing.
     let worker_io = async_preemption
         && std::env::var("GREENT_SERVE_WORKER_IO").map_or(cfg!(target_os = "linux"), |v| v != "false");
+    let lengths = async_preemption.then(Arc::<Lengths>::default);
     let (runtime, spawner) = if greent_executor {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
-        if async_preemption {
+        if let Some(lengths) = lengths.clone() {
             exec.preempt_for_wakes(PREEMPT_AFTER);
             if worker_io {
                 exec.defer_wakes_when_alone();
@@ -586,14 +699,17 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
             let exec = exec.clone();
             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
                 let mut ticks: u128 = 0;
+                let mut recent = Recent::default();
+                let mut slices = Default::default();
                 loop {
                     std::thread::sleep(YIELD_EVERY);
                     ticks += 1;
                     exec.io_tick();
                     exec.tick();
+                    let slice = recent.slice(&lengths);
                     match check_every {
                         Some(n) if ticks % n == 0 => exec.preempt_all(),
-                        _ => exec.preempt_running(),
+                        _ => exec.preempt_long_running(&mut slices, slice),
                     }
                 }
             })?;
@@ -604,6 +720,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
     };
     let handler = ProxyHandler::new(Server {
         spawner: spawner.clone(),
+        lengths,
         preempt,
         yield_for_timeouts,
         requests: Semaphore::new(args.max_concurrent_requests),
@@ -771,6 +888,37 @@ fn error_response(e: wasmtime::Error) -> hyper::Response<wasmtime_wasi_http::Was
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_of_even_length_run_in_one_go() {
+        let us = Duration::from_micros;
+        let (l, mut r) = (Lengths::default(), Recent::default());
+        assert_eq!(r.slice(&l), 0);
+        for _ in 0..8 {
+            l.add(us(800));
+        }
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        // One in eight may be longer, not more.
+        l.add(us(5000));
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        l.add(us(5000));
+        assert_eq!(r.slice(&l), 0);
+        // A short one stops it for a while.
+        let mut r = Recent::default();
+        let l = Lengths::default();
+        l.add(us(20));
+        for _ in 0..SHORT_TICKS {
+            l.add(us(800));
+            assert_eq!(r.slice(&l), 0);
+        }
+        l.add(us(800));
+        assert_eq!(r.slice(&l), EVEN_SLICE);
+        // So does having nothing to do.
+        for _ in 0..100 {
+            r.slice(&l);
+        }
+        assert_eq!(r.slice(&l), 0);
+    }
 
     #[test]
     fn live_instances_fit_in_the_pool() {

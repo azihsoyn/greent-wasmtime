@@ -320,6 +320,22 @@ impl Io {
 #[cfg(unix)]
 const PREEMPTED_PER_WORKER: usize = 4;
 
+/// Per worker: the tasks it had begun at the last tick, and how many ticks in
+/// a row that number stayed (`Executor::preempt_long_running`).
+#[derive(Default)]
+pub struct Slices(Vec<(u64, u32)>);
+
+impl Slices {
+    /// Notes how many tasks worker `id` had begun by this tick. Returns for how
+    /// many ticks before this one the last of them has been running.
+    fn ticks(&mut self, id: usize, runs: u64) -> u32 {
+        let (last, ticks) = &mut self.0[id];
+        *ticks = if *last == runs { ticks.saturating_add(1) } else { 0 };
+        *last = runs;
+        *ticks
+    }
+}
+
 /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
 pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
 
@@ -1118,6 +1134,27 @@ impl Executor {
         }
     }
 
+    /// `preempt_running`, for a ticker that calls only this: stops a task only
+    /// once `ticks` of its ticks passed since the first that found it running.
+    /// Tasks shorter than that finish in one go.
+    #[cfg(unix)]
+    pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
+        let s = &*self.shared;
+        slices.0.resize(s.threads.len(), (0, 0));
+        let queued = s.has_visible_work();
+        for id in 0..s.threads.len() {
+            let ran = slices.ticks(id, s.stats[id].runs.load(Ordering::Relaxed));
+            let thread = s.threads[id].load(Ordering::Relaxed);
+            if ran >= ticks
+                && thread != 0
+                && s.polling[id].load(Ordering::Relaxed)
+                && (queued || s.chained[id].load(Ordering::Relaxed))
+            {
+                crate::preempt::signal(thread as libc::pthread_t);
+            }
+        }
+    }
+
     /// Signals every worker polling a task, whether or not other tasks wait:
     /// used while a stopped run still has green threads running wasm.
     #[cfg(unix)]
@@ -1520,6 +1557,16 @@ mod tests {
 
     /// Tasks that wait for I/O: one at a time (an idle worker takes over the
     /// wait) and more than there are workers.
+    #[test]
+    fn slices_count_the_ticks_of_one_task() {
+        let mut s = Slices(vec![(0, 0); 2]);
+        // The first tick that finds a task running does not count.
+        assert_eq!([s.ticks(0, 5), s.ticks(0, 5), s.ticks(0, 5)], [0, 1, 2]);
+        // Workers are apart, and the next task begins anew.
+        assert_eq!(s.ticks(1, 5), 0);
+        assert_eq!([s.ticks(0, 6), s.ticks(0, 6)], [0, 1]);
+    }
+
     #[test]
     fn idle_workers_wait_for_io() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
