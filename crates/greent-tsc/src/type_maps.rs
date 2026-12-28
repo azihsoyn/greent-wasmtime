@@ -1255,6 +1255,13 @@ impl<'a> Compiler<'a> {
 
     /// `Exclude`, `Extract`, `Parameters`, `ConstructorParameters` and
     /// `InstanceType`; `None` for others.
+    /// The function in a type such as `{ (x: number): number; label: string }`.
+    pub(super) fn called(&self, ty: Ty) -> Ty {
+        let Ty::Obj(c) = ty else { return ty };
+        let own = self.classes[c].object.is_some().then(|| self.object_members(c, swc_common::DUMMY_SP).ok()).flatten();
+        own.and_then(|m| m.into_iter().find(|m| m.name == super::objects::CALL)).map_or(ty, |m| m.ty)
+    }
+
     pub(super) fn picked_type(&self, span: Span, name: &str, args: &[Box<ast::TsType>]) -> R<Option<Ty>> {
         Ok(Some(match (name, args) {
             ("Exclude" | "Extract", [t, u]) => {
@@ -1301,7 +1308,7 @@ impl<'a> Compiler<'a> {
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },
             },
-            ("Parameters", [t]) => match self.ty(t)? {
+            ("Parameters", [t]) => match self.called(self.ty(t)?) {
                 Ty::Fn(f) => {
                     let sig = self.sig_of(f);
                     match (sig.rest, &sig.params[..]) {
@@ -1319,6 +1326,9 @@ impl<'a> Compiler<'a> {
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },
             },
+            // The type of a function does not keep that of its `this`.
+            ("ThisParameterType", [_]) => self.unknown(),
+            ("OmitThisParameter", [t]) => self.ty(t)?,
             (_, [_]) if cased(name, "").is_some() => Ty::Str,
             _ => return Ok(None),
         }))

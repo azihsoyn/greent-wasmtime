@@ -108,6 +108,16 @@ impl Visit for Uses {
     fn visit_ident_name(&mut self, i: &ast::IdentName) {
         *self.names.entry(i.sym.to_string()).or_default() += 1;
     }
+    // `{ clear: () => void }` in a type.
+    fn visit_ts_property_signature(&mut self, p: &ast::TsPropertySignature) {
+        self.names.extend(p.key.as_ident().map(|i| (i.sym.to_string(), usize::MAX / 2)));
+        p.type_ann.visit_with(self);
+    }
+    fn visit_ts_method_signature(&mut self, p: &ast::TsMethodSignature) {
+        self.names.extend(p.key.as_ident().map(|i| (i.sym.to_string(), usize::MAX / 2)));
+        p.params.visit_with(self);
+        p.type_ann.visit_with(self);
+    }
     fn visit_str(&mut self, s: &ast::Str) {
         *self.names.entry(s.value.to_string_lossy().into_owned()).or_default() += 1;
     }
@@ -390,25 +400,58 @@ impl VisitMut for Local {
         let mut out: Vec<ast::Stmt> = Vec::new();
         // The last statement of `out` declares it.
         let mut function: Option<String> = None;
+        // Where in `out` a function declaration is that has become a `const`.
+        let mut held: Option<(usize, ast::FnDecl)> = None;
         for s in all.drain(..) {
             if let (Some(f), Some((name, value))) = (&function, store(&s, function.as_deref())) {
                 let ast::Stmt::Decl(ast::Decl::Var(v)) = out.last_mut().expect("it declares the function") else { unreachable!() };
                 let init = v.decls[0].init.as_mut().expect("the function");
                 if add(init, name, value, f) {
+                    held = None;
                     continue;
                 }
             }
+            // It has none.
+            if let Some((at, d)) = held.take() {
+                out[at] = ast::Stmt::Decl(ast::Decl::Fn(d));
+            }
+            // `function f() {}` just before `f.a = 1;` as a `const`.
+            let s = match s {
+                ast::Stmt::Decl(ast::Decl::Fn(d)) if !d.declare && !used(&out, &d.ident.sym) => {
+                    let init = Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function: d.function.clone() }));
+                    held = Some((out.len(), d.clone()));
+                    let decl = ast::VarDeclarator { span: d.ident.span, name: ast::Pat::Ident(d.ident.clone().into()), init: Some(init), definite: false };
+                    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.ident.span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
+                }
+                s => s,
+            };
             function = match &s {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Const => match &v.decls[..] {
-                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }] if b.type_ann.is_none() && matches!(super::strip(e), ast::Expr::Arrow(_)) => Some(b.id.sym.to_string()),
+                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }] if b.type_ann.is_none() && matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) => Some(b.id.sym.to_string()),
                     _ => None,
                 },
                 _ => None,
             };
             out.push(s);
         }
+        if let Some((at, d)) = held.take() {
+            out[at] = ast::Stmt::Decl(ast::Decl::Fn(d));
+        }
         *all = out;
     }
+}
+
+/// Whether `stmts` name `f`.
+fn used(stmts: &[ast::Stmt], f: &str) -> bool {
+    struct Named<'f>(&'f str, bool);
+    impl Visit for Named<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= &*i.sym == self.0;
+        }
+    }
+    let mut named = Named(f, false);
+    stmts.visit_with(&mut named);
+    named.1
 }
 
 /// The name and the value in `f.name = value;`.

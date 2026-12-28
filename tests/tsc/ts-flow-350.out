@@ -1,0 +1,31 @@
+1 0
+1 0
+1 0
+1 0
+[
+  { id: 0, m: 'POST', b: 'x' },
+  { id: 1, m: 'GET' },
+  { id: 2, m: 'GET' },
+  { id: 3, m: 'POST', b: 'x' },
+  { id: 4, m: 'GET' }
+]
+[
+  { id: 0, m: 'GET' },
+  { id: 1, m: 'GET' },
+  { id: 2, m: 'GET' },
+  { id: 3, m: 'POST', b: 'x' },
+  { id: 4, m: 'POST', b: 'x' }
+]
+[
+  { id: 0, m: 'GET' },
+  { id: 1, m: 'GET' },
+  { id: 2, m: 'GET' },
+  { id: 3, m: 'GET' },
+  { id: 4, m: 'GET' }
+]
+[
+  { id: 1, m: 'GET' },
+  { id: 2, m: 'POST', b: 'x' },
+  { id: 3, m: 'POST', b: 'x' }
+]
+[ { id: 1, m: 'GET' }, { id: 2, m: 'GET' } ]

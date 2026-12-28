@@ -93,7 +93,9 @@ pub(super) fn is_this(p: &ast::Pat) -> bool {
 /// Whether a function is given a `this` of this type.
 pub(super) fn given_this(t: Option<&ast::TsTypeAnn>) -> bool {
     use ast::TsKeywordTypeKind as K;
-    t.is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsVoidKeyword | K::TsUnknownKeyword | K::TsAnyKeyword | K::TsUndefinedKeyword)))
+    t.is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsVoidKeyword | K::TsUnknownKeyword | K::TsAnyKeyword | K::TsUndefinedKeyword))
+        // What it is of has mostly none.
+        && !matches!(&*t.type_ann, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == "ThisParameterType"))
 }
 
 /// The function `e` with `this` as its first parameter, for a place that says

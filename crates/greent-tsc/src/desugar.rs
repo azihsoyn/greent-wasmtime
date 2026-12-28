@@ -1861,6 +1861,15 @@ fn literal_type(e: &ast::Expr) -> ast::TsType {
     ast::TsType::TsLitType(ast::TsLitType { span, lit })
 }
 
+impl Program {
+    /// `E.A` as a type: the value of the member.
+    fn member_type(&self, t: &ast::TsType) -> Option<ast::TsType> {
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::TsQualifiedName(q), type_params: None, .. }) = t else { return None };
+        let ast::TsEntityName::Ident(e) = &q.left else { return None };
+        self.enums.get(&*e.sym)?.iter().find(|(n, _)| *n == *q.right.sym).map(|(_, v)| literal_type(v))
+    }
+}
+
 /// The value of a constant in an enum, which may name members before it.
 fn constant(e: &ast::Expr, before: &[(String, ast::Expr)]) -> Option<f64> {
     use ast::BinaryOp as B;
@@ -1944,6 +1953,13 @@ impl Program {
 }
 
 impl VisitMut for Program {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        match self.member_type(t) {
+            Some(value) => *t = value,
+            None => t.visit_mut_children_with(self),
+        }
+    }
+
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         let this = self.this.take();
         c.visit_mut_children_with(self);

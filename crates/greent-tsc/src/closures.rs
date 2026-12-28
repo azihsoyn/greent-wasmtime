@@ -176,6 +176,32 @@ impl Visit for OwnVars {
 /// The type of the rest parameter that `in_tuple` makes a tuple.
 const GIVEN: &str = "%Given";
 
+/// `function (...a: T) { }` without a `this` or `arguments` of its own as an
+/// arrow function.
+fn as_arrow(e: &ast::Expr) -> Option<ast::Expr> {
+    struct Own(bool);
+    impl Visit for Own {
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.0 = true;
+        }
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.0 |= &*i.sym == "arguments";
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let ast::Expr::Fn(ast::FnExpr { ident: None, function: f }) = e else { return None };
+    let body = f.body.clone().filter(|_| !f.is_generator && f.this_param.is_none() && matches!(f.params.last(), Some(p) if p.pat.is_rest()))?;
+    let mut own = Own(false);
+    body.visit_with(&mut own);
+    if own.0 {
+        return None;
+    }
+    let params = f.params.iter().map(|p| p.pat.clone()).collect();
+    let body = Box::new(ast::ArrowFunctionBody::FunctionBody(body));
+    Some(ast::Expr::Arrow(ast::ArrowExpr { span: f.span, params, body, is_async: f.is_async, type_params: f.type_params.clone(), return_type: f.return_type.clone(), ..Default::default() }))
+}
+
 impl<'a> Compiler<'a> {
     /// The type of functions with this signature.
     pub(super) fn fn_type(&self, sig: Sig) -> Ty {
@@ -682,7 +708,8 @@ impl<'a> Compiler<'a> {
 
     /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
     fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
-        let ast::Expr::Arrow(f) = e else { return Ok(None) };
+        let arrow = as_arrow(e);
+        let ast::Expr::Arrow(f) = arrow.as_ref().unwrap_or(e) else { return Ok(None) };
         let Some(ast::Pat::Rest(ast::RestPat { span, arg, type_ann: Some(t), .. })) = f.params.last() else { return Ok(None) };
         let Ty::Obj(c) = self.ty(&t.type_ann)? else { return Ok(None) };
         if !self.is_tuple(c) {
@@ -1165,7 +1192,7 @@ impl<'a> Compiler<'a> {
         // `(...a: any[]) => f(...a)` for an `f` with parameters of its own.
         if let (false, false, Some((last, before))) = (self.in_javascript, sig.rest, args.split_last()) {
             let ident = matches!(super::strip(&last.expr), ast::Expr::Ident(_));
-            if last.spread.is_some() && ident && before.len() <= sig.params.len() && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(k) if self.is_unknown(self.elem(k))) {
+            if last.spread.is_some() && ident && before.len() <= sig.params.len() && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(_)) {
                 let mut env = self.env();
                 let mut all = before.to_vec();
                 for (i, ty) in sig.params.iter().enumerate().skip(before.len()) {
@@ -1186,6 +1213,10 @@ impl<'a> Compiler<'a> {
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
+        // `make(opts as O)`, where `O` is `undefined` and `make` takes nothing.
+        let quiet = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Lit(_));
+        let more = !self.in_javascript && args.len() > sig.params.len() && !self.env().is_empty() && args[sig.params.len()..].iter().all(quiet);
+        let args = if more { &args[..sig.params.len()] } else { args };
         if args.len() < least || args.len() > sig.params.len() {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
         }

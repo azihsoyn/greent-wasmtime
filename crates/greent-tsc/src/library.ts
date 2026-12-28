@@ -3224,7 +3224,7 @@ function __Uint8Array_fromHex(s: string): Uint8Array {
 function __hexValue(c: number): number {
   return c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1;
 }
-interface __Base64Options { alphabet?: string; omitPadding?: boolean }
+interface __Base64Options { alphabet?: string; omitPadding?: boolean; lastChunkHandling?: string }
 function __u8_toBase64(b: Uint8Array, options?: __Base64Options): string {
   const url = options?.alphabet === "base64url", bare = options?.omitPadding === true;
   const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" + (url ? "-_" : "+/");
@@ -3253,6 +3253,10 @@ function __Uint8Array_fromBase64(s: string, options?: __Base64Options): Uint8Arr
   }
   if (ends > 0 && (ends > 2 || (digits + ends) % 4 !== 0)) throw new SyntaxError("Found a character that cannot be part of a valid base64 string.");
   if (digits % 4 === 1) throw new SyntaxError("The base64 input terminates with a single character, excluding padding (=).");
+  if (options?.lastChunkHandling === "strict") {
+    if ((digits + ends) % 4 !== 0) throw new SyntaxError("The base64 input terminates without enough padding.");
+    if ((bits & ((1 << have) - 1)) !== 0) throw new SyntaxError("The base64 input terminates with non-zero padding bits.");
+  }
   return new Uint8Array(all);
 }
 

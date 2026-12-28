@@ -119,8 +119,21 @@ fn gives_literal(e: &ast::Expr) -> bool {
     a.return_type.is_none()
         && match &*a.body {
             ast::ArrowFunctionBody::Expr(b) => is_literal(b),
-            ast::ArrowFunctionBody::FunctionBody(b) => matches!(b.stmts.last(), Some(ast::Stmt::Return(r)) if r.arg.as_ref().is_some_and(|e| is_literal(e))),
+            ast::ArrowFunctionBody::FunctionBody(b) => b.stmts.last().is_some_and(ends_with_literal),
         }
+}
+
+/// Whether `s`, the last statement of a function, returns such a literal, also
+/// in a `switch` or an `if`.
+fn ends_with_literal(s: &ast::Stmt) -> bool {
+    match s {
+        ast::Stmt::Return(r) => r.arg.as_ref().is_some_and(|e| is_literal(e)),
+        ast::Stmt::Block(b) => b.stmts.last().is_some_and(ends_with_literal),
+        ast::Stmt::If(i) => ends_with_literal(&i.cons) || i.alt.as_ref().is_some_and(|s| ends_with_literal(s)),
+        ast::Stmt::Switch(s) => s.cases.iter().any(|c| c.cons.last().is_some_and(ends_with_literal)),
+        ast::Stmt::Try(t) => t.block.stmts.last().is_some_and(ends_with_literal),
+        _ => false,
+    }
 }
 
 fn is_literal(e: &ast::Expr) -> bool {
@@ -280,6 +293,8 @@ impl<'a> Compiler<'a> {
         let Some(params) = class.or_else(|| self.generic_objects.get(&*i.sym).map(|d| d.type_params)) else {
             return match (self.class_ids.get(&*i.sym), ta) {
                 (Some(&c), None) => Ok(self.taken_as(c)),
+                // `Uint8Array<ArrayBuffer>`: the kind of the buffer changes nothing.
+                (Some(&c), Some(_)) if super::typed::over_buffer(&i.sym) && self.classes[c].object.is_none() => Ok(self.taken_as(c)),
                 (Some(_), Some(_)) => self.err(i.span, format!("`{}` takes no type arguments", i.sym)),
                 (None, _) => self.err(i.span, format!("`{}` is not a type", i.sym)),
             };
@@ -319,6 +334,10 @@ impl<'a> Compiler<'a> {
         let params = params.as_ref().map_or(&[][..], |p| &p.params[..]);
         let n = params.len();
         let least = params.iter().rposition(|p| p.default.is_none()).map_or(0, |i| i + 1);
+        // `class A extends Map`
+        if given.is_empty() && matches!(&*i.sym, "Map" | "Set" | "WeakMap" | "WeakSet") {
+            return Ok(vec![self.unknown(); n]);
+        }
         if given.len() < least || given.len() > n {
             return self.err(i.span, format!("`{}` takes {n} type argument{}", i.sym, if n == 1 { "" } else { "s" }));
         }
@@ -757,6 +776,28 @@ impl<'a> Compiler<'a> {
             if let (Some(h), Some(ret)) = (hint, shown.as_ref().filter(|_| f.return_type.is_some() || !self.in_javascript)) {
                 let mut wide = HashMap::new();
                 self.unify(ret, h, &tps, &mut wide);
+                // `C & P`, where what is expected can be called with less
+                // than what `C` is.
+                if let (false, ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(i)), want @ Ty::Fn(_)) = (self.in_javascript, super::strip_ts(ret), self.called(h)) {
+                    for p in i.types.iter().filter_map(|t| bare_name(t)) {
+                        if matches!(env.get(p), Some(got @ Ty::Fn(_)) if *got != want && self.assignable(want, *got)) {
+                            env.insert(p.to_string(), want);
+                        }
+                        // `{ aad: true }`, given as a literal, where `aad` is
+                        // always `true`.
+                        if let (Some(Ty::Obj(g)), Ty::Obj(h), true) = (env.get(p).copied(), h, c.args.iter().any(|a| super::strip(&a.expr).is_object())) {
+                            if self.classes[g].object.is_some() {
+                                let all = self.object_members(h, span)?;
+                                let own = self.members_of(g, span)?.into_iter().map(|m| match all.iter().find(|w| w.name == m.name && w.ty == m.ty && m.literals.is_empty()) {
+                                    Some(w) => w.clone(),
+                                    None => m,
+                                });
+                                let own = self.shape(span, own.collect())?;
+                                env.insert(p.to_string(), own);
+                            }
+                        }
+                    }
+                }
                 // `return xs.reduce((a, b) => a + b, 0)` where `number |
                 // string` is expected: the sum is a number.
                 if let (Some(p), false) = (bare_name(ret), self.in_javascript) {
@@ -773,7 +814,8 @@ impl<'a> Compiler<'a> {
                 }
                 // `xs.map((x) => ({ id: x }))` where a `Record<string, V>[]`
                 // is expected: the literal makes a record.
-                let literal = !self.in_javascript && c.args.iter().any(|a| gives_literal(&a.expr));
+                let is_literal = |a: &ast::ExprOrSpread| gives_literal(&a.expr) || super::strip(&a.expr).is_object();
+                let literal = !self.in_javascript && c.args.iter().any(is_literal);
                 for (p, w) in wide {
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
@@ -840,7 +882,7 @@ impl<'a> Compiler<'a> {
                     // `S` of `filter<S extends T>(f: (x: T) => x is S)`, where
                     // `f` is no guard: another version of the method takes it.
                     let nowhere = nowhere || chosen && f.params.iter().filter(|q| names_type(&q.pat, p)).all(|q| tells_by_guard(&q.pat, p));
-                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && !self.literals(c, 0).is_empty()))) else {
+                    let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && (!self.literals(c, 0).is_empty() || self.ty(c) == Ok(Ty::Str))))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
                     let mut known = env.clone();

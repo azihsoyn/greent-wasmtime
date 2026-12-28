@@ -575,3 +575,8 @@ impl<'a> Compiler<'a> {
         Ok(Some(Ty::Void))
     }
 }
+
+/// Whether TypeScript's `name` takes the type of its buffer.
+pub(super) fn over_buffer(name: &str) -> bool {
+    KINDS.iter().any(|k| k.name == name) || matches!(name, "Buffer" | "DataView")
+}

@@ -497,6 +497,8 @@ impl VisitMut for Aliases<'_> {
                             self.of.insert(i.sym.to_string(), m);
                         } else if matches!(super::strip(init), ast::Expr::Ident(c) if self.classes.contains(&*c.sym)) {
                             self.of.insert(i.sym.to_string(), at(init, i.span));
+                        } else if matches!(super::strip(init), ast::Expr::Ident(b) if &*b.sym == "BigInt" && !declared("BigInt")) {
+                            self.of.insert(i.sym.to_string(), at(init, i.span));
                         } else if self.typed && matches!(super::strip(init), ast::Expr::Member(m) if self.has_members(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym != "prototype")) {
                             self.of.insert(i.sym.to_string(), at(init, i.span));
                         } else if let Some(answer) = (super::known::Known { declared: &declared, answers: &self.answers, changed: false }).answer(init) {
@@ -584,6 +586,7 @@ impl Apart {
                 let builtin = |n: &str| ALIASED.contains(&n) && !self.again.contains_key(n);
                 let of_language = matches!(super::strip(init), ast::Expr::Ident(i) if builtin(&i.sym)) || super::known::member(init, &|n| self.again.contains_key(n)).is_some()
                     || self.typed && matches!(super::strip(init), ast::Expr::Member(m) if m.prop.is_ident() && matches!(&*m.obj, ast::Expr::Ident(i) if builtin(&i.sym)));
+                let of_language = of_language || matches!(super::strip(init), ast::Expr::Ident(i) if &*i.sym == "BigInt" && !self.again.contains_key("BigInt"));
                 let of_language = of_language && !(self.typed && i.type_ann.is_some());
                 if of_language && self.again.contains_key(&*i.id.sym) {
                     names.push(i.id.sym.to_string());

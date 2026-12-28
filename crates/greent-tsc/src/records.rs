@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use swc_common::{Span, Spanned};
+use swc_common::{EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -117,11 +117,36 @@ pub(super) struct Tested {
     truthy: HashSet<String>,
     /// Those that are returned.
     returned: HashSet<String>,
+    /// Those that hold `xs[i]` when the code goes on to compare `i` with
+    /// `xs.length`: they may be past the end, and are then not used.
+    early: HashSet<String>,
+}
+
+/// The variable of `const x = xs[i]` in `s`, if the next statement tests the
+/// length of `xs`.
+fn read_early<'s>(s: &'s ast::Stmt, next: &ast::Stmt) -> Option<&'s ast::Ident> {
+    struct Length<'e>(&'e ast::Expr, bool);
+    impl Visit for Length<'_> {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.1 |= matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") && strip(&m.obj).eq_ignore_span(self.0);
+            m.visit_children_with(self);
+        }
+    }
+    let (ast::Stmt::Decl(ast::Decl::Var(v)), ast::Stmt::If(i)) = (s, next) else { return None };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = strip(init) else { return None };
+    let mut length = Length(strip(obj), false);
+    i.test.visit_with(&mut length);
+    length.1.then_some(&name.id)
 }
 
 impl Tested {
     pub(super) fn returned(&self, name: &str) -> bool {
         self.returned.contains(name)
+    }
+
+    pub(super) fn early(&self, name: &str) -> bool {
+        self.early.contains(name)
     }
 
     pub(super) fn missing(&self, name: &str) -> Missing {
@@ -148,6 +173,11 @@ impl Tested {
 }
 
 impl Visit for Tested {
+    fn visit_stmts(&mut self, all: &[ast::Stmt]) {
+        self.early.extend(all.windows(2).filter_map(|w| read_early(&w[0], &w[1])).map(|i| i.sym.to_string()));
+        all.visit_children_with(self);
+    }
+
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         if !f.ident.sym.starts_with("__") {
             f.visit_children_with(self);

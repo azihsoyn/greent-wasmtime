@@ -893,6 +893,19 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.union_of(all)))
     }
 
+    /// The one of two functions that takes all that the other takes, and more
+    /// that can be left out.
+    fn longer(&self, a: Ty, b: Ty) -> Option<Ty> {
+        let (Ty::Fn(f), Ty::Fn(g)) = (a, b) else { return None };
+        let (f, g) = (self.sig_of(f), self.sig_of(g));
+        let more = |f: &super::Sig, g: &super::Sig| f.ret == g.ret && !f.rest && !g.rest && f.this == g.this && f.params.len() > g.params.len() && f.params[..g.params.len()] == g.params[..] && f.params[g.params.len()..].iter().all(|t| self.takes_undefined(*t));
+        if more(&f, &g) {
+            Some(a)
+        } else {
+            more(&g, &f).then_some(b)
+        }
+    }
+
     /// `members` and those of another type that is joined with `&`; if a name
     /// is in both with different types, that name and whether these are
     /// literals that have none in common.
@@ -912,7 +925,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 // `{ note?: string } & { note: string }`: what both allow.
-                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)) {
+                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)).or_else(|| self.longer(o.ty, m.ty)) {
                     Some(ty) => {
                         o.ty = ty;
                         if o.literals.is_empty() {
@@ -1011,6 +1024,46 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// What an interface that extends class `c` has from it: the fields, the
+    /// getters, and the methods whose types are known.
+    fn class_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
+        let mut out = self.members_of(c, span)?;
+        out.iter_mut().for_each(|m| m.given = true);
+        let mut at = Some(c);
+        while let Some(k) = at {
+            let class = &self.classes[k];
+            self.type_env.borrow_mut().push(class.env.clone());
+            let own: R<Vec<(String, Ty)>> = class
+                .decl
+                .body
+                .iter()
+                .filter_map(|m| match m {
+                    ast::ClassMember::Method(m) if !m.is_static && m.accessibility != Some(ast::Accessibility::Private) && m.function.type_params.is_none() => Some(m),
+                    _ => None,
+                })
+                .filter_map(|m| {
+                    let ast::PropName::Ident(key) = &m.key else { return None };
+                    let ret = m.function.return_type.as_ref().map(|t| &*t.type_ann);
+                    let ty = match (m.kind, ret) {
+                        (ast::MethodKind::Setter, _) | (ast::MethodKind::Getter, None) => return None,
+                        (ast::MethodKind::Getter, Some(t)) => self.ty(t),
+                        (_, Some(t)) => self.ty(&super::desugar::fn_type(m.function.params.iter().map(|p| &p.pat), t, m.span)?),
+                        (_, None) => Ok(self.fn_type(class.methods.get(&*key.sym)?.0.clone())),
+                    };
+                    Some(ty.map(|ty| (key.sym.to_string(), ty)))
+                })
+                .collect();
+            self.type_env.borrow_mut().pop();
+            for (name, ty) in own? {
+                if !out.iter().any(|o| o.name == name) {
+                    out.push(Member { name, ty, literals: Vec::new(), strings: Vec::new(), given: true });
+                }
+            }
+            at = class.parent;
+        }
+        Ok(out)
+    }
+
     fn decl_members(&self, d: &ObjectDecl) -> R<Vec<Member>> {
         let mut out: Vec<Member> = Vec::new();
         for e in d.extends {
@@ -1025,7 +1078,7 @@ impl<'a> Compiler<'a> {
                 None => self.class_named(i, e.type_args.as_deref())?,
             };
             self.heir.set(self.type_env.borrow().last().and_then(|env| env.get("this").copied()));
-            let inherited = self.object_members(c, e.span);
+            let inherited = if self.classes[c].object.is_some() { self.object_members(c, e.span) } else { self.class_members(c, e.span) };
             self.heir.set(None);
             for m in inherited? {
                 if !out.iter().any(|o| o.name == m.name) {
@@ -3290,7 +3343,13 @@ impl<'a> Compiler<'a> {
                     t => self.err(e.span, format!("a class cannot implement {}", self.tn(t))),
                 })
             } else {
-                self.class_named(i, e.type_args.as_deref())
+                match self.alias(i, e.type_args.as_deref()) {
+                    Some(t) => t.and_then(|t| match t {
+                        Ty::Obj(c) => Ok(c),
+                        t => self.err(e.span, format!("a class cannot implement {}", self.tn(t))),
+                    }),
+                    None => self.class_named(i, e.type_args.as_deref()),
+                }
             };
             self.type_env.borrow_mut().pop();
             let c = c?;

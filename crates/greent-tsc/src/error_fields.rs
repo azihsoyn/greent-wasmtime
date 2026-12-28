@@ -16,6 +16,8 @@ pub(super) const ERRORS: [&str; 6] = ["Error", "TypeError", "RangeError", "Synta
 
 struct Fields<'n> {
     own: &'n HashSet<String>,
+    /// The fields of each `interface A extends Error { .. }`, with that error.
+    faces: BTreeMap<String, (String, Vec<ast::TsTypeElement>)>,
     /// The classes that are made, by their names.
     made: BTreeMap<String, (String, Vec<String>, Span)>,
     /// Those whose fields are stored later, with the fields.
@@ -66,13 +68,26 @@ impl Fields<'_> {
         let ast::Expr::New(n) = super::strip(e) else { return None };
         let ast::Expr::Ident(of) = &*n.callee else { return None };
         let of = self.error(of)?.to_string();
-        let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(all)) = super::strip_ts(t) else { return None };
+        let one = [Box::new(super::strip_ts(t).clone())];
+        let all = match &*one[0] {
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(all)) => &all.types[..],
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if self.faces.contains_key(&*i.sym) => &one[..],
+            _ => return None,
+        };
         let mut fields = Vec::new();
-        for t in &all.types {
+        for t in all {
+            let members = match super::strip_ts(t) {
+                ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) => match self.faces.get(&*i.sym) {
+                    Some((_, members)) => Some(members),
+                    None => None,
+                },
+                ast::TsType::TsTypeLit(l) => Some(&l.members),
+                _ => None,
+            };
             match super::strip_ts(t) {
                 ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if self.error(i) == Some(&of) => {}
-                ast::TsType::TsTypeLit(l) => {
-                    for m in &l.members {
+                _ if members.is_some() => {
+                    for m in members.expect("just checked") {
                         let ast::TsTypeElement::TsPropertySignature(p) = m else { return None };
                         let ast::Expr::Ident(k) = &*p.key else { return None };
                         if p.type_ann.is_none() || matches!(&*k.sym, "name" | "message" | "stack" | "cause") {
@@ -227,10 +242,39 @@ impl VisitMut for Fields<'_> {
     }
 }
 
+/// `interface A extends Error { code: string }` as one that has the fields of
+/// an error itself. Those that it adds, by its name.
+fn faces(m: &mut ast::Module, own: &HashSet<String>) -> BTreeMap<String, (String, Vec<ast::TsTypeElement>)> {
+    let mut faces = BTreeMap::new();
+    for item in &mut m.body {
+        let i = match item {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsInterface(i))) => i,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::TsInterface(i), .. })) => i,
+            _ => continue,
+        };
+        let error = |e: &ast::TsExprWithTypeArgs| matches!(&*e.expr, ast::Expr::Ident(n) if e.type_args.is_none() && ERRORS.contains(&&*n.sym) && !own.contains(&*n.sym));
+        let Some(at) = i.extends.iter().position(error) else { continue };
+        let up = i.extends.remove(at);
+        let ast::Expr::Ident(of) = &*up.expr else { unreachable!("just checked") };
+        if i.type_params.is_none() && i.extends.is_empty() {
+            faces.insert(i.id.sym.to_string(), (of.sym.to_string(), i.body.body.clone()));
+        }
+        let ast::TsType::TsTypeLit(l) = shape(up.span) else { unreachable!("as made") };
+        let named = |m: &ast::TsTypeElement| match m {
+            ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { key, .. }) => if let ast::Expr::Ident(k) = &**key { Some(k.sym.to_string()) } else { None },
+            _ => None,
+        };
+        let has: Vec<String> = i.body.body.iter().filter_map(named).collect();
+        let more: Vec<ast::TsTypeElement> = l.members.into_iter().filter(|m| !named(m).is_some_and(|n| has.contains(&n))).collect();
+        i.body.body.splice(0..0, more);
+    }
+    faces
+}
+
 /// Rewrites them in a file of TypeScript that declares `own`. The classes that
 /// are made, with the names that the program knows them by.
 pub(super) fn rewrite(m: &mut ast::Module, own: &HashSet<String>) -> Vec<(String, String)> {
-    let mut f = Fields { own, made: BTreeMap::new(), later: Vec::new() };
+    let mut f = Fields { own, faces: faces(m, own), made: BTreeMap::new(), later: Vec::new() };
     m.visit_mut_with(&mut f);
     let (made, later) = (f.made, f.later);
     let mut names: Vec<(String, String)> = later.iter().map(|(name, of, ..)| (name.clone(), of.clone())).collect();

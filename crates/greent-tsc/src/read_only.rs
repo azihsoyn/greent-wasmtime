@@ -94,6 +94,10 @@ impl Visit for Uses<'_> {
         if let ast::Callee::Expr(f) = &c.callee {
             // `sum(xs)`: what that function does with it is looked at too.
             if let ast::Expr::Ident(f) = &**f {
+                // `Object.prototype.toString.call(x)`
+                if &*f.sym == "__tag" && matches!(&c.args[..], [a] if self.is(&a.expr)) {
+                    return;
+                }
                 if *f.sym != *self.name && c.args.iter().all(|a| a.spread.is_none()) {
                     for (i, a) in c.args.iter().enumerate() {
                         // `([a, b]) => ...`: its elements are taken out.
@@ -109,6 +113,12 @@ impl Visit for Uses<'_> {
             }
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
                 let of = |name: &str| matches!(&**obj, ast::Expr::Ident(o) if *o.sym == *name);
+                // What it is, which asks for nothing in it.
+                let asks = of("Array") && &*p.sym == "isArray" || of("ArrayBuffer") && &*p.sym == "isView"
+                    || &*p.sym == "call" && matches!(&**obj, ast::Expr::Member(t) if matches!(&t.prop, ast::MemberProp::Ident(p) if &*p.sym == "toString"));
+                if asks && c.args.len() == 1 && self.is(&c.args[0].expr) {
+                    return;
+                }
                 let looks = match self.kind {
                     Kind::Array => false,
                     Kind::Record => {
@@ -184,6 +194,9 @@ impl Visit for Uses<'_> {
         u.visit_children_with(self);
     }
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        if u.op == ast::UnaryOp::TypeOf && self.is(&u.arg) {
+            return;
+        }
         self.others |= u.op == ast::UnaryOp::Delete && matches!(super::strip(&u.arg), ast::Expr::Member(m) if self.is(&m.obj));
         u.visit_children_with(self);
     }

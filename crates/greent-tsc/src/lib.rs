@@ -91,6 +91,9 @@ mod mixins;
 mod modules;
 mod names;
 mod namespaces;
+mod again;
+mod natives;
+mod peg;
 mod nested;
 mod narrow;
 mod numstr;
@@ -2437,8 +2440,7 @@ impl<'a> Compiler<'a> {
                                     && !self.in_javascript
                                     && func.infer_ret.is_none()
                                     && !func.name.starts_with("__")
-                                    && func.tested.returned(&name)
-                                    && self.takes_undefined(func.ret)
+                                    && (func.tested.returned(&name) && self.takes_undefined(func.ret) || func.tested.early(&name))
                                     && matches!(strip(init), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }));
                                 func.perhaps.remove(&name);
                                 if group || given {
@@ -4998,7 +5000,8 @@ impl<'a> Compiler<'a> {
                 if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
                     let (want, wants) = self.overload(func, c, &i.sym, &all, None)?;
                     let got = self.with_overload(c, wants, |me, c| me.call_one(func, c))?;
-                    return self.overload_result(func, c.span, want, got);
+                    let of: Vec<&ast::Function> = self.decls.get(&*i.sym).copied().into_iter().collect();
+                    return self.overload_result(func, c.span, &of, (want, got));
                 }
             }
         }

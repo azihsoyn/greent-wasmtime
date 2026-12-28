@@ -1098,6 +1098,7 @@ fn errors(m: &ast::Module) -> HashSet<String> {
 
 pub(super) fn rewrite(m: &mut ast::Module) {
     inherits(m);
+    super::peg::rewrite(m);
     m.visit_mut_with(&mut Captured);
     let babel = babel(m);
     let assigned = super::captures::assigned(m);

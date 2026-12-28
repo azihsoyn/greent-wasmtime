@@ -552,6 +552,11 @@ impl Joiner<'_> {
             }
             self.lifted.borrow_mut().extend(names);
         }
+        if javascript {
+            let own = super::undeclared::declared_in(&module);
+            super::natives::rewrite(&mut module, &own);
+            super::quoted::fields(&mut module);
+        }
         if !javascript {
             let (spaces, names) = super::namespaces::flatten(&mut module).or_else(|(span, why)| self.err(span, why))?;
             self.spaces.borrow_mut().extend(spaces);
@@ -579,6 +584,7 @@ impl Joiner<'_> {
                     module.visit_mut_with(&mut super::resume::FromAsync);
                     let own = super::undeclared::declared_in(&module);
                     self.lifted.borrow_mut().extend(super::error_fields::rewrite(&mut module, &own));
+                    super::natives::rewrite(&mut module, &own);
                 }
                 module.visit_mut_with(&mut super::pairs::Pairs::new(&module));
                 super::known_keys::rewrite(&mut module);
@@ -766,6 +772,17 @@ impl Joiner<'_> {
                                 continue;
                             }
                         }
+                        // A type of a package in JavaScript, which only its
+                        // `.d.ts` declares: nothing is known of it.
+                        if let ast::ImportSpecifier::Named(n) = &s {
+                            let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
+                            if !file.javascript && (d.type_only || n.is_type_only) && self.files[from].javascript && matches!(self.exported(from, &name, s.span(), &mut HashSet::new()), Ok(None)) {
+                                let span = s.span();
+                                let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+                                file.stmts.push(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span, declare: false, id: n.local.clone(), type_params: None, type_ann: Box::new(any) }))));
+                                continue;
+                            }
+                        }
                         let from = match &s {
                             ast::ImportSpecifier::Named(n) => {
                                 let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
@@ -937,7 +954,11 @@ impl Joiner<'_> {
     }
 
     fn export(&self, file: &mut File, span: Span, name: String, from: From) -> R<()> {
-        if file.exports.contains_key(&name) {
+        if let Some(before) = file.exports.get(&name) {
+            // `export interface A` and `export const A` are one name.
+            if matches!((&before.from, &from), (From::Local(a), From::Local(b)) if a == b) {
+                return Ok(());
+            }
             return self.err(span, format!("`{name}` is exported twice"));
         }
         file.exports.insert(name, Source { from, span });
@@ -1093,7 +1114,13 @@ impl Joiner<'_> {
         }
         let paths = if spec.starts_with("./") || spec.starts_with("../") {
             let base = normal(&path.parent().unwrap_or(Path::new("")).join(&spec));
-            if file.commonjs { self.relative(base) } else { self.paths(base, false) }
+            if file.commonjs {
+                self.relative(base)
+            } else {
+                // `./pgn` for pgn.js, as bundlers take it.
+                let more = [format!("{}.js", base.to_string_lossy()).into(), base.join("index.js")];
+                [self.paths(base, false), more.into()].concat()
+            }
         } else {
             self.packages(path, &spec, file.commonjs)
         };
@@ -1692,6 +1719,7 @@ impl Joiner<'_> {
             let shown = renamed.iter().find(|(n, _)| *n == name).map_or(name, |(_, old)| old.clone());
             renamed.insert(0, (new, shown));
         }
+        let throws = super::again::rewrite(&mut body);
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);
         super::heirs::arrows(&mut body);
@@ -1704,6 +1732,9 @@ impl Joiner<'_> {
         let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, ..Needs::default() };
         if self.proxies.get() {
             needs.start.insert("ProxyHandler".into());
+        }
+        if throws {
+            needs.start.insert("TypeError".into());
         }
         for (names, uses, start, item) in items {
             if start {

@@ -242,7 +242,7 @@ impl<'a> Compiler<'a> {
                                     None => self.err(f.span, format!("the return type of `{}` is not known here", f.sym)),
                                 }
                             }
-                            t => match self.ty(t)? {
+                            t => match self.called(self.ty(t)?) {
                                 Ty::Fn(f) => Ok(self.sig_of(f).ret),
                                 // Of one of several functions.
                                 Ty::Union(u) if self.members(u).iter().all(|t| matches!(t, Ty::Fn(_))) => {
@@ -587,6 +587,17 @@ impl<'a> Compiler<'a> {
                         if gives_this(&m.function) {
                             sig.ret = old.ret;
                         }
+                        // `[number, number]` for the parent's `number[]`: an
+                        // array, as that is what is read through the parent.
+                        let none = matches!(m.function.return_type.as_ref().map(|t| super::strip_ts(&t.type_ann)), Some(ast::TsType::TsTupleType(t)) if t.elem_types.is_empty());
+                        if none && matches!(old.ret, Ty::Arr(_)) {
+                            sig.ret = old.ret;
+                        }
+                        if let (Ty::Arr(k), Ty::Obj(c)) = (old.ret, sig.ret) {
+                            if self.is_tuple(c) && self.members_of(c, m.span)?.iter().all(|m| self.assignable(self.elem(k), m.ty)) {
+                                sig.ret = old.ret;
+                            }
+                        }
                         if sig.infer {
                             (sig.ret, sig.infer) = (old.ret, old.infer);
                         }
@@ -739,11 +750,22 @@ impl<'a> Compiler<'a> {
         !self.in_javascript && self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void
     }
 
+    /// `copy(to?: Circle)` for a `copy(to?: Shape)`, which TypeScript allows
+    /// for methods: another shape traps.
+    fn narrower(&self, want: Ty, got: Ty) -> bool {
+        let object = |t: Ty| match t {
+            Ty::Obj(_) => true,
+            Ty::Union(u) => self.members(u).iter().all(|m| matches!(m, Ty::Obj(_)) || m.nullish()),
+            _ => false,
+        };
+        !self.in_javascript && object(want) && object(got) && !self.assignable(want, got) && self.assignable(got, want)
+    }
+
     /// Whether a method like `sig` can be called where one like `old` is
     /// expected: it can take more and give less, and have more parameters if
     /// they are optional. `dispatcher` converts the values.
     fn stands_for(&self, sig: &super::Sig, old: &super::Sig) -> bool {
-        let takes = |(i, t): (usize, &Ty)| old.params.get(i).map_or(self.takes_undefined(*t), |o| self.assignable(*t, *o) || self.from_unknown(*t, *o));
+        let takes = |(i, t): (usize, &Ty)| old.params.get(i).map_or(self.takes_undefined(*t), |o| self.assignable(*t, *o) || self.from_unknown(*t, *o) || self.narrower(*t, *o));
         !sig.rest && !old.rest && !old.infer && sig.params.iter().enumerate().all(takes) && (old.ret == sig.ret || old.ret == Ty::Void || (sig.ret != Ty::Void && self.assignable(old.ret, sig.ret)))
     }
 
@@ -1057,6 +1079,22 @@ impl<'a> Compiler<'a> {
                 prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }),
             });
             all = Some((0..params.len()).map(|i| super::records::arg(element(i))).collect::<Vec<_>>());
+        }
+        // An array that TypeScript knows as a tuple: `this.set(...this.get())`.
+        if let (None, false, false, Some((last, before))) = (&all, rest, self.in_javascript, args.split_last()) {
+            let quiet = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Lit(_) | ast::Expr::This(_));
+            if last.spread.is_some() && before.len() < params.len() && before.iter().all(quiet) && !func.name.starts_with("__") && matches!(self.type_aside(func, &last.expr), Ok(Ty::Arr(_))) {
+                let name = format!("%s{}", func.label_ids);
+                func.label_ids += 1;
+                let got = self.expr(func, &last.expr)?;
+                self.bind_local(func, &name, got);
+                let element = |i: usize| ast::Expr::Member(ast::MemberExpr {
+                    span,
+                    obj: Box::new(super::records::ident(&name, span)),
+                    prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }),
+                });
+                all = Some(before.iter().cloned().chain((0..params.len() - before.len()).map(|i| super::records::arg(element(i)))).collect::<Vec<_>>());
+            }
         }
         let args = all.as_deref().unwrap_or(args);
         let args = &self.arguments(func, args, params, rest)?[..];
@@ -1762,6 +1800,21 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Whether `x` in `new Map(x)` is an array of what goes into the `Map`, but
+    /// of a narrower type: it takes a copy, as it only reads the array.
+    fn wider_items(&mut self, func: &mut Func, n: &ast::NewExpr, c: &ast::Ident, x: &ast::Expr, hint: Option<Ty>) -> bool {
+        if self.in_javascript || func.name.starts_with("__") {
+            return false;
+        }
+        let id = match &n.type_args {
+            Some(t) => self.class_named(c, Some(t)).ok(),
+            None => hint.and_then(|h| if let Ty::Obj(h) = h { Some(h) } else { None }).filter(|h| matches!(&self.classes[*h].generic, Some((g, _)) if *g == *c.sym)),
+        };
+        let want = id.and_then(|id| self.classes[id].ctor.first().copied()).map(|t| self.non_nullish(t));
+        let (Some(Ty::Arr(w)), Ok(Ty::Arr(g))) = (want, self.type_aside(func, x)) else { return false };
+        w != g && !self.is_unknown(self.elem(g)) && self.assignable(self.elem(w), self.elem(g))
+    }
+
     pub(super) fn new_expr(&mut self, func: &mut Func, n: &ast::NewExpr, hint: Option<Ty>) -> R<Ty> {
         // `new c()`, where `c` is a variable that holds a class.
         let held = match super::strip(&n.callee) {
@@ -1819,7 +1872,7 @@ impl<'a> Compiler<'a> {
                     let pairs = ast::Expr::Call(ast::CallExpr { span: a.span(), callee, args: vec![super::records::arg((*from).clone())], ..Default::default() });
                     spread = ast::NewExpr { args: Some(vec![super::records::arg(pairs)]), ..n.clone() };
                     n = &spread;
-                } else if all_of {
+                } else if all_of || self.wider_items(func, n, c, &a.expr, hint) {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };
                     let all = ast::Expr::Array(ast::ArrayLit { span: a.span(), elems: vec![Some(all)] });
                     spread = ast::NewExpr { args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(all) }]), ..n.clone() };
@@ -2864,7 +2917,7 @@ local.set $x
                 // What takes the arguments is compiled before the dispatcher.
                 for d in &defs {
                     let own = self.classes[*d].methods.get(&name).map_or(Vec::new(), |m| m.0.params.clone());
-                    for (want, _) in own.into_iter().zip(&sig.params).filter(|(w, g)| self.from_unknown(*w, **g)) {
+                    for (want, _) in own.into_iter().zip(&sig.params).filter(|(w, g)| self.from_unknown(*w, **g) || self.narrower(*w, **g)) {
                         self.take_number(want);
                     }
                 }
@@ -2882,7 +2935,8 @@ local.set $x
         self.with_overload(c, wants, |me, c| me.args(func, c.span, &c.args, &sig.params, sig.rest, key))?;
         func.emit(&format!("call ${target}"));
         if let Some(want) = want {
-            return self.overload_result(func, c.span, want, sig.ret);
+            let of: Vec<&ast::Function> = defs.iter().filter_map(|d| self.method_decl(*d, &name)).collect();
+            return self.overload_result(func, c.span, &of, (want, sig.ret));
         }
         if sig.ret != obj && !defs.is_empty() && defs.iter().all(|d| self.method_decl(*d, &name).is_some_and(gives_this)) {
             func.emit(&format!("ref.cast (ref null ${})", self.cname(cid)));
@@ -2939,6 +2993,10 @@ local.set $x
                         let _ = writeln!(s, "local.get $a{i}");
                         if got != want && self.from_unknown(*want, *got) {
                             s.push_str(&self.given(*got, *want));
+                        } else if self.narrower(*want, *got) {
+                            let any = self.unknown();
+                            s.push_str(&self.convert(*got, any));
+                            s.push_str(&self.given(any, *want));
                         } else if got != want {
                             self.flow(*want, *got);
                             s.push_str(&self.convert(*got, *want));
