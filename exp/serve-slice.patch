@@ -1,0 +1,68 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index d4833466..0fb08ef9 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -320,6 +320,11 @@ impl Io {
+ #[cfg(unix)]
+ const PREEMPTED_PER_WORKER: usize = 4;
+ 
++/// Per worker: the tasks it had begun at the last tick, and how many ticks in
++/// a row that number stayed (`Executor::preempt_long_running`).
++#[derive(Default)]
++pub struct Slices(Vec<(u64, u32)>);
++
+ /// Returns the dead part of a guest stack to the OS: (lo, sp) -> bytes.
+ pub type GuestRelease = Box<dyn Fn(u32, u32) -> usize + Send + Sync>;
+ 
+@@ -1118,6 +1123,29 @@ impl Executor {
+         }
+     }
+ 
++    /// `preempt_running`, for a ticker that calls only this: stops a task only
++    /// once `ticks` of its ticks passed since the first that found it running.
++    /// Tasks shorter than that finish in one go.
++    #[cfg(unix)]
++    pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
++        let s = &*self.shared;
++        slices.0.resize(s.threads.len(), (0, 0));
++        let queued = s.has_visible_work();
++        for (id, (runs, seen)) in slices.0.iter_mut().enumerate() {
++            let now = s.stats[id].runs.load(Ordering::Relaxed);
++            *seen = if *runs == now { seen.saturating_add(1) } else { 0 };
++            *runs = now;
++            let thread = s.threads[id].load(Ordering::Relaxed);
++            if *seen >= ticks
++                && thread != 0
++                && s.polling[id].load(Ordering::Relaxed)
++                && (queued || s.chained[id].load(Ordering::Relaxed))
++            {
++                crate::preempt::signal(thread as libc::pthread_t);
++            }
++        }
++    }
++
+     /// Signals every worker polling a task, whether or not other tasks wait:
+     /// used while a stopped run still has green threads running wasm.
+     #[cfg(unix)]
+diff --git a/src/serve.rs b/src/serve.rs
+index e337eed0..0c5685c3 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -586,6 +586,8 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+             let exec = exec.clone();
+             std::thread::Builder::new().name("greent-preempt".into()).spawn(move || {
+                 let mut ticks: u128 = 0;
++                let slice = std::env::var("GREENT_SERVE_SLICE").map_or(1, |v| v.parse().unwrap());
++                let mut slices = Default::default();
+                 loop {
+                     std::thread::sleep(YIELD_EVERY);
+                     ticks += 1;
+@@ -593,7 +595,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+                     exec.tick();
+                     match check_every {
+                         Some(n) if ticks % n == 0 => exec.preempt_all(),
+-                        _ => exec.preempt_running(),
++                        _ => exec.preempt_long_running(&mut slices, slice),
+                     }
+                 }
+             })?;
