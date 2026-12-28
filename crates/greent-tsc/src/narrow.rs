@@ -889,6 +889,13 @@ pub(super) fn keeps_elements(c: &ast::CallExpr) -> bool {
     matches!(&c.callee, ast::Callee::Expr(e) if matches!(strip(e), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if KEEP.contains(&&*p.sym)))
 }
 
+/// Whether `body` assigns one of these variables.
+pub(super) fn assigns(body: &ast::Stmt, names: &[String]) -> bool {
+    let mut a = Assigned::default();
+    body.visit_with(&mut a);
+    names.iter().any(|n| a.vars.contains(n))
+}
+
 /// The name of a member in a path, which has a `.` between its parts.
 pub(super) fn part(name: &str) -> std::borrow::Cow<'_, str> {
     if name.contains('.') { name.replace('.', "\u{1}").into() } else { name.into() }

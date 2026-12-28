@@ -182,10 +182,13 @@ impl<'a> Compiler<'a> {
             self.note_param(&mut func, &p.pat);
         }
         let key = format!("{}.{name}", self.classes[def].name);
+        let now = self.class_is_deepest(def);
+        let deepest = std::mem::replace(&mut self.deepest, now);
         let ret = bound.and_then(|()| {
             let stmts = self.keyed_body(f, body);
             self.found(key, f.span, &mut func, &stmts)
         });
+        self.deepest = deepest;
         self.type_env.borrow_mut().pop();
         let ret = ret?;
         for k in 0..self.classes.len() {

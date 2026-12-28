@@ -500,12 +500,32 @@ impl Body<'_> {
             S::For(f) => {
                 if yields(&f.test) || yields(&f.update) || yields(&f.init) {
                     let mut stmts = Vec::new();
+                    let mut f = f;
                     match f.init {
-                        Some(ast::VarDeclOrExpr::VarDecl(v)) => {
+                        Some(ast::VarDeclOrExpr::VarDecl(mut v)) => {
                             let mut made = Functions::default();
                             f.body.visit_with(&mut made);
                             if made.0 && v.kind == ast::VarDeclKind::Let {
-                                self.pass.fail(f.span, "`await` and `yield` in the head of a `for` loop with functions in its body are not supported yet");
+                                // Each pass has a variable of its own, which the
+                                // functions in the body keep.
+                                let mut names = std::collections::HashSet::new();
+                                super::modules::declared(&ast::Decl::Var(v.clone()), &mut names);
+                                let mut names: Vec<String> = names.into_iter().collect();
+                                names.sort();
+                                if super::narrow::assigns(&f.body, &names) {
+                                    self.pass.fail(f.span, "`await` and `yield` in the head of a `for` loop whose body has functions and assigns the variable are not supported yet");
+                                }
+                                let mut stmts = Vec::new();
+                                for n in names {
+                                    let head = format!("{n}%for");
+                                    let mut rename = super::nested::Rename(&n, &head);
+                                    v.visit_mut_with(&mut rename);
+                                    f.test.visit_mut_with(&mut rename);
+                                    f.update.visit_mut_with(&mut rename);
+                                    stmts.push(declare(ast::VarDeclKind::Const, &n, None, Some(ident(&head, f.span)), f.span));
+                                }
+                                stmts.push(*f.body);
+                                f.body = Box::new(block(stmts, f.span));
                             }
                             self.stmt(S::Decl(ast::Decl::Var(v)), &mut stmts);
                         }

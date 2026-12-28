@@ -815,6 +815,7 @@ impl<'a> Compiler<'a> {
             }
             let _ = writeln!(out, "call $ctor_{name}\nlocal.get $o)");
         }
+        self.deepest = self.class_is_deepest(id);
         // The constructor.
         let mut func = Func::new(&format!("{name}.constructor"), Kind::Plain, Ty::Void);
         func.this = Some(id);
@@ -912,6 +913,7 @@ impl<'a> Compiler<'a> {
                 self.type_env.borrow_mut().pop();
             }
         }
+        self.deepest = false;
         Ok(out)
     }
 

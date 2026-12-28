@@ -217,6 +217,16 @@ impl VisitMut for Keyed<'_> {
     }
 }
 
+fn put_keys<N>(n: &mut N, keys: &[(String, String, String)])
+where
+    N: for<'n> VisitMutWith<super::nested::Global<'n>> + for<'n> VisitMutWith<Keyed<'n>>,
+{
+    for (name, own, _) in keys {
+        n.visit_mut_with(&mut super::nested::Global(name, own));
+    }
+    n.visit_mut_with(&mut Keyed(keys));
+}
+
 fn is_name_of(e: &ast::TsEntityName, name: &str) -> bool {
     matches!(e, ast::TsEntityName::Ident(i) if &*i.sym == name)
 }
@@ -257,6 +267,16 @@ impl<'a> Compiler<'a> {
             let mut uses = Indexed { name: &p.name.sym, found: false, aliases: &self.aliases, depth: 0 };
             f.params.visit_with(&mut uses);
             f.return_type.visit_with(&mut uses);
+            let mut by_key = false;
+            match f.return_type.as_ref().map(|t| &*t.type_ann) {
+                // What it gives is found from the body.
+                None if !self.in_javascript => {
+                    f.body.visit_with(&mut uses);
+                    by_key = true;
+                }
+                Some(ast::TsType::TsTypeRef(r)) => uses.found |= r.type_name.as_ident().is_some_and(|i| i.sym.starts_with(super::generic_members::BY_KEY)),
+                _ => {}
+            }
             let is_k = |q: &ast::Param| match &q.pat {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)),
                 _ => false,
@@ -270,7 +290,7 @@ impl<'a> Compiler<'a> {
             let several = |k: &str| {
                 let mut reads = ReadsBy(k, 0);
                 f.body.visit_with(&mut reads);
-                reads.1 > 1
+                reads.1 > usize::from(!by_key)
             };
             let mut left = LeftOut("", false);
             if let ast::Pat::Ident(b) = &f.params[i].pat {
@@ -554,30 +574,56 @@ impl<'a> Compiler<'a> {
     /// The body of `f` in the instance that is being compiled: where `k: K` and
     /// `K` stands for one string, `o[k]` reads the field with that name.
     pub(super) fn keyed_body<'b>(&self, f: &ast::Function, body: &'b ast::FunctionBody) -> Cow<'b, Vec<ast::Stmt>> {
+        let keys = self.keys_of(f.params.iter().map(|p| &p.pat), |name| super::nested::changes(&body.stmts, name));
+        if keys.is_empty() {
+            return Cow::Borrowed(&body.stmts);
+        }
+        let mut stmts = body.stmts.clone();
+        stmts.iter_mut().for_each(|s| put_keys(s, &keys));
+        Cow::Owned(stmts)
+    }
+
+    /// The same for a function expression.
+    pub(super) fn key_closure(&self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::Arrow(a) => {
+                let changes = |name: &str| match &*a.body {
+                    ast::ArrowFunctionBody::FunctionBody(b) => super::nested::changes(&b.stmts, name),
+                    ast::ArrowFunctionBody::Expr(e) => super::nested::changes(&vec![ast::Stmt::Expr(ast::ExprStmt { span: a.span, expr: e.clone() })], name),
+                };
+                let keys = self.keys_of(a.params.iter(), changes);
+                if !keys.is_empty() {
+                    put_keys(&mut *a.body, &keys);
+                }
+            }
+            ast::Expr::Fn(f) => {
+                let Some(body) = &mut f.function.body else { return };
+                let keys = self.keys_of(f.function.params.iter().map(|p| &p.pat), |name| super::nested::changes(&body.stmts, name));
+                if !keys.is_empty() {
+                    body.stmts.iter_mut().for_each(|s| put_keys(s, &keys));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The parameters that stand for one string, their names in the body, and
+    /// the strings.
+    fn keys_of<'p>(&self, params: impl Iterator<Item = &'p ast::Pat>, changes: impl Fn(&str) -> bool) -> Vec<(String, String, String)> {
         let env = self.type_env.borrow();
         let mut keys = Vec::new();
-        for p in &f.params {
-            let ast::Pat::Ident(b) = &p.pat else { continue };
+        for p in params {
+            let ast::Pat::Ident(b) = p else { continue };
             let Some(ann) = &b.type_ann else { continue };
             for (name, ty) in env.last().into_iter().flatten() {
                 if let (Ty::Lit(i), true) = (ty, is_name(&ann.type_ann, name)) {
-                    if !super::nested::changes(&body.stmts, &b.id.sym) {
+                    if !changes(&b.id.sym) {
                         keys.push((b.id.sym.to_string(), format!("{}%key", b.id.sym), self.texts.borrow()[*i].clone()));
                     }
                 }
             }
         }
-        if keys.is_empty() {
-            return Cow::Borrowed(&body.stmts);
-        }
-        let mut stmts = body.stmts.clone();
-        for s in &mut stmts {
-            for (name, own, _) in &keys {
-                s.visit_mut_with(&mut super::nested::Global(name, own));
-            }
-            s.visit_mut_with(&mut Keyed(&keys));
-        }
-        Cow::Owned(stmts)
+        keys
     }
 
     /// `f` with these type parameters, of which some stand for literals.

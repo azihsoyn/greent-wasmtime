@@ -540,6 +540,7 @@ impl Joiner<'_> {
                     module.visit_mut_with(&mut super::objects::LabeledRests);
                     module.visit_mut_with(&mut super::own_name::Satisfied);
                     module.visit_mut_with(&mut super::type_maps::NoInfer);
+                    super::generic_members::name_results(&mut module.body);
                     module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
                     module.visit_mut_with(&mut super::resume::FromAsync);

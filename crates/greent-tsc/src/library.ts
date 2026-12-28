@@ -632,6 +632,7 @@ class __Iterates<T> extends __Iterable<T> {
 }
 function __iterable<T>(make: () => __Iterator<T>): __Iterable<T> { return new __Iterates<T>(make); }
 function __array_iterable<T>(a: T[]): __Iterable<T> { return new __Iterates<T>(() => new __ArrayValues<T>(a)); }
+function __array_unknowns<T>(a: T[]): __Iterable<unknown> { const all: unknown[] = []; for (const x of a) all.push(x); return __array_iterable<unknown>(all); }
 function __str_iterable<T>(s: string): __Iterable<string> { return __array_iterable<string>([...s]); }
 // Of a pattern `[a, b]`, whose iterator is closed; all for `n` = -1.
 function __iter_firsts<T>(xs: __Iterable<T>, n: number): T[] {
@@ -3371,6 +3372,8 @@ function __setProto(x: unknown, p: unknown): any {
 }
 function __errorLine(name: unknown, message: unknown): string { return __text(message) === "" ? __text(name) : __text(name) + ": " + __text(message); }
 // `new String(x)`
+/** Thrown where type arguments have too many levels (`not_too_deep`). */
+function __tooDeep(): Error { return new TypeError("the type arguments of this call have too many levels"); }
 function __notThere(name: string): any { throw new TypeError(name + " is not a function"); }
 function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
 function __noWrapper(name: string, x?: unknown): any { throw new TypeError("objects of the class " + name + " are not supported here"); }
@@ -4929,7 +4932,7 @@ function __settled_one<T>(p: __Awaited): PromiseSettledResult<T> {
 }
 class AggregateError extends Error {
   errors: unknown[];
-  constructor(errors: unknown[], message?: string) { super(message); this.name = "AggregateError"; this.errors = errors; }
+  constructor(errors: Iterable<unknown>, message?: string, options?: { cause?: unknown }) { super(message, options); this.name = "AggregateError"; this.errors = [...errors]; }
 }
 function __Promise_any<T>(ps: __Awaited[]): Promise<T> {
   const out = new Promise<T>();

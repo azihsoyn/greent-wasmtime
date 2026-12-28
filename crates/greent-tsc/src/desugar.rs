@@ -272,9 +272,9 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
             }))
         }
         ast::Expr::Arrow(a) => match (&a.return_type, &*a.body) {
-            (Some(ret), _) => fn_type(a.params.iter(), &ret.type_ann, span),
+            (Some(ret), _) => with_type_params(fn_type(a.params.iter(), &ret.type_ann, span), &a.type_params),
             (None, ast::ArrowFunctionBody::FunctionBody(b)) if !a.is_async && !a.is_generator && !returns_value(&b.stmts) => {
-                fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span)
+                with_type_params(fn_type(a.params.iter(), &keyword(K::TsVoidKeyword, span), span), &a.type_params)
             }
             _ => None,
         },
@@ -286,7 +286,16 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
 fn shown_function(e: &ast::Expr) -> Option<ast::TsType> {
     let ast::Expr::Fn(f) = e else { return None };
     let ret = f.function.return_type.as_ref()?;
-    fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span)
+    with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &ret.type_ann, f.function.span), &f.function.type_params)
+}
+
+/// `<T>(a: A) => R` for `(a: A) => R` and the `<T>` of a function.
+fn with_type_params(t: Option<ast::TsType>, params: &Option<Box<ast::TsTypeParamDecl>>) -> Option<ast::TsType> {
+    let mut t = t?;
+    if let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) = &mut t {
+        f.type_params = params.clone();
+    }
+    Some(t)
 }
 
 /// The type of a value that a function in it can use by its own name.
@@ -627,7 +636,7 @@ impl File {
         for (f, at) in fns.into_iter().zip(at) {
             let span = f.ident.span;
             let ret = f.function.return_type.as_ref();
-            let t = ret.and_then(|r| fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span));
+            let t = ret.and_then(|r| with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span), &f.function.type_params));
             let value = ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function });
             match t {
                 Some(t) => {

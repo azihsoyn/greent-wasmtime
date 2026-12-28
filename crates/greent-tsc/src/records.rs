@@ -1481,8 +1481,11 @@ impl<'a> Compiler<'a> {
         if let ast::Expr::Member(m) = strip(&u.arg) {
             // `delete o[k]`, where none of the fields need be there.
             if let Some(c) = self.by_key(func, m)? {
-                if self.classes[c].fields.iter().all(|f| self.takes_undefined(f.1)) {
-                    self.classes[c].fields.iter().for_each(|f| self.may_be_left_out(c, &f.0));
+                // Those that the key can name.
+                let texts = if let ast::MemberProp::Computed(k) = &m.prop { self.key_texts(&k.expr) } else { Vec::new() };
+                let named: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| texts.is_empty() || texts.iter().any(|t| t[1..] == f.0)).collect();
+                if !named.is_empty() && named.iter().all(|f| self.takes_undefined(f.1)) {
+                    named.iter().for_each(|f| self.may_be_left_out(c, &f.0));
                     self.store_by_key(func, m, c, None, &ident("undefined", m.span), false)?;
                     func.emit("i32.const 1");
                     return Ok(Ty::Bool);
@@ -1493,10 +1496,10 @@ impl<'a> Compiler<'a> {
                 return self.accessor(func, u.span, ty, "__remove", vec![arg(key)]);
             }
             // `delete o.x`, where `x` need not be there.
-            if let (Ty::Obj(c), ast::MemberProp::Ident(p), false) = (ty, &m.prop, self.in_javascript) {
-                if self.field(c, &p.sym).is_some_and(|f| self.takes_undefined(f.1)) {
+            if let (Ty::Obj(c), Some(name), false) = (ty, super::objects::field_name(&m.prop), self.in_javascript) {
+                if self.field(c, &name).is_some_and(|f| self.takes_undefined(f.1)) {
                     func.emit("drop");
-                    self.may_be_left_out(c, &p.sym);
+                    self.may_be_left_out(c, &name);
                     let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m.clone()));
                     let right = Box::new(ident("undefined", m.span));
                     self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false)?;
@@ -1740,7 +1743,10 @@ impl<'a> Compiler<'a> {
             let mut props = vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(own)))];
             for f in from {
                 match strip(&f.expr) {
-                    ast::Expr::Object(o) => props.extend(o.props.iter().cloned()),
+                    // What a getter gives now is the value.
+                    ast::Expr::Object(o) if !o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::Method(m) if super::objects::prop_name(&m.key).is_some_and(|n| n.starts_with("get.") || n.starts_with("set."))))) => {
+                        props.extend(o.props.iter().cloned());
+                    }
                     e => props.push(ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: c.span, expr: Box::new(e.clone()) })),
                 }
             }

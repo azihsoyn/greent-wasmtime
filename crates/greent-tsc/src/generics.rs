@@ -8,7 +8,7 @@
 //! (`Spec::class_instances`). Instances of generic methods are too: each is
 //! one more method of its class, which subclasses inherit and override.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
@@ -20,6 +20,13 @@ use super::{Compiler, Func, R, Sig, Ty};
 /// More instances of generic classes than this are taken for a class that
 /// names ever larger instances of itself.
 pub(super) const MAX_CLASS_INSTANCES: usize = 500;
+
+/// How many levels type arguments have at most where those of a program would
+/// have more and more (`Compiler::not_too_deep`).
+const KEPT: usize = 2;
+
+/// How many levels say that they are more and more.
+const DEEP: usize = 5;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
@@ -35,6 +42,64 @@ pub(super) enum TyKey {
     /// A function, and what it tells of its argument (`Sig::tells`).
     Tells(Box<TyKey>, Box<TyKey>),
     Union(Vec<TyKey>),
+}
+
+/// The generic declarations of a program, and the names in each.
+#[derive(Default)]
+struct Declared(Vec<(String, BTreeSet<String>, Span)>);
+
+impl Declared {
+    fn add<N: VisitWith<super::generic_members::Used>>(&mut self, name: &str, types: bool, span: Span, n: &N) {
+        if types {
+            let mut used = super::generic_members::Used::default();
+            n.visit_with(&mut used);
+            self.0.push((name.to_string(), used.0, span));
+        }
+    }
+}
+
+impl Visit for Declared {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.add(&f.ident.sym, f.function.type_params.is_some(), f.function.span, f);
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.add(&c.ident.sym, c.class.type_params.is_some(), c.class.span, c);
+        c.visit_children_with(self);
+    }
+    fn visit_ts_interface_decl(&mut self, i: &ast::TsInterfaceDecl) {
+        self.add(&i.id.sym, i.type_params.is_some(), i.span, i);
+    }
+    fn visit_ts_type_alias_decl(&mut self, a: &ast::TsTypeAliasDecl) {
+        self.add(&a.id.sym, a.type_params.is_some(), a.span, a);
+    }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        self.add(&super::generic_members::type_of(a.span), a.type_params.is_some(), a.span, a);
+        a.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        self.add(&super::generic_members::type_of(f.function.span), f.function.type_params.is_some(), f.function.span, f);
+        f.visit_children_with(self);
+    }
+}
+
+/// Adds the generic declarations of `module` that name one of `all`: the types
+/// of both have to agree.
+pub(super) fn with_users(module: &ast::Module, all: &mut BTreeSet<String>, library: &dyn Fn(Span) -> bool) {
+    let mut declared = Declared::default();
+    module.visit_with(&mut declared);
+    declared.0.retain(|d| !library(d.2));
+    loop {
+        let before = all.len();
+        for (name, used, _) in &declared.0 {
+            if !all.contains(name) && used.iter().any(|u| all.contains(u)) {
+                all.insert(name.clone());
+            }
+        }
+        if all.len() == before {
+            return;
+        }
+    }
 }
 
 /// What compiling an argument only to learn its type leaves behind, to be
@@ -273,8 +338,105 @@ impl<'a> Compiler<'a> {
                 *t = Ty::Undef;
             }
         }
+        self.not_too_deep(&i.sym, &mut args);
+        // `buffer(): Obs<T[]>; pairs(): Obs<[T, T]>` makes many before they
+        // are that deep.
+        if !self.spec.shallow.contains(&*i.sym) && args.iter().any(|t| self.depth(*t, DEEP + 1) > DEEP) && self.class_instances.keys().filter(|k| k.0 == *i.sym).count() > 40 {
+            self.note_deep();
+        }
         let key = (i.sym.to_string(), args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         self.instance_with(i.span, &format!("`{}`", i.sym), key)
+    }
+
+    /// `many(): Parser<T[]>` in a `Parser<T>` needs a `Parser<T[]>`, that a
+    /// `Parser<T[][]>`, and so on. The arguments of what a program has such
+    /// types of are `unknown` if they have more than a few levels.
+    pub(super) fn not_too_deep(&self, of: &str, args: &mut [Ty]) {
+        const MOST: usize = 8;
+        let cut = self.spec.shallow.contains(of);
+        for t in args {
+            if cut && self.depth(*t, KEPT + 1) > KEPT {
+                *t = self.unknown();
+            } else if !cut && self.depth(*t, MOST + 1) > MOST && !self.of_library(of) {
+                self.too_deep.borrow_mut().insert(of.to_string());
+                self.note_deep();
+            }
+        }
+    }
+
+    /// Notes the generic classes and functions of the program that have
+    /// instances with deep type arguments.
+    fn note_deep(&self) {
+        let classes = self.class_instances.keys().map(|(n, args)| (n, args.iter().map(|k| self.key_ty(k)).collect::<Vec<_>>()));
+        let functions = self.instances.iter().map(|(n, args)| (n, args.clone()));
+        let mut all = self.too_deep.borrow_mut();
+        for (name, args) in classes.chain(functions) {
+            if !all.contains(name) && !name.starts_with('{') && args.iter().any(|t| self.depth(*t, DEEP + 1) > DEEP) && !self.of_library(name) {
+                all.insert(name.clone());
+            }
+        }
+    }
+
+    /// Whether the generic class, object type or function `name` is one of the
+    /// library.
+    fn of_library(&self, name: &str) -> bool {
+        let span = match (self.generic_classes.get(name), self.aliases.get(name), self.generics.get(name)) {
+            (Some(c), ..) => c.span,
+            (_, Some(a), _) => a.span,
+            (.., Some(f)) => f.span,
+            _ => return name.starts_with("__"),
+        };
+        (self.at)(span).starts_with("library.ts:")
+    }
+
+    /// For `deepest`: whether the instance of `name` with these type arguments
+    /// can call something that would be too deep, or was that itself.
+    pub(super) fn at_the_deepest(&self, name: &str, args: &[Ty]) -> bool {
+        self.spec.shallow.contains(name) && args.iter().any(|t| self.is_unknown(*t) || self.depth(*t, KEPT) == KEPT)
+    }
+
+    /// The name of class or object type `c` without its type arguments.
+    pub(super) fn generic_name(&self, c: usize) -> String {
+        self.classes[c].generic.as_ref().map_or_else(|| self.classes[c].name.clone(), |g| g.0.clone())
+    }
+
+    pub(super) fn class_is_deepest(&self, c: usize) -> bool {
+        self.classes[c].generic.as_ref().is_some_and(|(name, args)| self.at_the_deepest(name, args))
+    }
+
+    /// How many types there are around the innermost one in `ty`, up to `most`.
+    fn depth(&self, ty: Ty, most: usize) -> usize {
+        self.depth_in(ty, most, &mut Vec::new())
+    }
+
+    /// The same inside of the classes `around`: one that has itself again adds
+    /// nothing.
+    fn depth_in(&self, ty: Ty, most: usize, around: &mut Vec<usize>) -> usize {
+        if most == 0 {
+            return 0;
+        }
+        match ty {
+            Ty::Arr(a) => 1 + self.depth_in(self.elem(a), most - 1, around),
+            Ty::Union(u) if !self.is_unknown(ty) => self.members(u).into_iter().map(|t| self.depth_in(t, most, around)).max().unwrap_or(0),
+            Ty::Fn(f) => {
+                let sig = self.sig_of(f);
+                1 + sig.params.into_iter().chain([sig.ret]).map(|t| self.depth_in(t, most - 1, around)).max().unwrap_or(0)
+            }
+            Ty::Obj(c) if !around.contains(&c) => {
+                let mut inner: Vec<Ty> = self.classes[c].env.iter().filter(|(k, _)| *k != "this").map(|e| *e.1).collect();
+                if let (true, Some(Object::Shape(members))) = (inner.is_empty(), &self.classes[c].object) {
+                    inner.extend(members.iter().map(|m| m.ty));
+                }
+                if inner.is_empty() {
+                    return 0;
+                }
+                around.push(c);
+                let deepest = inner.into_iter().map(|t| self.depth_in(t, most - 1, around)).max().unwrap_or(0);
+                around.pop();
+                1 + deepest
+            }
+            _ => 0,
+        }
     }
 
     /// Whether generic class `name` or one that it extends has a field of the
@@ -294,7 +456,9 @@ impl<'a> Compiler<'a> {
         if let Some(&c) = self.class_instances.get(&key) {
             return Ok(self.taken_as(c));
         }
-        if self.class_instances.len() >= MAX_CLASS_INSTANCES {
+        if self.class_instances.len() >= MAX_CLASS_INSTANCES * if self.spec.shallow.is_empty() { 1 } else { 4 } {
+            // With types that are less deep there may be fewer.
+            self.note_deep();
             return self.err(span, format!("{what} needs more than {MAX_CLASS_INSTANCES} instances of generic classes"));
         }
         let mut new = self.new_instances.borrow_mut();
@@ -319,6 +483,20 @@ impl<'a> Compiler<'a> {
             let Some(Ty::Obj(h)) = hint else { unreachable!() };
             let env = self.heir_env(decl, (&name, &given), h);
             if let Some(args) = tps.iter().map(|p| env.get(p).copied()).collect::<Option<Vec<Ty>>>().filter(|a| !a.is_empty()) {
+                // `new Opt(this)` where a `Parser<T | null>` is expected, of an
+                // `Opt<T> extends Parser<T | null>`: a `T` can have the `null`.
+                let types: Vec<&ast::TsType> = decl.super_type_params.iter().flat_map(|a| &a.params).map(|t| super::strip_ts(t)).collect();
+                if types.iter().any(|t| matches!(t, ast::TsType::TsUnionOrIntersectionType(_))) && !self.in_javascript {
+                    let own = self.infer_ctor(func, decl, n.args.as_deref().unwrap_or(&[])).unwrap_or_default();
+                    let own: Option<Vec<Ty>> = tps.iter().map(|p| own.get(p).copied().filter(|t| *t != Ty::Null)).collect();
+                    if let Some(own) = own.filter(|own| *own != args) {
+                        let env = tps.iter().cloned().zip(own.iter().copied()).collect();
+                        let same = self.with_types(env, HashMap::new(), || types.iter().zip(&given).all(|(t, want)| self.ty(t).is_ok_and(|t| t == *want)));
+                        if same {
+                            return self.class_instance(c, own);
+                        }
+                    }
+                }
                 return self.class_instance(c, args);
             }
         }
@@ -455,7 +633,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// The same for the instance with these type arguments.
-    pub(super) fn instance_for(&mut self, name: &str, args: Vec<Ty>) -> R<String> {
+    pub(super) fn instance_for(&mut self, name: &str, mut args: Vec<Ty>) -> R<String> {
+        self.not_too_deep(name, &mut args);
         let f: &'a ast::Function = self.generics[name];
         let env = Self::type_params(f).into_iter().zip(args.iter().copied()).collect();
         let key = (name.to_string(), args);
@@ -476,7 +655,10 @@ impl<'a> Compiler<'a> {
         if self.fns[&inst].infer {
             let env = Self::type_params(f).into_iter().zip(self.instances[idx].1.iter().copied()).collect();
             self.type_env.borrow_mut().push(env);
+            let now = self.at_the_deepest(name, &self.instances[idx].1);
+            let deepest = std::mem::replace(&mut self.deepest, now);
             let r = self.infer_fn(&inst, f);
+            self.deepest = deepest;
             self.type_env.borrow_mut().pop();
             r?;
         }
@@ -543,7 +725,10 @@ impl<'a> Compiler<'a> {
                 self.bind_functions(func, (&f.type_params, &pats), &c.args, &tps, &mut env);
             }
             let before = env.clone();
-            if let Err(e) = self.infer(func, &pats, &c.args, &tps, &mut env) {
+            let outer = std::mem::replace(&mut self.inferred, f.type_params.clone());
+            let inferred = self.infer(func, &pats, &c.args, &tps, &mut env);
+            self.inferred = outer;
+            if let Err(e) = inferred {
                 // `xs.sort(by((x) => x.v))`: the type of `x` comes from what
                 // `sort` takes.
                 let (Some(h), Some(ret), false) = (hint, &shown, self.in_javascript) else { return Err(e) };
@@ -725,9 +910,17 @@ impl<'a> Compiler<'a> {
     /// name for the names of theirs.
     pub(super) fn names_fit(&self, of: Option<&ast::TsTypeParamDecl>, env: &HashMap<String, Ty>) -> bool {
         of.into_iter().flat_map(|d| &d.params).all(|p| {
-            let (Some(c), Some(Ty::Lit(i))) = (&p.constraint, env.get(&*p.name.sym)) else { return true };
+            let (Some(c), Some(&given)) = (&p.constraint, env.get(&*p.name.sym)) else { return true };
+            let never = matches!(given, Ty::Num | Ty::Int | Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_));
+            if !never && !matches!(given, Ty::Lit(_)) {
+                return true;
+            }
             let names = self.with_types(env.clone(), Default::default(), || self.literals(c, 0));
-            names.is_empty() || names.contains(&format!("s{}", self.texts.borrow()[*i]))
+            match given {
+                Ty::Lit(i) => names.is_empty() || names.contains(&format!("s{}", self.texts.borrow()[i])),
+                // An `{ n: number }` where names are asked for.
+                _ => names.is_empty() || !names.iter().all(|n| n.starts_with('s')),
+            }
         })
     }
 
@@ -761,7 +954,8 @@ impl<'a> Compiler<'a> {
             return Ok(name);
         };
         let f = self.method_decl(def, &name).expect("declares it");
-        let args = self.type_args(func, c, f, &name, m.span, self.classes[def].env.clone())?;
+        let mut args = self.type_args(func, c, f, &name, m.span, self.classes[def].env.clone())?;
+        self.not_too_deep(&self.generic_name(root), &mut args);
         let key = (self.classes[root].name.clone(), name, args.iter().map(|t| self.ty_key(*t)).collect::<Vec<_>>());
         if let Some(i) = self.spec.method_instances.iter().position(|k| *k == key) {
             let name = format!("{}__g{i}", key.1);
@@ -1112,16 +1306,16 @@ impl<'a> Compiler<'a> {
     fn infer_object(&mut self, func: &mut Func, ts: &ast::TsType, o: &ast::ObjectLit, tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         // The members, and for `Visitor<R>`, its type parameters and arguments.
         let mapped = mapped_over(ts);
-        let (members, given): (&[ast::TsTypeElement], Vec<(String, &ast::TsType)>) = match super::strip_ts(ts) {
-            _ if mapped.is_some() => (&[], Vec::new()),
-            ast::TsType::TsTypeLit(l) => (&l.members, Vec::new()),
+        let (members, given, types): (&[ast::TsTypeElement], Vec<(String, &ast::TsType)>, Option<&Option<Box<ast::TsTypeParamDecl>>>) = match super::strip_ts(ts) {
+            _ if mapped.is_some() => (&[], Vec::new(), None),
+            ast::TsType::TsTypeLit(l) => (&l.members, Vec::new(), None),
             ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: Some(ta), .. }) => {
                 let (params, members) = match (self.generic_objects.get(&*i.sym), self.aliases.get(&*i.sym).map(|a| (&a.type_params, super::strip_ts(&a.type_ann)))) {
                     (Some(d), _) => (d.type_params, d.members),
                     (None, Some((params, ast::TsType::TsTypeLit(l)))) => (params, &l.members[..]),
                     _ => return Ok(()),
                 };
-                (members, Self::type_param_names(params).into_iter().zip(ta.params.iter().map(|t| &**t)).collect())
+                (members, Self::type_param_names(params).into_iter().zip(ta.params.iter().map(|t| &**t)).collect(), Some(params))
             }
             _ => return Ok(()),
         };
@@ -1156,6 +1350,9 @@ impl<'a> Compiler<'a> {
         }
         let pats: Vec<&ast::Pat> = pats.iter().collect();
         if given.is_empty() {
+            if let (Some(types), false) = (self.inferred.clone(), self.in_javascript) {
+                self.bind_functions(func, (&Some(types), &pats), &args, tps, env);
+            }
             return self.infer(func, &pats, &args, tps, env);
         }
         // What is known of the type parameters that the arguments name.
@@ -1169,6 +1366,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let names: Vec<String> = given.iter().map(|g| g.0.clone()).collect();
+        if let (Some(types), false) = (types, self.in_javascript) {
+            self.bind_functions(func, (types, &pats), &args, &names, &mut inner);
+        }
         self.infer(func, &pats, &args, &names, &mut inner)?;
         for (name, t) in given {
             if let Some(got) = inner.get(&name) {
@@ -1640,9 +1840,11 @@ impl<'a> Compiler<'a> {
             let (name, args) = self.instances[*i].clone();
             let inst = self.instance_name(*i);
             let f: &'a ast::Function = self.generics[&*name];
+            self.deepest = self.at_the_deepest(&name, &args);
             let env: HashMap<String, Ty> = Self::type_params(f).into_iter().zip(args).collect();
             self.type_env.borrow_mut().push(env);
             let code = self.compile_fn(&inst, f);
+            self.deepest = false;
             self.type_env.borrow_mut().pop();
             out.push_str(&code?);
             *i += 1;

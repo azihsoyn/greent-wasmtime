@@ -1,6 +1,7 @@
 //! `const u = {} as User; u.id = 1;`: an object whose fields come after it. A
 //! field that is not there yet keeps its type. A number is the NaN that stands
-//! for `undefined` (`opt.rs`), a boolean is 2, and anything else is `null`. Only
+//! for `undefined` (`opt.rs`), a boolean is 2, one of several types is `undefined`, and anything else is
+//! `null`. Only
 //! the types that a program begins like that pay for the tests
 //! (`Spec::begun`).
 use std::collections::HashSet;
@@ -148,6 +149,7 @@ impl Compiler<'_> {
             // One that can be `null` gets a type that has both
             // (`declare_object_fields`).
             Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => func.emit("ref.null none"),
+            Ty::Union(_) => func.emit("global.get $undef"),
             _ => return false,
         }
         self.begun.borrow_mut().insert((self.classes[id].name.clone(), name));

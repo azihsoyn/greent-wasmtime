@@ -711,10 +711,17 @@ impl<'a> Compiler<'a> {
                     ast::Expr::Fn(f) => f.function.type_params = None,
                     _ => unreachable!("as `own_params` says"),
                 }
+                let now = self.deepest || self.value_is_deepest(&e, &env);
+                let deepest = std::mem::replace(&mut self.deepest, now);
                 self.type_env.borrow_mut().push(env);
+                self.key_closure(&mut e);
                 let done = self.found_result(func, &e, f).and_then(|()| self.closure(func, &e, hint));
+                self.deepest = deepest;
                 self.type_env.borrow_mut().pop();
                 return done;
+            }
+            if !self.hint_params_only && self.gives_named(e) {
+                self.found_result(func, e, f)?;
             }
             if let Some(fixed) = self.passed_on(e, f) {
                 return self.closure(func, &fixed, hint);

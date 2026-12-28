@@ -177,6 +177,8 @@ impl Visit for Find {
             let is = match (init.and_then(|e| self.list(e)), init.map(strip)) {
                 (Some(l), _) => Key::List(l),
                 (None, Some(e @ ast::Expr::Cond(_))) => either(e).map_or(Key::Unknown, Key::Texts),
+                (None, Some(ast::Expr::TsConstAssertion(a))) => either(&a.expr).map_or(Key::Unknown, Key::Texts),
+                (None, Some(e @ ast::Expr::Lit(ast::Lit::Str(_)))) if matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none()) => either(e).map_or(Key::Unknown, Key::Texts),
                 _ => Key::Unknown,
             };
             self.declare(&d.name, is);
@@ -224,7 +226,7 @@ impl Visit for Find {
 
 impl super::Compiler<'_> {
     /// The literals that key `e` can be; none if that is not known.
-    fn key_texts(&self, e: &ast::Expr) -> Vec<String> {
+    pub(super) fn key_texts(&self, e: &ast::Expr) -> Vec<String> {
         match strip(e) {
             ast::Expr::Ident(i) if !self.in_javascript => match self.keys.get(&i.span.lo.0) {
                 Some(Key::Type(t)) => self.literals(t, 0),

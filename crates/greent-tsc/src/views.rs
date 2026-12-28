@@ -433,7 +433,7 @@ impl<'a> Compiler<'a> {
         out.push_str("(func $v_text (param $v eqref) (result eqref)\n(local $id i32)\n");
         out.push_str(id);
         out.push_str(OBJECT);
-        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.classes[c].methods.get("toString") {
+        Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match self.made_method(c, "toString") {
             Some((sig, d)) if sig.params.is_empty() && sig.ret != Ty::Void => {
                 let to = unions::to_union_code(sig.ret).replace('\n', " ");
                 format!("(return (call $m_{}_toString (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
@@ -453,7 +453,7 @@ impl<'a> Compiler<'a> {
         }
 
         for (f, method) in [("$v_json", "toJSON"), ("$v_items", "__items")] {
-            let of = |c: usize| self.classes[c].methods.get(method).filter(|(sig, _)| sig.params.is_empty() && sig.ret != Ty::Void);
+            let of = |c: usize| self.made_method(c, method).filter(|(sig, _)| sig.params.is_empty() && sig.ret != Ty::Void);
             let _ = writeln!(out, "(func {f} (param $v eqref) (result eqref)\n(local $id i32)");
             if (0..count).any(|c| of(c).is_some()) {
                 out.push_str(id);
@@ -479,13 +479,19 @@ impl<'a> Compiler<'a> {
     }
 
     /// What `structuredClone` is made of.
+    /// Method `name` of class `c`, if it is not an abstract one: that has no
+    /// code, and no object is a `c` itself.
+    fn made_method(&self, c: usize, name: &str) -> Option<&(super::Sig, usize)> {
+        self.classes[c].methods.get(name).filter(|(_, d)| self.method_decl(*d, name).is_none_or(|f| f.body.is_some()))
+    }
+
     /// `$v_primitive` and `$v_tag`, for typed code; see `primitives.rs`.
     fn primitive_funcs(&mut self, out: &mut String, count: usize, id: &str) {
         use super::primitives::{HINTS, TAG, TO_PRIMITIVE};
         // The method or function `name` of class `c`, given `$v` and `arg`.
         let call = |this: &Self, c: usize, name: &str, arg: &str| -> Option<String> {
             let n = this.cname(c);
-            let (code, sig) = if let Some((sig, d)) = this.classes[c].methods.get(name) {
+            let (code, sig) = if let Some((sig, d)) = this.made_method(c, name) {
                 let given = if sig.params.is_empty() { "" } else { arg };
                 (format!("(call $m_{}_{name} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, this.cname(*d)), sig.clone())
             } else {

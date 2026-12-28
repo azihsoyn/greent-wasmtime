@@ -312,6 +312,27 @@ impl<'a> Compiler<'a> {
         if self.assignable(want, got) {
             return Ok(None);
         }
+        // `number[]` as an `Iterable<unknown>`: first one of numbers.
+        if let (Ty::Arr(k), false, true) = (got, iterator || self.in_javascript, self.is_unknown(item)) {
+            let own = match self.elem(k) {
+                Ty::Int => Ty::Num,
+                t => t,
+            };
+            // `[e]` in `catch (e)`: the type of `e` has every class, also the
+            // one that this would make, so it would make another each time.
+            if matches!(own, Ty::Union(u) if self.members(u).len() > 8) && own != item {
+                let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__array_unknowns", vec![x], &[own]))?;
+                return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
+            }
+            if own != item {
+                let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__array_iterable", vec![x], &[own]))?;
+                return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
+            }
+        }
+        if got == Ty::Str && !iterator && !self.in_javascript && self.is_unknown(item) {
+            let made = self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__str_iterable", vec![x], &[Ty::Str]))?;
+            return self.to_iteration(func, span, want, made).map(|t| t.or(Some(made)));
+        }
         let name = match got {
             Ty::Arr(_) if !iterator => "__array_iterable",
             Ty::Str if !iterator => "__str_iterable",

@@ -353,6 +353,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             postponed: None,
             skipped: 0,
             unlearned: Cell::new(false),
+            too_deep: RefCell::default(),
+            deepest: false,
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             constants: HashSet::new(),
@@ -361,6 +363,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             top_groups: Vec::new(),
             steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
             last_casts: last_uses::last_casts(module),
+            inferred: None,
             queried: queries::queried(module),
             empties: empties::types(module),
             stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
@@ -419,10 +422,22 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         let out = c.postponed.take().map_or(out, Err);
         let out = c.find_types(out);
         spec.numbers = c.spec.numbers.clone();
+        let mut too_deep = c.too_deep.take();
+        generics::with_users(module, &mut too_deep, &|s| at(s).starts_with("library.ts:"));
+        if !too_deep.is_subset(&spec.shallow) {
+            let shallow = spec.shallow.union(&too_deep).cloned().collect();
+            spec = Spec { copies: spec.copies, shallow, ..Spec::default() };
+            continue;
+        }
         // Another function of the library may need classes that were left out.
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__") && !n.starts_with("__uncaught"));
         c.spec.library.extend(called.cloned());
         c.spec.library.extend(c.wanted.take());
+        // Or the library names a class of its own that was left out.
+        if let Err(e) = &out {
+            let name = e.to_string().split_once('`').and_then(|(_, m)| m.strip_suffix("` is not a type").map(str::to_string));
+            c.spec.library.extend(name.filter(|n| n.starts_with("__") && !n.contains('%')));
+        }
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
             continue;
@@ -551,7 +566,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // Or that an object of another type is taken as it is where an
         // `unknown` becomes a `T`: then it is copied.
         if out.is_err() && !spec.copies && c.spec.flows.contains(&objects::shared()) {
-            spec = Spec { copies: true, ..Spec::default() };
+            spec = Spec { copies: true, shallow: spec.shallow.clone(), ..Spec::default() };
             continue;
         }
         let out = out?;
@@ -617,6 +632,9 @@ struct Spec {
     changing: BTreeSet<String>,
     /// `u as Point` of an `unknown` copies an object of another type.
     copies: bool,
+    /// The generic classes and functions of which type arguments that are too
+    /// deep are `unknown` (`Compiler::not_too_deep`).
+    shallow: BTreeSet<String>,
     made: BTreeSet<String>,
     /// Object types that are taken as another one (`merged.rs`).
     merged: BTreeMap<String, String>,
@@ -731,6 +749,8 @@ struct Compiler<'a> {
     steady: HashSet<u32>,
     /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
     last_casts: HashSet<u32>,
+    /// The type parameters of the function whose type arguments are found.
+    inferred: Option<Box<ast::TsTypeParamDecl>>,
     /// The variables that a `typeof x` in a type names.
     queried: HashSet<String>,
     /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
@@ -841,6 +861,12 @@ struct Compiler<'a> {
     /// Whether a type that is learned elsewhere (`captures.rs`) was asked for
     /// before it was known. Errors are put off then, too.
     unlearned: Cell<bool>,
+    /// Those of which this compile has instances with type arguments that only
+    /// a type which grows without end has.
+    too_deep: RefCell<BTreeSet<String>>,
+    /// Whether an instance of one of `Spec::shallow` is compiled whose type
+    /// arguments are as deep as they may be, or were deeper.
+    deepest: bool,
     new_methods: RefCell<Vec<(String, String, Vec<TyKey>)>>,
     /// The declaration that object types have as classes, those with type
     /// parameters, and the type aliases that are not object types.
@@ -2262,11 +2288,29 @@ impl<'a> Compiler<'a> {
     fn stmt(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
         let before = self.enter(s.span());
         let scopes = func.scopes.len();
+        let start = (func.code.len(), func.labels.len(), func.finally.len(), func.loops.len(), func.bounds.len(), func.each_of.len());
         func.dead = false;
         // What a read in the statement before was asked for ends there.
         func.missing = records::Missing::Trap;
         let mut r = self.with_queried(func, |this, func| this.stmt_in(func, s));
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
+        // A function for types that nothing may ever have.
+        if r.is_err() && !self.in_javascript && self.deepest {
+            func.code.truncate(start.0);
+            func.labels.truncate(start.1);
+            func.finally.truncate(start.2);
+            func.scopes.truncate(scopes);
+            func.loops.truncate(start.3);
+            func.bounds.truncate(start.4);
+            func.each_of.truncate(start.5);
+            let error = Box::new(ast::Expr::Call(ast::CallExpr {
+                span: s.span(),
+                callee: ast::Callee::Expr(Box::new(records::ident("__tooDeep", s.span()))),
+                ..Default::default()
+            }));
+            r = self.throw(func, &ast::ThrowStmt { span: s.span(), arg: error });
+            func.dead = true;
+        }
         if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled() && !self.unlearned.get(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             self.skipped += 1;
@@ -5625,10 +5669,8 @@ mod tests {
         ok("class A { m<T>(): void {} } new A().m();");
         ok("class A { m<T>(x: T | null): void {} } new A().m(null);");
         fails("class A { m<T>(x: T): T { return x; } } new A().m<number, string>(1);", "`m` takes 1 type argument");
-        fails(
-            "class B<T> { v: T; constructor(v: T) { this.v = v; } } class A { m<T>(x: T): void { this.m(new B<T>(x)); } } new A().m(1);",
-            "more than 500 instances",
-        );
+        // Each call needs a larger instance (`Compiler::not_too_deep`).
+        ok("class B<T> { v: T; constructor(v: T) { this.v = v; } } class A { m<T>(x: T): void { this.m(new B<T>(x)); } } new A().m(1);");
         fails("class A { m(): void { super.m(); } }", "`super` outside a subclass");
         fails(
             "abstract class A { abstract m(): void; } class B extends A { m(): void { super.m(); } }",
@@ -5708,8 +5750,8 @@ mod tests {
         fails("class A { x: number = 0; }\nlet a = new A<number>();", "`A` takes no type arguments");
         // As nothing can say what `T` is, it is `unknown`.
         fails("class L<T> { v: T[] = []; }\nlet a = new L(); let s: string = a;", "expected string, found L<unknown>");
-        // Every instance names a larger one.
-        fails("class G<T> { g: G<G<T>> | null = null; }\nlet a = new G<number>();", "more than 500 instances");
+        // Every instance names a larger one: a few levels down, it is `unknown`.
+        ok("class G<T> { g: G<G<T>> | null = null; }\nlet a = new G<number>();");
     }
 
     #[test]
