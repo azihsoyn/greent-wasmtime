@@ -717,11 +717,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `write(chunk: Buffer)` for a `write(chunk: any)`: an argument that is
+    /// something else throws or traps.
+    fn from_unknown(&self, want: Ty, got: Ty) -> bool {
+        !self.in_javascript && self.is_unknown(got) && !self.is_unknown(want) && want != Ty::Void
+    }
+
     /// Whether a method like `sig` can be called where one like `old` is
     /// expected: it can take more and give less, and have more parameters if
     /// they are optional. `dispatcher` converts the values.
     fn stands_for(&self, sig: &super::Sig, old: &super::Sig) -> bool {
-        let takes = |(i, t): (usize, &Ty)| old.params.get(i).map_or(self.takes_undefined(*t), |o| self.assignable(*t, *o));
+        let takes = |(i, t): (usize, &Ty)| old.params.get(i).map_or(self.takes_undefined(*t), |o| self.assignable(*t, *o) || self.from_unknown(*t, *o));
         !sig.rest && !old.rest && !old.infer && sig.params.iter().enumerate().all(takes) && (old.ret == sig.ret || old.ret == Ty::Void || (sig.ret != Ty::Void && self.assignable(old.ret, sig.ret)))
     }
 
@@ -1618,7 +1624,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let ret = if sigs.iter().any(|s| s.ret == Ty::Void) { Ty::Void } else { sigs.iter().map(|s| s.ret).reduce(|a, b| self.joined(a, b))? };
-        let to = self.fn_type(super::Sig { params: longest.params.clone(), ret, rest: false, infer: false, tells: None });
+        let to = self.fn_type(super::Sig { params: longest.params.clone(), ret, rest: false, infer: false, this: false, tells: None });
         all.iter().all(|t| self.assignable(to, *t)).then_some(to)
     }
 
@@ -2716,6 +2722,17 @@ local.set $x
             let Ty::Fn(f) = ty else {
                 return self.err(p.span, format!("{} cannot be called", self.tn(ty)));
             };
+            if self.sig_of(f).this {
+                // `o.f(x)` as `o.f.call(o, x)`
+                return self.with_value(func, c.span, obj, |me, func, x| {
+                    let of = ast::Expr::Member(ast::MemberExpr { obj: Box::new(x.clone()), ..m.clone() });
+                    let of = ast::Expr::TsNonNull(ast::TsNonNullExpr { span: m.span, expr: Box::new(of) });
+                    let call = ast::MemberExpr { span: m.span, obj: Box::new(of), prop: ast::MemberProp::Ident(ast::IdentName::new("call".into(), p.span)) };
+                    let mut args = vec![super::records::arg(x)];
+                    args.extend(c.args.iter().cloned());
+                    me.expr(func, &ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(call))), args, ..c.clone() }))
+                });
+            }
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let name = self.method_called(func, c, cid, p)?;
@@ -2753,6 +2770,13 @@ local.set $x
             }
             _ => {
                 self.dispatch.insert((cid, name.clone()));
+                // What takes the arguments is compiled before the dispatcher.
+                for d in &defs {
+                    let own = self.classes[*d].methods.get(&name).map_or(Vec::new(), |m| m.0.params.clone());
+                    for (want, _) in own.into_iter().zip(&sig.params).filter(|(w, g)| self.from_unknown(*w, **g)) {
+                        self.take_number(want);
+                    }
+                }
                 format!("d_{}_{}", self.classes[cid].name, name)
             }
         };
@@ -2822,7 +2846,9 @@ local.set $x
                     None => _ = writeln!(s, "{}", self.undefined_of(*want)),
                     Some(got) => {
                         let _ = writeln!(s, "local.get $a{i}");
-                        if got != want {
+                        if got != want && self.from_unknown(*want, *got) {
+                            s.push_str(&self.given(*got, *want));
+                        } else if got != want {
                             self.flow(*want, *got);
                             s.push_str(&self.convert(*got, *want));
                         }

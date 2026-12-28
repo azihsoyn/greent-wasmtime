@@ -1,0 +1,20 @@
+2
+3
+2 1
+2 1
+[ 2, false ]
+3 3 1
+[ 'h', 'n' ]
+2
+2 false
+{ flags: { a: '1', b: '2', c: true }, rest: [ 'x' ] }
+3.142 6
+3
+after 2 TypeError
+[ [ 'a', 2 ], [ 'b', 1 ] ] { a: 2, b: 1 }
+2 X
+3 Y
+{ tag: 'busy', since: 5 }
+{ tag: 'err', why: 't5' }
+{ tag: 'idle' }
+{ tag: 'busy', since: 5 }

@@ -308,6 +308,12 @@ impl<'a> Compiler<'a> {
         if let Some(types) = self.last_unknown(want, got) {
             return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__async_any", vec![x], &types)).map(Some);
         }
+        // `Readable.from(xs)`, which gives `any`s, as an `AsyncIterable<string>`.
+        if let (Some(item), Ty::Obj(c), false) = (self.async_item(want), got, self.assignable(want, got)) {
+            if self.classes[c].methods.contains_key("@asyncIterator") {
+                return self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__takeAsync", vec![x], &[item])).map(Some);
+            }
+        }
         let Some((iterator, item)) = self.iteration(want) else { return Ok(None) };
         if self.assignable(want, got) {
             return Ok(None);
@@ -349,6 +355,12 @@ impl<'a> Compiler<'a> {
         let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// `T` of an `AsyncIterable<T>`.
+    pub(super) fn async_item(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Obj(c) = ty else { return None };
+        self.classes[c].generic.as_ref().filter(|g| g.0 == "AsyncIterable" && !self.in_javascript).map(|g| g.1[0])
     }
 
     /// The types `T`, `R` and `N` of an `AsyncGenerator<T, R, N>` that is

@@ -202,10 +202,11 @@ impl<'a> Compiler<'a> {
     /// The type of functions with these parameters and return type.
     pub(super) fn ts_signature(&self, list: &[ast::TsFnParam], ret: &ast::TsType) -> R<Ty> {
         let (params, rest) = self.ts_params(list)?;
+        let this = matches!(list.first(), Some(ast::TsFnParam::Ident(b)) if matches!(&*b.id.sym, "this" | "%this"));
         let first = list.first().and_then(|p| if let ast::TsFnParam::Ident(b) = p { Some(&*b.id.sym) } else { None });
         let tells = self.tells_of(ret, first)?;
         let ret = self.ty(ret)?;
-        Ok(self.fn_type(Sig { params, ret, rest, infer: false, tells }))
+        Ok(self.fn_type(Sig { params, ret, rest, infer: false, this, tells }))
     }
 
     /// The parameters of a function type, and whether the last is a rest
@@ -258,13 +259,20 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn fn_type_name(&self, i: usize) -> String {
         let sig = self.sig_of(i);
-        let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("{}p{k}: {}", if sig.rest && k + 1 == sig.params.len() { "..." } else { "" }, self.tn(*t))).collect();
+        let params: Vec<String> = sig.params.iter().enumerate().map(|(k, t)| format!("{}{}: {}", if sig.rest && k + 1 == sig.params.len() { "..." } else { "" }, if sig.this && k == 0 { "this".into() } else { format!("p{k}") }, self.tn(*t))).collect();
         format!("({}) => {}", params.join(", "), if let Some(t) = sig.tells { format!("p0 is {}", self.tn(t)) } else { self.tn(sig.ret) })
     }
 
     /// Whether a function of type `got` can be called as one of type `want`.
     pub(super) fn fn_fits(&self, want: usize, got: usize) -> bool {
-        let (want, got) = (self.sig_of(want), self.sig_of(got));
+        let (mut want, got) = (self.sig_of(want), self.sig_of(got));
+        if want.this != got.this {
+            // One that does not take it is not given it.
+            if got.this {
+                return false;
+            }
+            want.params.remove(0);
+        }
         // A rest parameter can give the others one by one.
         let one_by_one = want.rest && !got.rest;
         let last = want.params.len().saturating_sub(1);
@@ -301,7 +309,10 @@ impl<'a> Compiler<'a> {
         if !self.adapters.borrow_mut().insert((w, g)) || self.adapting.get() {
             return;
         }
-        let (want, got) = (self.sig_of(w), self.sig_of(g));
+        let (mut want, got) = (self.sig_of(w), self.sig_of(g));
+        if want.this && !got.this {
+            want.params.remove(0);
+        }
         let item = |sig: &super::Sig, i: usize| match sig.params.get(i) {
             Some(Ty::Arr(k)) if sig.rest && i + 1 == sig.params.len() => Some(self.elem(*k)),
             None if sig.rest => sig.params.last().and_then(|t| if let Ty::Arr(k) = t { Some(self.elem(*k)) } else { None }),
@@ -331,7 +342,7 @@ impl<'a> Compiler<'a> {
 
     /// `convert` in an adapter, where an `unknown` can hold something of
     /// another form, such as a `number[]` that is taken as an `unknown[]`.
-    fn given(&self, from: Ty, to: Ty) -> String {
+    pub(super) fn given(&self, from: Ty, to: Ty) -> String {
         if (self.is_unknown(from) || self.copied_instance(from, to)) && self.takes.borrow().contains(&to) {
             let mut f = Func::new("", Kind::Plain, Ty::Void);
             self.take(&mut f, to);
@@ -360,7 +371,7 @@ impl<'a> Compiler<'a> {
             };
             done.insert((w, g));
             self.note_adapted(w, g);
-            let (want, got) = (self.sig_of(w), self.sig_of(g));
+            let (mut want, got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
             let table = if self.own_properties() { "\nref.null none" } else { "" };
             let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f{table}\nstruct.new $CL)");
@@ -372,6 +383,8 @@ impl<'a> Compiler<'a> {
                 let _ = write!(out, " (result {})", self.wt(want.ret));
             }
             let _ = writeln!(out, "\n(local $f (ref null $CL))\nlocal.get $env\nstruct.get $CL 2\nref.cast (ref $CL)\nlocal.tee $f");
+            let own = (want.this && !got.this) as usize;
+            want.params.drain(..own);
             let one_by_one = want.rest && !got.rest;
             for (i, t) in got.params.iter().enumerate() {
                 if let (true, false, Ty::Arr(k)) = (got.rest && i + 1 == got.params.len(), want.rest, *t) {
@@ -380,7 +393,7 @@ impl<'a> Compiler<'a> {
                         if self.assignable(e, *p) {
                             self.flow(e, *p);
                         }
-                        let _ = write!(out, "local.get $a{j}\n{}", self.given(*p, e));
+                        let _ = write!(out, "local.get $a{}\n{}", j + own, self.given(*p, e));
                     }
                     let _ = writeln!(out, "array.new_fixed $A{k} {n}");
                     if self.grows(k) {
@@ -392,6 +405,7 @@ impl<'a> Compiler<'a> {
                     _ if one_by_one && i + 1 >= want.params.len() => {
                         // From the array of the rest parameter.
                         let r = want.params.len() - 1;
+                        let at = r + own;
                         let (j, Ty::Arr(k)) = (i - r, want.params[r]) else { unreachable!("a rest parameter is an array") };
                         let e = self.elem(k);
                         if self.assignable(*t, e) {
@@ -399,7 +413,7 @@ impl<'a> Compiler<'a> {
                         }
                         let (length, items) = if self.grows(k) { (format!("struct.get $V{k} 1"), format!("struct.get $V{k} 0\n")) } else { ("array.len".into(), String::new()) };
                         let none = if self.takes_undefined(*t) { self.undefined_of(*t) } else { "unreachable" };
-                        let _ = write!(out, "local.get $a{r}\n{length}\ni32.const {j}\ni32.gt_s\nif (result {})\nlocal.get $a{r}\n{items}i32.const {j}\narray.get $A{k}\n{}else\n{none}\nend\n", self.wt(*t), self.given(e, *t));
+                        let _ = write!(out, "local.get $a{at}\n{length}\ni32.const {j}\ni32.gt_s\nif (result {})\nlocal.get $a{at}\n{items}i32.const {j}\narray.get $A{k}\n{}else\n{none}\nend\n", self.wt(*t), self.given(e, *t));
                     }
                     Some(p) => {
                         if self.assignable(*t, *p) {
@@ -407,7 +421,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.flow_by_strings(*t, *p);
                         }
-                        let _ = write!(out, "local.get $a{i}\n{}", self.given(*p, *t));
+                        let _ = write!(out, "local.get $a{}\n{}", i + own, self.given(*p, *t));
                     }
                     None => out.push_str("global.get $undef\n"),
                 }
@@ -704,6 +718,11 @@ impl<'a> Compiler<'a> {
     /// or, where they are left out, by `hint`.
     pub(super) fn closure(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
         if let (Some(Ty::Fn(f)), false) = (hint, self.in_javascript) {
+            if self.sig_of(f).this {
+                if let Some(taking) = super::applied::taking_this(e) {
+                    return self.closure(func, &taking, hint);
+                }
+            }
             if let Some(env) = self.own_params(e, f) {
                 let mut e = e.clone();
                 match &mut e {
@@ -999,7 +1018,7 @@ impl<'a> Compiler<'a> {
             (None, _) => told,
             _ => None,
         };
-        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false, tells };
+        let sig = Sig { params: params.iter().map(|(_, t)| *t).collect(), ret, rest, infer: false, this: pats.first().is_some_and(|p| super::applied::is_this(p)), tells };
         let Ty::Fn(f) = self.fn_type(sig) else { unreachable!() };
         let first = caps.len() + this.is_some() as usize;
         let (kept, zeros) = if resumable { self.finish_resumable(&mut inner, n, first) } else { Default::default() };

@@ -1,6 +1,6 @@
 // What `process.stdin` and `fs.createReadStream` give: a file that is read in
 // parts, each when it is asked for.
-import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
 import { SystemError, taken } from "greent:sys";
 
 const BASE = 65536, PART = 65536;
@@ -21,18 +21,12 @@ function readSome(fd: number, most: number, path: string): Buffer | null {
   }
 }
 
-export class ReadStream extends EventEmitter {
+export class ReadStream extends Readable {
   fd: number;
   path: string;
   isTTY: boolean = false;
   bytesRead: number = 0;
-  readableEnded: boolean = false;
-  destroyed: boolean = false;
-  #text: boolean = false;
-  // The start of a character whose other bytes are in the next part.
-  #begun: Buffer = Buffer.alloc(0);
-  #flows: boolean = false;
-  #paused: boolean = false;
+  #over: boolean = false;
   #close: () => void;
   constructor(fd: number, path: string, close: () => void) {
     super();
@@ -42,68 +36,22 @@ export class ReadStream extends EventEmitter {
   }
   // The next part, or `null` at the end.
   part(): Buffer | null {
-    if (this.readableEnded || this.destroyed) return null;
+    if (this.#over || this.destroyed) return null;
     const got = readSome(this.fd, PART, this.path);
-    if (got === null) this.readableEnded = true;
+    if (got === null) this.#over = true;
     else this.bytesRead += got.length;
     return got;
   }
-  #shown(part: Buffer): string | Buffer {
-    if (!this.#text) return part;
-    const all = this.#begun.length === 0 ? part : Buffer.concat([this.#begun, part]);
-    let end = all.length, at = end - 1;
-    while (at >= 0 && end - at < 4 && (all[at] & 0xc0) === 0x80) at--;
-    if (at >= 0 && all[at] >= 0xc0 && end - at < (all[at] >= 0xf0 ? 4 : all[at] >= 0xe0 ? 3 : 2)) end = at;
-    this.#begun = all.subarray(end);
-    return all.toString("utf8", 0, end);
+  _read(_size: number): void {
+    __setImmediate(() => {
+      if (this.destroyed) return;
+      let part: Buffer | null = null;
+      try { part = this.part(); } catch (e) { this.destroy(e); return; }
+      this.push(part);
+    });
   }
-  setEncoding(encoding: string): this {
-    if (encoding !== "utf8" && encoding !== "utf-8") throw new TypeError("the encoding '" + encoding + "' is not supported yet");
-    this.#text = true;
-    return this;
-  }
-  on(name: string, f: (...args: any[]) => any): this {
-    super.on(name, f);
-    if (name === "data") this.resume();
-    return this;
-  }
-  resume(): this {
-    this.#paused = false;
-    if (!this.#flows) { this.#flows = true; __setImmediate(() => this.#flow()); }
-    return this;
-  }
-  pause(): this { this.#paused = true; return this; }
-  isPaused(): boolean { return this.#paused; }
-  #flow(): void {
-    this.#flows = false;
-    if (this.#paused || this.destroyed) return;
-    let part: Buffer | null = null;
-    try { part = this.part(); } catch (e) {
-      this.destroy();
-      this.emit("error", e);
-      return;
-    }
-    if (part === null) {
-      this.emit("end");
-      this.destroy();
-      return;
-    }
-    this.emit("data", this.#shown(part));
-    this.#flows = true;
-    __setImmediate(() => this.#flow());
-  }
-  destroy(): this {
-    if (this.destroyed) return this;
-    this.destroyed = true;
+  _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
     this.#close();
-    __setImmediate(() => { this.emit("close"); });
-    return this;
-  }
-  async *[Symbol.asyncIterator](): AsyncGenerator<any, void, unknown> {
-    try {
-      for (let part = this.part(); part !== null; part = this.part()) yield this.#shown(part);
-    } finally {
-      this.destroy();
-    }
+    __setImmediate(() => callback(error));
   }
 }

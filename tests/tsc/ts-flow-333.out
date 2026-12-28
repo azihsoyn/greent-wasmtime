@@ -1,0 +1,71 @@
+[ 1, 2, 3 ]
+[ 'a', 'b' ]
+[ 'A', 'B' ]
+[ '1', '2', '3' ]
+ended [ 'a', 'b', 'c', 'final' ]
+finish
+xy
+2
+4
+bad
+t:pipe r:data ta got a got ! r:data tb got b got ! r:data tc got c got ! r:end flush got end t:prefinish t:end t:finish t:unpipe t:close
+true false 4 true
+[ 'wab', 'wcd', 'drain', 'finish', 'close' ] true true
+abcd
+ef
+end
+close true
+{ n: 1 }
+true true
+whole
+w Premature close
+err boom
+closed
+done undefined
+cb write after end
+ERR_STREAM_WRITE_AFTER_END write after end
+[ 'A', 'B', 'C' ]
+[ 'a', 'bc', 'd' ]
+w x
+d r
+finish
+end
+close
+[ 20, 40 ]
+6 [ 1, 2 ]
+to stdout
+a
+error gen failed
+close
+final ab
+fin 0
+{ a: 1 }
+r 0
+r 1
+r 2
+w 0
+r 3
+w 1
+r 4
+w 2
+r 5
+w 3
+w 4
+fin
+2
+w a
+w b
+w c
+cb full
+bad full
+bad closed full
+a
+true
+bad read
+true false
+resume
+a
+b
+end false
+true true
+xy xy

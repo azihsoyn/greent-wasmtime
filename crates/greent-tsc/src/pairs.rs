@@ -547,15 +547,15 @@ impl VisitMut for Pairs {
         }
     }
 
-    // `(this: void, x: number) => number`: a function is not given `this`.
+    // `(this: void, x: number) => number`: such a function is not given a `this`.
     fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
         f.visit_mut_children_with(self);
-        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         m.visit_mut_children_with(self);
-        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this"));
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {

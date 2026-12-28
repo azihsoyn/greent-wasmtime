@@ -100,9 +100,11 @@ impl<'a> Compiler<'a> {
         let sig = self.sig_of(f);
         self.views = true;
         func.emit("local.get $p_v\ncall $is_fn\ni32.eqz\nif\nunreachable\nend");
-        let names: Vec<String> = (0..sig.params.len()).map(|i| format!("%f{i}")).collect();
+        // The function that is held is not given the `this`.
+        let own = sig.this as usize;
+        let names: Vec<String> = (0..sig.params.len()).map(|i| if i < own { "%this".into() } else { format!("%f{i}") }).collect();
         let mut params: Vec<ast::Pat> = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
-        let mut passed = call(OTHER, names.iter().map(|n| ident(n, DUMMY_SP)).collect());
+        let mut passed = call(OTHER, names.iter().skip(own).map(|n| ident(n, DUMMY_SP)).collect());
         if let (true, Some(p), Some(a)) = (sig.rest, params.pop(), passed.args.last_mut()) {
             params.push(ast::Pat::Rest(ast::RestPat { span: DUMMY_SP, dot3_token: DUMMY_SP, arg: Box::new(p), type_ann: None }));
             a.spread = Some(DUMMY_SP);
@@ -151,7 +153,10 @@ impl<'a> Compiler<'a> {
         if let Ty::Fn(f) = ty {
             return self.build_function(func, ty, f);
         }
+        let iterable = self.iteration(ty).filter(|i| !i.0 && !self.in_javascript).map(|i| i.1);
         let (f, part) = match (ty, self.record_value(ty)) {
+            _ if self.async_item(ty).is_some() => ("__takeAsync", self.async_item(ty).expect("just looked at")),
+            _ if iterable.is_some() => ("__takeIterable", iterable.expect("just looked at")),
             // The memory of a typed array is not made of anything else.
             (Ty::Arr(k), _) if k >= super::typed::STORES.len() => ("__takeArray", self.elem(k)),
             (_, Some(v)) => ("__takeRecord", v),

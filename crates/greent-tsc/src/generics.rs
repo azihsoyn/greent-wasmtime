@@ -39,6 +39,8 @@ pub(super) enum TyKey {
     Arr(Box<TyKey>),
     /// Parameters, whether the last is a rest parameter, and the result.
     Fn(Vec<TyKey>, bool, Box<TyKey>),
+    /// A function whose first parameter is `this` (`Sig::this`).
+    Given(Box<TyKey>),
     /// A function, and what it tells of its argument (`Sig::tells`).
     Tells(Box<TyKey>, Box<TyKey>),
     Union(Vec<TyKey>),
@@ -198,6 +200,7 @@ impl<'a> Compiler<'a> {
             Ty::Fn(f) => {
                 let sig = self.sig_of(f);
                 let f = TyKey::Fn(sig.params.iter().map(|t| self.ty_key(*t)).collect(), sig.rest, Box::new(self.ty_key(sig.ret)));
+                let f = if sig.this { TyKey::Given(Box::new(f)) } else { f };
                 match sig.tells {
                     Some(t) => TyKey::Tells(Box::new(f), Box::new(self.ty_key(t))),
                     None => f,
@@ -225,7 +228,11 @@ impl<'a> Compiler<'a> {
             TyKey::Arr(e) => self.array(self.key_ty(e)),
             TyKey::Fn(params, rest, ret) => {
                 let params = params.iter().map(|t| self.key_ty(t)).collect();
-                self.fn_type(Sig { params, ret: self.key_ty(ret), rest: *rest, infer: false, tells: None })
+                self.fn_type(Sig { params, ret: self.key_ty(ret), rest: *rest, infer: false, this: false, tells: None })
+            }
+            TyKey::Given(f) => {
+                let Ty::Fn(f) = self.key_ty(f) else { unreachable!("it is of a function") };
+                self.fn_type(Sig { this: true, ..self.sig_of(f) })
             }
             TyKey::Tells(f, t) => {
                 let Ty::Fn(f) = self.key_ty(f) else { unreachable!("it is of a function") };
@@ -1158,9 +1165,9 @@ impl<'a> Compiler<'a> {
                 let hint = match of {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) => {
                         let params = self.ts_params(&ft.params);
-                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, tells: None }))
+                        params.ok().map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None }))
                     }
-                    ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, tells: None })),
+                    ast::TsType::TsTypeRef(r) => self.alias_params(r).map(|(params, rest)| self.fn_type(Sig { params, ret: Ty::Void, rest, infer: false, this: false, tells: None })),
                     _ => None,
                 };
                 self.type_env.borrow_mut().pop();

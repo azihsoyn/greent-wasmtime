@@ -726,10 +726,15 @@ impl<'a> Compiler<'a> {
                     self.piece_return(&mut func, ty)?;
                 }
                 Some((_, sig)) if sig.infer => func.emit("unreachable"),
-                Some((f, sig)) => {
+                Some((f, mut sig)) => {
                     func.emit("local.get $p_x\nref.cast (ref null $CL)");
                     self.bind_local(&mut func, "%f", Ty::Fn(f));
-                    let args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    // Such a call says nothing of `this`.
+                    let this = sig.this.then(|| sig.params.remove(0));
+                    let mut args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    if this.is_some() {
+                        args.insert(0, arg(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: DUMMY_SP }))));
+                    }
                     let ty = self.call(&mut func, &call(ident("%f"), args))?;
                     self.piece_return(&mut func, ty)?;
                 }

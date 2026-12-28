@@ -245,6 +245,8 @@ struct Sig {
     /// Whether `ret` is not known yet: the source does not give it
     /// (`returns.rs`).
     infer: bool,
+    /// Whether the first parameter is `this`: `(this: T, x: X) => R`.
+    this: bool,
     /// `T` of `(x: unknown) => x is T`, if the program asks for it with
     /// `infer` (`Guards::asked`).
     tells: Option<Ty>,
@@ -1792,11 +1794,12 @@ impl<'a> Compiler<'a> {
             None => Ty::Void,
         };
         let rest = matches!(f.params.last(), Some(p) if matches!(p.pat, ast::Pat::Rest(_)));
+        let this = f.params.first().is_some_and(|p| applied::is_this(&p.pat));
         let tells = match (&f.return_type, f.params.first()) {
             (Some(t), Some(p)) => self.tells_of(&t.type_ann, p.pat.as_ident().map(|b| &*b.id.sym))?,
             _ => None,
         };
-        Ok(Sig { params, ret, rest, infer: f.return_type.is_none(), tells })
+        Ok(Sig { params, ret, rest, infer: f.return_type.is_none(), this, tells })
     }
 
     fn pure(&self, name: &str) -> bool {

@@ -944,6 +944,26 @@ impl<'a> Compiler<'a> {
                 });
             }
             _ if self.is_unknown(ty) && infers(want) => return Ok(false),
+            // `Iterable<infer T>` of an array, a tuple, text, a `Set` and so on.
+            ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(n), type_params: Some(p) })
+                if matches!(&*n.sym, "Iterable" | "IterableIterator") && !p.params.is_empty() && infers(want) && !self.in_javascript =>
+            {
+                let item = match ty {
+                    Ty::Arr(k) => Some(self.elem(k)),
+                    Ty::Str => Some(Ty::Str),
+                    Ty::Obj(c) if self.is_tuple(c) => Some(self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect())),
+                    Ty::Obj(c) => match &self.classes[c].generic {
+                        Some((g, args)) if g == "Set" => Some(args[0]),
+                        Some((g, args)) if g == "Map" => Some(self.tuple_of(*span, args)?),
+                        _ => self.iterated(ty),
+                    },
+                    _ => None,
+                };
+                return match item {
+                    Some(t) => self.extends(if t == Ty::Int { Ty::Num } else { t }, &[], &p.params[0], found),
+                    None => Ok(false),
+                };
+            }
             // `O | Promise<infer O>`: the `infer` that stands alone comes last.
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) if infers(want) => {
                 let alone = |t: &ast::TsType| matches!(strip_ts(t), ast::TsType::TsInferType(_));

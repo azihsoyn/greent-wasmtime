@@ -860,6 +860,7 @@ class Set<T> extends __Iterable<T> {
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
+type BufferEncoding = "ascii" | "utf8" | "utf-8" | "utf16le" | "utf-16le" | "ucs2" | "ucs-2" | "base64" | "base64url" | "latin1" | "binary" | "hex";
 interface Console { log(...a: unknown[]): void; info(...a: unknown[]): void; debug(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; }
 type ReadonlySet<T> = Set<T>;
 type Iterable<T, R = any, N = any> = __Iterable<T>;
@@ -3816,6 +3817,23 @@ function __takeSet<T>(x: unknown): Set<T> {
   for (const v of __itemsOf(x)) out.add(v as T);
   return out;
 }
+// An `any` that can be iterated, where the type of its items is given.
+async function* __itemsAsync<T>(x: any): AsyncGenerator<T, void, unknown> {
+  const each = __async_each(x);
+  let over = false;
+  try {
+    while (true) {
+      over = true;
+      const r = await each.next();
+      if (r.done === true) return;
+      over = false;
+      yield r.value as T;
+    }
+  } finally { if (!over) await each.return(); }
+}
+function __takeAsync<T>(x: unknown): AsyncIterable<T> { return __itemsAsync<T>(x); }
+function* __itemsIn<T>(x: any): Generator<T, void, unknown> { for (const v of x) yield v as T; }
+function __takeIterable<T>(x: unknown): Iterable<T> { return __itemsIn<T>(x); }
 function __takeMap<K, V>(x: unknown): Map<K, V> {
   const out = new Map<K, V>();
   for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);

@@ -102,7 +102,7 @@ fn emitters(m: &mut ast::Module) {
 /// `process.stdin`, and what `node:fs` has for streams, as imports of modules
 /// of their own, so that only programs that use them hold the code for them.
 fn streams(m: &mut ast::Module, script: bool) {
-    const FILES: [&str; 2] = ["createReadStream", "ReadStream"];
+    const FILES: [&str; 4] = ["createReadStream", "ReadStream", "createWriteStream", "WriteStream"];
     const INPUT: &str = "__stdin$";
     const OF_FS: &str = "__files$";
     const EXITS: &str = "__exits$";
@@ -384,11 +384,17 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "greent:exits" => include_str!("node/exits.ts"),
         "greent:files" => include_str!("node/files.ts"),
         "greent:streams" => include_str!("node/streams.ts"),
+        "stream" => include_str!("node/stream.ts"),
+        "stream/promises" => include_str!("node/stream_promises.ts"),
         "crypto" => include_str!("node/crypto.ts"),
         "child_process" => include_str!("node/child_process.ts"),
         _ => return None,
     })
 }
+
+/// What is in the text of programs that need all of `node:stream` for
+/// `process.stdin` and files.
+const STREAMS: [&str; 7] = ["node:stream", "\"stream", "'stream", ".pipe(", "createReadStream", "createWriteStream", "readable"];
 
 struct Joiner<'a> {
     cm: &'a SourceMap,
@@ -415,6 +421,10 @@ struct Joiner<'a> {
     /// The files of CommonJS that run when a function first requires them.
     lazy: HashSet<PathBuf>,
     later: std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>,
+    /// Whether a file of the program uses streams in ways that need
+    /// `node:stream`, and whether one had been given less by then.
+    streams: &'a std::cell::Cell<bool>,
+    small: &'a std::cell::Cell<bool>,
     /// Whether there is a `%j`, which `console.log` writes as JSON.
     formats_json: std::cell::Cell<bool>,
     bigints: std::cell::RefCell<super::bigint::Used>,
@@ -444,10 +454,14 @@ pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Lo
     let (mut whole, mut lazy) = (HashSet::new(), HashSet::new());
     let bundles = super::bundles::Bundles::new(load);
     let load: Load = &|path| bundles.read(path);
+    let (streams, small) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
     loop {
         let known = (whole.len(), lazy.len());
         let (more, later): (std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>) = Default::default();
-        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()));
+        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small));
+        if streams.get() && small.replace(false) {
+            continue;
+        }
         whole.extend(more.take());
         lazy.extend(later.take());
         if done.is_ok() || (whole.len(), lazy.len()) == known {
@@ -462,8 +476,8 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// `join`, with the files of CommonJS whose exports are used as one value, and
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
-fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special) -> R<Joined> {
-    let mut j = Joiner { whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -501,6 +515,9 @@ impl Joiner<'_> {
     fn parse(&self, name: &str, source: String) -> R<ast::Module> {
         if name != "library.ts" && source.contains("%j") {
             self.formats_json.set(true);
+        }
+        if name != "library.ts" && !name.starts_with("node:") && STREAMS.iter().any(|s| source.contains(s)) {
+            self.streams.set(true);
         }
         let javascript = super::untyped::is_javascript(name);
         let has_bare = source.contains("Object.create(null)");
@@ -936,7 +953,11 @@ impl Joiner<'_> {
     /// One of the modules in `node/`.
     fn built_in(&mut self, spec: &str) -> R<Option<usize>> {
         let name = spec.strip_prefix("node:").unwrap_or(spec);
-        let Some(source) = node_module(spec) else { return Ok(None) };
+        let Some(mut source) = node_module(spec) else { return Ok(None) };
+        if name == "greent:streams" && !self.streams.get() {
+            source = include_str!("node/stdin_stream.ts");
+            self.small.set(true);
+        }
         // No file has this path.
         let path = PathBuf::from(format!("node:{name}"));
         if let Some(id) = self.ids.get(&(self.of, path.clone())) {
