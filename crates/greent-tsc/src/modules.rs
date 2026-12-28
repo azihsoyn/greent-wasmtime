@@ -506,13 +506,36 @@ fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (
         if seen.contains(&id) {
             continue;
         }
-        let runs = |s: &&ast::Stmt| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)));
+        // Nothing can tell whether a constant like `{ a: 1 }` was made.
+        let runs = |s: &&ast::Stmt| match s {
+            ast::Stmt::Decl(ast::Decl::Var(v)) => !v.decls.iter().all(|d| d.name.is_ident() && d.init.as_deref().is_none_or(made_of_literals)),
+            ast::Stmt::Empty(_) | ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_) | ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_)) => false,
+            _ => true,
+        };
         if let Some(s) = file.stmts.iter().find(runs) {
-            return j.err(s.span(), "a file that is only imported with `import type` can only declare types, functions and classes");
+            return j.err(s.span(), "a file that is only imported with `import type` can only declare types, functions, classes and constants made of literals");
         }
         orders[file.of].push(id);
     }
     j.finish(&orders)
+}
+
+/// Whether `e` is a literal, a function, or an object or array of these.
+fn made_of_literals(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Lit(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+        ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Minus | ast::UnaryOp::Void) && made_of_literals(&u.arg),
+        ast::Expr::TsAs(a) => made_of_literals(&a.expr),
+        ast::Expr::TsConstAssertion(a) => made_of_literals(&a.expr),
+        ast::Expr::TsSatisfies(a) => made_of_literals(&a.expr),
+        ast::Expr::Array(a) => a.elems.iter().flatten().all(|e| e.spread.is_none() && made_of_literals(&e.expr)),
+        ast::Expr::Object(o) => o.props.iter().all(|p| matches!(p, ast::PropOrSpread::Prop(p) if match &**p {
+            ast::Prop::KeyValue(kv) => !kv.key.is_computed() && made_of_literals(&kv.value),
+            ast::Prop::Method(m) => !m.key.is_computed(),
+            _ => false,
+        })),
+        _ => false,
+    }
 }
 
 impl Joiner<'_> {
@@ -564,6 +587,8 @@ impl Joiner<'_> {
             if name != "library.ts" && !name.starts_with("node:") {
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::ambient(&mut module);
+                super::named_literals::rewrite(&mut module.body, &mut []);
+                super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
                 let mut typed = super::typed_proxies::Typed::default();
@@ -1425,6 +1450,8 @@ impl Joiner<'_> {
         let mut replaced: &[&str] = &[];
         let mut with_setters = Vec::new();
         if !scripts.is_empty() {
+            super::js_enums::rewrite(&mut scripts, &mut body);
+            super::named_literals::rewrite(&mut body, &mut scripts);
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
@@ -1552,6 +1579,10 @@ impl Joiner<'_> {
             }
         }
         super::symbols::joined(&mut body);
+        if places.is_empty() {
+            super::named_literals::rewrite(&mut body, &mut []);
+        }
+        super::retyped::rewrite(&mut body);
         super::static_this::rewrite(&mut body);
         if !self.files.iter().any(|f| f.javascript) {
             super::taken_out::rewrite(&mut body);

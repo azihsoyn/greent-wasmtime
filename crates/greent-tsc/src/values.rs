@@ -483,6 +483,14 @@ impl<'a> Compiler<'a> {
                     Some(m) if o.optional => {
                         let obj = self.chain_object(func, &m.obj, optional, block)?;
                         let ty = obj.as_ident().and_then(|i| func.binding(&i.sym)).map(|b| b.1);
+                        let mut m = m.clone();
+                        // `it.return?.()` of any iterator: a generator ends.
+                        if let (Some(Ty::Obj(i)), ast::MemberProp::Ident(p), true) = (ty, &mut m.prop, c.args.is_empty()) {
+                            let has = |n: &str| self.classes[i].methods.contains_key(n);
+                            if &*p.sym == "return" && !has("return") && has("__close") {
+                                p.sym = "__close".into();
+                            }
+                        }
                         let member = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }));
                         let there = match (ty, &m.prop) {
                             (Some(Ty::Obj(c)), ast::MemberProp::Ident(p)) => self.classes[c].methods.contains_key(&*p.sym),

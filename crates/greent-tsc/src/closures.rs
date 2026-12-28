@@ -644,6 +644,54 @@ impl<'a> Compiler<'a> {
         ty
     }
 
+    /// Method `name` of the `c` on the stack as a value in TypeScript. One
+    /// that uses `this` is a function that takes it, `(this, a) =>
+    /// this.name(a)`, as the call says what it is: `f.call(x, a)`.
+    pub(super) fn method_as_value(&mut self, func: &mut Func, span: Span, c: usize, name: &str) -> R<Ty> {
+        let mut used = Used::default();
+        let mut whole = true;
+        for d in 0..self.classes.len() {
+            if !self.subclass(d, c) && !self.subclass(c, d) {
+                continue;
+            }
+            for m in &self.classes[d].decl.body {
+                if let ast::ClassMember::Method(m) = m {
+                    if super::objects::prop_name(&m.key).as_deref() == Some(name) && !m.is_static {
+                        whole &= m.function.body.is_some();
+                        m.function.body.visit_with(&mut used);
+                    }
+                }
+            }
+        }
+        if whole && !used.this && self.classes[c].object.is_none() {
+            return self.method_value(func, span, c, name);
+        }
+        func.emit("drop");
+        let mut sig = self.classes[c].methods[name].0.clone();
+        let id = |n: String| ast::Ident::new_no_ctxt(n.into(), span);
+        let last = sig.params.len().saturating_sub(1);
+        let this = id(super::applied::THIS.into());
+        let (mut params, mut args) = (vec![ast::Pat::Ident(this.clone().into())], Vec::new());
+        for i in 0..sig.params.len() {
+            let p = id(format!("%p{i}"));
+            let rest = (sig.rest && i == last).then_some(span);
+            args.push(ast::ExprOrSpread { spread: rest, expr: Box::new(ast::Expr::Ident(p.clone())) });
+            params.push(match rest {
+                Some(_) => ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(p.into())), type_ann: None }),
+                None => ast::Pat::Ident(p.into()),
+            });
+        }
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+        let callee = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(this)), prop }));
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
+        let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(call)));
+        self.functions.insert(span.lo.0, (name.to_string(), sig.params.len()));
+        sig.params.insert(0, Ty::Obj(c));
+        sig.this = true;
+        let hint = self.fn_type(sig);
+        self.closure(func, &ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() }), Some(hint))
+    }
+
     /// Stores the value on the stack in the cell in local `cell`.
     pub(super) fn set_boxed(&self, func: &mut Func, cell: &str, b: usize, keep: bool) {
         let ty = self.boxes.borrow()[b];

@@ -474,8 +474,69 @@ impl VisitMut for Local {
                 out[c.at] = ast::Stmt::Decl(ast::Decl::Fn(d));
             }
         }
-        *all = out;
+        *all = out.into_iter().flat_map(own_used).collect();
     }
+}
+
+/// `const f = Object.assign(() => f.make(), { make: () => 1 })`, whose `f` is
+/// not there yet where its type is looked for, as `const f%make = () => 1;`
+/// and an `f` of that.
+fn own_used(mut s: ast::Stmt) -> Vec<ast::Stmt> {
+    /// `f.p` inside of functions, for these `p`; whether `f` has another use.
+    struct Own<'f>(&'f str, Vec<String>, bool);
+    impl VisitMut for Own<'_> {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = e {
+                if matches!(&**obj, ast::Expr::Ident(i) if &*i.sym == self.0) && self.1.iter().any(|n| **n == *p.sym) {
+                    *e = ast::Expr::Ident(ast::Ident::new_no_ctxt(variable(self.0, &p.sym).into(), *span));
+                    return;
+                }
+            }
+            e.visit_mut_children_with(self);
+        }
+        fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+            self.2 |= &*i.sym == self.0;
+        }
+    }
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut s else { return vec![s] };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(init), .. }] = &mut v.decls[..] else { return vec![s] };
+    let f = b.id.sym.to_string();
+    let ast::Expr::Call(c) = &**init else { return vec![s] };
+    let [ast::ExprOrSpread { expr: own, .. }, ast::ExprOrSpread { expr: props, .. }] = &c.args[..] else { return vec![s] };
+    let ast::Expr::Object(o) = &**props else { return vec![s] };
+    let itself = ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: init.clone() });
+    if !super::is_member(&c.callee, "Object", "assign") || !used(&[itself], &f) {
+        return vec![s];
+    }
+    let made = |p: &ast::PropOrSpread| {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) = &**p else { return None };
+        matches!(super::strip(value), ast::Expr::Arrow(_)).then(|| (k.clone(), value.clone()))
+    };
+    let functions: Vec<_> = o.props.iter().filter_map(made).collect();
+    let (mut own, mut o) = (own.clone(), o.clone());
+    let mut uses = Own(&f, functions.iter().map(|p| p.0.sym.to_string()).collect(), false);
+    own.visit_mut_with(&mut uses);
+    o.visit_mut_with(&mut uses);
+    if uses.2 {
+        return vec![s];
+    }
+    let mut out = Vec::new();
+    for p in &mut o.props {
+        let Some((k, value)) = made(p) else { continue };
+        let ast::PropOrSpread::Prop(p) = p else { continue };
+        let ast::Prop::KeyValue(p) = &mut **p else { continue };
+        let id = ast::Ident::new_no_ctxt(variable(&f, &k.sym).into(), k.span);
+        p.value = Box::new(ast::Expr::Ident(id.clone()));
+        let decl = ast::VarDeclarator { span: k.span, name: ast::Pat::Ident(id.into()), init: Some(value), definite: false };
+        out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: k.span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() }))));
+    }
+    if let ast::Expr::Call(c) = &mut **init {
+        c.args[0].expr = own;
+        *c.args[1].expr = ast::Expr::Object(o);
+    }
+    out.push(s);
+    out
 }
 
 /// `Object.assign(f, p); return f as T;` of a function `f` that `all` declare

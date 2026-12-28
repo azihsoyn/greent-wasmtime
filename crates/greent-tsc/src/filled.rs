@@ -221,7 +221,9 @@ impl Compiler<'_> {
         let Some(now) = self.known_as(&at.guess) else { return };
         let to = self.elem(to);
         let list = self.array(now);
-        if self.fits_filled(to, now) && !self.assignable(want, list) {
+        // Of `any`s, which can be anything.
+        let anys = self.is_unknown(now) && !self.is_unknown(to);
+        if (anys || self.fits_filled(to, now)) && !self.assignable(want, list) {
             self.learn_fill(fixed(&at.guess), to);
         }
     }

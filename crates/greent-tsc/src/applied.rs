@@ -475,7 +475,32 @@ impl VisitMut for Classes {
     }
 }
 
+/// `super.close.call(this, x)` as `super.close(x)`.
+struct Supers;
+
+impl VisitMut for Supers {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return };
+        let (ast::Expr::SuperProp(_), [this, rest @ ..]) = (super::strip(obj), &c.args[..]) else { return };
+        if !super::strip(&this.expr).is_this() || this.spread.is_some() {
+            return;
+        }
+        let args = match (&*p.sym, rest) {
+            ("call", rest) => rest.to_vec(),
+            ("apply", []) => Vec::new(),
+            ("apply", [list]) => vec![ast::ExprOrSpread { spread: Some(list.span()), expr: list.expr.clone() }],
+            _ => return,
+        };
+        let method = Box::new(super::strip(obj).clone());
+        *f = method;
+        c.args = args;
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Supers);
     m.visit_mut_with(&mut Made);
     let mut classes = Classes::default();
     m.visit_with(&mut classes);

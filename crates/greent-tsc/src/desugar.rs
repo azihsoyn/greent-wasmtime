@@ -33,6 +33,24 @@ fn number(value: f64, span: Span) -> ast::Expr {
     ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None }))
 }
 
+/// The variables of `{ a, b: c } = x as { a: A; b: B }`, one by one.
+fn cast_fields(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
+    let (ast::Pat::Object(o), Some(ast::Expr::TsAs(a))) = (&d.name, d.init.as_deref()) else { return None };
+    if o.type_ann.is_some() || o.props.is_empty() || !a.expr.is_ident() || !a.type_ann.is_ts_type_lit() {
+        return None;
+    }
+    let one = |p: &ast::ObjectPatProp| {
+        let (name, key) = match p {
+            ast::ObjectPatProp::Assign(p) if p.value.is_none() => (ast::Pat::Ident(p.key.clone()), ast::IdentName::from(p.key.id.clone())),
+            ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key: ast::PropName::Ident(k), value }) if value.is_ident() => ((**value).clone(), k.clone()),
+            _ => return None,
+        };
+        let read = ast::MemberExpr { span: key.span, obj: d.init.clone().expect("just matched"), prop: ast::MemberProp::Ident(key) };
+        Some(ast::VarDeclarator { span: name.span(), name, init: Some(Box::new(ast::Expr::Member(read))), definite: false })
+    };
+    o.props.iter().map(one).collect()
+}
+
 fn member(obj: ast::Expr, prop: &str, span: Span) -> ast::Expr {
     ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(prop.into(), span)) })
 }
@@ -1208,6 +1226,11 @@ impl VisitMut for File {
                     **init = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann: any });
                 }
             }
+        }
+        // `const { a } = x as { a?: string }`: only the `a` of `x` is taken as
+        // something else.
+        if v.decls.iter().any(|d| cast_fields(d).is_some()) {
+            v.decls = std::mem::take(&mut v.decls).into_iter().flat_map(|d| cast_fields(&d).unwrap_or_else(|| vec![d])).collect();
         }
         v.visit_mut_children_with(self);
         if v.decls.iter().all(|d| matches!(d.name, ast::Pat::Ident(_))) {

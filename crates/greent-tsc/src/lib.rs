@@ -69,6 +69,7 @@ mod error_fields;
 mod exceptions;
 mod filled;
 mod flow;
+mod fresh_lists;
 mod function_props;
 mod generic_members;
 mod generic_props;
@@ -90,6 +91,7 @@ mod lists;
 mod merged;
 mod mixins;
 mod modules;
+mod named_literals;
 mod names;
 mod namespaces;
 mod again;
@@ -115,6 +117,7 @@ mod primitives;
 mod promises;
 mod protos;
 mod prototypes;
+mod retyped;
 mod returns;
 mod setters;
 mod static_this;
@@ -132,6 +135,7 @@ mod begun;
 mod big_typed;
 mod typed;
 mod typed_proxies;
+mod uncurried;
 mod undeclared;
 mod usings;
 mod defaults;
@@ -140,6 +144,7 @@ mod dynamic;
 mod unicode;
 mod unions;
 mod infer;
+mod js_enums;
 mod json;
 mod set_protos;
 mod instances;
@@ -641,6 +646,9 @@ struct Spec {
     /// Array types (as TypeScript writes them) that `push` or `pop` is used
     /// on: a struct of a backing array and a length. Others are plain arrays.
     grow: HashSet<String>,
+    /// Fields that object types (by name) do not have, but that are stored in
+    /// their objects through a type that has them.
+    more_fields: BTreeMap<String, BTreeMap<String, generics::TyKey>>,
     /// Loops of TypeScript, by the function and the place of the body, with
     /// the variables that do not have the type at the end of a pass that they
     /// were narrowed to before the loop.
@@ -1142,6 +1150,8 @@ struct Func {
     past_end: HashSet<String>,
     /// The variable whose function the next `call_closure` calls.
     callee: Option<String>,
+    /// The loops around, from the outermost (`narrow.rs`).
+    kept_loops: Vec<narrow::KeptLoop>,
     /// `i` and `xs` of the `for` loops around with the test `i < xs.length`.
     each_of: Vec<Option<records::Each>>,
     /// The only strings that parameters and what is captured (by name), and
@@ -1217,6 +1227,7 @@ impl Func {
             rights: HashMap::new(),
             past_end: HashSet::new(),
             callee: None,
+            kept_loops: Vec::new(),
             each_of: Vec::new(),
             param_strings: HashMap::new(),
             ended: HashSet::new(),
@@ -2391,7 +2402,13 @@ impl<'a> Compiler<'a> {
         if let (Err(e), false, false) = (&r, self.unsure.is_empty() && !self.may_be_filled() && !self.unlearned.get(), self.in_javascript) {
             self.postponed.get_or_insert_with(|| e.clone());
             self.skipped += 1;
+            // It stopped inside of these.
+            func.labels.truncate(start.1);
+            func.finally.truncate(start.2);
             func.scopes.truncate(scopes);
+            func.loops.truncate(start.3);
+            func.bounds.truncate(start.4);
+            func.each_of.truncate(start.5);
             if self.may_be_filled() {
                 self.fill_inside(func, s);
             }
@@ -2478,10 +2495,13 @@ impl<'a> Compiler<'a> {
                             stored = got;
                             // A part of a `[data?: undefined, delay?: number]` has one.
                             let part = !self.in_javascript && matches!(strip(init), ast::Expr::Member(_));
-                            if got.nullish() && ann.is_none() && !part && (v.kind != ast::VarDeclKind::Const || self.in_javascript) {
+                            let bare = got.nullish() && ann.is_none();
+                            if bare && !part && v.kind != ast::VarDeclKind::Const && !self.in_javascript {
                                 return self.err(d.span, format!("`{name}` needs a type"));
                             }
-                            let mut ty = ann.unwrap_or(got);
+                            // `typeof x === "object" ? x.mode : undefined` of an `x`
+                            // that only is a number.
+                            let mut ty = ann.unwrap_or(if bare && self.in_javascript { self.unknown() } else { got });
                             if ty.numeric() && got.numeric() {
                                 ty = if int { self.guess_ty(func, got) } else { self.local_ty(func, got) };
                             }
@@ -2728,7 +2748,7 @@ impl<'a> Compiler<'a> {
         }
         self.forget_assigned(func, body);
         let (breaks, continues) = flow::jumps(body);
-        let kept = if breaks || continues { Vec::new() } else { self.keep_narrow(func, place, entry) };
+        let kept = self.keep_narrow(func, place, entry);
         let mut before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads::new(at, func.raw_locals.len()));
@@ -2767,8 +2787,10 @@ impl<'a> Compiler<'a> {
         self.kept_body(func, place, &kept, body)?;
         self.end_continue(func, named);
         if continues {
+            self.check_kept(func, place, &kept);
             func.narrow = pass;
             self.forget_assigned(func, body);
+            func.narrow_to(kept.clone());
         }
         // The counter holds only while the body assigns neither it nor the string.
         let counter = counter.filter(|c| {
@@ -2808,6 +2830,7 @@ impl<'a> Compiler<'a> {
         let reads = func.loops.pop().expect("pushed above");
         self.spec.assigned_later.extend(reads.assigned_later().map(|n| (func.name.clone(), n.clone())));
         self.hoist_string_reads(func, reads);
+        self.after_breaks(func, place, &mut before);
         func.narrow.clear();
         func.narrow_to(before);
         Ok(())
@@ -3995,6 +4018,13 @@ impl<'a> Compiler<'a> {
         if self.with_fields(func, want, got)? {
             return Ok(want);
         }
+        // `x as Record<string, string | undefined>` of a `Record<string, string>`
+        // stays what it is: only those that store `undefined` in it would differ.
+        if let (Some(to), Some(from), false) = (self.record_value(self.non_nullish(want)), self.record_value(got), self.in_javascript) {
+            if from != to && !self.is_unknown(to) && self.non_nullish(to) == from {
+                return Ok(got);
+            }
+        }
         match (want, got) {
             // `undefined as T`, for what gets its value later.
             (_, Ty::Undef) if !self.in_javascript && !func.name.starts_with("__") && !self.takes_undefined(want) && want != Ty::Void => {
@@ -4117,6 +4147,16 @@ impl<'a> Compiler<'a> {
                 if made.as_ref().is_some_and(|m| *m != key) {
                     *made = None;
                 }
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
+            // `defaults as Record<string, any>` of a `{}`, which can be a
+            // record or any other object.
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[g].object.is_some() && self.classes[g].fields.is_empty()
+                && self.record_value(got).is_none() && self.record_value(want).is_some() =>
+            {
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, got)?;
                 self.take(func, want);
@@ -5755,7 +5795,7 @@ mod tests {
             ("import { x } from './a'; x = 2;", "cannot assign to the import `x`"),
             ("import { x } from './a'; x++;", "cannot assign to the import `x`"),
             ("import { x } from './a'; const x = 2;", "main.ts:1:10: `x` is both imported and declared"),
-            ("import type { x } from './a'; console.log(x);", "a.ts:1:8: a file that is only imported with `import type`"),
+            ("import type { x } from './runs'; let y: typeof x;", "runs.ts:1:8: a file that is only imported with `import type`"),
             ("export { nothing };", "main.ts:1:10: `nothing` is exported but not declared"),
             ("export * from './a'; export * from './b'; import { f } from './main';", "exported by more than one `export *`"),
             ("import * as m from './both'; console.log(m.f());", "exported by more than one `export *`"),
@@ -5764,7 +5804,7 @@ mod tests {
             ("import { C } from './b'; class D { y: number = 1; } const f = 1; const c: C = new D();", "D"),
         ] {
             let b = ("b.ts", "export function f(): number { return 2; }\nclass D {}\nexport class C extends D {}");
-            match compile_files(&[("main.ts", main), a, b, ("both.ts", "export * from './a'; export * from './b';")]) {
+            match compile_files(&[("main.ts", main), a, b, ("both.ts", "export * from './a'; export * from './b';"), ("runs.ts", "export let x = Date.now();")]) {
                 Ok(_) => panic!("compiled: {main}"),
                 Err(e) => {
                     println!("{e}");

@@ -1,0 +1,65 @@
+a 12
+b 12.5
+12 [ 1, 2 ] 255
+{ a: 12, b: 2.5 }
+63 77
+[ 1, 1.5, 1.5 ]
+a 4
+b 2
+a 12
+b 12.5
+1 1.5
+5
+a 4
+b 1
+a 2
+b 1
+c 4
+[ [ 'a', 1 ], [ 'b', 'x' ], [ 'c', 3 ] ] 2
+Map(2) { 'a' => true, 'b' => null } true
+2 [ 'b' ] 1
+7
+7 9 4
+{ value: 1, done: false } { value: 2, done: false } { value: undefined, done: true }
+2
+1 2
+[ 'a', 'b' ]
+X trim
+21 31 41
+5 function 1
+1
+2
+3
+end
+1
+4 100
+1
+0
+[ 2 ] 1
+[ 1, 2, 2 ]
+true true
+true
+[ 2, 3 ]
+[ { n: 2 } ]
+[ { n: 2 } ]
+[ 2 ]
+[ [ 'a', 'b' ] ]
+4
+1 undefined
+1 undefined
+3
+[ 3, undefined ]
+4 4
+z
+true false
+1 undefined
+true false
+1 undefined
+1
+[ { n: 2 } ]
+[ { n: 2 } ]
+[ { n: 2 } ]
+[ { n: 2 }, { n: 3 } ] true 2
+[ { n: 2 } ]
+q no
+q 

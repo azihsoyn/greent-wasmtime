@@ -2002,6 +2002,9 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Ty> {
+        if let Some(ty) = self.cast_member(func, m)? {
+            return Ok(ty);
+        }
         // `xs[i].text` after `xs[i] !== undefined` and a call, which most often
         // leaves it as it was: if not, this throws as in JavaScript.
         if let (false, ast::Expr::Member(of)) = (func.narrow.is_empty() || self.in_javascript, super::strip(&m.obj)) {
@@ -2044,6 +2047,25 @@ impl<'a> Compiler<'a> {
             }
             _ => Ok(got),
         }
+    }
+
+    /// `(x as { a?: A }).a`, where `x` is no such object because of its `a`:
+    /// that is taken as an `A`.
+    fn cast_member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<Ty>> {
+        let (ast::Expr::TsAs(a), ast::MemberProp::Ident(p), false) = (super::strip(&m.obj), &m.prop, self.in_javascript || func.name.starts_with("__")) else { return Ok(None) };
+        if !a.type_ann.is_ts_type_lit() {
+            return Ok(None);
+        }
+        let Ty::Obj(w) = self.ty(&a.type_ann)? else { return Ok(None) };
+        let Some((_, want)) = self.field(w, &p.sym) else { return Ok(None) };
+        let Ok(Ty::Obj(g)) = self.type_aside(func, &a.expr) else { return Ok(None) };
+        let Some((_, got)) = self.field(g, &p.sym) else { return Ok(None) };
+        if want == got || self.conforms(w, g) || self.assignable(want, got) {
+            return Ok(None);
+        }
+        let read = ast::MemberExpr { obj: a.expr.clone(), ..m.clone() };
+        let got = self.member(func, &read)?;
+        self.cast(func, m.span, want, got).map(Some)
     }
 
     /// Whether a field of type `old` is read as a `new` in a class that says so.
@@ -2208,6 +2230,9 @@ impl<'a> Compiler<'a> {
                 let unknown = self.unknown();
                 self.coerce(func, m.span, unknown, ty)?;
                 return Ok(unknown);
+            }
+            if !self.in_javascript && self.classes[c].methods.contains_key(&name) {
+                return self.method_as_value(func, m.span, c, &name);
             }
             // What a type parameter stands for may lack an optional field of
             // the type that the parameter extends.
@@ -3279,6 +3304,6 @@ local.set $x
 }
 
 /// Whether a method's return type is `this`.
-fn gives_this(f: &ast::Function) -> bool {
+pub(super) fn gives_this(f: &ast::Function) -> bool {
     f.return_type.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsThisType(_)))
 }

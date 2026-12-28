@@ -2,12 +2,10 @@
 //! has the result type of the first one that takes its arguments; the
 //! function itself, whose result is often a union, is compiled once.
 
-use std::collections::HashSet;
-
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
 
+use super::fresh_lists::gives_new;
 use super::{strip, Compiler, Func, Ty, R};
 
 impl<'a> Compiler<'a> {
@@ -153,7 +151,7 @@ impl<'a> Compiler<'a> {
             _ if want == got => {}
             // `history(): string[]` and `history(o: Verbose): Move[]` of one
             // that makes a `(string | Move)[]`.
-            (Ty::Arr(w), Ty::Arr(g)) if !self.in_javascript && matches!(self.elem(g), Ty::Union(_)) && !of.is_empty() && self.assignable(self.elem(g), self.elem(w)) && of.iter().all(|f| gives_new(f)) => {
+            (Ty::Arr(w), Ty::Arr(g)) if !self.in_javascript && (matches!(self.elem(g), Ty::Union(_)) || self.is_unknown(self.elem(g))) && !of.is_empty() && self.assignable(self.elem(g), self.elem(w)) && of.iter().all(|f| gives_new([&self.generics, &self.decls], f)) => {
                 self.library_call_as(func, span, "__array_filterAs", got, Vec::new(), self.elem(w))?;
             }
             (Ty::Void, _) => func.emit("drop"),
@@ -164,66 +162,6 @@ impl<'a> Compiler<'a> {
         }
         Ok(want)
     }
-}
-
-/// Whether all that `f` returns is an array that it began empty and has given
-/// to nothing else.
-fn gives_new(f: &ast::Function) -> bool {
-    /// The variables that begin as `[]`, those that are returned, and those
-    /// that are used for more than their members.
-    #[derive(Default)]
-    struct Names {
-        made: HashSet<String>,
-        returned: HashSet<String>,
-        others: HashSet<String>,
-    }
-    impl Visit for Names {
-        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
-            if let (ast::Pat::Ident(i), Some(ast::Expr::Array(a))) = (&d.name, d.init.as_deref().map(strip)) {
-                if a.elems.is_empty() && self.made.insert(i.id.sym.to_string()) {
-                    return;
-                }
-            }
-            d.visit_children_with(self);
-        }
-        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
-            match r.arg.as_deref().map(strip) {
-                Some(ast::Expr::Ident(i)) => drop(self.returned.insert(i.sym.to_string())),
-                _ => drop(self.returned.insert(String::new())),
-            }
-            if let Some(e) = r.arg.as_deref().map(strip).filter(|e| !e.is_ident()) {
-                e.visit_with(self);
-            }
-        }
-        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
-            // `xs.sort()` gives the array itself.
-            let plain = match &m.prop {
-                ast::MemberProp::Ident(p) => matches!(&*p.sym, "push" | "unshift" | "pop" | "shift" | "length"),
-                _ => true,
-            };
-            if !(plain && m.obj.is_ident()) {
-                m.obj.visit_with(self);
-            }
-            m.prop.visit_with(self);
-        }
-        // What functions inside return is something else.
-        fn visit_function(&mut self, f: &ast::Function) {
-            let mut own = Names::default();
-            f.visit_children_with(&mut own);
-            self.others.extend(own.others.into_iter().chain(own.returned));
-        }
-        fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
-            let mut own = Names::default();
-            f.visit_children_with(&mut own);
-            self.others.extend(own.others.into_iter().chain(own.returned));
-        }
-        fn visit_ident(&mut self, i: &ast::Ident) {
-            self.others.insert(i.sym.to_string());
-        }
-    }
-    let mut names = Names::default();
-    f.body.visit_with(&mut names);
-    !f.is_async && !f.is_generator && !names.returned.is_empty() && names.returned.iter().all(|n| names.made.contains(n) && !names.others.contains(n))
 }
 
 /// Whether `arg` can be for the parameter `p` as far as `p`'s type is made of

@@ -307,10 +307,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// The type of `[[1, "a"], [2, "b"]] as const`: an array of tuples, if
-    /// all of them are of one type.
+    /// all of them have as many elements. Functions of a column that take
+    /// different numbers of arguments have a type for all of them.
     pub(super) fn fixed_rows(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
         let ast::Expr::Array(a) = strip(e) else { return Ok(None) };
-        let mut found = None;
+        let mut found: Option<Vec<Ty>> = None;
         for row in &a.elems {
             let Some(ast::ExprOrSpread { spread: None, expr }) = row else { return Ok(None) };
             let ast::Expr::Array(row) = strip(expr) else { return Ok(None) };
@@ -322,8 +323,14 @@ impl<'a> Compiler<'a> {
                     t => t,
                 });
             }
-            if types.is_empty() || found.get_or_insert_with(|| types.clone()) != &types {
+            let so_far = found.get_or_insert_with(|| types.clone());
+            if types.is_empty() || so_far.len() != types.len() || types.contains(&Ty::Void) {
                 return Ok(None);
+            }
+            for (old, new) in so_far.iter_mut().zip(types) {
+                if *old != new {
+                    *old = self.joined_fns(&[*old, new]).unwrap_or_else(|| self.joined(*old, new));
+                }
             }
         }
         let Some(types) = found.filter(|_| !self.in_javascript) else { return Ok(None) };
@@ -1176,6 +1183,12 @@ impl<'a> Compiler<'a> {
             }
             fields.push((m.name, ty));
         }
+        // Those that only a store through another type gives it.
+        for (name, key) in self.spec.more_fields.get(&self.classes[id].name).cloned().unwrap_or_default() {
+            if !fields.iter().any(|f| f.0 == name) {
+                fields.push((name, self.key_ty(&key)));
+            }
+        }
         if let Some(order) = self.spec.orders.get(&self.classes[id].name) {
             // Those that no literal has come last, as a later store adds them.
             fields.sort_by_key(|(name, _)| if self.method_base(name) == CALL { 0 } else { 1 + order.iter().position(|o| o == name).unwrap_or(order.len()) });
@@ -1290,14 +1303,16 @@ impl<'a> Compiler<'a> {
             }
         }
         match (self.classes[got].methods.get(name), self.fn_member(ty)) {
-            (Some((sig, _)), Some(f)) => {
+            (Some((sig, def)), Some(f)) => {
                 let want = self.sig_of(f);
                 let params = sig.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
                     Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
                     None => self.takes_undefined(*t),
                 });
                 // What a method without a return type gives is found later.
-                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret))
+                // `update(): this` of a parent gives a `got` here.
+                let itself = || self.method_decl(*def, name).is_some_and(super::classes::gives_this) && self.assignable(want.ret, Ty::Obj(got));
+                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || itself())
             }
             (Some(_), None) => false,
             // `{ make }` is no `{ value: unknown }`.
@@ -1778,6 +1793,14 @@ impl<'a> Compiler<'a> {
                 None if self.has_accessor(id, &format!("set.{name}")) => self.accessor_arm(id, &format!("set.{name}"), Some(want), Ty::Void, locals),
                 // JavaScript throws there.
                 None if self.has_accessor(id, &format!("get.{name}")) => Ok("unreachable\n".into()),
+                // The next compile has it.
+                None if self.classes[id].object.is_some() && !self.in_javascript && !self.is_tuple(id) && self.record_value(Ty::Obj(id)).is_none() => {
+                    let class = self.classes[id].name.clone();
+                    let key = self.ty_key(self.optional(want));
+                    self.spec.left_out.insert((class.clone(), name.clone()));
+                    self.spec.more_fields.entry(class).or_default().insert(name, key);
+                    Ok("unreachable\n".into())
+                }
                 None => Err(format!("`{open}.{name}` is assigned, but `{shown}` has no such field")),
             },
             Access::Call(..) => {
@@ -2852,7 +2875,7 @@ impl<'a> Compiler<'a> {
     /// be there. `None` unless one of the literals has all fields of the other.
     pub(super) fn both_literals(&mut self, func: &mut Func, (a, yes): (&ast::Expr, &super::narrow::State), (b, no): (&ast::Expr, &super::narrow::State)) -> R<Option<Ty>> {
         // `on ? () => ({ id }) : () => 1`: a function that gives either.
-        let function = |e: &ast::Expr| matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+        let function = |e: &ast::Expr| matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Ident(_));
         if function(a) && function(b) && !self.in_javascript {
             let before = func.narrow.clone();
             func.narrow_to(yes.clone());

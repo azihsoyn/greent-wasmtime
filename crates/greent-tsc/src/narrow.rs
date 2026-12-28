@@ -11,7 +11,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::nested::{direct, heads, Heads, Vars};
-use super::{strip, unions::{literal_test, typeof_test}, Compiler, Func, R, Ty};
+use super::{strip, unions::{literal_test, typeof_test}, Compiler, Func, Label, R, Ty};
 
 pub(super) type State = Vec<(String, Ty)>;
 
@@ -208,6 +208,18 @@ impl Func {
             self.narrow.push((key, ty));
         }
     }
+}
+
+/// Before a key in `Spec::widened`: only what is after the loop does not know it.
+const AFTER: &str = "%after ";
+
+/// A loop whose body is being compiled: the place of its `Label::Break`, the
+/// one that `Spec::widened` knows it by, and what is taken to hold at the
+/// start of each pass.
+pub(super) struct KeptLoop {
+    at: usize,
+    place: u32,
+    kept: State,
 }
 
 impl<'a> Compiler<'a> {
@@ -417,7 +429,12 @@ impl<'a> Compiler<'a> {
 
     /// The body of such a loop.
     pub(super) fn kept_body(&mut self, func: &mut Func, place: u32, kept: &State, body: &ast::Stmt) -> R<()> {
+        let at = func.labels.iter().rposition(|l| *l == Label::Break).expect("in a loop");
+        // One that did not compile may have left its own.
+        func.kept_loops.retain(|l| l.at < at);
+        func.kept_loops.push(KeptLoop { at, place, kept: kept.clone() });
         let r = self.stmt(func, body);
+        func.kept_loops.pop();
         if r.is_err() {
             // The types that were taken for granted may be why.
             self.spec.widened.extend(kept.iter().map(|(k, _)| (func.name.clone(), place, k.clone())));
@@ -425,21 +442,53 @@ impl<'a> Compiler<'a> {
         r
     }
 
+    /// Whether variable `key`, taken to be a `t`, is one now.
+    fn still(&self, func: &Func, key: &str, t: Ty) -> bool {
+        // A pass can end with less: `f = { kind: "call", f, x }`, where `f`
+        // was any kind of node.
+        let less = |now: Ty| match (t, now) {
+            (Ty::Union(all), Ty::Union(now)) => self.members(now).iter().all(|m| self.members(all).contains(m)),
+            (Ty::Union(all), now) => self.members(all).contains(&now),
+            _ => false,
+        };
+        func.narrowed(key).is_some_and(|now| now == t || less(now))
+    }
+
     /// After a pass: what does not hold any more is not kept by the next
     /// compile.
     pub(super) fn check_kept(&mut self, func: &Func, place: u32, kept: &State) {
         for (k, t) in kept {
-            // A pass can end with less: `f = { kind: "call", f, x }`, where `f`
-            // was any kind of node.
-            let less = |now: Ty| match (*t, now) {
-                (Ty::Union(all), Ty::Union(now)) => self.members(now).iter().all(|m| self.members(all).contains(m)),
-                (Ty::Union(all), now) => self.members(all).contains(&now),
-                _ => false,
-            };
-            if !func.narrowed(k).is_some_and(|now| now == *t || less(now)) {
+            if !self.still(func, k, *t) {
                 self.spec.widened.insert((func.name.clone(), place, k.clone()));
             }
         }
+    }
+
+    /// The same where the next pass, or what is after the loop, begins at a
+    /// `break` or `continue`.
+    pub(super) fn check_jump(&mut self, func: &Func, to: &Label) {
+        let Some(last) = func.kept_loops.last() else { return };
+        match to {
+            Label::Continue => self.check_kept(func, last.place, &last.kept),
+            // Not the one of a `switch` in the loop: that does not leave it.
+            Label::Break if func.labels.iter().rposition(|l| *l == Label::Break) == Some(last.at) => {
+                let after: State = last.kept.iter().filter(|(k, t)| !self.still(func, k, *t)).cloned().collect();
+                self.spec.widened.extend(after.into_iter().map(|(k, _)| (func.name.clone(), last.place, format!("{AFTER}{k}"))));
+            }
+            Label::ContinueTo(_) => {
+                for l in &func.kept_loops {
+                    self.check_kept(func, l.place, &l.kept);
+                }
+            }
+            // Nothing that is assigned in a statement with a label is known
+            // after it.
+            _ => {}
+        }
+    }
+
+    /// Of `state`, what still holds after the loop at `place`, however it ended.
+    pub(super) fn after_breaks(&self, func: &Func, place: u32, state: &mut State) {
+        state.retain(|(k, _)| !self.spec.widened.contains(&(func.name.clone(), place, format!("{AFTER}{k}"))));
     }
 
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {

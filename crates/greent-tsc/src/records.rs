@@ -1839,6 +1839,17 @@ impl<'a> Compiler<'a> {
                 t => matches!(t, Ty::Obj(_)) && self.record_value(t).is_none(),
             };
             if types.is_empty() || !types.iter().all(|t| fits(*t)) {
+                // Records of anything next to other objects: a record of all.
+                let all = types.iter().copied().find(|t| self.record_value(*t).is_some_and(|v| self.is_unknown(v)));
+                if let (Some(all), false) = (all.filter(|all| types.iter().any(|t| t != all && !self.is_unknown(*t))), func.name.starts_with("__")) {
+                    let unknown = self.unknown();
+                    let got = self.expr_hint(func, &to.expr, Some(all))?;
+                    self.coerce(func, c.span, unknown, got)?;
+                    let list = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: from.iter().cloned().map(Some).collect() });
+                    self.library_call(func, c.span, "__assignAny", unknown, vec![arg(list)], None)?;
+                    self.take(func, all);
+                    return Ok(Some(all));
+                }
                 return Ok(None);
             }
             let mut o = o.clone();

@@ -268,6 +268,9 @@ impl<'a> Compiler<'a> {
         }
         let result = match (self.classes[it].methods.get("next"), self.field(it, "next")) {
             (Some((sig, _)), _) => sig.ret,
+            // `{ iterator, next: iterator.next }` is no iterator: its `next` is
+            // of another object.
+            (_, Some((_, Ty::Fn(f)))) if self.sig_of(f).this && !self.assignable(self.sig_of(f).params[0], Ty::Obj(it)) => return None,
             (_, Some((_, Ty::Fn(f)))) => self.sig_of(f).ret,
             _ => return None,
         };
@@ -632,8 +635,8 @@ impl<'a> Compiler<'a> {
         func.emit(&format!("local.set {xs}\ni32.const 0\nlocal.set {i}"));
         let (entry, place) = (func.narrow.clone(), f.body.span().lo.0);
         self.forget_assigned(func, &f.body);
-        let kept = if jumps(&f.body) == (false, false) { self.keep_narrow(func, place, entry) } else { Vec::new() };
-        let before = func.narrow.clone();
+        let kept = self.keep_narrow(func, place, entry);
+        let mut before = func.narrow.clone();
         let at = func.code.len();
         func.loops.push(LoopReads::new(at, func.raw_locals.len()));
         let named = func.loop_label.take();
@@ -705,6 +708,7 @@ impl<'a> Compiler<'a> {
         let reads = func.loops.pop().expect("pushed above");
         self.spec.assigned_later.extend(reads.assigned_later().map(|n| (func.name.clone(), n.clone())));
         self.hoist_string_reads(func, reads);
+        self.after_breaks(func, place, &mut before);
         func.narrow = before;
         Ok(())
     }
@@ -761,6 +765,7 @@ impl<'a> Compiler<'a> {
                 None => return self.err(l.span, format!("there is no label `{}` around this", l.sym)),
             },
         };
+        self.check_jump(func, &to);
         if Self::jump(func, to) {
             return Ok(());
         }
