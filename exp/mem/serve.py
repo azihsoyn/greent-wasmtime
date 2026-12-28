@@ -29,10 +29,7 @@ def sparse(secs):
     took = []
     for _ in range(int(secs / 0.02)):
         time.sleep(0.02)
-        t = time.perf_counter()
-        c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-        assert c.recv(4096).startswith(b"HTTP/1.1 200")
-        took.append((time.perf_counter() - t) * 1e3)
+        # The rest of the last response, if it came in parts.
         c.setblocking(False)
         try:
             while c.recv(4096):
@@ -40,6 +37,10 @@ def sparse(secs):
         except BlockingIOError:
             pass
         c.setblocking(True)
+        t = time.perf_counter()
+        c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert c.recv(4096).startswith(b"HTTP/1.1 200")
+        took.append((time.perf_counter() - t) * 1e3)
     took.sort()
     return 50, st.median(took), took[len(took) * 99 // 100]
 def switches(pid):
