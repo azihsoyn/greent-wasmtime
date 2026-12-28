@@ -148,6 +148,18 @@ fn imports_match_node() {
     run("imports");
 }
 
+/// `import * as ns` as a value, `typeof ns` and `import("./a.ts").T`.
+#[test]
+fn namespace_values_match_node() {
+    run("namespace-values");
+}
+
+/// Literals with so many elements that a text holds them.
+#[test]
+fn long_lists_match_node() {
+    run("long-lists");
+}
+
 /// `super.m()`, in methods, closures and constructors.
 #[test]
 fn super_methods_match_node() {
@@ -2087,7 +2099,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=98 {
+    for i in 1..=99 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2105,7 +2117,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=354 {
+    for i in 1..=356 {
         run(&format!("ts-flow-{i}"));
     }
 }

@@ -35,6 +35,7 @@ use swc_ecma_ast as ast;
 mod aliases;
 mod units;
 mod arms;
+mod asked;
 mod assigns;
 mod auto_or;
 mod bigint;
@@ -49,6 +50,7 @@ mod classes;
 mod closed;
 mod closures;
 mod commonjs;
+mod compared;
 mod compiled;
 mod counters;
 mod cycles;
@@ -90,6 +92,7 @@ mod library;
 mod lists;
 mod merged;
 mod mixins;
+mod long_lists;
 mod modules;
 mod named_literals;
 mod names;
@@ -143,6 +146,7 @@ mod deletes;
 mod dynamic;
 mod unicode;
 mod unions;
+mod import_types;
 mod infer;
 mod js_enums;
 mod json;
@@ -331,6 +335,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             patterns: patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
+            lit_ids: HashMap::new(),
+            long_lists: &needs.long_lists,
             str_fns: BTreeSet::new(),
             fn_types: RefCell::new(Vec::new()),
             boxes: RefCell::new(Vec::new()),
@@ -808,6 +814,9 @@ struct Compiler<'a> {
     strings: Vec<u8>,
     /// String values' literals, as UTF-16 (`strings.rs`).
     lits: Vec<Vec<u16>>,
+    /// Where each is in `lits`.
+    lit_ids: HashMap<Vec<u16>, usize>,
+    long_lists: &'a long_lists::Lists,
     /// The string runtime's functions that are emitted only when used.
     str_fns: BTreeSet<&'static str>,
     /// Function types' signatures, and the types of the cells of captured
@@ -2286,6 +2295,11 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        if !self.in_javascript && !func.name.starts_with("__") && self.copied_functions(got, want) {
+            self.coerce(func, span, self.unknown(), got)?;
+            self.take(func, want);
+            return Ok(());
+        }
         self.check(span, want, got)?;
         self.flow(want, got);
         if self.other_function(want, got) {
@@ -2589,7 +2603,7 @@ impl<'a> Compiler<'a> {
                     (Some(e), Ty::Void) if !self.in_javascript && (matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef))) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
-                        let perhaps = matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) && self.takes_undefined(ret);
+                        let perhaps = matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) && self.takes_undefined(ret);
                         let ty = if perhaps { self.expr_raw(func, e)?.0 } else if func.name.starts_with("__") { self.expr_hint(func, e, Some(ret))? } else { self.init(func, e, Some(ret), records::Missing::Trap)? };
                         if leaves_int(ret, ty) {
                             self.spec.num_returns.insert(func.name.clone());
@@ -5930,7 +5944,7 @@ mod tests {
 
     #[test]
     fn unsupported_code_is_an_error_with_its_place() {
-        fails("function f(x: typeof import(\"a\")): number { return 1; }", "t.ts:1:15");
+        fails("function f(x: typeof import(\"a\")): number { return 1; }", "t.ts:1:29: cannot import `a`");
         ok("function f(x) { return 1; }");
         ok("function f(x: number) { return f(x); }");
         fails(

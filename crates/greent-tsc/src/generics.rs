@@ -1569,7 +1569,10 @@ impl<'a> Compiler<'a> {
         self.infer_told(func, ts, e, tps, env);
         let (got, _) = self.aside(func, e)?;
         // `list(x)` for a `T | T[]`, where `x` is one or an array of them.
-        let several = !self.in_javascript && matches!(got, Ty::Union(_)) && !self.is_unknown(got);
+        let several = matches!(got, Ty::Union(_)) && !self.is_unknown(got);
+        // A `Set` for an `Iterable<T> | T[]`.
+        let iterated = matches!(got, Ty::Obj(_)) && matches!(whole, ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) if u.types.iter().any(|t| generic_name(t) == Some("Iterable")));
+        let several = !self.in_javascript && (several || iterated);
         self.unify(if several { whole } else { ts }, got, tps, env);
         Ok(())
     }
@@ -1822,6 +1825,12 @@ impl<'a> Compiler<'a> {
                 if matches!(env.get(&p), None | Some(Ty::Null)) {
                     env.insert(p, of);
                 }
+            }
+            // `Iterable<T> | T[]` for a `Set<number>`.
+            (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), Ty::Obj(_))
+                if !self.in_javascript && u.types.iter().any(|t| super::strip_ts(t).is_ts_array_type()) && u.types.iter().any(|t| generic_name(t) == Some("Iterable")) =>
+            {
+                u.types.iter().filter(|t| generic_name(t) == Some("Iterable")).for_each(|t| self.unify(t, got, tps, env));
             }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)

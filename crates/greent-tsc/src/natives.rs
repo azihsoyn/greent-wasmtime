@@ -23,6 +23,7 @@ impl Asked<'_> {
     /// Whether `e` makes one: `new Uint8Array(1)`, `Uint8Array.from([])`.
     fn made(&self, e: &ast::Expr) -> bool {
         match super::strip(e) {
+            ast::Expr::TsAs(a) => self.made(&a.expr),
             ast::Expr::New(n) => self.class(&n.callee).is_some_and(|c| &*c.sym == "Uint8Array"),
             ast::Expr::Call(c) => {
                 let ast::Callee::Expr(f) = &c.callee else { return false };

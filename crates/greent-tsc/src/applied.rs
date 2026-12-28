@@ -406,6 +406,29 @@ impl Classes {
     }
 }
 
+/// `this.m === C.prototype.m` in the constructor of `C` that binds `m`, which
+/// nothing extends with another `m`: it is the same until then.
+struct Unbound<'n>(&'n str, &'n str);
+
+impl VisitMut for Unbound<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = &*e else { return };
+        let same = match b.op {
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => true,
+            ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => false,
+            _ => return,
+        };
+        let own = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if obj.is_this() && *p.sym == *self.1);
+        let there = |e: &ast::Expr| super::compared::of_prototype(e) == Some((self.0, self.1));
+        if own(&b.left) && there(&b.right) || own(&b.right) && there(&b.left) {
+            *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: b.span, value: same }));
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
 /// `m` for `this.m = this.m.bind(this)`.
 fn binds(s: &ast::Stmt) -> Option<String> {
     let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return None };
@@ -438,7 +461,7 @@ impl VisitMut for Classes {
             let (Some(ast::ClassMember::Method(m)), None) = (found.next(), found.next()) else { continue };
             let nothing = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsVoidKeyword });
             let f = &m.function;
-            if f.type_params.is_some() || f.is_generator {
+            if f.type_params.is_some() {
                 continue;
             }
             let Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ty))) = super::desugar::fn_type(f.params.iter().map(|p| &p.pat), &nothing, span) else { continue };
@@ -469,6 +492,7 @@ impl VisitMut for Classes {
             for m in &mut c.class.body {
                 if let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m {
                     b.stmts.retain(|s| binds(s).as_ref() != Some(&name));
+                    b.visit_mut_with(&mut Unbound(&c.ident.sym, &name));
                 }
             }
         }

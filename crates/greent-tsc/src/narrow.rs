@@ -358,6 +358,13 @@ impl<'a> Compiler<'a> {
         Ok((ty, now.unwrap_or(ty)))
     }
 
+    /// Whether variable `name` holds an element that can be missing, and no
+    /// test has told more of it since.
+    pub(super) fn is_perhaps(&self, func: &Func, name: &str) -> bool {
+        let Some((key, ty)) = self.var_key(func, name).filter(|_| func.perhaps.contains(name)) else { return false };
+        func.narrowed(&key).is_none_or(|t| t == ty || t == self.non_nullish_undefined(ty) || t == self.non_nullish(ty))
+    }
+
     /// The type a read of the variable or field `key` (declared `ty`) gives
     /// here, converting the value on the stack if it is narrowed.
     pub(super) fn narrowed_read(&mut self, func: &mut Func, raw: bool, key: Option<&str>, ty: Ty) -> Ty {

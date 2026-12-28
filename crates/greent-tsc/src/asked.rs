@@ -1,0 +1,93 @@
+//! `function f(xs: Iterable<T>) { if (Array.isArray(xs)) ... }`: what is given
+//! as an `Iterable` is behind an object of the library here, which is no
+//! array. A parameter that is asked becomes an `Iterable<T> | T[]`, to which
+//! what is behind such an object goes (`Compiler::to_iteration`).
+
+use std::collections::BTreeSet;
+
+use swc_common::Span;
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use super::strip;
+
+/// What the body asks of `name`: `Array`, or a class of typed arrays.
+struct Asked<'n>(&'n str, BTreeSet<String>);
+
+impl Asked<'_> {
+    fn is(&self, e: &ast::Expr) -> bool {
+        matches!(strip(e), ast::Expr::Ident(i) if *i.sym == *self.0)
+    }
+}
+
+impl Visit for Asked<'_> {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if super::is_member(&c.callee, "Array", "isArray") && c.args.first().is_some_and(|a| self.is(&a.expr)) {
+            self.1.insert("Array".into());
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        if let (ast::BinaryOp::InstanceOf, true, ast::Expr::Ident(c)) = (b.op, self.is(&b.left), strip(&b.right)) {
+            if &*c.sym == "Array" || super::typed::names().any(|n| *n == *c.sym) {
+                self.1.insert(c.sym.to_string());
+            }
+        }
+        b.visit_children_with(self);
+    }
+}
+
+fn widen(p: &mut ast::Pat, asks: impl Fn(&mut Asked)) -> bool {
+    let i = match p {
+        ast::Pat::Ident(i) => i,
+        ast::Pat::Assign(a) => match &mut *a.left {
+            ast::Pat::Ident(i) => i,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(ann) = &mut i.type_ann else { return false };
+    let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(n), type_params: Some(of), .. }) = super::strip_ts(&ann.type_ann) else { return false };
+    let (true, Some(item)) = (&*n.sym == "Iterable", of.params.first().cloned()) else { return false };
+    let mut asked = Asked(&i.id.sym, BTreeSet::new());
+    asks(&mut asked);
+    if asked.1.is_empty() {
+        return false;
+    }
+    let span: Span = ann.span;
+    let mut types = vec![ann.type_ann.clone()];
+    for c in asked.1 {
+        types.push(Box::new(if c == "Array" { ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: item.clone() }) } else { super::library::type_named(&c, span) }));
+    }
+    ann.type_ann = Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })));
+    true
+}
+
+/// Whether there was one.
+struct Params(bool);
+
+impl VisitMut for Params {
+    // One that the program has written.
+    fn visit_mut_ts_union_type(&mut self, u: &mut ast::TsUnionType) {
+        u.visit_mut_children_with(self);
+        let named = |t: &ast::TsType, name: &str| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == name);
+        self.0 |= u.types.iter().any(|t| named(t, "Iterable")) && u.types.iter().any(|t| super::strip_ts(t).is_ts_array_type() || named(t, "Array") || super::typed::names().any(|n| named(t, n)));
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        let ast::Function { params, body, .. } = f;
+        params.iter_mut().for_each(|p| self.0 |= widen(&mut p.pat, |a| body.visit_with(a)));
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        f.visit_mut_children_with(self);
+        let ast::ArrowExpr { params, body, .. } = f;
+        params.iter_mut().for_each(|p| self.0 |= widen(p, |a| body.visit_with(a)));
+    }
+}
+
+/// Gives whether there was one.
+pub(super) fn rewrite(m: &mut ast::Module) -> bool {
+    let mut params = Params(false);
+    m.visit_mut_with(&mut params);
+    params.0
+}

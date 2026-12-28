@@ -303,6 +303,46 @@ impl<'a> Compiler<'a> {
     /// Makes an `Iterable` or `Iterator`, whichever `want` is, of the value
     /// on the stack if it is something else that can be iterated.
     pub(super) fn to_iteration(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        // An `Iterable<T> | T[]` of an `Iterable<T>` (`asked.rs`).
+        if let (Ty::Union(u), Some((false, item)), true) = (want, self.iteration(got), self.generics.contains_key("__original")) {
+            let all = self.members(u);
+            if !self.in_javascript && !func.name.starts_with("__") && all.contains(&got) && all.iter().any(|m| matches!(m, Ty::Arr(_)) || self.is_typed(*m)) {
+                let (x, given) = (func.temp(got), func.temp(self.unknown()));
+                func.emit(&format!("local.tee {x}"));
+                self.with_value(func, span, got, |this, func, x| this.library_of(func, span, "__original", vec![x], &[item]))?;
+                let others: Vec<Ty> = all.into_iter().filter(|m| *m != got).collect();
+                func.emit(&format!("local.tee {given}"));
+                self.test_any(func, &others);
+                func.emit(&format!("if (result {})\nlocal.get {given}", self.wt(want)));
+                self.take(func, want);
+                func.emit(&format!("else\nlocal.get {x}"));
+                self.coerce(func, span, want, got)?;
+                func.emit("end");
+                return Ok(Some(want));
+            }
+        }
+        // The other way: whichever of them it is.
+        if let (Ty::Union(u), Some((false, _)), true) = (got, self.iteration(want), self.generics.contains_key("__original")) {
+            let all = self.members(u);
+            if !self.in_javascript && !func.name.starts_with("__") && all.contains(&want) && all.iter().all(|m| *m == want || matches!(m, Ty::Arr(_)) || self.is_typed(*m)) {
+                let x = func.temp(got);
+                func.emit(&format!("local.set {x}"));
+                let others: Vec<Ty> = all.into_iter().filter(|m| *m != want).collect();
+                for m in &others {
+                    func.emit(&format!("local.get {x}"));
+                    self.test_any(func, &[*m]);
+                    func.emit(&format!("if (result {})\nlocal.get {x}", self.wt(want)));
+                    self.from_union(func, *m);
+                    let made = self.to_iteration(func, span, want, *m)?.unwrap_or(*m);
+                    self.coerce(func, span, want, made)?;
+                    func.emit("else");
+                }
+                func.emit(&format!("local.get {x}"));
+                self.from_union(func, want);
+                others.iter().for_each(|_| func.emit("end"));
+                return Ok(Some(want));
+            }
+        }
         // `AsyncIterable<T> | Iterable<T>`, for what is only the second.
         let want = match want {
             Ty::Union(u) if !self.in_javascript && !matches!(got, Ty::Union(_)) && !self.assignable(want, got) => {
@@ -351,7 +391,8 @@ impl<'a> Compiler<'a> {
             Ty::Arr(_) if !iterator => "__array_iterable",
             Ty::Str if !iterator => "__str_iterable",
             Ty::Obj(_) if !iterator && self.iterated(got).is_some() => {
-                return self.library_with(func, span, "__iterable", got, "@iterator", &[item]).map(Some);
+                let name = if self.generics.contains_key("__original") { "__iterable_of" } else { "__iterable" };
+                return self.library_with(func, span, name, got, "@iterator", &[item]).map(Some);
             }
             Ty::Obj(_) if self.next_value(got).is_some() => return self.protocol(func, span, got, item).map(Some),
             _ => return Ok(None),
@@ -445,7 +486,9 @@ impl<'a> Compiler<'a> {
         self.bind_local(func, &it, ty);
         let body = Box::new(ast::ArrowFunctionBody::Expr(method_of(&it, method, span)));
         let f = ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() });
-        let r = self.library_of(func, span, name, vec![f], types);
+        let mut args = vec![f];
+        args.extend((name == "__iterable_of").then(|| ident(&it, span)));
+        let r = self.library_of(func, span, name, args, types);
         func.scopes.pop();
         r
     }

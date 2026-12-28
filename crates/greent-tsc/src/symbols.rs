@@ -89,6 +89,37 @@ struct Symbols {
     /// The key of the symbol that is made next, if it is one of those.
     next: Option<String>,
     error: Option<(Span, String)>,
+    /// Whether the methods with which `s.match(x)` and the like ask `x` can be
+    /// declared.
+    asks: bool,
+}
+
+/// The symbols of what the methods of strings ask of a pattern.
+const ASKS: [&str; 5] = ["match", "matchAll", "search", "replace", "split"];
+
+/// The name of the method that `s.method(x)` calls on `x`.
+pub(super) fn asked(method: &str) -> Option<String> {
+    ASKS.contains(&method).then(|| format!("{KEY}Symbol.{method}"))
+}
+
+/// Whether `keys` has one of these.
+pub(super) fn asks(keys: &std::collections::HashSet<String>) -> bool {
+    ASKS.iter().any(|m| keys.contains(&format!("{KEY}Symbol.{m}")))
+}
+
+/// Takes `static get [Symbol.species]()` out of the classes that extend
+/// `RegExp`: what makes others of them here makes a `RegExp`.
+struct Species;
+
+impl VisitMut for Species {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        if !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "RegExp") {
+            return;
+        }
+        let species = |k: &ast::PropName| matches!(k, ast::PropName::Computed(c) if known(&c.expr).is_some_and(|k| k.1 == "Symbol.species"));
+        c.body.retain(|m| !matches!(m, ast::ClassMember::Method(m) if m.is_static && m.kind == ast::MethodKind::Getter && species(&m.key)));
+    }
 }
 
 impl Symbols {
@@ -104,7 +135,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| !(self.asks && ASKS.iter().any(|m| k.0 == format!("{KEY}Symbol.{m}")))).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -238,7 +269,7 @@ pub(super) fn interfaces(m: &mut ast::Module) {
             t.visit_mut_with(&mut Symbols::default());
         }
         if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
-            if c.ident.sym.ends_with("DisposableStack") {
+            if c.ident.sym.ends_with("DisposableStack") || c.ident.sym == *"RegExp" {
                 c.visit_mut_with(&mut Symbols::default());
             }
         }
@@ -246,11 +277,14 @@ pub(super) fn interfaces(m: &mut ast::Module) {
 }
 
 /// Replaces the symbols of a file.
-pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
+pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span, String)> {
     if declares(m) {
         return Ok(());
     }
-    let mut symbols = Symbols::default();
+    if !javascript {
+        m.visit_mut_with(&mut Species);
+    }
+    let mut symbols = Symbols { asks: !javascript, ..Symbols::default() };
     let mut consts = Vec::new();
     for i in &m.body {
         let d = match i {

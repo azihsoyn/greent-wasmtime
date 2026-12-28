@@ -30,7 +30,7 @@ export class Process {
   title: string = "greent";
   // The Node that the modules here follow.
   version: string = "v26.0.0";
-  versions: { node: string } = { node: "26.0.0" };
+  versions: { node: string; unicode: string } = { node: "26.0.0", unicode: "17.0" };
   execPath: string = "greent";
   stdout: WriteStream = new WriteStream(1);
   stderr: WriteStream = new WriteStream(2);

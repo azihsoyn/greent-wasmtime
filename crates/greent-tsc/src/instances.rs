@@ -91,4 +91,32 @@ impl Compiler<'_> {
             && given.iter().zip(wanted).all(|(g, w)| g == w || self.is_unknown(*g))
             && !t.fields.iter().any(|(n, _)| self.stored_fields.contains(n) || n.starts_with("get.") || n.starts_with("set."))
     }
+
+    /// Whether an object that only has functions of `any` can become a `to`,
+    /// whose functions say more: a `Coder<any, any>` as a `{ encode(b:
+    /// Uint8Array): string; ... }`. As nothing stores in them, a copy does.
+    pub(super) fn copied_functions(&self, from: Ty, to: Ty) -> bool {
+        let (Ty::Obj(a), Ty::Obj(b)) = (from, to) else { return false };
+        let (f, t) = (&self.classes[a], &self.classes[b]);
+        let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
+        if a == b || !plain(a) || !plain(b) || t.fields.is_empty() || f.fields.len() != t.fields.len() || self.assignable(to, from) {
+            return false;
+        }
+        let same = |(name, want): &(String, Ty)| {
+            let (Ty::Fn(w), Some((_, Ty::Fn(g)))) = (*want, self.field(a, name)) else { return false };
+            let (w, g) = (self.sig_of(w), self.sig_of(g));
+            let fits = |g: Ty, w: Ty| g == w || self.is_unknown(g) || g.numeric() && w.numeric();
+            let plain = |s: &super::Sig| !s.rest && !s.this && !s.infer;
+            name != super::objects::CALL
+                && !name.starts_with("get.")
+                && !name.starts_with("set.")
+                && !self.stored_fields.contains(name)
+                && plain(&w)
+                && plain(&g)
+                && g.params.len() <= w.params.len()
+                && g.params.iter().zip(&w.params).all(|(g, w)| fits(*g, *w))
+                && (w.ret == Ty::Void || fits(g.ret, w.ret))
+        };
+        t.fields.iter().all(same)
+    }
 }

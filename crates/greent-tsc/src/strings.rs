@@ -140,9 +140,10 @@ impl Compiler<'_> {
     }
 
     pub(super) fn lit_index(&mut self, units: Vec<u16>) -> usize {
-        match self.lits.iter().position(|u| *u == units) {
-            Some(i) => i,
+        match self.lit_ids.get(&units) {
+            Some(i) => *i,
             None => {
+                self.lit_ids.insert(units.clone(), self.lits.len());
                 self.lits.push(units);
                 self.lits.len() - 1
             }

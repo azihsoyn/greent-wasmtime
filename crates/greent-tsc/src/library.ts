@@ -413,6 +413,7 @@ function __enum_name(values: number[], names: string[], value: number): string {
 // `[Symbol.iterator]` of what they are given.
 class __Iterable<T> {
   [Symbol.iterator](): __Iterator<T> { throw new Error("no iterator"); }
+  //%N __given(): unknown { return this; }
 }
 class __Iterator<T> extends __Iterable<T> {
   __more(): boolean { return false; }
@@ -627,13 +628,21 @@ function __protocol<T, R>(step: () => R): __Iterator<T> { return new __Protocol<
 function __protocol_like<T>(from: __IteratorLike<T>): __Iterator<T> { return new __Protocol<T, IteratorResult<T>>(() => from.next()); }
 class __Iterates<T> extends __Iterable<T> {
   make: () => __Iterator<T>;
+  //%N of: unknown = undefined;
   constructor(make: () => __Iterator<T>) { super(); this.make = make; }
   [Symbol.iterator](): __Iterator<T> { return this.make(); }
+  //%N __given(): unknown { return this.of ?? this; }
 }
 function __iterable<T>(make: () => __Iterator<T>): __Iterable<T> { return new __Iterates<T>(make); }
-function __array_iterable<T>(a: T[]): __Iterable<T> { return new __Iterates<T>(() => new __ArrayValues<T>(a)); }
+//%N function __iterable_of<T>(make: () => __Iterator<T>, of: unknown): __Iterable<T> { const i = new __Iterates<T>(make); i.of = of; return i; }
+//%N // What was given where an `Iterable` was expected.
+//%N function __original<T>(x: __Iterable<T>): unknown { return x.__given(); }
+function __array_iterable<T>(a: T[]): __Iterable<T> {
+  //%N if (true) return __iterable_of<T>(() => new __ArrayValues<T>(a), a);
+  return new __Iterates<T>(() => new __ArrayValues<T>(a));
+}
 function __array_unknowns<T>(a: T[]): __Iterable<unknown> { const all: unknown[] = []; for (const x of a) all.push(x); return __array_iterable<unknown>(all); }
-function __str_iterable<T>(s: string): __Iterable<string> { return __array_iterable<string>([...s]); }
+function __str_iterable<T>(s: string): __Iterable<string> { const all = [...s]; return new __Iterates<string>(() => new __ArrayValues<string>(all)); }
 // Of a pattern `[a, b]`, whose iterator is closed; all for `n` = -1.
 function __iter_firsts<T>(xs: __Iterable<T>, n: number): T[] {
   const out: T[] = [];
@@ -3014,7 +3023,7 @@ class __Inspector {
       else if (c < 32 || (c >= 127 && c < 160)) to = "\\x" + c.toString(16).toUpperCase().padStart(2, "0");
       else if (c >= 0xD800 && c < 0xE000) {
         if (c < 0xDC00 && i + 1 < s.length && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) < 0xE000) { i++; continue; }
-        to = "\\u" + c.toString(16).toUpperCase();
+        to = "\\u" + c.toString(16);
       } else continue;
       out += s.slice(from, i) + to;
       from = i + 1;
@@ -7209,7 +7218,21 @@ class RegExp {
   }
   test(s: string): boolean { return this.__find(s); }
   exec(s: string): RegExpMatchArray | null { return this.__find(s) ? new RegExpMatchArray(this.pattern/*own*/, s) : null; }
+  //%P [Symbol.match](s: string): RegExpMatchArray | null { return __re_match(s, this); }
+  //%P [Symbol.matchAll](s: string): __Iterator<RegExpMatchArray> { return __re_matchAll(s, this); }
+  //%P [Symbol.search](s: string): number { return __re_search(s, this); }
+  //%P [Symbol.split](s: string, limit?: number): string[] { return __re_split(s, this, limit); }
+  //%P [Symbol.replace](s: string, by: string | ((m: string, ...a: any[]) => string)): string {
+  //%P   return __re_replace(s, this, false, typeof by === "string" ? by : (m) => __byGroups(by, m));
+  //%P }
 }
+//%P function __byGroups(by: (m: string, ...a: any[]) => string, m: RegExpMatchArray): string {
+//%P   const a: any[] = [];
+//%P   for (let i = 1; i < m.items.length; i++) a.push(m.items[i]);
+//%P   a.push(m.index, m.input);
+//%P   if (m.groups !== undefined) a.push(m.groups);
+//%P   return by(m.items[0]!, ...a);
+//%P }
 // The pattern with number `i` of those that are written out in the program.
 function __shared(source: string, flags: string, i: number): RegExp {
   while (__literals.length <= i) __literals.push(null);
@@ -7363,6 +7386,7 @@ function __re_match(s: string, re: RegExp): RegExpMatchArray | null {
 }
 // `s.match(re)` with the flag `g`.
 function __re_matches(s: string, re: RegExp): string[] | null {
+  //%E if (re.global) return __matchesBy(s, re);
   const out: string[] = [], p = re.pattern/*own*/;
   let at = 0;
   while (at <= s.length && p.find(s, at, re.sticky)) {
@@ -7373,6 +7397,17 @@ function __re_matches(s: string, re: RegExp): string[] | null {
   re.lastIndex = 0;
   return out.length === 0 ? null : out;
 }
+// With the program's own `exec`.
+//%E function __matchesBy(s: string, re: RegExp): string[] | null {
+//%E   const out: string[] = [];
+//%E   re.lastIndex = 0;
+//%E   for (let m = re.exec(s); m !== null; m = re.exec(s)) {
+//%E     const it = m.items[0]!;
+//%E     out.push(it);
+//%E     if (it === "") re.lastIndex = __after(re, s, re.lastIndex);
+//%E   }
+//%E   return out.length === 0 ? null : out;
+//%E }
 function __re_matchAll(s: string, re: RegExp): __Iterator<RegExpMatchArray> {
   if (!re.global) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument");
   return new __Matches(re, s);

@@ -152,6 +152,25 @@ impl<'a> Compiler<'a> {
         let Some(first) = c.args.first() else { return Ok(None) };
         let ty = self.aside(func, &first.expr)?.0;
         let mut args = c.args.clone();
+        // One that has a method for this: `[Symbol.match](s: string)`.
+        if let (Ty::Obj(c_), Some(key), false, false) = (ty, super::symbols::asked(if method == "replaceAll" { "replace" } else { method }), self.in_javascript, func.name.starts_with("__")) {
+            let pattern = self.library_class(ty, "RegExp").is_some();
+            let there = self.classes[c_].methods.contains_key(&key) || self.field(c_, &key).is_some();
+            let written = pattern && (matches!(method, "replace" | "replaceAll" | "split") && !self.classes.iter().any(|k| k.methods.get(&key).is_some_and(|m| m.1 != c_)) || known_pattern(self, &first.expr).is_some());
+            if there && !written {
+                let string = format!("%on{}", func.label_ids);
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                self.bind_local(func, &string, Ty::Str);
+                let of = ast::MemberExpr { span: c.span, obj: first.expr.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new(key.into(), c.span)) };
+                let mut given = vec![arg(ident(&string, c.span))];
+                given.extend(c.args[1..].iter().cloned());
+                let call = ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(of))), args: given, ..Default::default() };
+                let got = self.call(func, &call);
+                func.scopes.pop();
+                return got.map(Some);
+            }
+        }
         if self.library_class(ty, "RegExp").is_none() {
             // A union with patterns in it, or any value.
             if matches!(ty, Ty::Union(_) | Ty::Any) && matches!(method, "split" | "replace" | "replaceAll" | "search") {
@@ -175,10 +194,7 @@ impl<'a> Compiler<'a> {
             let new = ast::NewExpr { span: c.span, callee: Box::new(ident("RegExp", c.span)), args: Some(given), ..Default::default() };
             args[0] = arg(ast::Expr::New(new));
         }
-        let known = match strip(&args[0].expr) {
-            ast::Expr::Ident(i) => self.patterns.0.get(&*i.sym).copied().flatten(),
-            e => known(e),
-        };
+        let known = known_pattern(self, &args[0].expr);
         let f = match method {
             "match" if known.is_some_and(|k| k.global) => "__re_matches".to_string(),
             "replace" | "replaceAll" => {
@@ -316,4 +332,12 @@ pub(super) fn as_texts(mut b: ast::FunctionBody) -> ast::FunctionBody {
         b.stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: b.span, arg: text(None, b.span) }));
     }
     b
+}
+
+/// What is known of a pattern that is written out, or of a constant with one.
+fn known_pattern(this: &Compiler, e: &ast::Expr) -> Option<Known> {
+    match strip(e) {
+        ast::Expr::Ident(i) => this.patterns.0.get(&*i.sym).copied().flatten(),
+        e => known(e),
+    }
 }

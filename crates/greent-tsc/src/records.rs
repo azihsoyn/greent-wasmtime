@@ -502,7 +502,7 @@ impl<'a> Compiler<'a> {
             func.missing = missing;
         }
         // `const [, a, b] = match; console.log(b)`
-        if missing == Missing::Undefined && matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) {
+        if missing == Missing::Undefined && matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) {
             return Ok(self.expr_raw(func, e)?.0);
         }
         let r = self.expr(func, e);

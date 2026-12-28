@@ -1223,7 +1223,7 @@ impl<'a> Compiler<'a> {
         }
         // `const [, a, b] = match;`: `{ b }` as a `{ b?: string }`.
         if let (ast::Expr::Ident(i), Some(want), false) = (super::strip(e), hint, self.in_javascript) {
-            if func.perhaps.contains(&*i.sym) && self.takes_undefined(want) {
+            if self.is_perhaps(func, &i.sym) && self.takes_undefined(want) {
                 return Ok(self.expr_raw(func, e)?.0);
             }
         }
@@ -1542,6 +1542,11 @@ impl<'a> Compiler<'a> {
             }
         };
         let Ty::Arr(k) = ty else { unreachable!() };
+        let a = match self.long_list(func, a, ty)? {
+            Some(Some(all)) => all,
+            Some(None) => return Ok(ty),
+            None => a,
+        };
         if a.elems.iter().any(|e| e.as_ref().is_none_or(|e| e.spread.is_some())) {
             self.spread_lit(func, a, k)?;
             return Ok(ty);
@@ -2751,6 +2756,14 @@ local.set $x
         };
         if let Some(ty) = self.loop_char_code(func, c, m, p)? {
             return Ok(ty);
+        }
+        // `(bytes as any).toHex()`: a method that older types do not have.
+        if let (ast::Expr::TsAs(a), "toHex" | "toBase64" | "setFromHex" | "setFromBase64", false) = (super::strip(&m.obj), &*p.sym, self.in_javascript) {
+            let ty = self.type_aside(func, &a.expr)?;
+            if self.is_typed(ty) {
+                let m = ast::MemberExpr { obj: a.expr.clone(), ..m.clone() };
+                return self.method_call(func, c, &m);
+            }
         }
         let non_null = std::mem::take(&mut func.non_null);
         // `new Array(n).fill(x)`: an array of what it is filled with.
