@@ -56,7 +56,7 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
-          git apply ../exp/serve-slice.patch
+          git apply ../exp/serve-spin.patch
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-new"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
@@ -82,8 +82,8 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          N="env GREENT_SERVE_SLICE"
-          ROUNDS=5 python3 exp/mem/slice.py "$T/spin.wasm" "main=$T/b-main serve" "auto=$T/b-new serve" "s2=$N=2 $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
+          N="env GREENT_X_SPIN"
+          ROUNDS=7 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "alone=$N=1 $T/b-new serve" "noio=$N=2 $T/b-new serve" "eight=$N=3 $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

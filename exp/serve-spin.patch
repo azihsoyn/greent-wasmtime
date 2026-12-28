@@ -1,0 +1,47 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index cef86894..632fa769 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -1503,6 +1503,18 @@ impl idle::Events for Counters<'_> {
+     fn woke_one(&mut self) {
+         inc(&self.0.wakes_sent);
+     }
++    fn spin(&mut self, rounds: u32) -> u32 {
++        static MODE: std::sync::LazyLock<u32> =
++            std::sync::LazyLock::new(|| std::env::var("GREENT_X_SPIN").map_or(0, |v| v.parse().unwrap()));
++        let exec = &self.1.exec;
++        let Some(io) = exec.io.get() else { return rounds };
++        match *MODE {
++            1 if exec.idle.busy() <= 1 => 0,
++            2 if !io.held.load(Ordering::Relaxed) => 0,
++            3 => 8,
++            _ => rounds,
++        }
++    }
+     fn wait(&mut self, woken: &crate::sync::AtomicBool) -> idle::Wait {
+         let ctx = self.1;
+         let Some(io) = ctx.exec.io.get() else { return idle::Wait::Park };
+diff --git a/src/idle.rs b/src/idle.rs
+index 099288a3..cb71aa43 100644
+--- a/src/idle.rs
++++ b/src/idle.rs
+@@ -44,6 +44,10 @@ pub trait Events {
+     fn parking(&mut self) {}
+     /// This worker woke a sleeper.
+     fn woke_one(&mut self) {}
++    /// How often to look for work before sleeping, at most `rounds` times.
++    fn spin(&mut self, rounds: u32) -> u32 {
++        rounds
++    }
+     /// Waits for `woken` in place of parking.
+     fn wait(&mut self, _woken: &AtomicBool) -> Wait {
+         Wait::Park
+@@ -185,7 +189,7 @@ impl Idle {
+                 }
+             }
+             if *spinning {
+-                let spun = (0..spin_rounds).find_map(|_| {
++                let spun = (0..events.spin(spin_rounds)).find_map(|_| {
+                     spin_loop();
+                     find(false, true)
+                 });
