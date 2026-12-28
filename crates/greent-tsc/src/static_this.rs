@@ -249,9 +249,21 @@ impl VisitMut for Taken<'_> {
 #[derive(Default)]
 struct Uses {
     this: bool,
-    /// `new this()`, or something that a copy for a subclass would do to
-    /// another variable: `this.#x`, `this.n = 1`, `super.make()`.
+    /// `new this()`, `this.#x` or `super.make()`.
     other: bool,
+    /// The fields in `this.n = 1`, which each class needs to have itself.
+    stores: Vec<String>,
+}
+
+impl Uses {
+    fn store(&mut self, to: Option<&ast::MemberExpr>, uses: bool) {
+        match to.map(|m| (super::strip(&m.obj), &m.prop)) {
+            Some((ast::Expr::This(_), ast::MemberProp::Ident(p))) => self.stores.push(p.sym.to_string()),
+            // `this.list[i] = x` is a store in the list.
+            Some((o, _)) if matches!(o, ast::Expr::Member(_)) => {}
+            _ => self.other |= uses,
+        }
+    }
 }
 
 impl Visit for Uses {
@@ -271,13 +283,13 @@ impl Visit for Uses {
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         let mut left = Uses::default();
         a.left.visit_with(&mut left);
-        self.other |= left.this;
+        self.store(if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left { Some(m) } else { None }, left.this);
         a.visit_children_with(self);
     }
     fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
         let mut arg = Uses::default();
         u.arg.visit_with(&mut arg);
-        self.other |= arg.this;
+        self.store(super::strip(&u.arg).as_member(), arg.this);
         u.visit_children_with(self);
     }
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
@@ -296,6 +308,7 @@ impl Visit for Uses {
 fn copies(body: &mut [ast::ModuleItem], parents: &HashMap<String, String>) -> std::collections::HashSet<(String, String)> {
     let mut found: HashMap<String, Vec<ast::ClassMethod>> = HashMap::new();
     let mut own: std::collections::HashSet<(String, String)> = Default::default();
+    let mut stores = Vec::new();
     // Classes whose static methods call those of the one above with `super`.
     let mut above = false;
     let mut order = Vec::new();
@@ -327,7 +340,24 @@ fn copies(body: &mut [ast::ModuleItem], parents: &HashMap<String, String>) -> st
             // One of a getter and a setter would hide the other.
             let alone = m.kind == ast::MethodKind::Method || m.kind == ast::MethodKind::Getter && !c.class.body.iter().any(|o| matches!(o, ast::ClassMember::Method(o) if o.is_static && o.kind == ast::MethodKind::Setter && super::objects::prop_name(&o.key) == super::objects::prop_name(&m.key)));
             if uses.this && !uses.other && m.function.this_param.is_none() && alone {
+                stores.extend(uses.stores.into_iter().filter_map(|f| Some((class.clone(), super::objects::prop_name(&m.key)?, f))));
                 found.entry(class.clone()).or_default().push(m.clone());
+            }
+        }
+    }
+    // `this.n++` in a class without an `n` of its own would give it one.
+    for (of, method, field) in stores {
+        let under = |c: &String| {
+            let mut at = Some(c);
+            (0..=parents.len()).any(|_| {
+                let is = at == Some(&of);
+                at = at.and_then(|c| parents.get(c));
+                is
+            })
+        };
+        if order.iter().filter(|c| under(c)).any(|c| !own.contains(&(c.clone(), field.clone()))) {
+            if let Some(all) = found.get_mut(&of) {
+                all.retain(|m| super::objects::prop_name(&m.key).as_ref() != Some(&method));
             }
         }
     }

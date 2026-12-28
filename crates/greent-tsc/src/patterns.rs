@@ -20,6 +20,8 @@ pub(super) const SHARED: &str = "__shared";
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Known {
     groups: usize,
+    /// Whether a group has a name.
+    named: bool,
     global: bool,
 }
 
@@ -35,18 +37,21 @@ fn known(e: &ast::Expr) -> Option<Known> {
     let source = text(args.first()?)?;
     let flags = args.get(1).map_or(Some(String::new()), text)?;
     let s: Vec<char> = source.chars().collect();
-    let (mut groups, mut inside, mut i) = (0, false, 0);
+    let (mut groups, mut named, mut inside, mut i) = (0, false, false, 0);
     while i < s.len() {
         match s[i] {
             '\\' => i += 1,
             '[' => inside = true,
             ']' => inside = false,
-            '(' if !inside && (s.get(i + 1) != Some(&'?') || (s.get(i + 2) == Some(&'<') && !matches!(s.get(i + 3), Some('=' | '!')))) => groups += 1,
+            '(' if !inside && (s.get(i + 1) != Some(&'?') || (s.get(i + 2) == Some(&'<') && !matches!(s.get(i + 3), Some('=' | '!')))) => {
+                groups += 1;
+                named |= s.get(i + 1) == Some(&'?');
+            }
             _ => {}
         }
         i += 1;
     }
-    Some(Known { groups, global: flags.contains('g') })
+    Some(Known { groups, named, global: flags.contains('g') })
 }
 
 /// The variables that hold a literal, by name; a name with another meaning
@@ -248,6 +253,21 @@ impl<'a> Compiler<'a> {
         };
         let mut stmts = Vec::new();
         for (i, p) in params.into_iter().enumerate() {
+            // `(m, ...a) => ...`: the groups, the index, the text and the
+            // object with the named groups.
+            if let (ast::Pat::Rest(r), Some(k), false) = (&p, known, self.loose_arrays(func)) {
+                let elems = (i..k.groups + if k.named { 4 } else { 3 }).map(|i| Some(arg(of(i, i == k.groups + 1)))).collect();
+                let any = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                let list = Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: any }));
+                let mut name = (*r.arg).clone();
+                if let ast::Pat::Ident(b) = &mut name {
+                    b.type_ann = r.type_ann.clone().or(Some(Box::new(ast::TsTypeAnn { span, type_ann: list })));
+                }
+                let init = Some(Box::new(ast::Expr::Array(ast::ArrayLit { span, elems })));
+                let decl = ast::VarDeclarator { span, name, init, definite: false };
+                stmts.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![decl], ..Default::default() }))));
+                continue;
+            }
             let ast::Pat::Ident(p) = p else {
                 return self.err(p.span(), "this parameter is not supported yet in a function that `replace` calls");
             };

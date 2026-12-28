@@ -6611,6 +6611,8 @@ class __Symbol {
   toString(): string { return "Symbol(" + (this.description ?? "") + ")"; }
   valueOf(): __Symbol { return this; }
 }
+/// What the program keeps in `globalThis`.
+const __globals: Record<string, unknown> = {};
 let __symbolCount = 0;
 const __sharedStateOfSymbols: Map<string, __Symbol> = new Map<string, __Symbol>();
 function __symbol(description: unknown, key?: string): __Symbol {

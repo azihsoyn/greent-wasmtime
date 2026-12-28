@@ -1076,6 +1076,20 @@ impl<'a> Compiler<'a> {
         // element of the tuple `T`.
         let given = |i: usize| args.get(i..).filter(|a| typed && !a.is_empty() && a.iter().all(|a| a.spread.is_none())).unwrap_or_default().len();
         let each = params.last().filter(|p| matches!(p, ast::Pat::Rest(_))).and_then(|p| of_each(ann(p)?, tps, given(params.len() - 1)));
+        // `ps: [...T]` and `ps: [...{ [K in keyof T]: P<T[K]> }]` say that a
+        // literal is a tuple: the same for its elements.
+        let listed = (params.iter().zip(args).enumerate()).find_map(|(i, (p, a))| {
+            let ast::TsType::TsTupleType(t) = super::strip_ts(ann(p).filter(|_| typed && a.spread.is_none())?) else { return None };
+            let [ast::TsTupleElement { ty, .. }] = &t.elem_types[..] else { return None };
+            let ast::TsType::TsRestType(r) = &**ty else { return None };
+            let elems: Option<Vec<&ast::ExprOrSpread>> = match super::strip(&a.expr) {
+                ast::Expr::Array(l) => l.elems.iter().map(|e| e.as_ref().filter(|e| e.spread.is_none())).collect(),
+                _ => None,
+            };
+            Some((i, &*r.type_ann, elems.filter(|e| !e.is_empty())))
+        });
+        let in_list = each.is_none();
+        let each = each.or_else(|| listed.as_ref().and_then(|(_, t, elems)| of_each(t, tps, elems.as_ref()?.len())));
         let items: Vec<String> = each.iter().flat_map(|(_, all)| (0..all.len()).map(item_name)).collect();
         let whole = tps;
         let tps = &[tps, &items[..]].concat()[..];
@@ -1083,6 +1097,14 @@ impl<'a> Compiler<'a> {
         let mut gathered = None;
         for (i, p) in params.iter().enumerate() {
             let Some(t) = ann(p) else { continue };
+            if let Some((_, of, elems)) = listed.as_ref().filter(|l| l.0 == i && in_list) {
+                match (&each, elems) {
+                    (Some(e), Some(elems)) => pairs.extend(e.1.iter().zip(elems.iter().copied())),
+                    (None, Some(_)) => {}
+                    _ => pairs.push((*of, &args[i])),
+                }
+                continue;
+            }
             match (p, super::strip_ts(t)) {
                 (ast::Pat::Rest(_), _) if each.is_some() => pairs.extend(each.iter().flat_map(|e| &e.1).zip(&args[i..])),
                 // Each argument is an element, but one that is spread.
@@ -1215,6 +1237,15 @@ impl<'a> Compiler<'a> {
             let types: Vec<Option<Ty>> = items.iter().map(|n| env.remove(n)).collect();
             if let (Some(types), false, true) = (types.into_iter().collect::<Option<Vec<Ty>>>(), env.contains_key(&p), result.is_ok()) {
                 env.insert(p, self.tuple_of(swc_common::Spanned::span(&all[0]), &types)?);
+            }
+        }
+        if let (Some((_, of, Some(elems))), true) = (&listed, in_list && result.is_ok()) {
+            if let Some(name) = bare_name(of).filter(|n| tps.iter().any(|p| p == n) && !env.contains_key(*n)) {
+                let mut types = Vec::new();
+                for a in elems {
+                    types.push(self.aside(func, &a.expr)?.0);
+                }
+                env.insert(name.to_string(), self.tuple_of(swc_common::Spanned::span(*of), &types)?);
             }
         }
         if let (Some((name, i, t)), true) = (gathered.filter(|g| !env.contains_key(&g.0)), result.is_ok()) {

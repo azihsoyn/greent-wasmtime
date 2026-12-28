@@ -71,6 +71,7 @@ mod function_props;
 mod generic_members;
 mod generic_props;
 mod generics;
+mod global_this;
 mod globals;
 mod grown;
 mod own_methods;

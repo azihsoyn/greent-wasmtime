@@ -43,6 +43,21 @@ fn text_type(s: &str, span: Span) -> ast::TsType {
     ast::TsType::TsLitType(ast::TsLitType { span, lit: ast::TsLit::Str(ast::Str { span, value: s.into(), raw: None }) })
 }
 
+/// The strings of `"a" | "b"`.
+fn names_of(t: &ast::TsType) -> Vec<String> {
+    match strip_ts(t) {
+        ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().flat_map(|t| names_of(t)).collect(),
+        ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Str(s), .. }) => vec![s.value.to_string_lossy().into_owned()],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an object type has `name?: T`, which can also be `undefined`.
+fn is_optional(t: &ast::TsType, name: &str) -> bool {
+    let ast::TsType::TsTypeLit(l) = strip_ts(t) else { return false };
+    l.members.iter().any(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.optional && matches!(&*p.key, ast::Expr::Ident(i) if *i.sym == *name)))
+}
+
 /// The fields of an object type and their types.
 fn fields(t: &ast::TsType) -> Option<Vec<(String, &ast::TsType)>> {
     let ast::TsType::TsTypeLit(l) = strip_ts(t) else { return None };
@@ -182,8 +197,12 @@ impl Queries {
             ast::TsEntityName::Ident(i) => self.of_name(&i.sym),
             ast::TsEntityName::TsQualifiedName(q) => {
                 let of = self.of_entity(&q.left)?;
-                let found = fields(&of)?.into_iter().find(|(n, _)| *n == *q.right.sym);
-                found.map(|(_, t)| t.clone())
+                let found = fields(&of)?.into_iter().find(|(n, _)| *n == *q.right.sym).map(|(_, t)| t.clone())?;
+                if !is_optional(&of, &q.right.sym) {
+                    return Some(found);
+                }
+                let span = q.right.span;
+                Some(union(span, vec![found, ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsUndefinedKeyword })]))
             }
         }
     }
@@ -371,7 +390,13 @@ impl VisitMut for Queries {
                             _ => None,
                         })
                         .collect();
-                    picked.map(|p| union(x.span, p))
+                    let optional = names_of(by).iter().any(|n| is_optional(of, n));
+                    picked.map(|mut p| {
+                        if optional {
+                            p.push(ast::TsType::TsKeywordType(ast::TsKeywordType { span: x.span, kind: ast::TsKeywordTypeKind::TsUndefinedKeyword }));
+                        }
+                        union(x.span, p)
+                    })
                 }),
             },
             _ => None,
