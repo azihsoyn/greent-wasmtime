@@ -44,6 +44,8 @@ impl<'a> Compiler<'a> {
                 match self.aside(func, &a.expr) {
                     // `map((x) => x + 1)` in `pipe(map(...))`.
                     Err(_) if generic && matches!(strip(&a.expr), ast::Expr::Call(_)) => None,
+                    // `ok(f())` with an `f` that gives nothing passes `undefined`.
+                    Ok((Ty::Void, _)) if !self.in_javascript => Some(Ty::Undef),
                     got => Some(got?.0),
                 }
             });

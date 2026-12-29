@@ -1186,7 +1186,10 @@ impl<'a> Compiler<'a> {
             let ast::Expr::Ident(i) = &*e.expr else {
                 return self.err(e.span, "only a named type can be extended");
             };
-            let c = match self.alias(i, e.type_args.as_deref()) {
+            // `extends Omit<Impl<T>, "a" | "b">`: the members of `Impl<T>` but these.
+            let made = e.type_args.as_deref().filter(|a| Self::makes_type(&i.sym, a.params.len()) && !self.decls.contains_key(&*i.sym));
+            let made = made.map(|a| ast::TsType::TsTypeRef(ast::TsTypeRef { span: e.span, type_name: ast::TsEntityName::Ident(i.clone()), type_params: Some(Box::new(a.clone())) }));
+            let c = match made.map(|t| self.ty(&t)).or_else(|| self.alias(i, e.type_args.as_deref())) {
                 Some(t) => match t? {
                     Ty::Obj(c) => c,
                     _ => return self.err(e.span, format!("`{}` is not an object type", i.sym)),
@@ -3636,6 +3639,10 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
                 return self.err(e.span, format!("`{shown}` does not implement `{}`", i.sym));
+            }
+            // `await` only asks for its `then`.
+            if matches!(&*i.sym, "PromiseLike" | "Promise") && decl.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if m.key.as_ident().is_some_and(|k| &*k.sym == "then"))) {
+                continue;
             }
             if let "AsyncIterable" | "AsyncIterator" | "AsyncIterableIterator" = &*i.sym {
                 let has = |m| self.classes[id].methods.contains_key(m);

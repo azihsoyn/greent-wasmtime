@@ -17,6 +17,10 @@ const NAMED: &str = "__Named";
 /// A proxy of a record (`typed_proxies.rs`).
 pub(super) const PROXIED: &str = "__ProxiedRecord";
 
+/// What objects, functions, lists, maps, sets, promises and dates have from
+/// their prototypes. `__inherits` in `library.ts` says which has what.
+const INHERITED: &str = "constructor hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf __proto__ __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__ apply bind call at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced unshift values with get set has add delete clear size then catch finally getTime toISOString toJSON message name stack exec test source flags global";
+
 /// What a read of an element or key that may not be there gives.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(super) enum Missing {
@@ -1411,6 +1415,126 @@ impl<'a> Compiler<'a> {
 
     /// `key in x`.
     pub(super) fn has_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
+        let literal = match strip(&b.left) {
+            ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().to_string()),
+            ast::Expr::Lit(_) => Some(String::new()),
+            _ => None,
+        };
+        if self.in_javascript || func.name.starts_with("__") || literal.as_ref().is_some_and(|k| !INHERITED.split(' ').any(|n| n == k)) || !self.decls.contains_key("__inherits") {
+            return self.has_own_key(func, b);
+        }
+        // `k in x`, also for what comes from the prototype of `x`.
+        let ty = self.expr(func, &b.right)?;
+        self.with_value(func, b.span, ty, |this, func, x| {
+            func.scopes.push(Default::default());
+            let key = if literal.is_some() {
+                (*b.left).clone()
+            } else {
+                let name = format!("%in{}", func.label_ids);
+                func.label_ids += 1;
+                let got = this.expr(func, &as_text((*b.left).clone(), b.span))?;
+                this.bind_local(func, &name, got);
+                ident(&name, b.span)
+            };
+            let own = ast::BinExpr { left: Box::new(key.clone()), right: Box::new(x.clone()), ..b.clone() };
+            this.has_own_key(func, &own)?;
+            func.emit("if (result i32)\ni32.const 1\nelse");
+            let got = this.expr(func, &x)?;
+            this.library_call(func, b.span, if this.record_value(ty).is_some() { "__recordInherits" } else { "__inherits" }, got, vec![arg(key.clone())], None)?;
+            // The methods of classes, for a key that is only known when it runs.
+            if literal.is_none() && this.record_value(ty).is_none() {
+                for (c, names) in this.named_methods(ty) {
+                    func.emit("if (result i32)\ni32.const 1\nelse");
+                    let got = this.expr(func, &x)?;
+                    let unknown = this.unknown();
+                    this.coerce(func, b.span, unknown, got)?;
+                    this.test_any(func, &[Ty::Obj(c)]);
+                    func.emit("if (result i32)");
+                    this.expr(func, &key)?;
+                    this.library_call(func, b.span, "__inNames", Ty::Str, vec![arg(text(&names, b.span))], None)?;
+                    func.emit("else\ni32.const 0\nend\nend");
+                }
+            }
+            func.emit("end");
+            func.scopes.pop();
+            Ok(Ty::Bool)
+        })
+    }
+
+    /// `x`, and `k` as an expression, if `e` is an `x[k]` that can give a
+    /// method from the prototype of `x`, which is of any type.
+    pub(super) fn may_inherit(&mut self, func: &mut Func, e: &ast::Expr) -> Option<(ast::Expr, ast::Expr)> {
+        let ast::Expr::Member(m) = super::desugar::uncast(e) else { return None };
+        let x = super::desugar::uncast(&m.obj);
+        let key = match &m.prop {
+            ast::MemberProp::Ident(p) => text(&p.sym, p.span),
+            ast::MemberProp::Computed(c) => strip(&c.expr).clone(),
+            ast::MemberProp::PrivateName(_) => return None,
+        };
+        let named = match &key {
+            ast::Expr::Lit(ast::Lit::Str(s)) => INHERITED.split(' ').any(|n| *n == *s.value.to_string_lossy()),
+            ast::Expr::Ident(i) => func.binding(&i.sym).is_some(),
+            _ => false,
+        };
+        let fits = named && x.is_ident() && !self.in_javascript && !func.name.starts_with("__") && matches!(self.type_aside(func, x), Ok(t) if self.is_unknown(t) || t == Ty::Any);
+        fits.then(|| (x.clone(), key))
+    }
+
+    /// `typeof x[k]`, whose value is on the stack, for an `x` of any type:
+    /// a method that `x` has from its prototype is a function.
+    pub(super) fn type_of_inherited(&mut self, func: &mut Func, e: &ast::Expr, ty: Ty) -> R<Ty> {
+        let Some((x, key)) = self.may_inherit(func, e).filter(|_| ty == Ty::Str) else { return Ok(ty) };
+        let span = e.span();
+        func.scopes.push(Default::default());
+        let name = format!("%type{}", func.label_ids);
+        func.label_ids += 1;
+        self.bind_local(func, &name, ty);
+        let is = |op, l: ast::Expr, r: ast::Expr| ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(l), right: Box::new(r) });
+        let object = is(ast::BinaryOp::EqEqEq, ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::TypeOf, arg: Box::new(x.clone()) }), text("object", span));
+        let own = super::this::call("__hasKey", vec![x.clone(), as_text(key.clone(), span)], span);
+        let own = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(own) });
+        let and = |l, r| is(ast::BinaryOp::LogicalAnd, l, r);
+        let missing = is(ast::BinaryOp::EqEqEq, ident(&name, span), text("undefined", span));
+        let test = and(and(and(missing, object), own), is(ast::BinaryOp::In, key, x.clone()));
+        let all = ast::CondExpr { span, test: Box::new(test), cons: Box::new(text("function", span)), alt: Box::new(ident(&name, span)) };
+        let got = self.expr(func, &ast::Expr::Cond(all));
+        func.scopes.pop();
+        got
+    }
+
+    /// The classes of the program that a `ty` can be, each with the names of
+    /// its methods and accessors, and of those above it: " go stop ".
+    fn named_methods(&self, ty: Ty) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for (id, c) in self.classes.iter().enumerate() {
+            let own = c.object.is_none() && !c.name.starts_with("__") && !(self.at)(c.decl.span).starts_with("library.ts") && self.record_value(Ty::Obj(id)).is_none();
+            let fits = match ty {
+                Ty::Obj(of) => self.classes[of].object.is_some() || self.subclass(of, id) || self.subclass(id, of),
+                _ => true,
+            };
+            if !own || !fits {
+                continue;
+            }
+            let (mut names, mut at) = (std::collections::BTreeSet::new(), Some(id));
+            while let Some(k) = at {
+                for m in &self.classes[k].decl.body {
+                    if let ast::ClassMember::Method(ast::ClassMethod { key: ast::PropName::Ident(k), is_static: false, .. }) = m {
+                        let k = k.sym.strip_prefix("get.").or(k.sym.strip_prefix("set.")).unwrap_or(&k.sym);
+                        if k.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                            names.insert(k.to_string());
+                        }
+                    }
+                }
+                at = self.classes[k].parent;
+            }
+            if !names.is_empty() {
+                out.push((id, format!(" {} ", names.into_iter().collect::<Vec<_>>().join(" "))));
+            }
+        }
+        out
+    }
+
+    fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let ty = self.expr(func, &b.right)?;
         if self.record_value(ty).is_some() && !self.sets_prototypes() {
             return self.accessor(func, b.span, ty, "__has", vec![arg(as_text((*b.left).clone(), b.span))]);
@@ -1433,6 +1557,26 @@ impl<'a> Compiler<'a> {
             if let Some(known) = known {
                 let hits: Vec<Ty> = members.into_iter().zip(known).filter(|m| m.1).map(|m| m.0).collect();
                 self.test_any(func, &hits);
+                return Ok(Ty::Bool);
+            }
+        }
+        // `"extra" in p`, where the class of the object tells.
+        if let (ast::Expr::Lit(ast::Lit::Str(s)), false, false) = (strip(&b.left), self.in_javascript, func.name.starts_with("__")) {
+            let name = s.value.to_string_lossy().to_string();
+            if let Some((has, lacks)) = self.told_by_class(ty, &name) {
+                let unknown = self.unknown();
+                self.coerce(func, b.span, unknown, ty)?;
+                let (x, id) = (func.temp(unknown), func.temp(Ty::Int));
+                func.emit(&format!("local.tee {x}\nref.test (ref $O)\nif (result i32)\nlocal.get {x}\nref.cast (ref $O)\nstruct.get $O 0{}\nelse\ni32.const -1\nend\nlocal.set {id}", self.class_number()));
+                let is = |ids: &[usize]| ids.iter().enumerate().map(|(i, c)| format!("local.get {id}\ni32.const {c}\ni32.eq\n{}", if i > 0 { "i32.or\n" } else { "" })).collect::<String>();
+                for (ids, answer) in [(&has, 1), (&lacks, 0)] {
+                    if !ids.is_empty() {
+                        func.emit(&format!("{}if (result i32)\ni32.const {answer}\nelse", is(ids)));
+                    }
+                }
+                func.emit(&format!("local.get {x}"));
+                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
+                [&has, &lacks].iter().filter(|ids| !ids.is_empty()).for_each(|_| func.emit("end"));
                 return Ok(Ty::Bool);
             }
         }
@@ -1566,6 +1710,32 @@ impl<'a> Compiler<'a> {
             return all.all(|has| has == Some(own)).then_some(own);
         }
         self.has_of_its_own(c, name)
+    }
+
+    /// The classes that an object of type `ty` can be of, which have a
+    /// property `name`, and those which do not. Others are asked as it runs.
+    fn told_by_class(&self, ty: Ty, name: &str) -> Option<(Vec<usize>, Vec<usize>)> {
+        const MOST: usize = 24;
+        let members = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+        let (mut has, mut lacks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for m in members {
+            let Ty::Obj(c) = m else { continue };
+            for k in self.implementers(c) {
+                let class = &self.classes[k];
+                let plain = !class.name.starts_with("__") && !(self.at)(class.decl.span).starts_with("library.ts") && self.record_value(Ty::Obj(k)).is_none() && !self.has_elements(Ty::Obj(k)) && !self.is_tuple(k);
+                if !plain {
+                    continue;
+                }
+                if self.field(k, name).is_some() || class.methods.contains_key(name) || self.has_accessor(k, &format!("get.{name}")) || self.has_accessor(k, &format!("set.{name}")) || class.generic_methods.contains_key(name) {
+                    if self.has_of_its_own(k, name) == Some(true) {
+                        has.insert(k);
+                    }
+                } else if class.object.is_some() {
+                    lacks.insert(k);
+                }
+            }
+        }
+        (has.len() + lacks.len() > 0 && has.len() + lacks.len() <= MOST).then(|| (has.into_iter().collect(), lacks.into_iter().collect()))
     }
 
     fn has_of_its_own(&self, c: usize, name: &str) -> Option<bool> {

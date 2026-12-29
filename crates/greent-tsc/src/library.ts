@@ -7193,6 +7193,33 @@ function __ofObject(name: unknown): boolean {
   return k === "toString" || k === "valueOf" || k === "hasOwnProperty" || k === "isPrototypeOf" || k === "propertyIsEnumerable" || k === "toLocaleString" || k === "constructor" || k === "__proto__" ||
     k === "__defineGetter__" || k === "__defineSetter__" || k === "__lookupGetter__" || k === "__lookupSetter__";
 }
+// Whether `x` has `key` from its prototype, for a class of the language.
+function __inherits(x: unknown, key: string): boolean {
+  const kind = __kind(x);
+  if (kind === 7 && __typeName(x) === "__Record") return __recordInherits(x, key);
+  if (__ofObject(key)) return true;
+  if (kind === 5) return __inNames(key, " apply bind call ");
+  if (kind === 6) return __inNames(key, " at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced unshift values with ");
+  if (kind !== 7) return false;
+  if (x instanceof Error) return __inNames(key, " message name stack ");
+  const name = __typeName(x);
+  if (name === "Map") return __inNames(key, " get set has delete clear size forEach keys values entries ");
+  if (name === "Set") return __inNames(key, " add has delete clear size forEach keys values entries ");
+  if (name === "Promise") return __inNames(key, " then catch finally ");
+  if (name === "Date") return __inNames(key, " getTime toISOString toJSON ");
+  return name === "RegExp" && __inNames(key, " exec test source flags global ");
+}
+// The same for a record.
+function __recordInherits(x: unknown, key: string): boolean {
+  // By their lengths first: most keys are none of these.
+  const n = key.length;
+  if (n < 7 || n === 10 || n === 12 || n === 15 || n > 20) return false;
+  const c = key.charCodeAt(0);
+  if (c !== 116 && c !== 118 && c !== 104 && c !== 105 && c !== 112 && c !== 99 && c !== 95 || !__ofObject(key)) return false;
+  //%b if (__valueAt(x, 3) === true) return false;
+  return true;
+}
+function __inNames(key: string, names: string): boolean { return names.includes(" " + key + " "); }
 function __never(x: unknown): boolean { return false; }
 // `typeof x.toString`, given `x.toString`.
 function __typeofCommon(x: unknown, f: unknown): string { return f === undefined && !(__typeName(x) === "__Record" && (x as Record<string, unknown>).__has("toString")) ? "function" : typeof f; }

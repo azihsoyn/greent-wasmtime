@@ -101,6 +101,7 @@ mod named_literals;
 mod names;
 mod namespaces;
 mod again;
+mod given_back;
 mod natives;
 mod peg;
 mod nested;
@@ -2301,7 +2302,7 @@ impl<'a> Compiler<'a> {
             self.coerce(func, span, unknown, got)?;
             return self.coerce(func, span, want, unknown);
         }
-        if got == Ty::Void && !self.in_javascript && self.takes_undefined(want) {
+        if got == Ty::Void && !self.in_javascript && (want == Ty::Undef || self.takes_undefined(want)) {
             // `[f()]`, where `f` gives nothing.
             func.emit(self.undefined_of(want));
             return Ok(());
@@ -4427,6 +4428,15 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, want, ty?)?;
                 Ok(want)
             }
+            // `undefined as T`, where `T` is `void`.
+            (Ty::Void, Ty::Undef) if !self.in_javascript => {
+                func.emit("drop");
+                Ok(want)
+            }
+            (_, Ty::Void) if !self.in_javascript && (want == Ty::Undef || self.takes_undefined(want)) => {
+                self.coerce(func, span, want, got)?;
+                Ok(want)
+            }
             _ => self.err(span, format!("{} cannot be taken as {}", self.tn(got), self.tn(want))),
         }
     }
@@ -4468,7 +4478,10 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.eqz");
                 Ok(Ty::Bool)
             }
-            U::TypeOf => self.type_of_expr(func, &u.arg),
+            U::TypeOf => {
+                let ty = self.type_of_expr(func, &u.arg)?;
+                self.type_of_inherited(func, &u.arg, ty)
+            }
             U::Tilde => {
                 if self.has_bigints(func) && !self.only_numbers(func, &u.arg) {
                     let ty = self.expr_opt(func, &u.arg)?;

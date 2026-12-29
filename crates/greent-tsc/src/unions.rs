@@ -274,6 +274,10 @@ impl<'a> Compiler<'a> {
         if self.undeclared(func, arg) || matches!(super::strip(arg), ast::Expr::Ident(i) if unbound(&i.sym) && of_language(&i.sym)) {
             return Ok(None);
         }
+        // A method can come from the prototype.
+        if matches!(&*name, "function" | "undefined") && self.may_inherit(func, arg).is_some() {
+            return Ok(None);
+        }
         let before = std::mem::take(&mut func.code);
         if let ast::Expr::Member(m) = super::strip(arg) {
             // `typeof xs[i] === "function"` past the end

@@ -729,8 +729,36 @@ pub(super) fn generic_functions(body: &mut Vec<ast::ModuleItem>) {
             }
         }
     }
-    if generic.is_empty() {
+    // `const ok = Result.ok`, a generic static method.
+    let mut statics: HashSet<(String, String)> = HashSet::new();
+    for i in &*body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        for m in &c.class.body {
+            if let ast::ClassMember::Method(m) = m {
+                if let (true, ast::MethodKind::Method, Some(k), Some(_)) = (m.is_static, m.kind, m.key.as_ident(), &m.function.type_params) {
+                    statics.insert((c.ident.sym.to_string(), k.sym.to_string()));
+                }
+            }
+        }
+    }
+    if generic.is_empty() && statics.is_empty() {
         return;
+    }
+    // Locals can have the name of such a constant: it gets one of its own.
+    let member = |d: &ast::VarDeclarator| {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = d.init.as_deref()? else { return None };
+        let known = statics.contains(&(obj.as_ident()?.sym.to_string(), p.sym.to_string()));
+        d.name.as_ident().filter(|x| known && x.type_ann.is_none()).map(|x| x.id.sym.to_string())
+    };
+    let mut held: Vec<String> = Vec::new();
+    for i in &*body {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i {
+            held.extend(v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const).filter_map(member));
+        }
+    }
+    for n in held {
+        let new = format!("{n}%static");
+        body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&n, &new)));
     }
     let (mut counts, mut asked) = (Counts::default(), Classes::default());
     for i in &*body {
@@ -739,12 +767,24 @@ pub(super) fn generic_functions(body: &mut Vec<ast::ModuleItem>) {
     }
     let once = |n: &str| counts.0.get(n).copied() == Some(overloads.get(n).copied().unwrap_or(0) + 1) && !asked.1.contains(n);
     generic.retain(|n| once(n));
+    statics.retain(|(c, _)| once(c));
     let mut found: HashMap<String, ast::Expr> = HashMap::new();
     for i in &*body {
         let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
         for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
-            let (ast::Pat::Ident(x), Some(ast::Expr::Ident(of))) = (&d.name, d.init.as_deref()) else { continue };
+            let ast::Pat::Ident(x) = &d.name else { continue };
             if x.type_ann.is_some() || !once(&x.id.sym) {
+                continue;
+            }
+            if let Some(ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. })) = d.init.as_deref() {
+                if obj.as_ident().is_some_and(|c| statics.contains(&(c.sym.to_string(), p.sym.to_string()))) {
+                    found.insert(x.id.sym.to_string(), d.init.as_deref().expect("just read").clone());
+                }
+            }
+            let Some(ast::Expr::Ident(of)) = d.init.as_deref() else { continue };
+            if let Some(e @ ast::Expr::Member(_)) = found.get(&*of.sym) {
+                let e = e.clone();
+                found.insert(x.id.sym.to_string(), e);
                 continue;
             }
             // Also another name of another name.
@@ -962,8 +1002,85 @@ fn count_param(span: swc_common::Span) -> ast::Param {
     ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Ident(p) }
 }
 
+/// `argument_counts` for the static methods of a class whose name is there
+/// once, if the program only calls them, as `C.m(a, b)`.
+fn static_argument_counts(body: &mut [ast::ModuleItem]) {
+    type Of = (String, String);
+    fn named(e: &ast::Expr) -> Option<Of> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = e else { return None };
+        Some((obj.as_ident()?.sym.to_string(), p.sym.to_string()))
+    }
+    fn called(c: &ast::CallExpr) -> Option<Of> {
+        let ast::Callee::Expr(f) = &c.callee else { return None };
+        named(f).filter(|_| c.args.iter().all(|a| a.spread.is_none()))
+    }
+    #[derive(Default)]
+    struct Uses(HashMap<Of, isize>);
+    impl Visit for Uses {
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            if let Some(of) = named(e) {
+                *self.0.entry(of).or_default() += 1;
+            }
+            e.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let Some(of) = called(c) {
+                *self.0.entry(of).or_default() -= 1;
+            }
+            c.visit_children_with(self);
+        }
+    }
+    struct Tell<'n>(&'n HashSet<Of>);
+    impl VisitMut for Tell<'_> {
+        fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+            c.visit_mut_children_with(self);
+            if called(c).is_some_and(|of| self.0.contains(&of)) {
+                let count = ast::Number { span: c.span, value: c.args.len() as f64, raw: None };
+                c.args.insert(0, super::records::arg(ast::Expr::Lit(ast::Lit::Num(count))));
+            }
+        }
+    }
+    fn method<'c>(c: &str, m: &'c mut ast::ClassMember) -> Option<(Of, &'c mut ast::ClassMethod)> {
+        let ast::ClassMember::Method(m) = m else { return None };
+        let k = m.key.as_ident()?.sym.to_string();
+        (m.is_static && m.kind == ast::MethodKind::Method && m.function.this_param.is_none()).then(|| ((c.to_string(), k), m))
+    }
+    let mut found: HashSet<Of> = HashSet::new();
+    for i in body.iter_mut() {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        for (of, m) in c.class.body.iter_mut().filter_map(|m| method(&c.ident.sym, m)) {
+            let mut uses = Arguments::default();
+            m.function.params.visit_with(&mut uses);
+            m.function.body.visit_with(&mut uses);
+            if uses.lengths > 0 && uses.lengths == uses.all {
+                found.insert(of);
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let (mut counts, mut uses) = (Counts::default(), Uses::default());
+    for i in &*body {
+        i.visit_with(&mut counts);
+        i.visit_with(&mut uses);
+    }
+    found.retain(|of| counts.0.get(&of.0) == Some(&1) && uses.0.get(of).is_none_or(|n| *n == 0));
+    for i in body.iter_mut() {
+        i.visit_mut_with(&mut Tell(&found));
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i else { continue };
+        for (of, m) in c.class.body.iter_mut().filter_map(|m| method(&c.ident.sym, m)) {
+            if found.contains(&of) {
+                m.function.params.insert(0, count_param(m.span));
+                m.function.body.iter_mut().for_each(|b| b.visit_mut_children_with(&mut Counted));
+            }
+        }
+    }
+}
+
 /// `argument_counts` for methods whose name nothing else in the program has.
 pub(super) fn method_argument_counts(body: &mut Vec<ast::ModuleItem>) {
+    static_argument_counts(body);
     #[derive(Default)]
     struct Find(HashSet<String>);
     impl Visit for Find {

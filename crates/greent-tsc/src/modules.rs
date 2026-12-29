@@ -605,7 +605,8 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
                 super::declared_classes::rewrite(&mut module);
-                super::published::rewrite(&mut module);
+                let named = super::published::rewrite(&mut module);
+                self.lifted.borrow_mut().extend(named);
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::ambient(&mut module);
                 super::browser::rewrite(&mut module);
@@ -764,16 +765,22 @@ impl Joiner<'_> {
         let jobs_first = id == 0 && !commonjs && module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
         // A class is no value, and a function is better not to be one.
         let mut fixed = HashSet::new();
+        // Nor is a type, also with a constant of the same name.
+        let (mut types, mut changing) = (HashSet::new(), HashSet::new());
         for item in &module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
                 _ => continue,
             };
-            if matches!(d, ast::Decl::Class(_) | ast::Decl::Fn(_)) {
-                declared(d, &mut fixed);
+            match d {
+                ast::Decl::Class(_) | ast::Decl::Fn(_) => declared(d, &mut fixed),
+                ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_) => declared(d, &mut types),
+                ast::Decl::Var(v) if v.kind != ast::VarDeclKind::Const => declared(d, &mut changing),
+                _ => {}
             }
         }
+        fixed.extend(types.into_iter().filter(|n| !changing.contains(n)));
         for item in module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(s) => {
@@ -1661,6 +1668,9 @@ impl Joiner<'_> {
         }
         if places.is_empty() {
             super::globals::generic_functions(&mut body);
+            if !self.files.iter().any(|f| f.javascript) {
+                super::given_back::rewrite(&mut body);
+            }
             super::globals::argument_counts(&mut body);
             super::globals::method_argument_counts(&mut body);
         }
