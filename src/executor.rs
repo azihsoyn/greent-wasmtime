@@ -338,9 +338,6 @@ struct Alarm {
 /// Ticks in a row with nothing to do before the ticker waits for the alarm.
 #[cfg(target_os = "linux")]
 const QUIET_TICKS: u32 = 16;
-/// How long the ticker waits at most with every worker asleep.
-#[cfg(target_os = "linux")]
-const IDLE_TICK: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
 impl Alarm {
@@ -377,18 +374,14 @@ impl Alarm {
         if !self.on.load(Ordering::Relaxed) {
             return;
         }
-        // Pairs with the fence in `next_tick`: either this sees `moved` reset,
-        // or the ticker sees this worker awake.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let moved = self.moved.load(Ordering::Relaxed);
         // With others awake the short tasks of one must not hide another's
         // long one: the alarm rings, and the ticks go on.
-        if moved != 0 && exec.idle.busy() > 1 {
+        if exec.idle.busy() > 1 {
             return;
         }
         let now = exec.epoch.elapsed().as_nanos() as u64;
         let period = self.period.load(Ordering::Relaxed);
-        if moved == 0 || now.saturating_sub(moved) >= period / 4 {
+        if now.saturating_sub(self.moved.load(Ordering::Relaxed)) >= period / 4 {
             self.moved.store(now, Ordering::Relaxed);
             self.set(period);
         }
@@ -1213,16 +1206,10 @@ impl Executor {
         let alarm = s.alarm.get().expect("set above");
         let period = period.as_nanos() as u64;
         alarm.period.store(period, Ordering::Relaxed);
-        // Without a worker waiting for I/O, ticks see to it that one does.
-        let idle = s.idle.busy() == 0 && io.held.load(Ordering::SeqCst);
-        alarm.set(if idle { IDLE_TICK.as_nanos() as u64 } else { period });
-        alarm.moved.store(0, Ordering::Relaxed);
+        // Also with every worker asleep: longer waits then let x86 CPUs sleep
+        // more deeply, and the next request took up to 0.07 ms longer.
+        alarm.set(period);
         alarm.on.store(true, Ordering::Relaxed);
-        // Pairs with the fence in `task_starts`.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if idle && s.idle.busy() > 0 {
-            alarm.set(period);
-        }
         let rang = alarm.wait();
         alarm.on.store(false, Ordering::Relaxed);
         rang
