@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use swc_common::{Span, DUMMY_SP};
+use swc_common::{Span, Spanned, DUMMY_SP};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -351,6 +351,71 @@ fn class_mut(i: &mut ast::ModuleItem) -> Option<&mut ast::ClassDecl> {
 }
 
 /// Rewrites them in the whole program. Whether that uses a `TypeError`.
+/// `const C = this.constructor as typeof A;` in a method, of which only the
+/// members are used and instances are made: each `C` becomes its value.
+fn unnamed(b: &mut ast::FunctionBody) {
+    /// How often a variable is there, and how often as such a use outside of
+    /// functions that have a `this` of their own.
+    struct Uses<'n>(&'n str, usize, usize);
+    impl Uses<'_> {
+        fn own(&mut self, e: &ast::Expr) {
+            self.2 += matches!(e, ast::Expr::Ident(i) if *i.sym == *self.0) as usize;
+        }
+    }
+    impl Visit for Uses<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 += (*i.sym == *self.0) as usize;
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.own(&m.obj);
+            m.visit_children_with(self);
+        }
+        fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+            self.own(&n.callee);
+            n.visit_children_with(self);
+        }
+        fn visit_function(&mut self, f: &ast::Function) {
+            let before = self.2;
+            f.visit_children_with(self);
+            self.2 = before;
+        }
+        fn visit_class(&mut self, c: &ast::Class) {
+            let before = self.2;
+            c.visit_children_with(self);
+            self.2 = before;
+        }
+    }
+    struct Put<'n>(&'n str, &'n ast::Expr);
+    impl VisitMut for Put<'_> {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            if matches!(e, ast::Expr::Ident(i) if *i.sym == *self.0) {
+                *e = ast::Expr::Paren(ast::ParenExpr { span: self.1.span(), expr: Box::new(self.1.clone()) });
+            }
+        }
+    }
+    let mut at = 0;
+    while at < b.stmts.len() {
+        let found = match &b.stmts[at] {
+            ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Const => match &v.decls[..] {
+                [ast::VarDeclarator { name: ast::Pat::Ident(n), init: Some(e), .. }] if n.type_ann.is_none() && is_own(e) => Some((n.id.sym.to_string(), (**e).clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        at += 1;
+        let Some((name, value)) = found else { continue };
+        let mut uses = Uses(&name, 0, 0);
+        b.stmts.visit_with(&mut uses);
+        // Its declaration is one more.
+        if uses.1 == uses.2 + 1 {
+            at -= 1;
+            b.stmts.remove(at);
+            b.stmts.visit_mut_with(&mut Put(&name, &value));
+        }
+    }
+}
+
 pub(super) fn rewrite(body: &mut [ast::ModuleItem]) -> bool {
     // What each class makes, and what it extends.
     let mut makes: HashMap<String, Found> = HashMap::new();
@@ -359,6 +424,11 @@ pub(super) fn rewrite(body: &mut [ast::ModuleItem]) -> bool {
     let mut takes: HashMap<String, Option<Vec<(Option<Box<ast::TsType>>, bool)>>> = HashMap::new();
     for i in body.iter_mut() {
         let Some(c) = class_mut(i) else { continue };
+        for m in &mut c.class.body {
+            if let ast::ClassMember::Method(ast::ClassMethod { is_static: false, function, .. }) = m {
+                function.body.iter_mut().for_each(unnamed);
+            }
+        }
         let name = c.ident.sym.to_string();
         if let Some(ast::Expr::Ident(p)) = c.class.super_class.as_deref() {
             parents.insert(name.clone(), p.sym.to_string());

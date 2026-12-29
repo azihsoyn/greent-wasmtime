@@ -27,11 +27,14 @@ impl VisitMut for This {
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
 }
 
-struct Calls {
+#[derive(Default)]
+pub(super) struct Calls {
     /// The classes by name, with those they extend.
     parents: HashMap<String, Option<String>>,
     /// The functions for the methods, by class and name.
     made: HashMap<(String, String), String>,
+    /// What these methods took, by class, for `static_values.rs`.
+    pub(super) methods: Vec<(String, ast::ClassMethod)>,
 }
 
 impl VisitMut for Calls {
@@ -463,10 +466,29 @@ fn classes(body: &mut Vec<ast::ModuleItem>) {
     }
 }
 
+/// Method `m`, whose `this` is a constructor, without its types of what that
+/// makes, if it has no other type parameters.
+fn plain(m: &ast::ClassMethod) -> Option<ast::ClassMethod> {
+    struct Names<'n>(&'n str, bool);
+    impl Visit for Names<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= *i.sym == *self.0;
+        }
+    }
+    let mut m = m.clone();
+    m.function.this_param.take()?;
+    let all = m.function.type_params.take().map_or(Vec::new(), |t| t.params);
+    let [of] = &all[..] else { return None };
+    let mut names = Names(&of.name.sym, false);
+    m.function.params.visit_with(&mut names);
+    m.function.return_type = None;
+    (!names.1).then_some(m)
+}
+
 /// Takes these methods out of the classes of a program.
-pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) {
+pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) -> Calls {
     classes(body);
-    let mut calls = Calls { parents: HashMap::new(), made: HashMap::new() };
+    let mut calls = Calls::default();
     let mut functions = Vec::new();
     // What the constructor of each class takes.
     let mut given: HashMap<String, Option<Vec<ast::TsFnParam>>> = HashMap::new();
@@ -490,8 +512,10 @@ pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) {
         given.insert(class.clone(), takes);
         calls.parents.insert(class.clone(), parent);
         c.class.body.retain_mut(|m| {
+            let stub = if let ast::ClassMember::Method(m) = m { plain(m) } else { None };
             let Some((name, f)) = (if let ast::ClassMember::Method(m) = m { function(&class, m) } else { None }) else { return true };
             calls.made.insert((class.clone(), name), f.ident.sym.to_string());
+            calls.methods.extend(stub.map(|m| (class.clone(), m)));
             functions.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))));
             false
         });
@@ -500,4 +524,5 @@ pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>) {
         body.append(&mut functions);
         body.iter_mut().for_each(|i| i.visit_mut_with(&mut calls));
     }
+    calls
 }

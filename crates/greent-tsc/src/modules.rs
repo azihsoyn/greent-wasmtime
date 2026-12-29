@@ -53,8 +53,61 @@ fn add_import(m: &mut ast::Module, local: &str, from: &str, script: bool) {
 fn global_crypto(m: &mut ast::Module) {
     let mut free = super::nested::Free::default();
     m.visit_with(&mut free);
-    if free.names.contains("crypto") && !declared_at_top(m).contains("crypto") {
-        add_import(m, "crypto", "node:crypto", true);
+    // `globalThis.crypto`
+    struct Global(bool);
+    impl VisitMut for Global {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Member(m) = &*e else { return };
+            if matches!(&*m.obj, ast::Expr::Ident(g) if &*g.sym == "globalThis") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "crypto") {
+                self.0 = true;
+                *e = ast::Expr::Ident(ast::Ident::new_no_ctxt("crypto".into(), m.span));
+            }
+        }
+    }
+    let mut global = Global(false);
+    if !free.names.contains("crypto") && !declared_at_top(m).contains("crypto") {
+        m.visit_mut_with(&mut global);
+    }
+    if (global.0 || free.names.contains("crypto")) && !declared_at_top(m).contains("crypto") {
+        // `const c = crypto`
+        struct Value(bool);
+        impl Visit for Value {
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                self.0 |= &*i.sym == "crypto";
+            }
+            fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+                if !matches!(&*m.obj, ast::Expr::Ident(i) if &*i.sym == "crypto") {
+                    m.obj.visit_with(self);
+                }
+                m.prop.visit_with(self);
+            }
+            fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+                if u.op != ast::UnaryOp::TypeOf || !u.arg.is_ident() {
+                    u.visit_children_with(self);
+                }
+            }
+        }
+        let mut value = Value(false);
+        m.visit_with(&mut value);
+        if !value.0 {
+            return add_import(m, "crypto", "node:crypto", true);
+        }
+        add_import(m, "crypto", "greent:webcrypto", true);
+        // The one name of that module.
+        if let Some(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i))) = m.body.first_mut() {
+            if let Some(ast::ImportSpecifier::Namespace(n)) = i.specifiers.first() {
+                let (span, local) = (n.span, n.local.clone());
+                let imported = Some(ast::ModuleExportName::Ident(ast::Ident::new_no_ctxt("webcrypto".into(), span)));
+                i.specifiers = vec![ast::ImportSpecifier::Named(ast::ImportNamedSpecifier { span, local, imported, is_type_only: false })];
+            }
+        } else if let Some(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v)))) = m.body.first_mut() {
+            if let Some(e) = v.decls[0].init.take() {
+                let span = v.span;
+                let prop = ast::MemberProp::Ident(ast::IdentName::new("webcrypto".into(), span));
+                v.decls[0].init = Some(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: e, prop })));
+            }
+        }
     }
 }
 
@@ -401,6 +454,7 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "stream" => include_str!("node/stream.ts"),
         "stream/promises" => include_str!("node/stream_promises.ts"),
         "crypto" => include_str!("node/crypto.ts"),
+        "greent:webcrypto" => include_str!("node/webcrypto.ts"),
         "async_hooks" => include_str!("node/async_hooks.ts"),
         "string_decoder" => include_str!("node/string_decoder.ts"),
         "zlib" => include_str!("node/zlib_streams.ts"),
@@ -614,6 +668,8 @@ impl Joiner<'_> {
                 super::call_forms::rewrite(&mut module);
                 super::constructor_types::rewrite(&mut module);
                 super::constructor_types::chained(&mut module);
+                super::field_types::rewrite(&mut module);
+                super::frozen_classes::rewrite(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
@@ -1572,6 +1628,7 @@ impl Joiner<'_> {
         let mut replaced: &[&str] = &[];
         let mut with_setters = Vec::new();
         let mut script_values = false;
+        let mut script_classes = HashSet::new();
         if scripts.is_empty() && super::by_name::finds_methods(&body) {
             let mut names = MethodNames::default();
             body.iter().for_each(|i| i.visit_with(&mut names));
@@ -1587,6 +1644,8 @@ impl Joiner<'_> {
             let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
             script_values = values;
+            let class = |s: &ast::Stmt| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.ident.sym.to_string()) } else { None };
+            script_classes = scripts.iter().flatten().filter_map(class).collect();
             if values {
                 replaced = &super::class_values::ASKED;
                 library_text = library_text.replace("//%c ", "");
@@ -1706,7 +1765,7 @@ impl Joiner<'_> {
             super::named_literals::rewrite(&mut body, &mut []);
         }
         super::retyped::rewrite(&mut body);
-        super::static_this::rewrite(&mut body);
+        let mut calls = super::static_this::rewrite(&mut body);
         if !self.files.iter().any(|f| f.javascript) {
             super::taken_out::rewrite(&mut body);
         }
@@ -1720,21 +1779,39 @@ impl Joiner<'_> {
             library_text = library_text.replacen(none, &format!("{none}{above}"), 1);
         }
         super::ctors::types(&mut body);
-        let mut promises = false;
-        // Where no JavaScript has classes as values: `typed` has done this for
-        // the others.
-        if with_setters.is_empty() && !script_values {
-            let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
+        let promises;
+        // `typed` has done this for the classes of JavaScript.
+        {
+            let first = if script_values { self.functions.borrow().0.values().map(|f| f.1 / super::class_values::FIRST).max().unwrap_or(0) } else { 0 };
+            let named = if script_values { 0 } else { with_setters.len() };
+            let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()), &script_classes, first, named, &mut calls);
+            throws |= made.throws;
             for (n, (name, needed, shown)) in made.functions.into_iter().enumerate() {
-                self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (n + 1));
+                self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (first + n + 1));
                 renamed.push((name, shown));
             }
             promises = made.promises;
-            if !made.classes.is_empty() {
+            if !made.classes.is_empty() && script_values {
+                // The functions that `class_values.rs` has made know the
+                // classes of JavaScript.
+                for (name, some) in [("__classIs", &made.is), ("__classMember", &made.member)] {
+                    let mut module = self.parse("classes.ts", format!("function {name}(n: number, x: any, key: string): any {{{some} }}"))?;
+                    module.visit_mut_with(&mut super::class_values::Named(&made.classes));
+                    let function = |i: ast::ModuleItem| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = i { f.function.body } else { None };
+                    let first = module.body.into_iter().find_map(function).map_or(Vec::new(), |b| b.stmts);
+                    for i in &mut body {
+                        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = i {
+                            if let (true, Some(b)) = (*f.ident.sym == *name, &mut f.function.body) {
+                                b.stmts.splice(0..0, first.clone());
+                            }
+                        }
+                    }
+                }
+            } else if !made.classes.is_empty() {
                 for (none, some) in [("__classIs(n: number, x: any): boolean {", &made.is), ("__classMember(n: number, key: string): any {", &made.member)] {
                     library_text = library_text.replacen(none, &format!("{none}{some}"), 1);
                 }
-                with_setters = made.classes;
+                with_setters.extend(made.classes);
             }
         }
         if plain && super::function_props::given_as_any(&body) {
@@ -1936,7 +2013,7 @@ impl Joiner<'_> {
             renamed.insert(0, (new, shown));
         }
         if !plain {
-            throws = super::again::rewrite(&mut body);
+            throws |= super::again::rewrite(&mut body);
         }
         if plain {
             for (name, parent) in super::grown_results::rewrite(&mut body) {

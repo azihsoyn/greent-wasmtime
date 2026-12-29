@@ -746,7 +746,7 @@ impl Lift {
             super::prototypes::classes(stmts);
             later(stmts);
         }
-        let needs = super::captures::close(stmts, &self.needs, &self.tops);
+        let needs = super::captures::close(stmts, &self.needs, &self.tops, self.again && !self.javascript);
         if !self.javascript {
             super::closed::close(stmts, &self.around, &self.changed);
         }

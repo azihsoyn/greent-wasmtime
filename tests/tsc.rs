@@ -606,6 +606,11 @@ fn js_programs_2_match_node() {
 }
 
 #[test]
+fn class_values_beside_javascript_match_node() {
+    run_file("class-values-js", "ts");
+}
+
+#[test]
 fn js_props_match_node() {
     run_file("js-props", "js");
 }
@@ -2099,7 +2104,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=109 {
+    for i in 1..=110 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2117,7 +2122,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=378 {
+    for i in 1..=380 {
         run(&format!("ts-flow-{i}"));
     }
 }

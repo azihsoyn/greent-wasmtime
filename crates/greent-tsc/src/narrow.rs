@@ -641,6 +641,9 @@ impl<'a> Compiler<'a> {
                 } else if let (B::In, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, strip(&b.left)) {
                     let (me, name) = (self, s.value.to_string_lossy().into_owned());
                     (&*b.right, Box::new(move |m: Ty| me.always_has(m, &name).is_none_or(|has| has != negate)))
+                } else if let (B::InstanceOf, Some((class, _))) = (b.op, super::captures::asked(&b.right)) {
+                    let named = ast::Expr::Bin(ast::BinExpr { right: Box::new(ast::Expr::Ident(class.clone())), ..b.clone() });
+                    return self.narrow_more(func, &named, negate, so_far);
                 } else if b.op == B::InstanceOf {
                     // `e instanceof types.Err`: a value that makes instances of
                     // one class.

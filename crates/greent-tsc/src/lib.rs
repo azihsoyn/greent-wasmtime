@@ -73,6 +73,8 @@ mod makers;
 mod packages;
 mod error_fields;
 mod exceptions;
+mod field_types;
+mod frozen_classes;
 mod filled;
 mod flow;
 mod fresh_lists;
@@ -134,6 +136,7 @@ mod retyped;
 mod returns;
 mod setters;
 mod static_this;
+mod static_values;
 mod spread_this;
 mod strings;
 mod symbols;
@@ -404,6 +407,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             itself: RefCell::default(),
             wide_maps: RefCell::default(),
             partial: Default::default(),
+            defaults: Default::default(),
             any_records: Default::default(),
             any_instances: Default::default(),
             record_vars: RefCell::default(),
@@ -589,9 +593,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.partial_records = true;
             continue;
         }
+        // Or what a function of JavaScript gives.
+        if out.is_err() && !spec.defaults && c.defaults.get() {
+            spec.defaults = true;
+            continue;
+        }
         // Or that a list is a `Record<string, any>` as well.
         if out.is_err() && !spec.any_records && c.any_records.get() {
-            spec = Spec { copies: spec.copies, shallow: spec.shallow, any_records: true, any_instances: spec.any_instances, ..Spec::default() };
+            spec = Spec { copies: spec.copies, shallow: spec.shallow, any_records: true, defaults: spec.defaults, any_instances: spec.any_instances, ..Spec::default() };
             continue;
         }
         // Or that an `Item<any>[]` is an `Item<string>[]`.
@@ -784,6 +793,9 @@ struct Spec {
     /// Whether a `Partial<Record<string, V>>` is a record of `V | undefined`,
     /// for programs that store an `undefined` in one.
     partial_records: bool,
+    /// Whether what a function of JavaScript gives for `x === undefined ? f() :
+    /// x` is taken to be of the type of `x`, and checked.
+    defaults: bool,
     /// Whether a `Record<string, any>` is an `any` (the last way only), as it
     /// can be a list.
     any_records: bool,
@@ -964,6 +976,8 @@ struct Compiler<'a> {
     /// Whether there is a `Partial` of a record, and whether some value did not
     /// fit only since it can be `undefined`.
     partial: [std::cell::Cell<bool>; 2],
+    /// Whether there is such a default (`Spec::defaults`).
+    defaults: std::cell::Cell<bool>,
     /// Whether a list goes where a `Record<string, any>` is expected.
     any_records: std::cell::Cell<bool>,
     /// See `Spec::any_instances`.
@@ -4102,6 +4116,18 @@ impl<'a> Compiler<'a> {
             if *ty == Ty::Void {
                 code.push_str("global.get $undef\n");
                 *ty = Ty::Undef;
+            }
+        }
+        if let ast::Expr::Bin(b) = &*c.test {
+            if !self.in_javascript && !func.name.starts_with("__") && default(b) && self.is_unknown(cons_ty) && matches!(alt_ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Num) {
+                if self.spec.defaults {
+                    let before = std::mem::replace(&mut func.code, cons);
+                    self.take(func, alt_ty);
+                    cons = std::mem::replace(&mut func.code, before);
+                    cons_ty = alt_ty;
+                } else {
+                    self.defaults.set(true);
+                }
             }
         }
         let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);

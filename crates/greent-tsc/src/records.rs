@@ -711,6 +711,10 @@ impl<'a> Compiler<'a> {
             // It can be the name of a method, too.
             return self.any_element(func, m.span, &key, Ty::Obj(c));
         }
+        let own = self.keyed_members(c, &m.prop);
+        if !own.is_empty() {
+            return self.member_by_key(func, m, c, own, missing);
+        }
         let types = self.keyed_fields(c, &m.prop);
         if types.is_empty() {
             return self.err(m.span, format!("`{}` has no fields", self.classes[c].shown));
@@ -729,6 +733,47 @@ impl<'a> Compiler<'a> {
         }
         self.from_union(func, value);
         Ok(value)
+    }
+
+    /// The same where the key can be the name of a getter or method, `names`:
+    /// it is compared with each of them.
+    fn member_by_key(&mut self, func: &mut Func, m: &ast::MemberExpr, c: usize, names: Vec<String>, missing: Missing) -> R<Ty> {
+        let (span, key) = (m.span, key_of(&m.prop, m.span).expect("not a private name"));
+        self.with_value(func, span, Ty::Obj(c), |this, func, of| {
+            let read = |n: &String| ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(n.as_str().into(), span)) });
+            let mut types = this.keyed_fields(c, &m.prop);
+            let fields = !types.is_empty();
+            for n in &names {
+                let ty = this.type_aside(func, &read(n))?;
+                types.push(if ty == Ty::Int { Ty::Num } else { ty });
+            }
+            let value = this.union_of(types);
+            let value = if missing == Missing::Trap { value } else { this.optional(value) };
+            let ty = this.expr(func, &key)?;
+            let name = format!("%k{}", func.label_ids);
+            func.label_ids += 1;
+            this.bind_local(func, &name, ty);
+            let key = ident(&name, span);
+            for n in &names {
+                let test = ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(key.clone()), right: Box::new(text(n, span)) };
+                this.cond(func, &ast::Expr::Bin(test))?;
+                func.emit(&format!("if (result {})", this.wt(value)));
+                let got = this.expr(func, &read(n))?;
+                this.coerce(func, span, value, got)?;
+                func.emit("else");
+            }
+            if fields {
+                this.expr(func, &of)?;
+                this.library_call(func, span, "__fieldOf", Ty::Obj(c), vec![arg(key)], None)?;
+                this.from_union(func, value);
+            } else if missing == Missing::Trap {
+                func.emit("unreachable");
+            } else {
+                func.emit(this.undefined_of(value));
+            }
+            names.iter().for_each(|_| func.emit("end"));
+            Ok(value)
+        })
     }
 
     /// `pair[i]`, where `i` is a number, for the pair on the stack: one that

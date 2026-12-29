@@ -140,18 +140,23 @@ fn keyword(kind: ast::TsKeywordTypeKind, span: Span) -> ast::TsType {
 }
 
 /// The type of a static field, where it can be told without compiling.
-fn type_of(p: &ast::ClassProp) -> Option<ast::TsType> {
-    use ast::TsKeywordTypeKind as K;
-    if let Some(t) = &p.type_ann {
-        return Some((*t.type_ann).clone());
+pub(super) fn type_of(p: &ast::ClassProp) -> Option<ast::TsType> {
+    match &p.type_ann {
+        Some(t) => Some((*t.type_ann).clone()),
+        None => shown(p.value.as_deref()?, p.span),
     }
-    match super::strip(p.value.as_deref()?) {
-        ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, p.span)),
-        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, p.span)),
-        ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, p.span)),
+}
+
+/// The type of a value, where it can be told without compiling.
+pub(super) fn shown(e: &ast::Expr, span: Span) -> Option<ast::TsType> {
+    use ast::TsKeywordTypeKind as K;
+    match super::strip(e) {
+        ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, span)),
         ast::Expr::New(n) => {
             let ast::Expr::Ident(c) = &*n.callee else { return None };
-            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span: p.span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: n.type_args.clone() }))
+            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: n.type_args.clone() }))
         }
         _ => None,
     }

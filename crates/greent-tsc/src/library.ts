@@ -1571,8 +1571,9 @@ function __construct(f: unknown, a: unknown[]): any {
   return __call(f, a);
 }
 function __isInstance(x: unknown, f: unknown): boolean {
-  if (__kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
-  return __classIs(__classNumber(f), x);
+  const n = __classNumber(f);
+  if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
+  return __classIs(n, x);
 }
 function __constructorOf(x: unknown): any {
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);

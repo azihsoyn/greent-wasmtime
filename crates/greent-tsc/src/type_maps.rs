@@ -1275,7 +1275,14 @@ impl<'a> Compiler<'a> {
     /// The function in a type such as `{ (x: number): number; label: string }`.
     pub(super) fn called(&self, ty: Ty) -> Ty {
         let Ty::Obj(c) = ty else { return ty };
-        let own = self.classes[c].object.is_some().then(|| self.object_members(c, swc_common::DUMMY_SP).ok()).flatten();
+        let class = &self.classes[c];
+        let own = if class.object.is_some() {
+            self.object_members(c, swc_common::DUMMY_SP).ok()
+        } else if class.name.ends_with(super::static_values::WHOLE) {
+            self.class_members(c, swc_common::DUMMY_SP).ok()
+        } else {
+            None
+        };
         own.and_then(|m| m.into_iter().find(|m| m.name == super::objects::CALL)).map_or(ty, |m| m.ty)
     }
 
@@ -1320,7 +1327,7 @@ impl<'a> Compiler<'a> {
                         None => return self.err(span, "`ConstructorParameters` needs types for the parameters"),
                     }
                 }
-                t => match self.ty(t)? {
+                t => match self.called(self.ty(t)?) {
                     Ty::Fn(f) if !self.sig_of(f).rest => self.tuple_of(span, &self.sig_of(f).params)?,
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },
@@ -1338,7 +1345,7 @@ impl<'a> Compiler<'a> {
             },
             ("InstanceType", [t]) => match strip_ts(t) {
                 ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(c)), .. }) => Ty::Obj(self.class_named(c, None)?),
-                t => match self.ty(t)? {
+                t => match self.called(self.ty(t)?) {
                     Ty::Fn(f) => self.sig_of(f).ret,
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },

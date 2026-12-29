@@ -289,6 +289,7 @@ fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
             "Number" | "parseInt" | "parseFloat" => Some(K::TsNumberKeyword),
             "String" => Some(K::TsStringKeyword),
             "Boolean" => Some(K::TsBooleanKeyword),
+            "BigInt" => Some(K::TsBigIntKeyword),
             _ => None,
         },
         ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match (&**obj, &*p.sym) {
@@ -313,6 +314,7 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
         ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, span)),
         ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, span)),
         ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, span)),
+        ast::Expr::Lit(ast::Lit::BigInt(_)) => Some(keyword(K::TsBigIntKeyword, span)),
         ast::Expr::Unary(u) => match u.op {
             ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde => Some(keyword(K::TsNumberKeyword, span)),
             ast::UnaryOp::Bang => Some(keyword(K::TsBooleanKeyword, span)),
@@ -1676,6 +1678,13 @@ impl Program {
     /// The variable for `Kid.x`, where `x` is a static field of a class that
     /// `Kid` extends.
     fn inherited(&self, class: &str, member: &str) -> Option<String> {
+        self.above(class, member).filter(|n| self.static_vars.contains(n))
+    }
+
+    /// The variable or function for `Kid.x`, where `x` is a static member of
+    /// a class that `Kid` extends. Methods with a `this` have been copied to
+    /// `Kid` (`static_this.rs`).
+    fn above(&self, class: &str, member: &str) -> Option<String> {
         let own = |c: &str| self.statics.get(c).is_some_and(|s| s.contains(member));
         let mut at = class;
         for _ in 0..self.parents.len() {
@@ -1684,7 +1693,7 @@ impl Program {
             }
             at = self.parents.get(at)?;
         }
-        Some(static_name(at, member)).filter(|n| at != class && own(at) && self.static_vars.contains(n))
+        Some(static_name(at, member)).filter(|_| at != class && own(at))
     }
 
     /// `Kid.count = 1` gives `Kid` a variable of its own.
@@ -1889,7 +1898,8 @@ impl Program {
             _ => return None,
         };
         let ast::MemberProp::Ident(p) = &m.prop else { return None };
-        Some(static_name(class, &p.sym)).filter(|n| self.accessors.contains(n))
+        let own = static_name(class, &p.sym);
+        if self.accessors.contains(&own) { Some(own) } else { self.above(class, &p.sym).filter(|n| self.accessors.contains(n)) }
     }
 
     /// `C.x = v`, `C.x += v` and `C.x++`, where `x` is a static accessor.
@@ -2161,7 +2171,7 @@ impl VisitMut for Program {
                             *e = ident(&static_name(&class, &p.sym), m.span);
                             return;
                         }
-                        if let Some(n) = self.inherited(&class, &p.sym) {
+                        if let Some(n) = self.above(&class, &p.sym).filter(|n| !self.accessors.contains(n)) {
                             *e = ident(&n, m.span);
                             return;
                         }

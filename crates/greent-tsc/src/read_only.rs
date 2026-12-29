@@ -38,9 +38,155 @@ struct Uses<'n> {
     kind: Kind,
     /// The parameters that are arrays.
     arrays: Vec<String>,
-    /// The functions that get it, each with the number of the parameter.
-    given: Vec<(String, usize)>,
+    /// The functions that get it, each with the number of the parameter, and
+    /// whether nothing takes what the call gives.
+    given: Vec<(String, usize, bool)>,
+    /// Constants that are the same: `const o = r as object`.
+    also: Vec<String>,
+    /// Whether the function may give it back, as nothing takes that.
+    returned: bool,
+    /// Functions of the function that are gone when it returns.
+    inside: HashSet<String>,
     others: bool,
+}
+
+/// `Object.entries(o)`, an array of its own.
+fn listed(e: &ast::Expr) -> bool {
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = super::strip(e) else { return false };
+    matches!(&**f, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. })
+        if matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Object") && matches!(&*p.sym, "keys" | "values" | "entries"))
+}
+
+/// `check = (a) => { .. }`, which a function in a function has become: its
+/// name, whether it is async or a generator, and the function.
+fn function_set(a: &ast::AssignExpr) -> Option<(&str, bool, &ast::Expr)> {
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left else { return None };
+    let later = match &*a.right {
+        ast::Expr::Arrow(f) => f.is_async || f.is_generator,
+        ast::Expr::Fn(f) => f.function.is_async || f.function.is_generator,
+        _ => return None,
+    };
+    (a.op == ast::AssignOp::Assign).then_some((&*i.id.sym, later, &*a.right))
+}
+
+/// The functions that a function declares and only calls, or gives to a method
+/// of a list that calls them at once: `keys.forEach(check)`.
+struct Inside {
+    names: HashSet<String>,
+    /// Those that are used in another way.
+    kept: HashSet<String>,
+    /// Whether this is in a function that can be called later.
+    later: bool,
+}
+
+impl Inside {
+    fn of(body: &ast::FunctionBody) -> HashSet<String> {
+        #[derive(Default)]
+        struct Declared(HashSet<String>);
+        impl Visit for Declared {
+            fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+                if !f.function.is_async && !f.function.is_generator {
+                    self.0.insert(f.ident.sym.to_string());
+                }
+                f.visit_children_with(self);
+            }
+            fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+                let plain = match d.init.as_deref() {
+                    Some(ast::Expr::Arrow(f)) => !f.is_async && !f.is_generator,
+                    Some(ast::Expr::Fn(f)) => !f.function.is_async && !f.function.is_generator,
+                    _ => false,
+                };
+                if let (ast::Pat::Ident(b), true) = (&d.name, plain) {
+                    self.0.insert(b.id.sym.to_string());
+                }
+                d.visit_children_with(self);
+            }
+            fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+                if let Some((name, false, _)) = function_set(a) {
+                    self.0.insert(name.to_string());
+                }
+                a.visit_children_with(self);
+            }
+        }
+        let mut declared = Declared::default();
+        body.visit_with(&mut declared);
+        let mut names = declared.0;
+        while !names.is_empty() {
+            let mut inside = Inside { names: names.clone(), kept: HashSet::new(), later: false };
+            body.visit_with(&mut inside);
+            if inside.kept.is_empty() {
+                break;
+            }
+            names.retain(|n| !inside.kept.contains(n));
+        }
+        names
+    }
+
+    fn called(&mut self, i: &ast::Ident) {
+        if self.later {
+            self.visit_ident(i);
+        }
+    }
+}
+
+impl Visit for Inside {
+    fn visit_ts_type(&mut self, _: &ast::TsType) {}
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if self.names.contains(&*i.sym) {
+            self.kept.insert(i.sym.to_string());
+        }
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        let before = self.later;
+        self.later |= !self.names.contains(&*f.ident.sym);
+        f.function.visit_children_with(self);
+        self.later = before;
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        match (&d.name, d.init.as_deref()) {
+            (ast::Pat::Ident(b), Some(ast::Expr::Arrow(f))) if self.names.contains(&*b.id.sym) => f.visit_children_with(self),
+            (ast::Pat::Ident(b), Some(ast::Expr::Fn(f))) if self.names.contains(&*b.id.sym) => f.function.visit_children_with(self),
+            (ast::Pat::Ident(b), None) if self.names.contains(&*b.id.sym) => {}
+            _ => d.visit_children_with(self),
+        }
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match function_set(a).filter(|(n, later, _)| !later && !self.later && self.names.contains(*n)) {
+            Some((_, _, ast::Expr::Arrow(f))) => f.visit_children_with(self),
+            Some((_, _, ast::Expr::Fn(f))) => f.function.visit_children_with(self),
+            _ => a.visit_children_with(self),
+        }
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        let before = std::mem::replace(&mut self.later, true);
+        f.visit_children_with(self);
+        self.later = before;
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        let before = std::mem::replace(&mut self.later, true);
+        f.visit_children_with(self);
+        self.later = before;
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let ast::Callee::Expr(f) = &c.callee else { return c.visit_children_with(self) };
+        match &**f {
+            ast::Expr::Ident(i) => {
+                self.called(i);
+                c.args.visit_with(self);
+            }
+            ast::Expr::Member(m) if listed(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if READS.contains(&&*p.sym)) => {
+                m.obj.visit_with(self);
+                for a in &c.args {
+                    match super::strip(&a.expr) {
+                        ast::Expr::Ident(i) => self.called(i),
+                        ast::Expr::Arrow(f) if !f.is_async => f.visit_children_with(self),
+                        _ => a.visit_with(self),
+                    }
+                }
+            }
+            _ => c.visit_children_with(self),
+        }
+    }
 }
 
 impl Uses<'_> {
@@ -50,6 +196,8 @@ impl Uses<'_> {
 }
 
 impl Visit for Uses<'_> {
+    // `keyof typeof o`
+    fn visit_ts_type(&mut self, _: &ast::TsType) {}
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.others |= i.sym == *self.name;
     }
@@ -67,6 +215,32 @@ impl Visit for Uses<'_> {
         }
     }
 
+    // `check(r);`, which may give `r` back.
+    fn visit_expr_stmt(&mut self, s: &ast::ExprStmt) {
+        let before = self.given.len();
+        s.visit_children_with(self);
+        if let (ast::Expr::Call(c), [one]) = (super::strip(&s.expr), &mut self.given[before..]) {
+            one.2 = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(f) if *f.sym == *one.0));
+        }
+    }
+
+    fn visit_return_stmt(&mut self, s: &ast::ReturnStmt) {
+        if !(self.returned && s.arg.as_deref().is_some_and(|e| self.is(super::desugar::uncast(e)))) {
+            s.visit_children_with(self);
+        }
+    }
+
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in &v.decls {
+            match (&d.name, d.init.as_deref()) {
+                (ast::Pat::Ident(b), Some(e)) if v.kind == ast::VarDeclKind::Const && self.is(super::desugar::uncast(e)) => self.also.push(b.id.sym.to_string()),
+                // The other name itself.
+                (ast::Pat::Ident(b), Some(e)) if v.kind == ast::VarDeclKind::Const && b.id.sym == *self.name => e.visit_with(self),
+                _ => d.visit_with(self),
+            }
+        }
+    }
+
     fn visit_spread_element(&mut self, s: &ast::SpreadElement) {
         if !(self.kind == Kind::Record && self.is(&s.expr)) {
             s.visit_children_with(self);
@@ -77,6 +251,11 @@ impl Visit for Uses<'_> {
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         let apart = matches!((&d.name, self.kind), (ast::Pat::Array(_), Kind::Array) | (ast::Pat::Object(_), Kind::Record));
         d.name.visit_with(self);
+        match (&d.name, d.init.as_deref()) {
+            (ast::Pat::Ident(b), Some(ast::Expr::Arrow(f))) if self.inside.contains(&*b.id.sym) => return f.visit_children_with(self),
+            (ast::Pat::Ident(b), Some(ast::Expr::Fn(f))) if self.inside.contains(&*b.id.sym) => return f.function.visit_children_with(self),
+            _ => {}
+        }
         if !(apart && d.init.as_deref().is_some_and(|e| self.is(e))) {
             d.init.visit_with(self);
         }
@@ -95,7 +274,7 @@ impl Visit for Uses<'_> {
             // `sum(xs)`: what that function does with it is looked at too.
             if let ast::Expr::Ident(f) = &**f {
                 // `Object.prototype.toString.call(x)`
-                if &*f.sym == "__tag" && matches!(&c.args[..], [a] if self.is(&a.expr)) {
+                if matches!(&*f.sym, "__tag" | "__prototypeOf") && matches!(&c.args[..], [a] if self.is(&a.expr)) {
                     return;
                 }
                 if *f.sym != *self.name && c.args.iter().all(|a| a.spread.is_none()) {
@@ -103,7 +282,7 @@ impl Visit for Uses<'_> {
                         // `([a, b]) => ...`: its elements are taken out.
                         if self.is(&a.expr) && self.kind == Kind::Array && &*f.sym == "__firsts" {
                         } else if self.is(&a.expr) {
-                            self.given.push((f.sym.to_string(), i));
+                            self.given.push((f.sym.to_string(), i, false));
                         } else {
                             a.visit_with(self);
                         }
@@ -114,8 +293,15 @@ impl Visit for Uses<'_> {
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
                 let of = |name: &str| matches!(&**obj, ast::Expr::Ident(o) if *o.sym == *name);
                 // What it is, which asks for nothing in it.
-                let asks = of("Array") && &*p.sym == "isArray" || of("ArrayBuffer") && &*p.sym == "isView"
+                let asks = of("Array") && &*p.sym == "isArray" || of("Object") && &*p.sym == "getPrototypeOf" || of("ArrayBuffer") && &*p.sym == "isView"
                     || &*p.sym == "call" && matches!(&**obj, ast::Expr::Member(t) if matches!(&t.prop, ast::MemberProp::Ident(p) if &*p.sym == "toString"));
+                // `Object.prototype.hasOwnProperty.call(r, k)`
+                let owns = &*p.sym == "call" && matches!(&**obj, ast::Expr::Member(t) if matches!(&t.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "hasOwnProperty" | "propertyIsEnumerable")));
+                if let ([o, k], true) = (&c.args[..], owns) {
+                    if self.is(&o.expr) {
+                        return k.visit_with(self);
+                    }
+                }
                 if asks && c.args.len() == 1 && self.is(&c.args[0].expr) {
                     return;
                 }
@@ -149,6 +335,16 @@ impl Visit for Uses<'_> {
                     ast::Expr::Fn(_) => true,
                     _ => false,
                 };
+                if listed(obj) && READS.contains(&&*p.sym) {
+                    obj.visit_with(self);
+                    for a in &c.args {
+                        match super::strip(&a.expr) {
+                            ast::Expr::Arrow(f) if !f.is_async => f.visit_children_with(self),
+                            _ => a.visit_with(self),
+                        }
+                    }
+                    return;
+                }
                 let array = matches!(super::strip(obj), ast::Expr::Ident(i) if self.arrays.iter().any(|a| *a == *i.sym));
                 if self.kind == Kind::Array && array && READS.contains(&&*p.sym) && !(self.is(obj) && c.args.iter().any(gets)) {
                     // These call it before they return.
@@ -184,6 +380,11 @@ impl Visit for Uses<'_> {
 
     // `xs[0] = 1`, `xs.length--` and `delete xs[0]` change it.
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match function_set(a).filter(|(n, ..)| self.inside.contains(*n)) {
+            Some((_, _, ast::Expr::Arrow(f))) => return f.visit_children_with(self),
+            Some((_, _, ast::Expr::Fn(f))) => return f.function.visit_children_with(self),
+            _ => {}
+        }
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
             self.others |= self.is(&m.obj);
         }
@@ -215,6 +416,13 @@ impl Visit for Uses<'_> {
         f.body.visit_with(self);
     }
 
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        if self.inside.contains(&*f.ident.sym) {
+            f.function.visit_children_with(self);
+        } else {
+            f.function.visit_with(self);
+        }
+    }
     // One that is kept could see a later change of the array.
     fn visit_function(&mut self, f: &ast::Function) {
         self.others |= mentions(f, self.name);
@@ -591,7 +799,7 @@ impl Compiler<'_> {
 
     /// Whether `f` only reads its parameter `i`, and so do the functions that
     /// it gives it to; `seen` are those that are being looked at.
-    fn only_reads(&self, f: &ast::Function, i: usize, kind: Kind, seen: &mut HashSet<(String, usize)>) -> bool {
+    fn only_reads(&self, f: &ast::Function, i: usize, kind: Kind, returned: bool, seen: &mut HashSet<(String, usize, bool)>) -> bool {
         let Some(p) = f.params.get(i).map(|p| &p.pat) else {
             // It does not take it.
             return !matches!(f.params.last().map(|p| &p.pat), Some(ast::Pat::Rest(_)));
@@ -608,15 +816,30 @@ impl Compiler<'_> {
             ast::Pat::Ident(p) if matches!(super::strip_ts(&p.type_ann.as_ref()?.type_ann), ast::TsType::TsArrayType(_) | ast::TsType::TsTypeOperator(_)) => Some(p.id.sym.to_string()),
             _ => None,
         };
-        let mut uses = Uses { name: &p.id.sym, kind, arrays: f.params.iter().filter_map(array).collect(), given: Vec::new(), others: false };
-        body.visit_with(&mut uses);
-        f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
+        let arrays: Vec<String> = f.params.iter().filter_map(array).collect();
         let named = self.named_functions;
-        !uses.others
-            && uses.given.into_iter().all(|(name, i)| {
+        let mut names = vec![p.id.sym.to_string()];
+        let mut next = 0;
+        while next < names.len() {
+            let name = names[next].clone();
+            next += 1;
+            let mut uses = Uses { name: &name, kind, arrays: arrays.clone(), given: Vec::new(), also: Vec::new(), returned, inside: Inside::of(body), others: false };
+            body.visit_with(&mut uses);
+            f.params.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, p)| p.visit_with(&mut uses));
+            // The other name may be one that something else has, too.
+            if uses.others || uses.also.iter().any(|n| names.contains(n)) {
+                return false;
+            }
+            let only = uses.given.into_iter().all(|(name, i, dropped)| {
                 let Some(Some(all)) = named.get(&name) else { return false };
-                !seen.insert((name, i)) || all.iter().all(|f| self.only_reads(f, i, kind, seen))
-            })
+                !seen.insert((name, i, dropped)) || all.iter().all(|f| self.only_reads(f, i, kind, dropped, seen))
+            });
+            if !only {
+                return false;
+            }
+            names.extend(uses.also);
+        }
+        true
     }
 
     /// What `Spec::changing` calls a parameter of type `ty`.
@@ -644,7 +867,7 @@ impl Compiler<'_> {
                 _ if self.record_value(own).is_some() => &[Kind::Record],
                 _ => continue,
             };
-            if !kinds.iter().all(|k| self.only_reads(f, i, *k, &mut HashSet::new())) {
+            if !kinds.iter().all(|k| self.only_reads(f, i, *k, false, &mut HashSet::new())) {
                 let library = any && (self.at)(f.span).starts_with("library.ts:");
                 self.spec.changing.insert(if library { LIBRARY.into() } else { self.changing_name(*ty) });
             }
@@ -712,7 +935,7 @@ impl Compiler<'_> {
             };
             let steady = kind == Kind::Array && self.steady.contains(&span.lo.0) && f.body.is_some() && !f.is_async && !f.is_generator;
             let of = f.params.get(i).and_then(|p| p.pat.as_ident()).and_then(|p| p.type_ann.as_ref());
-            steady && of.is_some_and(|t| readonly(&t.type_ann)) || f.params.len() > i && self.only_reads(f, i, kind, &mut HashSet::new())
+            steady && of.is_some_and(|t| readonly(&t.type_ann)) || f.params.len() > i && self.only_reads(f, i, kind, false, &mut HashSet::new())
         };
         if all.is_empty() || !all.iter().all(reads) {
             return Ok(false);

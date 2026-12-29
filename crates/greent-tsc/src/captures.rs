@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use swc_common::Span;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -52,16 +52,39 @@ fn annotation(ty: ast::TsType, span: Span) -> Box<ast::TsTypeAnn> {
     Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ty) })
 }
 
+/// At the end of the name of a variable that `Capture::late` holds and whose
+/// type is learned.
+const LATE: &str = "%l";
+
+/// `{ v: %Y.. | undefined }`, the type of the object that holds such a variable.
+fn late_type(new: &str, written: Option<&ast::TsType>, span: Span) -> ast::TsType {
+    let nothing = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsUndefinedKeyword });
+    let named = || ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ident(&format!("{OUTER}late%{new}"), span)), type_params: None });
+    let types = vec![Box::new(written.cloned().unwrap_or_else(named)), Box::new(nothing)];
+    let ty = ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types }));
+    let field = ast::TsPropertySignature { span, readonly: false, key: Box::new(read("v", span)), computed: false, optional: false, type_ann: Some(annotation(ty, span)) };
+    ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsPropertySignature(field)] })
+}
+
+/// The variable that the object `name` holds, if it is such a one.
+fn late_in(name: &str) -> Option<&str> {
+    name.strip_suffix("%v").filter(|n| n.ends_with(LATE))
+}
+
 /// The type of variable `name` in `class`, if it is one of TypeScript. Another
 /// class can be where a test has told more of the variable.
 fn type_of(class: &str, name: &str, span: Span) -> Option<Box<ast::TsTypeAnn>> {
+    // The class is part of what the variable's own type is made of.
+    if let Some(new) = late_in(name) {
+        return Some(annotation(late_type(new, None, span), span));
+    }
     let of = || ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ident(&format!("{OUTER}{class}%{name}"), span)), type_params: None });
     name.contains(TYPED).then(|| annotation(of(), span))
 }
 
 /// `e`, from which the type of `name` is learned if it is one of TypeScript.
 fn learned(class: &str, name: &str, e: ast::Expr, span: Span) -> ast::Expr {
-    if !name.contains(TYPED) {
+    if !name.contains(TYPED) || late_in(name).is_some() {
         return e;
     }
     let args = vec![arg(super::records::text(&format!("{OUTER}{class}%{name}"), span)), arg(e)];
@@ -391,6 +414,58 @@ impl Capture {
         *stmts = out;
     }
 
+    /// Holds variable `n` of TypeScript, which gets its only value at
+    /// `stmts[at]`, in an object that is there from the start: an instance is
+    /// made before, as for a static field. Its type is learned there.
+    ///
+    /// ```ts
+    /// class A { static zero = new A(); m() { return n.f(); } }
+    /// const n = new N(A);
+    /// // const n%v: { v: %Y.. | undefined } = { v: undefined }; ..
+    /// // n%v.v = __learn("%Y..", new N(A));
+    /// ```
+    fn late(&mut self, n: &str, at: usize, stmts: &mut Vec<ast::Stmt>, first: &mut Vec<ast::Stmt>) -> bool {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = &stmts[at] else { return false };
+        let [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(init), .. }] = &v.decls[..] else { return false };
+        let (span, init, written) = (v.span, (**init).clone(), b.type_ann.clone());
+        let mut new = self.new_name(n, span);
+        if written.is_none() {
+            new.push_str(LATE);
+        }
+        let ty = late_type(&new, written.as_ref().map(|t| &*t.type_ann), span);
+        let name = ast::Pat::Ident(ast::BindingIdent { id: ident(&object(&new), span), type_ann: Some(annotation(ty, span)) });
+        let made = ast::VarDeclarator { span, name, init: Some(Box::new(holder(read("undefined", span), span))), definite: false };
+        first.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![made], ..Default::default() }))));
+        let value = if written.is_some() { init } else { learned("late", &new, init, span) };
+        stmts[at] = set(held(&new, span), value);
+        stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(n, &new)));
+        stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Held { name: &new, sure: true }));
+        true
+    }
+
+    /// Whether something before `stmts[at]` can make an instance of a class
+    /// that uses `n`.
+    fn made_before(stmts: &[ast::Stmt], n: &str, at: usize) -> bool {
+        let all: Vec<(&str, HashSet<String>)> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some((&*c.ident.sym, free(c))) } else { None }).collect();
+        let mut uses: HashSet<&str> = all.iter().filter(|c| c.1.contains(n)).map(|c| c.0).collect();
+        loop {
+            let more: Vec<&str> = all.iter().filter(|c| !uses.contains(c.0) && uses.iter().any(|u| c.1.contains(*u))).map(|c| c.0).collect();
+            if more.is_empty() {
+                break;
+            }
+            uses.extend(more);
+        }
+        let function = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
+        stmts[..at].iter().any(|s| match s {
+            ast::Stmt::Decl(ast::Decl::Class(_) | ast::Decl::Fn(_)) => false,
+            ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().all(|d| d.init.as_deref().is_none_or(function)) => false,
+            s => {
+                let names = free(s);
+                uses.iter().any(|u| names.contains(*u))
+            }
+        })
+    }
+
     /// The statements of a function or block, whose parameters or head
     /// declare `given`.
     fn scope(&mut self, given: HashSet<String>, function: bool, stmts: &mut Vec<ast::Stmt>, span: Span) {
@@ -433,6 +508,11 @@ impl Capture {
             if self.typescript && changed.contains(n) {
                 self.hold(n, given.contains(n) && !own.contains(n), stmts, &mut first, span);
                 continue;
+            }
+            if let (true, false, Some(at)) = (self.typescript, given.contains(n), stmts.iter().position(|s| direct([s]).contains(n))) {
+                if Self::made_before(stmts, n, at) && self.late(n, at, stmts, &mut first) {
+                    continue;
+                }
             }
             let new = self.new_name(n, span);
             let is_fn = stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if f.ident.sym == **n));
@@ -572,7 +652,7 @@ impl Visit for Values<'_> {
     }
     fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
         b.left.visit_with(self);
-        if !(b.op == ast::BinaryOp::InstanceOf && matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class)) {
+        if !(b.op == ast::BinaryOp::InstanceOf && (matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class) || asked(&b.right).is_some_and(|a| *a.0.sym == *self.class))) {
             b.right.visit_with(self);
         }
     }
@@ -614,6 +694,46 @@ fn maker(at: u32) -> String {
 /// What the name of its field starts with.
 pub(super) fn maker_field(at: u32) -> String {
     format!("#%of{at}{TYPED}")
+}
+
+/// The name of a class as the program has it.
+pub(super) fn plain_name(name: &str) -> &str {
+    name.split(['%', '$']).next().unwrap_or(name)
+}
+
+/// `C` and the maker of `x instanceof (%of.., C)`, as `Asked` leaves it.
+pub(super) fn asked(e: &ast::Expr) -> Option<(&ast::Ident, &ast::Ident)> {
+    let ast::Expr::Seq(s) = e else { return None };
+    match &s.exprs[..] {
+        [maker, class] => match (&**maker, &**class) {
+            (ast::Expr::Ident(m), ast::Expr::Ident(c)) if m.sym.starts_with("%of") => Some((c, m)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `x instanceof C` in the function that makes `C`, or in `C`: each call of
+/// the function makes another class, so it asks for the maker as well.
+struct Asked<'n> {
+    class: &'n str,
+    maker: Option<&'n str>,
+    found: bool,
+}
+
+impl VisitMut for Asked<'_> {
+    fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+        b.visit_mut_children_with(self);
+        if b.op != ast::BinaryOp::InstanceOf || !matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class) {
+            return;
+        }
+        self.found = true;
+        if let Some(maker) = self.maker {
+            let span = b.right.span();
+            let class = std::mem::replace(&mut b.right, Box::new(read("undefined", span)));
+            *b.right = ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(read(maker, span)), class] });
+        }
+    }
 }
 
 /// `const name: { f: unknown } = { f: undefined }`
@@ -660,7 +780,7 @@ impl VisitMut for Bind<'_> {
     }
     fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
         b.left.visit_mut_with(self);
-        if !(b.op == ast::BinaryOp::InstanceOf && self.is(&b.right)) {
+        if !(b.op == ast::BinaryOp::InstanceOf && (self.is(&b.right) || asked(&b.right).is_some_and(|a| *a.0.sym == *self.0))) {
             b.right.visit_mut_with(self);
         }
     }
@@ -1154,7 +1274,25 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
 /// Gives the classes declared in `stmts` the variables that they use, and says
 /// which (by their names in `stmts`). `needs` has those of the classes around,
 /// and `tops` the classes of a TypeScript file.
-pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>) -> Needs {
+pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, again: bool) -> Needs {
+    let mut asks = HashMap::new();
+    if again {
+        let names: Vec<(String, u32)> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some((c.ident.sym.to_string(), c.class.span.lo.0)) } else { None }).collect();
+        for (name, at) in names {
+            let maker = maker(at);
+            let mut asked = Asked { class: &name, maker: Some(&maker), found: false };
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut asked));
+            if asked.found {
+                asks.insert(name, maker);
+            }
+        }
+    }
+    // Where that is not possible, `instance_of` finds no maker, and says so.
+    close_all(stmts, needs, tops, &asks)
+}
+
+/// The same, where `x instanceof C` asks for the makers of the classes `asks`.
+fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, asks: &HashMap<String, String>) -> Needs {
     let classes: Vec<ast::ClassDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.clone()) } else { None }).collect();
     let mut env: HashMap<String, (BTreeSet<String>, HashSet<String>)> = HashMap::new();
     for c in &classes {
@@ -1182,7 +1320,7 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
         let marked = &mut env.get_mut(&*c.ident.sym).expect("just put in").0;
         // The static members alone can use them.
         let statics = stmts.iter().any(|s| super::made_statics::of(s, &c.ident.sym).is_some());
-        if (statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
+        if asks.contains_key(&*c.ident.sym) || (statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
             let name = maker(c.class.span.lo.0);
             marked.insert(name.clone());
             makers.push(declared_maker(&name, c.class.span));

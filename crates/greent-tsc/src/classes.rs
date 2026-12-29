@@ -347,6 +347,12 @@ impl<'a> Compiler<'a> {
                 self.used_early.borrow_mut().insert(x.sym.to_string());
                 self.err(*span, format!("the type of `{}` is not known here", x.sym))
             }
+            // Of a function of JavaScript.
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None, .. })
+                if self.decls.get(&*x.sym).or_else(|| self.generics.get(&*x.sym)).is_some_and(|f| self.javascript.iter().any(|j| j.contains(f.span))) =>
+            {
+                Ok(self.unknown())
+            }
             // `typeof identity` of a generic function, in the last way to
             // compile a program: one of values of any type.
             ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None }) if self.erases() && self.generics.contains_key(&*x.sym) => {
@@ -2892,7 +2898,7 @@ local.set $x
         if self.in_javascript || func.name.starts_with("__") {
             return None;
         }
-        let one = |t: Ty| if let Ty::Fn(f) = t { Some(self.sig_of(f).ret) } else { None };
+        let one = |t: Ty| if let Some(Ty::Fn(f)) = self.call_type(t).or(Some(t)) { Some(self.sig_of(f).ret) } else { None };
         let all: Vec<Ty> = self.members(u).into_iter().map(one).collect::<Option<_>>()?;
         Some(if all.contains(&Ty::Void) { Ty::Void } else { all.into_iter().reduce(|a, b| self.joined(a, b))? })
     }

@@ -226,6 +226,10 @@ impl<'a> Compiler<'a> {
         for c in (0..count).filter(|&c| self.is_tuple(c)) {
             let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (i32.const 6))))");
         }
+        // A class with static members.
+        for c in (0..count).filter(|&c| self.classes[c].name.ends_with(super::static_values::WHOLE)) {
+            let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (i32.const 5))))");
+        }
         out.push_str("(return (i32.const 7))))\n");
         for &(a, grows) in &arrays {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
@@ -247,6 +251,13 @@ impl<'a> Compiler<'a> {
                 let _ = writeln!(out, "(if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (return (call $v_fn (struct.get $CL 2 {f})))))");
             }
             let _ = writeln!(out, "(return (struct.get $CL 0 {f}))))");
+            // The one in a function with properties.
+            for c in 0..self.classes.len() {
+                if let Some((i, Ty::Fn(_))) = self.field(c, super::objects::CALL) {
+                    let c = self.cname(c);
+                    let _ = writeln!(out, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $v_fn (struct.get ${c} {i} (ref.cast (ref ${c}) (local.get $v)))))))");
+                }
+            }
         }
         out.push_str("(i32.const -1))\n");
         let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).map(|(n, k)| (super::globals::shown(n), *k)).unwrap_or_default()).collect();

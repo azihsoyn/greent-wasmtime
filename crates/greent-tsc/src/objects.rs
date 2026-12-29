@@ -758,7 +758,7 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
                 Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
                     let members = self.members_of(c, o.span).unwrap_or_default();
-                    members.iter().map(|m| format!("s{}", m.name)).collect()
+                    members.iter().filter(|m| m.name != CALL).map(|m| format!("s{}", m.name)).collect()
                 }
                 _ => Vec::new(),
             },
@@ -1148,7 +1148,7 @@ impl<'a> Compiler<'a> {
 
     /// What an interface that extends class `c` has from it: the fields, the
     /// getters, and the methods whose types are known.
-    fn class_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
+    pub(super) fn class_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
         let mut out = self.members_of(c, span)?;
         out.iter_mut().for_each(|m| m.given = true);
         let mut at = Some(c);
@@ -1223,14 +1223,24 @@ impl<'a> Compiler<'a> {
 
     /// Adds what `elements` declare, over what is inherited.
     fn add_members(&self, elements: &[ast::TsTypeElement], out: &mut Vec<Member>) -> R<()> {
-        let inherited = out.len();
+        let mut inherited = out.len();
         for e in elements {
             if let ast::TsTypeElement::TsCallSignatureDecl(m) = e {
-                // `{ (x: number): number; label: string }`
-                let (None, Some(ret), None) = (&m.type_params, &m.type_ann, out.iter().find(|o| o.name == CALL)) else {
+                // `{ (x: number): number; label: string }`, in place of one
+                // that is inherited.
+                let above = out.iter().position(|o| o.name == CALL);
+                let once = elements.iter().filter(|e| matches!(e, ast::TsTypeElement::TsCallSignatureDecl(_))).count() == 1;
+                let (None, Some(ret), true) = (&m.type_params, &m.type_ann, once) else {
                     return self.err(m.span, "this member of an object type is not supported yet");
                 };
-                out.insert(0, Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new(), strings: Vec::new(), given: false });
+                let call = Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new(), strings: Vec::new(), given: false };
+                match above {
+                    Some(i) => out[i] = call,
+                    None => {
+                        out.insert(0, call);
+                        inherited += 1;
+                    }
+                }
                 continue;
             }
             let mut strings = Vec::new();

@@ -81,6 +81,19 @@ struct Uses<'n> {
     inside: bool,
 }
 
+/// Whether `e` makes an array: `[]`, `new Array(n)` or `new Array(n).fill(x)`.
+fn is_new(e: &ast::Expr) -> bool {
+    match super::desugar::uncast(e) {
+        ast::Expr::Array(_) => true,
+        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array"),
+        ast::Expr::Call(c) => match &c.callee {
+            ast::Callee::Expr(f) => matches!(strip(f), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "fill") && is_new(&m.obj)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl Uses<'_> {
     fn is(&self, e: &ast::Expr) -> bool {
         matches!(strip(e), ast::Expr::Ident(i) if i.sym == *self.name)
@@ -93,7 +106,7 @@ impl Visit for Uses<'_> {
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         let named = matches!(&d.name, ast::Pat::Ident(b) if b.id.sym == *self.name);
-        self.made += (named && matches!(d.init.as_deref().map(strip), Some(ast::Expr::Array(_)))) as usize;
+        self.made += (named && d.init.as_deref().is_some_and(is_new)) as usize;
         d.visit_children_with(self);
     }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {

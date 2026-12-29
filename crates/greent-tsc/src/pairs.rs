@@ -368,15 +368,36 @@ fn counted(e: &mut ast::Expr) {
     let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { return };
     let ast::Expr::Object(o) = super::strip(expr) else { return };
     let [ast::PropOrSpread::Prop(p)] = &o.props[..] else { return };
-    let ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) = &**p else { return };
-    if &*k.sym != "length" {
-        return;
-    }
+    let value = match &**p {
+        ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) if &*k.sym == "length" => value.clone(),
+        ast::Prop::Shorthand(i) if &*i.sym == "length" => Box::new(ast::Expr::Ident(i.clone())),
+        _ => return,
+    };
     let span = c.span;
-    let new = ast::Expr::New(ast::NewExpr { span, callee: Box::new(ident("Array", span)), args: Some(vec![super::records::arg((**value).clone())]), ..Default::default() });
+    let new = ast::Expr::New(ast::NewExpr { span, callee: Box::new(ident("Array", span)), args: Some(vec![super::records::arg(*value)]), ..Default::default() });
     let fill = ast::MemberExpr { span, obj: Box::new(new), prop: ast::MemberProp::Ident(ast::IdentName::new("fill".into(), span)) };
     let args = vec![super::records::arg(ident("undefined", span))];
     *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(fill))), args, ..Default::default() });
+}
+
+/// `Array.from({ length: n }).fill(0)`, which is `new Array(n)
+/// .fill(undefined).fill(0)` by now: the first says nothing.
+fn filled_again(e: &mut ast::Expr) {
+    let fills = |e: &ast::Expr| matches!(e, ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "fill"))) && c.args.len() == 1 && c.args[0].spread.is_none());
+    if !fills(e) {
+        return;
+    }
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) = e else { return };
+    let ast::Expr::Member(outer) = &mut **f else { return };
+    if !fills(&outer.obj) {
+        return;
+    }
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = &*outer.obj else { return };
+    let ast::Expr::Member(inner) = &**f else { return };
+    if inner.obj.is_new() && matches!(&*args[0].expr, ast::Expr::Ident(i) if &*i.sym == "undefined") {
+        let new = inner.obj.clone();
+        outer.obj = new;
+    }
 }
 
 /// `xs.push([a, b])` for these lists.
@@ -588,6 +609,7 @@ impl VisitMut for Pairs {
             }
         }
         counted(e);
+        filled_again(e);
         if takes_pairs(e) {
             let args = match e {
                 ast::Expr::New(n) => n.args.as_mut(),
