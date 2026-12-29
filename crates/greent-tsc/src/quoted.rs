@@ -132,7 +132,7 @@ pub(super) fn plain(m: &mut ast::Module) {
     let mut names = Names::default();
     m.visit_mut_with(&mut names);
     m.visit_mut_with(&mut Hidden(methods(m)));
-    if !names.methods.is_empty() {
-        m.visit_mut_with(&mut Uses(names.methods));
-    }
+    // `xs["length"]` is that of any array or string.
+    names.methods.insert("length".into());
+    m.visit_mut_with(&mut Uses(names.methods));
 }

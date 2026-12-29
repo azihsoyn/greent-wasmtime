@@ -1492,7 +1492,8 @@ impl<'a> Compiler<'a> {
                 let itself = || self.method_decl(*def, name).is_some_and(super::classes::gives_this) && self.assignable(want.ret, Ty::Obj(got));
                 params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || itself())
             }
-            (Some(_), None) => false,
+            // It is bound when it is read.
+            (Some(_), None) => !self.in_javascript && self.is_unknown(ty),
             // `{ make }` is no `{ value: unknown }`.
             (None, _) => self.takes_undefined(ty) && (self.in_javascript || !self.always_there(want, name)),
         }
@@ -1959,6 +1960,11 @@ impl<'a> Compiler<'a> {
                         _ => self.convert(ty, want),
                     };
                     Ok(format!("{obj}struct.get ${cn} {idx}\n{to}"))
+                }
+                None if self.classes[id].methods.contains_key(&name) && self.is_unknown(want) => {
+                    let ty = self.bound_method(id, &name)?;
+                    let (cn, own) = (self.cname(id), self.classes[id].name.clone());
+                    Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\n{}", self.convert(ty, want)))
                 }
                 None if self.classes[id].methods.contains_key(&name) => {
                     // `s.transform?.(m)` with `transform?(m: M): S`.
@@ -2637,7 +2643,9 @@ impl<'a> Compiler<'a> {
         if super::leaves_int(ty, got) {
             self.demote_field(id, idx);
         }
-        self.coerce(func, e.span(), ty, got)
+        self.coerce(func, e.span(), ty, got)?;
+        self.give_field(func, id, idx);
+        Ok(())
     }
 
     /// `Object.fromEntries(e) as { a: A; b?: B }`: the record, which nothing
@@ -2744,7 +2752,11 @@ impl<'a> Compiler<'a> {
             if self.takes_undefined(t) && !there {
                 // A field that is not there leaves what was.
                 let v = func.temp(t);
-                func.emit(&format!("local.tee {v}\nref.test (ref $Und)\nif (result {})", self.wt(want)));
+                // An `undefined` that it was given is a value, where there can
+                // be one: TypeScript leaves it out of the type of the result.
+                let given = !self.in_javascript && self.takes_undefined(want) && self.assignable(want, t);
+                let test = if given { "global.get $undef\nref.eq" } else { "ref.test (ref $Und)" };
+                func.emit(&format!("local.tee {v}\n{test}\nif (result {})", self.wt(want)));
                 match &values[idx] {
                     Some(old) => func.emit(&format!("local.get {old}")),
                     // It is stored later, if there is nothing then.
@@ -2758,8 +2770,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 func.emit(&format!("else\nlocal.get {v}"));
-                let present = self.non_nullish_undefined(t);
-                self.from_union(func, present);
+                let present = if given { t } else { self.non_nullish_undefined(t) };
+                if !given {
+                    self.from_union(func, present);
+                }
                 self.check(e.span(), want, present)?;
                 self.flow(want, present);
                 if super::leaves_int(want, present) {
@@ -2773,6 +2787,7 @@ impl<'a> Compiler<'a> {
                     self.demote_field(id, idx);
                 }
                 self.coerce(func, e.span(), want, t)?;
+                self.give_field(func, id, idx);
             }
             func.emit(&format!("local.set {x}"));
             values[idx] = Some(x);

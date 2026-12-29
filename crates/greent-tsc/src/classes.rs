@@ -3453,7 +3453,10 @@ local.set $x
     pub(super) fn place_set(&mut self, func: &mut Func, p: &Place, ty: Ty, keep: bool) {
         let (op, var) = match p {
             Place::Var(v) => return self.set(func, v, keep),
-            Place::Field { set, .. } => (set.clone(), None::<()>),
+            Place::Field { set, class, idx, .. } => {
+                self.give_field(func, *class, *idx);
+                (set.clone(), None::<()>)
+            }
             Place::Elem { ty, .. } => (format!("array.set ${ty}"), None),
         };
         let _ = var;

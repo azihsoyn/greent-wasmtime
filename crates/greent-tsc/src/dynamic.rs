@@ -192,6 +192,16 @@ impl<'a> Compiler<'a> {
             ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
                 return self.any_element(func, span, &c.expr, obj);
             }
+            // `x["go"]` is `x.go`.
+            ast::MemberProp::Computed(c) if !self.in_javascript && !func.name.starts_with("__") => {
+                if let ast::Expr::Lit(ast::Lit::Str(s)) = strip(&c.expr) {
+                    let name = s.value.to_string_lossy();
+                    if name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new((*name).into(), c.span));
+                        return self.any_member(func, span, &prop, obj);
+                    }
+                }
+            }
             _ => {}
         }
         let Some(key) = super::records::key_of(prop, span) else { return self.err(span, "this property is not supported yet") };

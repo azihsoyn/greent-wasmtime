@@ -1537,6 +1537,13 @@ impl Joiner<'_> {
         let mut on_errors = super::untyped::on_errors(&scripts);
         let mut replaced: &[&str] = &[];
         let mut with_setters = Vec::new();
+        let mut script_values = false;
+        if scripts.is_empty() && super::by_name::finds_methods(&body) {
+            let mut names = MethodNames::default();
+            body.iter().for_each(|i| i.visit_with(&mut names));
+            names.choose();
+            methods = names.find_in(&mut library_text);
+        }
         if !scripts.is_empty() {
             super::js_enums::rewrite(&mut scripts, &mut body);
             super::named_literals::rewrite(&mut body, &mut scripts);
@@ -1545,6 +1552,7 @@ impl Joiner<'_> {
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
             let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
+            script_values = values;
             if values {
                 replaced = &super::class_values::ASKED;
                 library_text = library_text.replace("//%c ", "");
@@ -1564,26 +1572,7 @@ impl Joiner<'_> {
                 if !on_values {
                     names.texts.clear();
                 }
-                methods = names.classes.union(&names.texts).cloned().collect();
-                let case = |(i, n): (usize, &String)| {
-                    // What these do depends on how many arguments there are.
-                    let few = match n.as_str() {
-                        "sort" => format!("a[0] === undefined ? of.{NAMED}{i}() : "),
-                        "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
-                        _ => String::new(),
-                    };
-                    let value = names.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", names.of_value(n)));
-                    let of_class = names.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
-                    format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
-                };
-                // By their lengths first, which takes one comparison.
-                let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
-                for m in methods.iter().enumerate() {
-                    lengths.entry(m.1.encode_utf16().count()).or_default().push_str(&case(m));
-                }
-                let cases: String = lengths.iter().map(|(n, all)| format!(" case {n}: switch (key) {{{all} }} return undefined;")).collect();
-                let none = "function __methodNamed(x: any, key: string): unknown {";
-                library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key.length) {{{cases} }}"), 1);
+                methods = names.find_in(&mut library_text);
             }
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
             if super::prototypes::any_marked(&scripts) {
@@ -1698,8 +1687,9 @@ impl Joiner<'_> {
         }
         super::ctors::types(&mut body);
         let mut promises = false;
-        // A program without JavaScript: `typed` has done this for the others.
-        if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
+        // Where no JavaScript has classes as values: `typed` has done this for
+        // the others.
+        if with_setters.is_empty() && !script_values {
             let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
             for (n, (name, needed, shown)) in made.functions.into_iter().enumerate() {
                 self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (n + 1));
@@ -2024,6 +2014,31 @@ impl MethodNames {
         let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
         let is = |n: &str| self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())));
         self.texts = tables().flat_map(|t| t.1).filter(|n| is(n)).map(|n| n.to_string()).collect();
+    }
+
+    /// Lets the library's `__methodNamed` find these methods.
+    fn find_in(&self, library_text: &mut String) -> Vec<String> {
+        let methods: Vec<String> = self.classes.union(&self.texts).cloned().collect();
+        let case = |(i, n): (usize, &String)| {
+            // What these do depends on how many arguments there are.
+            let few = match n.as_str() {
+                "sort" => format!("a[0] === undefined ? of.{NAMED}{i}() : "),
+                "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
+                _ => String::new(),
+            };
+            let value = self.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", self.of_value(n)));
+            let of_class = self.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
+            format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
+        };
+        // By their lengths first, which takes one comparison.
+        let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
+        for m in methods.iter().enumerate() {
+            lengths.entry(m.1.encode_utf16().count()).or_default().push_str(&case(m));
+        }
+        let cases: String = lengths.iter().map(|(n, all)| format!(" case {n}: switch (key) {{{all} }} return undefined;")).collect();
+        let none = "function __methodNamed(x: any, key: string): unknown {";
+        *library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key.length) {{{cases} }}"), 1);
+        methods
     }
 
     /// The condition that `x` is a value with the method `name`.

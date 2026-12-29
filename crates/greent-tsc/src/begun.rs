@@ -12,6 +12,16 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::objects::{prop_name, Object};
 use super::{desugar::uncast, Compiler, Func, Ty, R};
 
+/// The `undefined` that a field was given.
+pub(super) const GIVEN: &str = "(global $given (ref $Und) (struct.new $Und))\n";
+pub(super) const GIVEN_FUNC: &str = "(func $given (param $v eqref) (result eqref) (if (result eqref) (ref.test (ref $Und) (local.get $v)) (then (global.get $given)) (else (local.get $v))))\n";
+
+/// Whether `code` ends with a value that is not `undefined`.
+fn surely_there(code: &str) -> bool {
+    let last = code.trim_end().rsplit('\n').next().unwrap_or("").trim();
+    matches!(last, "struct.new $Num" | "ref.i31" | "ref.null none") || last.starts_with("call $lit") || last.starts_with("struct.new $C_")
+}
+
 const BOOL: &str = "(func $begun_bool (param $v i32) (result eqref) (if (result eqref) (i32.eq (local.get $v) (i32.const 2)) (then (global.get $undef)) (else (ref.i31 (local.get $v)))))\n";
 const REF: &str = "(func $begun_ref (param $v eqref) (result eqref) (if (result eqref) (ref.is_null (local.get $v)) (then (global.get $undef)) (else (local.get $v))))\n";
 
@@ -212,6 +222,22 @@ impl Compiler<'_> {
         if !order.iter().any(|o| o == name) {
             order.push(name.to_string());
         }
+    }
+
+    /// Marks the value on the stack, for field `idx` of a `c`: an `undefined`
+    /// that the program gives to a field that need not be there is `$given`.
+    /// `$undef` means there that the object has no such field. Everything
+    /// else takes both as `undefined`, as they are of one type.
+    pub(super) fn give_field(&self, func: &mut Func, c: usize, idx: usize) {
+        if self.marks(func, c, idx) && !surely_there(&func.code) {
+            func.emit("call $given");
+        }
+    }
+
+    /// Whether `undefined` in field `idx` of a `c` needs the mark.
+    fn marks(&self, func: &Func, c: usize, idx: usize) -> bool {
+        let (name, ty) = &self.classes[c].fields[idx - 1];
+        !self.in_javascript && !self.moving && !func.name.starts_with("__") && matches!(ty, Ty::Union(_)) && self.can_lack(c, name, *ty)
     }
 
     /// Turns such a field into any value: `undefined` if it is not there.

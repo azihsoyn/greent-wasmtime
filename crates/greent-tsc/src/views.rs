@@ -337,7 +337,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         get
                     };
-                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) {get})) (then (return (call $lit{empty})))) ");
+                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.eq (global.get $undef) {get})) (then (return (call $lit{empty})))) ");
                 }
                 let _ = writeln!(inner, "(return (call $lit{}))))", lits[from + i]);
             }

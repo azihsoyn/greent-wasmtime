@@ -1,0 +1,16 @@
+0 2666 667 2001 400 1334 start 0
+1 2666 667 2001 400 1334 stop 1
+2 2666 667 2001 400 1334 start 3
+3 2666 667 2001 400 1334 stop 4
+4 2666 667 2001 400 1334 start 6
+5 2666 667 2001 400 1334 stop 7
+6 2666 667 2001 400 1334 start 9
+7 2666 667 2001 400 1334 stop 10
+[2,null,true,true]
+[3,"default",true,true]
+[3,"default",true,true]
+[3,"default",true,true]
+[5,null,true,true]
+[null,"default",true,true]
+[null,"default",true,true]
+[null,"default",true,true]

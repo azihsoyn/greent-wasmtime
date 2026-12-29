@@ -1545,6 +1545,16 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
+        // `"extra" in p` of the one kind of object that `p` can be.
+        if let (Ty::Obj(c), ast::Expr::Lit(ast::Lit::Str(s)), false) = (ty, strip(&b.left), self.in_javascript) {
+            let name = s.value.to_string_lossy();
+            if let Some((i, t @ Ty::Union(_))) = self.field(c, &name).filter(|_| !self.open(c) && self.leaf(c) && self.classes[c].object.is_some()) {
+                if self.can_lack(c, &name, t) && !self.begun(c, &name) {
+                    func.emit(&format!("struct.get ${} {i}\nglobal.get $undef\nref.eq\ni32.eqz", self.cname(c)));
+                    return Ok(Ty::Bool);
+                }
+            }
+        }
         // A name that some types always have and the others never.
         if let ast::Expr::Lit(ast::Lit::Str(s)) = strip(&b.left) {
             let name = s.value.to_string_lossy();
@@ -1761,7 +1771,10 @@ impl<'a> Compiler<'a> {
                 let named: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| texts.is_empty() || texts.iter().any(|t| t[1..] == f.0)).collect();
                 if !named.is_empty() && named.iter().all(|f| self.takes_undefined(f.1)) {
                     named.iter().for_each(|f| self.may_be_left_out(c, &f.0));
-                    self.store_by_key(func, m, c, None, &ident("undefined", m.span), false)?;
+                    let before = std::mem::replace(&mut self.moving, true);
+                    let r = self.store_by_key(func, m, c, None, &ident("undefined", m.span), false);
+                    self.moving = before;
+                    r?;
                     func.emit("i32.const 1");
                     return Ok(Ty::Bool);
                 }
@@ -1777,7 +1790,10 @@ impl<'a> Compiler<'a> {
                     self.may_be_left_out(c, &name);
                     let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m.clone()));
                     let right = Box::new(ident("undefined", m.span));
-                    self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false)?;
+                    let before = std::mem::replace(&mut self.moving, true);
+                    let r = self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false);
+                    self.moving = before;
+                    r?;
                     func.emit("i32.const 1");
                     return Ok(Ty::Bool);
                 }
@@ -2105,9 +2121,9 @@ impl<'a> Compiler<'a> {
                         match &**p {
                             ast::Prop::KeyValue(kv) => {
                                 let Some(name) = super::objects::prop_name(&kv.key) else { return self.err(f.span(), "a computed key is not supported here yet") };
-                                values.push((name, (*kv.value).clone(), false));
+                                values.push((name, (*kv.value).clone(), 0));
                             }
-                            ast::Prop::Shorthand(i) => values.push((i.sym.to_string(), ast::Expr::Ident(i.clone()), false)),
+                            ast::Prop::Shorthand(i) => values.push((i.sym.to_string(), ast::Expr::Ident(i.clone()), 0)),
                             _ => unreachable!(),
                         }
                     }
@@ -2170,7 +2186,12 @@ impl<'a> Compiler<'a> {
                     let Ty::Obj(s) = ty else { return self.err(f.span(), format!("`Object.assign` from {} is not supported yet", self.tn(ty))) };
                     self.bind_local(func, "%from", ty);
                     for (name, t) in self.classes[s].fields.clone() {
-                        values.push((name.clone(), dot(ident("%from", c.span), &name, c.span), self.takes_undefined(t)));
+                        let maybe = self.takes_undefined(t);
+                        // An `undefined` that it was given is copied, where
+                        // there can be one.
+                        let given = maybe && !self.in_javascript && matches!(t, Ty::Union(_)) && self.field(id, &name).is_some_and(|(_, to)| self.takes_undefined(to) && self.assignable(to, t));
+                        let how = if !given { maybe as u8 } else if self.can_lack(s, &name, t) { 2 } else { 0 };
+                        values.push((name.clone(), dot(ident("%from", c.span), &name, c.span), how));
                     }
                 }
             }
@@ -2190,7 +2211,14 @@ impl<'a> Compiler<'a> {
                     right: Box::new(value.clone()),
                 };
                 let mut set = ast::Expr::Assign(set);
-                if maybe {
+                if maybe == 2 {
+                    self.expr(func, &value)?;
+                    func.emit("global.get $undef\nref.eq\ni32.eqz\nif");
+                    self.effect(func, &set)?;
+                    func.emit("end");
+                    continue;
+                }
+                if maybe == 1 {
                     // A field that is not there is not copied.
                     let there = ast::BinExpr { span: c.span, op: ast::BinaryOp::NotEqEq, left: Box::new(value), right: Box::new(ident("undefined", c.span)) };
                     set = ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::LogicalAnd, left: Box::new(ast::Expr::Bin(there)), right: Box::new(set) });
@@ -2275,8 +2303,15 @@ impl<'a> Compiler<'a> {
         self.bind_local(func, &of, ty);
         let rest = |me: &Self, id: usize, from: ast::Expr| {
             let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
-            let props = me.classes[id].fields.iter().filter(|f| there(&f.0)).map(|(name, _)| {
-                let key = ast::PropName::Str(ast::Str { span: c.span, value: name.as_str().into(), raw: None });
+            // What a getter gives is the value of a field of the rest.
+            let fields = &me.classes[id].fields;
+            let names = fields.iter().filter_map(|(n, _)| match (n.strip_prefix("get."), n.strip_prefix("set."), me.in_javascript) {
+                (Some(of), _, false) => Some(of),
+                (_, Some(_), false) => None,
+                _ => Some(n.as_str()),
+            });
+            let props = names.filter(|n| there(n)).map(|name| {
+                let key = ast::PropName::Str(ast::Str { span: c.span, value: name.into(), raw: None });
                 let value = Box::new(dot(from.clone(), name, c.span));
                 ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value })))
             });
@@ -2290,7 +2325,9 @@ impl<'a> Compiler<'a> {
             members.retain(|m| !taken.contains(&m.name));
             if members.iter().all(|m| m.literals.is_empty()) { None } else { Some(self.shape(c.span, members)?) }
         };
+        let before = std::mem::replace(&mut self.moving, true);
         let base = self.aside_hint(func, &rest(self, id, ident(&of, c.span)), hint);
+        self.moving = before;
         // One of a type with more fields has them in the rest.
         let wider = if self.in_javascript || func.name.starts_with("__") { Vec::new() } else { self.wider(id) };
         let (to, mut code) = match base {
@@ -2317,7 +2354,9 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().push(env);
             let from = ast::Expr::TsAs(ast::TsAsExpr { span: c.span, expr: Box::new(ident(&of, c.span)), type_ann: Box::new(super::library::type_named("%kind", c.span)) });
             let from = ast::Expr::Paren(ast::ParenExpr { span: c.span, expr: Box::new(from) });
+            let before = std::mem::replace(&mut self.moving, true);
             let r = self.aside_hint(func, &rest(self, k, from), None);
+            self.moving = before;
             self.type_env.borrow_mut().pop();
             let (got, arm) = r?;
             missing(self, k, got);

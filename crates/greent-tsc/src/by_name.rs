@@ -92,6 +92,67 @@ impl Visit for Texts {
     }
 }
 
+thread_local! {
+    /// Whether methods are not looked up, and whether some were.
+    static METHODS: (std::cell::Cell<bool>, std::cell::Cell<bool>) = const { (std::cell::Cell::new(false), std::cell::Cell::new(false)) };
+}
+
+/// Sets whether TypeScript goes without the look-up of methods by name. Gives
+/// whether there was one since the last call.
+pub(super) fn without_methods(without: bool) -> bool {
+    METHODS.with(|m| {
+        m.0.set(without);
+        m.1.replace(false)
+    })
+}
+
+/// Whether the library's `__methodNamed` is needed in TypeScript.
+pub(super) fn finds_methods(body: &[ast::ModuleItem]) -> bool {
+    METHODS.with(|m| {
+        let finds = !m.0.get() && reads_any(body);
+        m.1.set(m.1.get() || finds);
+        finds
+    })
+}
+
+/// Whether TypeScript reads `x[k]` of an `x: any`, with a key that is only
+/// known as it runs: `(this as any)["on" + name]`.
+fn reads_any(body: &[ast::ModuleItem]) -> bool {
+    fn is_any(t: &ast::TsType) -> bool {
+        matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword)
+    }
+    #[derive(Default)]
+    struct Reads {
+        /// The names that are declared as `any`, and those whose elements
+        /// are read.
+        any: HashSet<String>,
+        of: HashSet<String>,
+        found: bool,
+    }
+    impl Visit for Reads {
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            if i.type_ann.as_ref().is_some_and(|t| is_any(&t.type_ann)) {
+                self.any.insert(i.id.sym.to_string());
+            }
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            m.visit_children_with(self);
+            let ast::MemberProp::Computed(k) = &m.prop else { return };
+            if matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Unary(_)) {
+                return;
+            }
+            match super::strip(&m.obj) {
+                ast::Expr::TsAs(a) => self.found |= is_any(&a.type_ann),
+                ast::Expr::Ident(i) => drop(self.of.insert(i.sym.to_string())),
+                _ => {}
+            }
+        }
+    }
+    let mut r = Reads::default();
+    body.iter().for_each(|i| i.visit_with(&mut r));
+    r.found || !r.any.is_disjoint(&r.of)
+}
+
 const MATH: [&str; 35] = [
     "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2",
     "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",

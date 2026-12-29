@@ -338,6 +338,13 @@ impl<'a> Compiler<'a> {
     /// `x instanceof C`, for an object or a union `x`.
     pub(super) fn instance_of(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let ast::Expr::Ident(c) = &*b.right else {
+            // `x instanceof types.Item`
+            if !self.in_javascript && matches!(self.type_aside(func, &b.right), Ok(Ty::Fn(_))) {
+                let unknown = self.unknown();
+                let ty = self.expr(func, &b.left)?;
+                self.coerce(func, b.left.span(), unknown, ty)?;
+                return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+            }
             return self.err(b.right.span(), "`instanceof` needs a class name");
         };
         // A variable that holds one.

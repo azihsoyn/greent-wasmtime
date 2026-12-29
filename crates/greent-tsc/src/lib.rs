@@ -287,6 +287,20 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
 
 /// As `compile_to_wat`, with `load` reading what it imports.
 pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
+    by_name::without_methods(false);
+    let e = match compile_in_turn(filename, source, load) {
+        // Not every method can be a value yet: without the look-up of methods
+        // by names that are only known as the program runs.
+        Err(e) if by_name::without_methods(true) => e,
+        out => return out,
+    };
+    let out = compile_in_turn(filename, source, load);
+    by_name::without_methods(false);
+    out.map_err(|_| e)
+}
+
+/// The ways of compiling, one after the other until one works.
+fn compile_in_turn(filename: &str, source: &str, load: Load) -> Result<String, String> {
     let cm: Lrc<SourceMap> = Default::default();
     cycles::everywhere(false);
     let joined = modules::join(&cm, filename, source.into(), load)?;
@@ -456,6 +470,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             null_names: &null_names,
             begun: RefCell::default(),
             beginning: false,
+            moving: false,
             keys: &keys,
             unsigned: HashSet::new(),
             takes: RefCell::new(Vec::new()),
@@ -1066,6 +1081,9 @@ struct Compiler<'a> {
     begun: RefCell<HashSet<(String, String)>>,
     /// Whether the literal compiled now is that of `{} as T`.
     beginning: bool,
+    /// The fields of an object are copied: what is not there stays so
+    /// (`begun.rs`, `given`).
+    moving: bool,
     keys: &'a keys::Keys,
     /// The library's functions whose types were left out.
     unsigned: HashSet<String>,
@@ -1719,13 +1737,17 @@ impl<'a> Compiler<'a> {
         out = strings::texts_as_any(out, self.lost_strings());
         // Types last: arrays are added as they are met.
         let mut types = self.types();
-        if ["$undef", "$Und"].iter().any(|n| out.contains(n) || types.contains(n)) {
+        if ["$undef", "$Und", "$given"].iter().any(|n| out.contains(n) || types.contains(n)) {
             types.insert_str("(rec\n".len(), "(type $Und (sub final (struct)))\n");
             // Before the globals that start with it; imports come first.
             out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
         }
         if out.contains("$no_char") {
             out.insert_str(RUNTIME.len(), NO_CHAR);
+        }
+        if out.contains("$given") {
+            out.insert_str(RUNTIME.len(), begun::GIVEN);
+            out.push_str(begun::GIVEN_FUNC);
         }
         system::add(&mut out);
         if out.contains("call $greent_parallel") {
@@ -2366,7 +2388,7 @@ impl<'a> Compiler<'a> {
         if self.is_begun_null(want, got) {
             // `n = n.next`, which can be `null`, of an object that began empty.
             let t = func.temp(got);
-            func.emit(&format!("local.tee {t}\nglobal.get $undef\nref.eq\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
+            func.emit(&format!("local.tee {t}\nref.test (ref $Und)\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
             self.take(func, want);
             return Ok(());
         }
@@ -3823,7 +3845,9 @@ impl<'a> Compiler<'a> {
                     return Ok(want);
                 }
                 if let Some(o) = self.entries_as(func, &a.expr, want)? {
+                    let before = std::mem::replace(&mut self.moving, true);
                     let ty = self.expr_hint(func, &o, Some(want));
+                    self.moving = before;
                     func.scopes.pop();
                     self.type_env.borrow_mut().pop();
                     self.coerce(func, a.span, want, ty?)?;

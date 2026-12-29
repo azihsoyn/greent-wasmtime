@@ -641,6 +641,16 @@ impl<'a> Compiler<'a> {
                     let (me, name) = (self, s.value.to_string_lossy().into_owned());
                     (&*b.right, Box::new(move |m: Ty| me.always_has(m, &name).is_none_or(|has| has != negate)))
                 } else if b.op == B::InstanceOf {
+                    // `e instanceof types.Err`: a value that makes instances of
+                    // one class.
+                    if let (Some((_, Ty::Fn(f))), false) = (self.known_path(func, so_far, &b.right), self.in_javascript) {
+                        let class = match self.sig_of(f).ret {
+                            Ty::Obj(c) if self.classes[c].object.is_none() && self.class_ids.get(&self.classes[c].name) == Some(&c) => &self.classes[c].name,
+                            _ => return Vec::new(),
+                        };
+                        let named = ast::BinExpr { right: Box::new(super::records::ident(class, b.span)), ..b.clone() };
+                        return if negate { Vec::new() } else { self.instance_narrowing(func, &named, so_far).into_iter().collect() };
+                    }
                     let ast::Expr::Ident(c) = &*b.right else { return Vec::new() };
                     let Some(classes) = self.classes_named(&c.sym) else { return Vec::new() };
                     let me = self;
