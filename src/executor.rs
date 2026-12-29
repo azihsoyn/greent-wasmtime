@@ -10,6 +10,9 @@
 //!   after their own queues and the global one (and first every
 //!   `FAIRNESS_INTERVAL` ticks), so a task that I/O or another task woke runs
 //!   before ones that used up their time slice, and busy workers still even out.
+//!   With `preempt_for_wakes`, tasks preempted only once or twice in a row have
+//!   a queue of their own, which a busy worker looks at every `SHORT_EVERY`:
+//!   otherwise hundreds of them waited for seconds under a steady load.
 //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
 //!   runs its local queue before `runnext`, so a pair of threads handing off
 //!   through `runnext` cannot starve the rest.
@@ -191,6 +194,9 @@ struct Shared {
     injector: Injector<Arc<Task>>,
     /// Tasks that used up their time slice (`yield_to_global`).
     preempted: Injector<Arc<Task>>,
+    /// With `preempt_for_wakes`, those that did so fewer than
+    /// `LONG_PREEMPTIONS` times in a row and so may be about to finish.
+    preempted_short: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
     runnext: Vec<RunNext<Task>>,
     stats: Vec<WorkerStats>,
@@ -273,6 +279,8 @@ const LATE_TURNS: usize = 64;
 const LONG_TICKS: usize = 50;
 /// A task preempted this often in a row is a long one.
 const LONG_PREEMPTIONS: u32 = 3;
+/// How often (ns) a worker with other work takes a task from `preempted_short`.
+const SHORT_EVERY: u64 = 3_000_000;
 /// A busy worker looks for I/O before every this many tasks (as in tokio).
 const POLL_IO_EVERY: u32 = 61;
 
@@ -471,7 +479,8 @@ impl Shared {
         #[cfg(unix)]
         let alone = local.is_some()
             && self.injector.is_empty()
-            && self.preempted.len() <= PREEMPTED_PER_WORKER * self.stealers.len();
+            && self.preempted.len() + self.preempted_short.len()
+                <= PREEMPTED_PER_WORKER * self.stealers.len();
         if let Some(task) = local {
             self.injector.push(task);
         }
@@ -533,6 +542,7 @@ impl Shared {
     fn has_visible_work(&self) -> bool {
         !self.injector.is_empty()
             || !self.preempted.is_empty()
+            || !self.preempted_short.is_empty()
             || self.stealers.iter().any(|s| !s.is_empty())
             || self.runnext.iter().any(|r| !r.is_empty())
     }
@@ -574,6 +584,8 @@ struct WorkerCtx {
     /// Wakes to send at once before deferring again: the last deferred task
     /// waited too long (`DEFER_LIMIT`) for the running one to park.
     eager_wakes: Cell<u32>,
+    /// When this worker last looked at `preempted_short` first, in ns since `epoch`.
+    short_at: Cell<u64>,
     /// Finished tasks nobody else holds, and the blocks of finished futures,
     /// for the next spawns on this worker.
     spare_tasks: RefCell<Vec<Arc<Task>>>,
@@ -982,7 +994,11 @@ fn release_chain(ctx: &WorkerCtx) {
         }
     }
     drop(chain);
-    if !ctx.local.is_empty() || !ctx.exec.injector.is_empty() || !ctx.exec.preempted.is_empty() {
+    if !ctx.local.is_empty()
+        || !ctx.exec.injector.is_empty()
+        || !ctx.exec.preempted.is_empty()
+        || !ctx.exec.preempted_short.is_empty()
+    {
         ctx.exec.wake_one();
     }
 }
@@ -1036,6 +1052,7 @@ impl Executor {
         let shared = Arc::new(Shared {
             injector: Injector::new(),
             preempted: Injector::new(),
+            preempted_short: Injector::new(),
             stealers: locals.iter().map(Worker::stealer).collect(),
             runnext: (0..workers).map(|_| RunNext::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
@@ -1194,7 +1211,8 @@ impl Executor {
         let calm = s.idle.busy() <= 1
             && io.long.load(Ordering::Relaxed) == 0
             && s.injector.is_empty()
-            && s.preempted.is_empty();
+            && s.preempted.is_empty()
+            && s.preempted_short.is_empty();
         *quiet = if calm { quiet.saturating_add(1) } else { 0 };
         if *quiet < QUIET_TICKS {
             return false;
@@ -1463,7 +1481,11 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
         {
             io.long.store(LONG_TICKS, Ordering::Relaxed);
         }
-        ctx.exec.preempted.push(task);
+        if n < LONG_PREEMPTIONS && ctx.exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
+            ctx.exec.preempted_short.push(task);
+        } else {
+            ctx.exec.preempted.push(task);
+        }
         ctx.exec.wake_one();
     } else {
         ctx.local.push(task);
@@ -1483,6 +1505,15 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
 fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
     let exec = &ctx.exec;
     let runnext = &exec.runnext[ctx.id];
+    if !exec.preempted_short.is_empty() {
+        let now = exec.epoch.elapsed().as_nanos() as u64;
+        if now - ctx.short_at.get() >= SHORT_EVERY {
+            ctx.short_at.set(now);
+            if let Some(t) = take_preempted(ctx) {
+                return Some(t);
+            }
+        }
+    }
     if tick % FAIRNESS_INTERVAL == 0 {
         if let Some(t) = take_preempted(ctx) {
             return Some(t);
@@ -1542,7 +1573,7 @@ fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
 /// One at a time: a batch would land in the local queue, ahead of woken tasks.
 fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
     loop {
-        match exec.preempted.steal() {
+        match exec.preempted_short.steal().or_else(|| exec.preempted.steal()) {
             Steal::Success(t) => return Some(t),
             Steal::Empty => return None,
             Steal::Retry => {}
@@ -1574,6 +1605,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         waited: Cell::new(0),
         deferred_at: Cell::new(None),
         eager_wakes: Cell::new(0),
+        short_at: Cell::new(0),
         spare_tasks: RefCell::new(Vec::new()),
         spare_futures: RefCell::new(SpareBlocks::default()),
     });
@@ -1679,8 +1711,6 @@ mod tests {
         assert_eq!(s.take_batch(960, 50), None);
     }
 
-    /// Tasks that wait for I/O: one at a time (an idle worker takes over the
-    /// wait) and more than there are workers.
     #[test]
     fn slices_count_the_ticks_of_one_task() {
         let mut s = Slices(vec![(0, 0); 2]);
@@ -1691,6 +1721,55 @@ mod tests {
         assert_eq!([s.ticks(0, 6), s.ticks(0, 6)], [0, 1]);
     }
 
+    /// Polls by tasks that never let the only worker's queue run empty until
+    /// `preempted` tasks, each preempted `times` times, have finished.
+    fn polls_until_done(preempted: usize, times: u32) -> u32 {
+        let ex = Executor::new(1, None);
+        ex.preempt_for_wakes(Duration::from_secs(1));
+        let (left, polls) = (Arc::new(AtomicUsize::new(preempted)), Arc::new(AtomicU32::new(0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let (left, polls, tx) = (left.clone(), polls.clone(), tx.clone());
+            ex.spawn(std::future::poll_fn(move |cx| {
+                if left.load(Ordering::Relaxed) == 0 {
+                    let _ = tx.send(());
+                    return Poll::Ready(());
+                }
+                polls.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(1));
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }));
+        }
+        for _ in 0..preempted {
+            let (left, mut n) = (left.clone(), 0);
+            ex.spawn(std::future::poll_fn(move |cx| {
+                if n == times {
+                    left.fetch_sub(1, Ordering::Relaxed);
+                    return Poll::Ready(());
+                }
+                n += 1;
+                yield_to_global();
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }));
+        }
+        rx.recv_timeout(Duration::from_secs(60)).expect("the tasks did not finish");
+        polls.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn tasks_preempted_once_do_not_wait_behind_a_steady_load() {
+        // One every 3 ms, not one every 61 polls of about 1 ms.
+        let n = polls_until_done(20, 1);
+        assert!(n < 300, "{n} polls");
+        // A long one still gives way to the others.
+        let n = polls_until_done(1, 8);
+        assert!(n > 200, "{n} polls");
+    }
+
+    /// Tasks that wait for I/O: one at a time (an idle worker takes over the
+    /// wait) and more than there are workers.
     #[test]
     fn idle_workers_wait_for_io() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
