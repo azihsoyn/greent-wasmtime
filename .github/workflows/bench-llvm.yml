@@ -33,8 +33,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        exclude:
+          - {os: ubuntu-24.04-arm, n: 6}
+          - {os: ubuntu-24.04-arm, n: 7}
+          - {os: ubuntu-24.04-arm, n: 8}
+          - {os: ubuntu-24.04-arm, n: 9}
+          - {os: ubuntu-24.04-arm, n: 10}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -52,7 +58,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git apply ../exp/serve-grace.patch
+          git apply ../exp/serve-runnext.patch
           T="$RUNNER_TEMP"
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
@@ -80,9 +86,8 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          G="env GREENT_X_GRACE_NS"
-          LOADS="one four sixteen busy" ROUNDS=7 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "again=$T/b-main serve" "g0=$G=0 $T/b-main serve" "g2=$G=2000 $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
-          LOADS="4 16" python3 exp/mem/four.py "$T/spin.wasm" "main=$T/b-main serve" "g0=$G=0 $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
+          G="env GREENT_X_NEXT_NS"
+          LOADS="one four sixteen busy mixed" ROUNDS=6 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "again=$T/b-main serve" "n0=$G=0 $T/b-main serve" "n1=$G=1000 $T/b-main serve" "n10=$G=10000 $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

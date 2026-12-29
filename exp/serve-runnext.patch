@@ -1,0 +1,95 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index 03d4372a..4b1ed901 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -5,7 +5,8 @@
+ //!   If the waker keeps running instead, an idle worker steals it after
+ //!   `runnext::RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
+ //! - Tasks woken alongside it go to the local queue, which thieves also leave
+-//!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there).
++//!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there), unless
++//!   `steal_at_once` is set.
+ //! - A preempted task goes to its own global queue, which workers look at
+ //!   after their own queues and the global one (and first every
+ //!   `FAIRNESS_INTERVAL` ticks), so a task that I/O or another task woke runs
+@@ -233,6 +234,8 @@ struct Shared {
+     /// A preempted task runs at least this long (ns) before a task that a
+     /// thread outside the workers wakes stops it; `u64::MAX` for never.
+     prompt_after: AtomicU64,
++    /// Set by `steal_at_once`.
++    no_grace: AtomicBool,
+     epoch: Instant,
+     io: std::sync::OnceLock<Io>,
+     #[cfg(target_os = "linux")]
+@@ -1072,6 +1075,7 @@ impl Executor {
+             deferred: AtomicBool::new(false),
+             batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+             prompt_after: AtomicU64::new(u64::MAX),
++            no_grace: AtomicBool::new(false),
+             epoch: Instant::now(),
+             io: std::sync::OnceLock::new(),
+             #[cfg(target_os = "linux")]
+@@ -1140,6 +1144,13 @@ impl Executor {
+         self.shared.prompt_after.store(after.as_nanos() as u64, Ordering::Relaxed);
+     }
+ 
++    /// Lets thieves take tasks from another worker's local queue without the
++    /// `LOCAL_QUEUE_GRACE`: for tasks that do not wait for each other, such as
++    /// requests, waiting only delays them and costs CPU time.
++    pub fn steal_at_once(&self) {
++        self.shared.no_grace.store(true, Ordering::Relaxed);
++    }
++
+     /// Has idle workers wait for I/O through `block_on`, so the task it wakes
+     /// runs without waking another thread, and busy ones look for I/O with
+     /// `poll` now and then. The caller must call `io_tick` periodically.
+@@ -1546,10 +1557,11 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+         return None;
+     }
+     let n = exec.stealers.len();
++    let grace = !exec.no_grace.load(Ordering::Relaxed);
+     let t = (1..n)
+         .find_map(|i| {
+             let victim = &exec.stealers[(ctx.id + i) % n];
+-            if victim.is_empty() || spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty()) {
++            if victim.is_empty() || (grace && spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty())) {
+                 return None;
+             }
+             steal_into(ctx, |l| victim.steal_batch_and_pop(l))
+diff --git a/src/runnext.rs b/src/runnext.rs
+index 3e72d08a..f21f253b 100644
+--- a/src/runnext.rs
++++ b/src/runnext.rs
+@@ -39,7 +39,7 @@ impl<T> RunNext<T> {
+     /// Takes the task if it is still in the slot after `RUNNEXT_GRACE`.
+     pub fn steal(&self) -> Option<Arc<T>> {
+         let seen = self.0.load(Ordering::Acquire);
+-        if seen.is_null() || spin_for(RUNNEXT_GRACE, || self.0.load(Ordering::Relaxed) != seen) {
++        if seen.is_null() || (!grace().is_zero() && spin_for(grace(), || self.0.load(Ordering::Relaxed) != seen)) {
+             return None;
+         }
+         let won = self.0.compare_exchange(seen, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+@@ -58,3 +58,11 @@ impl<T> Drop for RunNext<T> {
+         drop(self.take());
+     }
+ }
++
++fn grace() -> Duration {
++    static G: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *G.get_or_init(|| {
++        let ns = std::env::var("GREENT_X_NEXT_NS").ok().and_then(|v| v.parse().ok());
++        ns.map_or(RUNNEXT_GRACE, Duration::from_nanos)
++    })
++}
+diff --git a/src/serve.rs b/src/serve.rs
+index c972d683..97598293 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -687,6 +687,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+         let io = runtime.handle().clone();
+         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
++        exec.steal_at_once();
+         if let Some(lengths) = lengths.clone() {
+             exec.preempt_for_wakes(PREEMPT_AFTER);
+             if worker_io {
