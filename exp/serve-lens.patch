@@ -1,8 +1,64 @@
 diff --git a/src/executor.rs b/src/executor.rs
-index 18c8c423..c1498110 100644
+index 18c8c423..f8101296 100644
 --- a/src/executor.rs
 +++ b/src/executor.rs
-@@ -1215,6 +1215,14 @@ impl Executor {
+@@ -191,6 +191,9 @@ struct Shared {
+     injector: Injector<Arc<Task>>,
+     /// Tasks that used up their time slice (`yield_to_global`).
+     preempted: Injector<Arc<Task>>,
++    /// Those preempted fewer than `LONG_PREEMPTIONS` times in a row, with
++    /// `preempt_for_wakes`: likely about to finish.
++    preempted_short: Injector<Arc<Task>>,
+     stealers: Vec<Stealer<Arc<Task>>>,
+     runnext: Vec<RunNext<Task>>,
+     stats: Vec<WorkerStats>,
+@@ -471,7 +474,7 @@ impl Shared {
+         #[cfg(unix)]
+         let alone = local.is_some()
+             && self.injector.is_empty()
+-            && self.preempted.len() <= PREEMPTED_PER_WORKER * self.stealers.len();
++            && self.preempted.len() + self.preempted_short.len() <= PREEMPTED_PER_WORKER * self.stealers.len();
+         if let Some(task) = local {
+             self.injector.push(task);
+         }
+@@ -533,6 +536,7 @@ impl Shared {
+     fn has_visible_work(&self) -> bool {
+         !self.injector.is_empty()
+             || !self.preempted.is_empty()
++            || !self.preempted_short.is_empty()
+             || self.stealers.iter().any(|s| !s.is_empty())
+             || self.runnext.iter().any(|r| !r.is_empty())
+     }
+@@ -982,7 +986,9 @@ fn release_chain(ctx: &WorkerCtx) {
+         }
+     }
+     drop(chain);
+-    if !ctx.local.is_empty() || !ctx.exec.injector.is_empty() || !ctx.exec.preempted.is_empty() {
++    if !ctx.local.is_empty() || !ctx.exec.injector.is_empty() || !ctx.exec.preempted.is_empty()
++        || !ctx.exec.preempted_short.is_empty()
++    {
+         ctx.exec.wake_one();
+     }
+ }
+@@ -1036,6 +1042,7 @@ impl Executor {
+         let shared = Arc::new(Shared {
+             injector: Injector::new(),
+             preempted: Injector::new(),
++            preempted_short: Injector::new(),
+             stealers: locals.iter().map(Worker::stealer).collect(),
+             runnext: (0..workers).map(|_| RunNext::default()).collect(),
+             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
+@@ -1194,7 +1201,8 @@ impl Executor {
+         let calm = s.idle.busy() <= 1
+             && io.long.load(Ordering::Relaxed) == 0
+             && s.injector.is_empty()
+-            && s.preempted.is_empty();
++            && s.preempted.is_empty()
++            && s.preempted_short.is_empty();
+         *quiet = if calm { quiet.saturating_add(1) } else { 0 };
+         if *quiet < QUIET_TICKS {
+             return false;
+@@ -1215,6 +1223,14 @@ impl Executor {
          rang
      }
  
@@ -11,18 +67,28 @@ index 18c8c423..c1498110 100644
 +        let s = &*self.shared;
 +        let l: Vec<_> = s.stealers.iter().map(|x| x.len()).collect();
 +        let long = s.io.get().map_or(0, |io| io.long.load(Ordering::Relaxed) as u64);
-+        format!("inj {} pre {} local {l:?} long {long}", s.injector.len(), s.preempted.len())
++        format!("inj {} short {} pre {} local {l:?} long {long}", s.injector.len(), s.preempted_short.len(), s.preempted.len())
 +    }
 +
      /// For a ticker: has the I/O thread wait if nobody has since the last tick.
      pub fn io_tick(&self) {
          let Some(io) = self.shared.io.get() else { return };
-@@ -1483,6 +1491,16 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
+@@ -1463,7 +1479,8 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+         {
+             io.long.store(LONG_TICKS, Ordering::Relaxed);
+         }
+-        ctx.exec.preempted.push(task);
++        let short = fair_us() != 0 && n < LONG_PREEMPTIONS && ctx.exec.prompt_after.load(Ordering::Relaxed) != u64::MAX;
++        if short { &ctx.exec.preempted_short } else { &ctx.exec.preempted }.push(task);
+         ctx.exec.wake_one();
+     } else {
+         ctx.local.push(task);
+@@ -1483,6 +1500,16 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
  fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
      let exec = &ctx.exec;
      let runnext = &exec.runnext[ctx.id];
 +    // Prototype: a preempted task at least every GREENT_X_FAIR_US.
-+    if fair_us() != 0 && !exec.preempted.is_empty() {
++    if fair_us() != 0 && !exec.preempted_short.is_empty() {
 +        let now = exec.epoch.elapsed().as_micros() as u64;
 +        if now - LAST.get() >= fair_us() {
 +            LAST.set(now);
@@ -34,7 +100,7 @@ index 18c8c423..c1498110 100644
      if tick % FAIRNESS_INTERVAL == 0 {
          if let Some(t) = take_preempted(ctx) {
              return Some(t);
-@@ -1530,6 +1548,14 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+@@ -1530,6 +1557,14 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
      t
  }
  
@@ -49,6 +115,16 @@ index 18c8c423..c1498110 100644
  fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
      let exec = &ctx.exec;
      let t = steal_preempted(exec)?;
+@@ -1542,7 +1577,8 @@ fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
+ /// One at a time: a batch would land in the local queue, ahead of woken tasks.
+ fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
+     loop {
+-        match exec.preempted.steal() {
++        let short = exec.preempted_short.steal();
++        match short.or_else(|| exec.preempted.steal()) {
+             Steal::Success(t) => return Some(t),
+             Steal::Empty => return None,
+             Steal::Retry => {}
 diff --git a/src/serve.rs b/src/serve.rs
 index c972d683..5ddb55ea 100644
 --- a/src/serve.rs
