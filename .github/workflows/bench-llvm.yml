@@ -58,7 +58,6 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git apply ../exp/serve-runnext.patch
           T="$RUNNER_TEMP"
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
@@ -86,8 +85,7 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          G="env GREENT_X_NEXT_NS"
-          LOADS="one four sixteen busy mixed" ROUNDS=6 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "again=$T/b-main serve" "n0=$G=0 $T/b-main serve" "n1=$G=1000 $T/b-main serve" "n10=$G=10000 $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
+          LOADS="one four sixteen busy mixed after500" ROUNDS=7 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "again=$T/b-main serve" "plain=$T/b-wasmtime serve -Scli" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
