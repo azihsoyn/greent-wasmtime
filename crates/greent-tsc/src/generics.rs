@@ -980,8 +980,8 @@ impl<'a> Compiler<'a> {
                         // though a `Clock | null` is expected.
                         Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,
                         // `return xs.reduce((a, b) => ...)` of a `number[]` where
-                        // a `number | null` is expected.
-                        Some(_) if !self.in_javascript && matches!(&*name, "__array_reduce1" | "__array_reduceRight1") => false,
+                        // a `number | null` is expected, and `xs.find(f)`.
+                        Some(_) if !self.in_javascript && matches!(&*name, "__array_reduce1" | "__array_reduceRight1" | "__array_find" | "__array_findLast" | "__array_at" | "__array_pop" | "__array_shift") => false,
                         // `xs.map((n) => ({ n, more: 1 }))` where a `{ n: string }[]`
                         // is expected has all of the fields (`fresh_as`).
                         Some(&Ty::Obj(g)) if literal && matches!(&*name, "__array_map" | "__array_make") && matches!(w, Ty::Obj(c) if self.has_more(g, c)) => false,
@@ -1331,15 +1331,47 @@ impl<'a> Compiler<'a> {
         Self::type_param_names(&f.type_params).iter().any(|p| names_type(&ret.type_ann, p) && !f.params.iter().take(c.args.len()).any(|q| names_type(&q.pat, p)))
     }
 
+    /// Of `c ? f(1) : g` where one of the two gets its type from what is
+    /// expected (`told_by_hint`): the one that says the most,
+    /// after the condition and whether that is false there.
+    pub(super) fn hinted_arm<'e>(&self, func: &Func, e: &'e ast::Expr) -> Option<(&'e ast::Expr, bool, &'e ast::Expr)> {
+        let ast::Expr::Cond(c) = super::strip(e) else { return None };
+        let arms = [&c.cons, &c.alt].map(|e| super::strip(e));
+        let named = |e: &ast::Expr| matches!(e, ast::Expr::Ident(i) if self.is_generic(func, &i.sym));
+        if !arms.iter().any(|e| named(e) || self.told_by_hint(func, e)) {
+            return None;
+        }
+        let at = arms.iter().position(|e| e.is_call() && !self.told_by_hint(func, e)).or_else(|| arms.iter().position(|e| e.is_call()))?;
+        Some((&c.test, at == 1, arms[at]))
+    }
+
     /// Binds the type parameters from the arguments' types: first those that
     /// are not closures, then closures typed by what is known so far.
     fn infer(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
+        // `p ? filter((v) => p(v)) : identity`: what the call says.
+        if self.in_javascript || args.iter().all(|a| self.hinted_arm(func, &a.expr).is_none()) {
+            return self.infer_args(func, params, args, tps, env);
+        }
+        let before = func.narrow.clone();
+        let mut chosen = args.to_vec();
+        for a in &mut chosen {
+            let Some((test, negate, e)) = self.hinted_arm(func, &a.expr) else { continue };
+            let (told, e) = (self.narrowings(func, test, negate), Box::new(e.clone()));
+            func.narrow_to(told);
+            a.expr = e;
+        }
+        let r = self.infer_args(func, params, &chosen, tps, env);
+        func.narrow = before;
+        r
+    }
+
+    fn infer_args(&mut self, func: &mut Func, params: &[&ast::Pat], args: &[ast::ExprOrSpread], tps: &[String], env: &mut HashMap<String, Ty>) -> R<()> {
         let snap = self.snapshot();
         // A generic function by its name takes its types from what is expected.
         let generic: Vec<Span> = args.iter().filter(|a| !self.in_javascript && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym))).map(|a| swc_common::Spanned::span(&a.expr)).collect();
         let typed = !self.in_javascript;
         let built_in = |e: &ast::Expr| typed && matches!(e, ast::Expr::Member(m) if super::desugar::names_built_in(m));
-        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || built_in(super::strip(&a.expr)) || generic.contains(&swc_common::Spanned::span(&a.expr));
+        let is_closure = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || typed && super::overloads::written(&a.expr) || built_in(super::strip(&a.expr)) || generic.contains(&swc_common::Spanned::span(&a.expr));
         fn ann(p: &ast::Pat) -> Option<&ast::TsType> {
             match p {
                 ast::Pat::Ident(b) => b.type_ann.as_ref().map(|t| &*t.type_ann),
@@ -2111,6 +2143,14 @@ impl<'a> Compiler<'a> {
             {
                 u.types.iter().filter(|t| generic_name(t) == Some("Iterable")).for_each(|t| self.unify(t, got, tps, env));
             }
+            // An `any` for an `ArrayLike<T> | Iterable<T>`: `T` is any type.
+            (t @ ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
+                if !self.in_javascript && self.is_unknown(got) && u.types.iter().filter(|t| generic_name(t).is_some()).count() > 1 =>
+            {
+                for p in tps.iter().filter(|p| names_type(t, p)) {
+                    env.entry(p.clone()).or_insert(got);
+                }
+            }
             // `A<T> | B<T> | T | null`: each member for what it can be.
             (ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)), got)
                 if matches!(got, Ty::Union(_)) || u.types.iter().filter(|t| generic_name(t).is_some() || matches!(super::strip_ts(t), ast::TsType::TsTypeLit(_))).count() > 1 =>
@@ -2188,10 +2228,16 @@ impl<'a> Compiler<'a> {
                 }
             }
             (ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)), Ty::Fn(g)) => {
-                let sig = self.sig_of(g);
+                let mut sig = self.sig_of(g);
+                // One of the two has a `this`.
+                let this = matches!(ft.params.first(), Some(ast::TsFnParam::Ident(b)) if &*b.id.sym == "this");
+                let skipped = (!self.in_javascript && this && !sig.this) as usize;
+                if !self.in_javascript && sig.this && !this {
+                    sig.params.remove(0);
+                }
                 // `(...args: A) => R`: `A` is the tuple of all.
                 if let Some((ast::TsFnParam::Rest(r), before)) = ft.params.split_last() {
-                    let left = sig.params.get(before.len()..).unwrap_or_default();
+                    let left = sig.params.get(before.len() - skipped.min(before.len())..).unwrap_or_default();
                     let all = match left {
                         [one] if sig.rest => Ok(*one),
                         _ if sig.rest => Err(String::new()),
@@ -2208,7 +2254,7 @@ impl<'a> Compiler<'a> {
                     (true, Some(Ty::Arr(k))) if i >= last => Some(self.elem(*k)),
                     _ => sig.params.get(i).copied(),
                 };
-                for (q, t) in ft.params.iter().enumerate().filter_map(|(i, q)| Some((q, taken(i)?))) {
+                for (q, t) in ft.params.iter().skip(skipped).enumerate().filter_map(|(i, q)| Some((q, taken(i)?))) {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
                             // `(o?: T) => R`: the `undefined` is not of `T`.

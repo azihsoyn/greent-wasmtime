@@ -883,7 +883,13 @@ impl<'a> Compiler<'a> {
                     related &= self.subclass(one, c);
                 }
             }
-            if related && parts.iter().all(|p| matches!(p, Ty::Obj(_))) {
+            // `Note<T> & ({ kind: "n"; value: T } | { kind: "c" })`
+            let known = |p: &Ty| match p {
+                Ty::Obj(_) => true,
+                Ty::Union(u) => self.members(*u).iter().all(|m| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.record_value(*m).is_none() && self.classes[*c].fields.iter().all(|f| self.field(one, &f.0).is_some()))),
+                _ => false,
+            };
+            if related && parts.iter().all(known) {
                 return Ok(Ty::Obj(one));
             }
         }

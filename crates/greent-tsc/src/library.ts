@@ -3759,6 +3759,7 @@ function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%C if (key === "@iterator" && __kind(x) === 6) return true;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
@@ -4261,6 +4262,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
+  //%C if (key === "@iterator") return (x as any)[Symbol.iterator];
   const v = __property(x, key);
   return v === undefined ? __methodNamed(x, key) : v;
 }
@@ -4309,6 +4311,10 @@ function __takePromise<T>(x: unknown): Promise<T> {
 function __takeAsync<T>(x: unknown): AsyncIterable<T> { return __itemsAsync<T>(x); }
 function* __itemsIn<T>(x: any): Generator<T, void, unknown> { for (const v of x) yield v as T; }
 function __takeIterable<T>(x: unknown): Iterable<T> { return __itemsIn<T>(x); }
+function __iterates(x: unknown): boolean {
+  if (typeof x === "string" || __kind(x) === 6) return true;
+  return __kind(x) === 7 && (__collection(x) !== "" || __kind(__ownItems(x)) === 6 || __property(x, "@iterator") !== undefined);
+}
 function __takeMap<K, V>(x: unknown): Map<K, V> {
   const out = new Map<K, V>();
   for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);
@@ -4358,6 +4364,7 @@ function __property(x: unknown, key: string): unknown {
     if (typeof x === "string") return x.length;
     if (kind === 6) return __size(x);
   }
+  //%C if (key === "@iterator" && (kind === 6 || typeof x === "string")) return __listIterator(x);
   //%q const own = kind === 5 ? __ownOf(x) : null;
   //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);

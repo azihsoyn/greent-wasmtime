@@ -424,7 +424,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// What the function `e`, a guard, tells of its argument.
-    fn tells(&mut self, func: &mut Func, e: &ast::Expr) -> Option<Ty> {
+    pub(super) fn tells(&mut self, func: &mut Func, e: &ast::Expr) -> Option<Ty> {
         if let Some(t) = self.tells_as_written(func, e) {
             return Some(t);
         }
@@ -540,7 +540,16 @@ impl<'a> Compiler<'a> {
             },
             _ => false,
         };
-        let is = |m: Ty| want.iter().any(|w| *w == m || (m != Ty::Null && self.assignable(*w, m)) || !self.in_javascript && any_of(*w, m));
+        // Arrays, strings, sets and maps are an `Iterable<any>` too.
+        let iterates = |w: Ty, m: Ty| {
+            let item = match m {
+                Ty::Arr(k) => self.elem(k),
+                Ty::Str => Ty::Str,
+                m => return self.iteration(w).is_some_and(|(it, of)| !it && self.is_unknown(of)) && self.iterated(m).is_some(),
+            };
+            self.iteration(w).is_some_and(|(it, of)| !it && (self.is_unknown(of) || self.assignable(of, item)))
+        };
+        let is = |m: Ty| want.iter().any(|w| *w == m || !self.in_javascript && iterates(*w, m) || (m != Ty::Null && self.assignable(*w, m)) || !self.in_javascript && any_of(*w, m));
         let mut found: Vec<Ty> = now.iter().copied().filter(|m| is(*m) != negate).collect();
         if !negate {
             if now.contains(&Ty::Any) {
@@ -569,6 +578,8 @@ impl<'a> Compiler<'a> {
             (Ty::Arr(_), Ty::Arr(_)) => true,
             // A string has a length and characters too.
             (Ty::Arr(_), Ty::Str | Ty::Lit(_)) => name.as_deref() == Some("ArrayLike"),
+            // Arrays, sets and maps can be iterated.
+            (Ty::Obj(_), m) if self.iteration(want).is_some_and(|i| !i.0) => matches!(m, Ty::Arr(_) | Ty::Str) || self.iterated(m).is_some(),
             (Ty::Obj(w), Ty::Obj(m)) => w == m || of(w).is_some() && of(w) == of(m),
             _ => false,
         };

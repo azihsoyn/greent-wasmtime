@@ -45,6 +45,7 @@ mod browser;
 mod by_name;
 mod around_types;
 mod call_forms;
+mod constructor_types;
 mod captures;
 mod reflect;
 mod class_values;
@@ -84,6 +85,7 @@ mod node_forms;
 mod rest_overrides;
 mod globals;
 mod grown;
+mod grown_results;
 mod own_methods;
 mod pairs;
 mod peeks;
@@ -329,6 +331,9 @@ fn compile_in_turn(filename: &str, source: &str, load: Load) -> Result<String, S
         return again(generics::ERASED).or(e);
     }
     let first = if any_or_recursive { again(1) } else { Err(String::new()) };
+    if first.is_ok() && doubts.get() {
+        return again(generics::ERASED).or(first);
+    }
     first.or_else(|_| if recursive { again(2) } else { Err(String::new()) }).or_else(|_| again(generics::ERASED)).or(e)
 }
 
@@ -4179,7 +4184,7 @@ impl<'a> Compiler<'a> {
 
     /// `e as T`, with `e` on the stack. Where TypeScript would believe it, a
     /// value that is not a `T` traps.
-    fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
+    pub(crate) fn cast(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Ty> {
         // `f as { (): void; label: string }`
         if self.with_fields(func, want, got)? {
             return Ok(want);
@@ -5433,6 +5438,21 @@ impl<'a> Compiler<'a> {
             }
             if let Some(ty) = self.dynamic_intrinsic(func, c, &i.sym, given)? {
                 return Ok(ty);
+            }
+        }
+        if let (ast::Expr::TsNonNull(n), false) = (&**callee, self.in_javascript) {
+            if let ast::Expr::Member(m) = strip(&n.expr) {
+                if matches!(self.type_aside(func, callee), Ok(Ty::Fn(f)) if self.sig_of(f).this) {
+                    // `o.f!(x)` as `o.f!.call(o, x)`
+                    let of = self.expr(func, &m.obj)?;
+                    return self.with_value(func, c.span, of, |me, func, x| {
+                        let f = ast::Expr::Member(ast::MemberExpr { obj: Box::new(x.clone()), ..m.clone() });
+                        let f = Box::new(ast::Expr::TsNonNull(ast::TsNonNullExpr { span: n.span, expr: Box::new(f) }));
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new("call".into(), m.span));
+                        let args = std::iter::once(records::arg(x)).chain(c.args.iter().cloned()).collect();
+                        me.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: f, prop }))), args, ..c.clone() })
+                    });
+                }
             }
         }
         if let Some(ty) = self.promise_call(func, c, None)? {

@@ -612,6 +612,8 @@ impl Joiner<'_> {
                 super::browser::rewrite(&mut module);
                 super::named_literals::rewrite(&mut module.body, &mut []);
                 super::call_forms::rewrite(&mut module);
+                super::constructor_types::rewrite(&mut module);
+                super::constructor_types::chained(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
@@ -706,7 +708,7 @@ impl Joiner<'_> {
         }
         let typed = name != "library.ts" && !name.starts_with("node:");
         if typed {
-            module.visit_mut_with(&mut super::own_name::OwnName);
+            super::own_name::rewrite(&mut module);
         }
         let mut simpler = desugar::File::default();
         simpler.typed = typed;
@@ -1555,6 +1557,9 @@ impl Joiner<'_> {
         if self.proxies.get() {
             library_text = library_text.replace("//%y ", "");
         }
+        if super::by_name::asks_iterators(&body) {
+            library_text = library_text.replace("//%C ", "");
+        }
         if self.contexts.get() {
             library_text = library_text.replace("//%K ", "");
         }
@@ -1932,6 +1937,13 @@ impl Joiner<'_> {
         }
         if !plain {
             throws = super::again::rewrite(&mut body);
+        }
+        if plain {
+            for (name, parent) in super::grown_results::rewrite(&mut body) {
+                let shown = renamed.iter().find(|(n, _)| *n == parent).map_or(parent, |(_, old)| old.clone());
+                renamed.retain(|(n, _)| *n != name);
+                renamed.insert(0, (name, shown));
+            }
         }
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);

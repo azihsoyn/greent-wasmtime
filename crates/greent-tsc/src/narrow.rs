@@ -384,8 +384,9 @@ impl<'a> Compiler<'a> {
                 Ty::Str
             }
             Some(t) => {
-                // An `unknown` can be a record where `t` is an object type.
-                if self.is_unknown(ty) && !matches!(t, Ty::Obj(c) if self.classes[c].object.is_none()) {
+                // An `unknown` can be a record where `t` is an object type, and
+                // an array where it is an `Iterable<any>`.
+                if self.is_unknown(ty) && (!matches!(t, Ty::Obj(c) if self.classes[c].object.is_none()) || !self.in_javascript && self.iteration(t).is_some_and(|i| !i.0)) {
                     self.take(func, t);
                 } else {
                     self.from_union(func, t);

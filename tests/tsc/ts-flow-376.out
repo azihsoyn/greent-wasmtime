@@ -1,0 +1,122 @@
+3628800
+[ { dept: 'b', total: 25, n: 2 }, { dept: 'a', total: 10, n: 2 } ]
+1:a b HEY 404
+{ a: 0, b: 4, c: 3, d: 6 } a>c>b>d
+ello world true hello world true true false [] true hello
+<h1>Hi &lt;x&gt;</h1>
+<p>some <b>bold</b> <code>code</code><br>line</p>
+<ul><li>a</li><li><a href="u">l</a></li></ul>
+[ 'f', 'r', 'f' ] +a-a+b-b+c-c
+6 3.142
+[ 'x' ] 2
+[ 2147483649, 1, 0, 2147483648 ] 1 0 4
+64 0 5n true
+1
+7
+undefined undefined
+undefined undefined
+{ a: null, b: null }
+undefined undefined
+6
+AB 4 4 xaby
+[ 4, 6 ] [ 'b' ]
+4 a
+2 q
+r
+1
+true
+[ [ 1, 2 ] ]
+[]
+[]
+[]
+[]
+[ 1, 2 ] [ 'a' ] [ 1 ] [ 'a', 'b' ]
+1
+2
+1
+2
+[ 1, 2 ] [ 'a', 'b' ] [ 1 ]
+1
+2
+true true false true false
+true true true false true true true
+true true true false false false true true
+false true true
+[ 1, 2 ]
+[ 'a', 'b' ]
+[ 3 ]
+[ 1 ] [ 'a', 'b' ] [ 3 ] [ [ 1, 2 ] ] [ null ]
+{ value: 5, done: false } { value: 'q', done: false } { value: 1, done: false }
+[ 1, 3, 9 ]
+[ 1, 2 ] [ 1 ]
+[ 1 ]
+12 list1 4
+[ 1, 2 ] [] [ 4 ]
+true true true true true false false false true
+true false
+[ 1, 2 ] [ 3 ]
+2
+4
+2
+2
+s4
+2
+true false
+true
+[ [ 2, 4 ], [ 2, 4 ] ]
+1 2 true
+true
+true
+true true false
+[ 3 ] [ 3, 6, 9 ]
+[ 2, 3 ] [ 3 ]
+[ true, false, 2, 1 ]
+[ 2, 4 ] 6
+[ 2, 4 ]
+[ true, 2 ]
+[ true, 1 ]
+[ true, 2 ]
+[ true, 1 ]
+[ true, 'b' ]
+[ true, 2 ]
+[ true, 2, 3, 3, 1 ]
+a a 2
+3 null
+2 [ 1, 'b' ]
+1 a null
+3
+12
+8
+3
+4 7 8
+3 4
+undefined
+6 7
+1
+2
+no null
+[ 1 ]
+[ 2 ]
+no 4
+3 8 1
+3 -1 1 -1 2 -1
+2 5
+1 2 7 undefined
+1
+1 2
+[ 1 ] [ 'a' ] [ 'x', 'y' ] [ 4 ]
+[ 1 ] [ 4 ]
+[ 'a' ] [ 4 ]
+[ 'x', 'y' ] [ 4 ]
+2 0 1
+[ 'a' ]
+[ 'a' ]
+[ 'a' ]
+[ 'a', 2 ]
+[ 'a', 'b' ]
+[ 'a', 'b' ]
+[ 'ab' ]
+list set number list set number
+list1 set1 object
+s2 n1 n1 s3
+205

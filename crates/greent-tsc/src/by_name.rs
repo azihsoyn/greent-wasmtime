@@ -304,6 +304,45 @@ fn iterator_of(m: &ast::MemberExpr) -> Option<&ast::Expr> {
     is.then_some(&*m.obj)
 }
 
+/// Whether a file of TypeScript looks for `Symbol.iterator` in something,
+/// which may be an array or a string behind an `any`, or keeps that name in a
+/// variable.
+pub(super) fn asks_iterators(body: &[ast::ModuleItem]) -> bool {
+    struct Asks(bool);
+    impl Visit for Asks {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.0 |= iterator_of(m).is_some();
+            m.visit_children_with(self);
+        }
+        fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+            self.0 |= b.op == ast::BinaryOp::In && is_iterator(&b.left);
+            b.visit_children_with(self);
+        }
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            self.0 |= d.init.as_deref().is_some_and(names_iterator);
+            d.visit_children_with(self);
+        }
+        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+            self.0 |= r.arg.as_deref().is_some_and(names_iterator);
+            r.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= c.args.iter().any(|a| names_iterator(&a.expr));
+            c.visit_children_with(self);
+        }
+    }
+    fn names_iterator(e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Cond(c) => names_iterator(&c.cons) || names_iterator(&c.alt),
+            ast::Expr::Bin(b) => names_iterator(&b.left) || names_iterator(&b.right),
+            e => is_iterator(e),
+        }
+    }
+    let mut asks = Asks(false);
+    body.iter().for_each(|i| i.visit_with(&mut asks));
+    asks.0
+}
+
 /// `own`, which is `x[Symbol.iterator]`, or the one of an array or string.
 fn iterator(x: ast::Expr, own: ast::Expr, span: Span) -> ast::Expr {
     let of_list = super::this::call("__listIterator", vec![x], span);

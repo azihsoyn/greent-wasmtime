@@ -98,6 +98,12 @@ pub(super) fn given_this(t: Option<&ast::TsTypeAnn>) -> bool {
         && !matches!(&*t.type_ann, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == "ThisParameterType"))
 }
 
+/// The same for the type of a function: `(this: any, x: X) => Y` can hold one
+/// that uses its `this`.
+pub(super) fn typed_this(t: Option<&ast::TsTypeAnn>) -> bool {
+    given_this(t) || t.is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword))
+}
+
 /// The function `e` with `this` as its first parameter, for a place that says
 /// what it is; `None` if it has it.
 pub(super) fn taking_this(e: &ast::Expr) -> Option<ast::Expr> {
@@ -118,11 +124,46 @@ pub(super) fn taking_this(e: &ast::Expr) -> Option<ast::Expr> {
     Some(e)
 }
 
+/// The function expression `e` as an arrow function, for a place where both
+/// have the same `this`; `None` if it has its own `arguments` or name.
+fn arrow_of(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Fn(f) = super::strip(e) else { return None };
+    let own = &f.function;
+    let named = f.ident.as_ref().is_some_and(|n| super::desugar::uses(&own.body, &n.sym));
+    if own.is_generator || named || super::desugar::uses(&own.body, "arguments") {
+        return None;
+    }
+    Some(ast::Expr::Arrow(ast::ArrowExpr {
+        span: own.span,
+        ctxt: own.ctxt,
+        params: own.params.iter().map(|p| p.pat.clone()).collect(),
+        body: Box::new(ast::ArrowFunctionBody::FunctionBody(own.body.clone()?)),
+        is_async: own.is_async,
+        is_generator: false,
+        type_params: own.type_params.clone(),
+        return_type: own.return_type.clone(),
+    }))
+}
+
 /// `function (this: T, x: X) {}` as a function with a parameter for `this`,
 /// where it is no method of a class.
 struct Taken;
 
 impl VisitMut for Taken {
+    // `xs.map(function (x) { return this.k * x; }, this)`: an arrow function
+    // has the same `this`.
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        let of_list = matches!(&c.callee, ast::Callee::Expr(f) if matches!(super::strip(f), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })
+            if matches!(&*p.sym, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap")));
+        if let (true, [f, this]) = (of_list, &mut c.args[..]) {
+            if this.expr.is_this() && f.spread.is_none() {
+                if let Some(arrow) = arrow_of(&f.expr) {
+                    *f.expr = arrow;
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
     fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
         m.function.visit_mut_children_with(self);
     }

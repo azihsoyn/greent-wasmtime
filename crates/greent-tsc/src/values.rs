@@ -482,6 +482,7 @@ impl<'a> Compiler<'a> {
                     _ => (None, false),
                 };
                 let scopes = func.scopes.len();
+                let mut args = c.args.clone();
                 let callee = match m {
                     // `a.m?.(x)`
                     Some(m) if o.optional => {
@@ -495,7 +496,7 @@ impl<'a> Compiler<'a> {
                                 p.sym = "__close".into();
                             }
                         }
-                        let member = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }));
+                        let member = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: obj.clone(), prop: m.prop.clone() }));
                         let there = match (ty, &m.prop) {
                             (Some(Ty::Obj(c)), ast::MemberProp::Ident(p)) => self.classes[c].methods.contains_key(&*p.sym) || self.classes[c].generic_methods.contains_key(&*p.sym),
                             (Some(Ty::Str | Ty::Arr(_)), ast::MemberProp::Ident(_)) => true,
@@ -505,8 +506,19 @@ impl<'a> Compiler<'a> {
                             member
                         } else {
                             let value = self.chain_object(func, &member, true, block)?;
-                            // Functions of TypeScript do not take their object.
-                            if self.loose_arrays(func) { member } else { value }
+                            let ty = value.as_ident().and_then(|i| func.binding(&i.sym)).map(|b| b.1);
+                            if self.loose_arrays(func) {
+                                member
+                            } else if matches!(ty, Some(Ty::Fn(f)) if self.sig_of(f).this) {
+                                // `a.f?.(x)` as `a.f?.call(a, x)`
+                                args.insert(0, super::records::arg(*obj));
+                                let prop = ast::MemberProp::Ident(ast::IdentName::new("call".into(), m.span));
+                                Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: value, prop }))
+                            } else {
+                                // Other functions of TypeScript do not take
+                                // their object.
+                                value
+                            }
                         }
                     }
                     Some(m) => {
@@ -518,7 +530,7 @@ impl<'a> Compiler<'a> {
                 let call = ast::CallExpr {
                     span: c.span,
                     callee: ast::Callee::Expr(callee),
-                    args: c.args.clone(),
+                    args,
                     type_args: c.type_args.clone(),
                     ..Default::default()
                 };

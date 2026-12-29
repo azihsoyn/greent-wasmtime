@@ -1365,6 +1365,18 @@ impl<'a> Compiler<'a> {
                 return Ok(h);
             }
         }
+        // `at = given as Clock` where both can be `undefined`: it stays that.
+        if let (Some(h), ast::Expr::TsAs(a), false) = (hint, super::strip(e), self.in_javascript || func.name.starts_with("__")) {
+            if self.takes_undefined(h) && !self.is_unknown(h) && matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                let got = self.type_aside(func, &a.expr).ok().filter(|t| matches!(t, Ty::Union(u) if self.in_union(*u, Ty::Undef)) && !self.is_unknown(*t));
+                let to = self.ty(&a.type_ann).ok().filter(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && self.assignable(h, *t));
+                if let (Some(_), Some(to)) = (got, to) {
+                    let want = self.union_of(vec![to, Ty::Undef]);
+                    let got = self.expr(func, &a.expr)?;
+                    return self.cast(func, a.span, want, got);
+                }
+            }
+        }
         // `(r.next(), { kind: "hr" })`
         if let (Some(_), ast::Expr::Seq(s), false) = (hint, super::strip(e), self.in_javascript) {
             let (last, rest) = s.exprs.split_last().expect("a sequence has expressions");
@@ -1613,7 +1625,13 @@ impl<'a> Compiler<'a> {
                 // of several arrays, the one that can hold the elements.
                 if fit.len() > 1 && matches!(fit[0], Ty::Fn(_) | Ty::Arr(_)) && !self.in_javascript {
                     let mut best = 0;
+                    // `[x]` with an `x: any` is an `any[]` and not a `number[]`.
+                    let loose = fit.iter().position(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k))));
+                    let loose = loose.filter(|i| self.aside_hint(func, e, None).is_ok_and(|(t, _)| t == fit[*i]));
                     for (i, m) in fit.iter().enumerate() {
+                        if loose.is_some_and(|l| l != i) {
+                            continue;
+                        }
                         if matches!(self.aside_hint(func, e, Some(*m)), Ok((t, _)) if self.assignable(*m, t)) {
                             best = i;
                             break;
@@ -1623,7 +1641,9 @@ impl<'a> Compiler<'a> {
                 }
                 // `[["a", 1]]` for an `Iterable<[string, number]> | undefined`
                 let items = |m: &Ty| !self.in_javascript && matches!(super::strip(e), ast::Expr::Array(_)) && self.iterated(*m).is_some_and(|item| !self.is_unknown(item));
-                let list = if fit.is_empty() { self.members(u).into_iter().find(items) } else { None };
+                // An `Iterable<any>` takes any.
+                let takes_any = self.members(u).iter().any(|m| self.iteration(*m).is_some_and(|i| !i.0 && self.is_unknown(i.1)));
+                let list = if fit.is_empty() && !takes_any { self.members(u).into_iter().find(items) } else { None };
                 fit.first().copied().or(list).or(hint.filter(|h| any && self.is_unknown(*h)))
             }
             // `object` says nothing of what is in it.
@@ -3250,7 +3270,12 @@ local.set $x
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
-        let all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
+        let mut all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
+        if c.span.is_dummy() && func.name.starts_with("dm_") {
+            // The call of a method of an `any` (`dynamic.rs`) has converted the
+            // arguments for the method itself.
+            all.clear();
+        }
         let (want, wants) = if all.is_empty() {
             (None, Vec::new())
         } else {

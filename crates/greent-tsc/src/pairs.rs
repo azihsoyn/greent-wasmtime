@@ -547,20 +547,31 @@ impl VisitMut for Pairs {
         }
     }
 
+    // `(...args: any) => any` takes a list of anything.
+    fn visit_mut_rest_pat(&mut self, r: &mut ast::RestPat) {
+        r.visit_mut_children_with(self);
+        if let Some(t) = &mut r.type_ann {
+            if matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword) {
+                let elem_type = t.type_ann.clone();
+                t.type_ann = Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span: t.span, elem_type }));
+            }
+        }
+    }
+
     // `(this: void, x: number) => number`: such a function is not given a `this`.
     fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
         f.visit_mut_children_with(self);
-        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
+        f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::typed_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_ts_call_signature_decl(&mut self, m: &mut ast::TsCallSignatureDecl) {
         m.visit_mut_children_with(self);
-        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::typed_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         m.visit_mut_children_with(self);
-        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::typed_this(b.type_ann.as_deref())));
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {

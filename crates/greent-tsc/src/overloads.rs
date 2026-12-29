@@ -8,6 +8,23 @@ use swc_ecma_ast as ast;
 use super::fresh_lists::gives_new;
 use super::{strip, Compiler, Func, Ty, R};
 
+/// Whether `e` is a function written out, or
+/// `c ? (x, y) => ... : (x, y) => ...`.
+pub(super) fn written(e: &ast::Expr) -> bool {
+    match strip(e) {
+        ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+        ast::Expr::Cond(c) => written(&c.cons) && written(&c.alt),
+        _ => false,
+    }
+}
+
+/// Whether parameter `p` is a `(x: T) => x is S`.
+fn says_what(p: &ast::Pat) -> bool {
+    let ast::Pat::Ident(ast::BindingIdent { type_ann: Some(t), .. }) = p else { return false };
+    let ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)) = super::strip_ts(&t.type_ann) else { return false };
+    matches!(super::strip_ts(&f.type_ann.type_ann), ast::TsType::TsTypePredicate(p) if !p.asserts)
+}
+
 impl<'a> Compiler<'a> {
     /// The signatures of the method `name` that class `c` declares.
     pub(super) fn method_overloads(&self, c: usize, name: &str) -> Vec<&'a ast::Function> {
@@ -25,19 +42,27 @@ impl<'a> Compiler<'a> {
     /// what each argument is to be.
     pub(super) fn overload(&mut self, func: &mut Func, c: &ast::CallExpr, name: &str, all: &[&'a ast::Function], this: Option<usize>) -> R<(Ty, Vec<Ty>)> {
         let (span, args) = (c.span, &c.args[..]);
-        if let Some(a) = args.iter().find(|a| a.spread.is_some()) {
-            return self.err(a.spread.unwrap_or(span), "an overloaded function does not take a spread yet");
-        }
+        let spread = args.iter().position(|a| a.spread.is_some());
         let generic = all.iter().any(|f| f.type_params.is_some());
         let mut given = Vec::new();
         for a in args {
+            if let Some(at) = a.spread {
+                // Its elements are for a rest parameter.
+                let one = match self.aside(func, &a.expr)?.0 {
+                    Ty::Arr(k) if !self.in_javascript => self.elem(k),
+                    _ => return self.err(at, "an overloaded function does not take a spread yet"),
+                };
+                given.push(Some(one));
+                continue;
+            }
             // The type of a function or literal may come from the parameter it
             // is for.
             let open = matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_));
+            let open = open || !self.in_javascript && written(&a.expr);
             // `mergeMap(identity)` of a generic function
             let open = open || !self.in_javascript && matches!(strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym));
             // `take(2)`, which only what is expected tells of what.
-            let open = open || generic && self.told_by_hint(func, &a.expr);
+            let open = open || generic && (self.told_by_hint(func, &a.expr) || !self.in_javascript && self.hinted_arm(func, &a.expr).is_some());
             given.push(if open {
                 None
             } else {
@@ -55,11 +80,20 @@ impl<'a> Compiler<'a> {
         let any = !self.in_javascript && given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
         let rounds = all.iter().map(|f| (f, false)).chain(all.iter().map(|f| (f, true)).filter(|_| any));
         for (f, any) in rounds {
+            // `...a: [...A, Last]` does not say which one gets the last.
+            let open = |p: &ast::Param| matches!(&p.pat, ast::Pat::Rest(r) if !matches!(r.type_ann.as_ref().map(|t| super::strip_ts(&t.type_ann)), Some(ast::TsType::TsTupleType(t)) if t.elem_types.len() > 1));
+            if spread.is_some_and(|at| at + 1 < f.params.len() || !f.params.last().is_some_and(open)) {
+                continue;
+            }
             let mut env = this.map_or_else(Default::default, |c| {
                 let mut env = self.classes[c].env.clone();
                 env.insert("this".into(), Ty::Obj(c));
                 env
             });
+            // `f(p: (x: T) => x is S)` is not for a function that tells nothing.
+            if !self.in_javascript && f.params.iter().zip(args).any(|(p, a)| says_what(&p.pat) && written(&a.expr) && self.tells(func, &a.expr).is_none()) {
+                continue;
+            }
             let tps = Self::type_params(f);
             if !tps.is_empty() {
                 let rest = f.params.last().is_some_and(|p| matches!(p.pat, ast::Pat::Rest(_)));
@@ -90,7 +124,10 @@ impl<'a> Compiler<'a> {
                 Some(Ty::Obj(c)) if sig.rest && self.is_tuple(*c) => Some(self.classes[*c].fields.iter().map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect::<Vec<_>>()),
                 _ => None,
             };
-            if tuple.as_ref().is_some_and(|t| args.len() + 1 != sig.params.len() + t.len()) {
+            if spread.is_some() && !sig.rest {
+                continue;
+            }
+            if tuple.as_ref().is_some_and(|t| spread.is_some() || args.len() + 1 != sig.params.len() + t.len()) {
                 continue;
             }
             // A `thisArg: A` has to be given, also one of any type.
@@ -127,6 +164,9 @@ impl<'a> Compiler<'a> {
                 return Ok((own.ret, Vec::new()));
             }
         }
+        if let Some(at) = args.iter().find_map(|a| a.spread).filter(|_| first.is_none()) {
+            return self.err(at, "an overloaded function does not take a spread yet");
+        }
         if let Some(e) = first {
             return Err(e);
         }
@@ -143,7 +183,7 @@ impl<'a> Compiler<'a> {
     /// Whether `e`, a function, an object or an array written out, can be a
     /// `want`.
     fn literal_is(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
-        if matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) {
+        if matches!(strip(e), ast::Expr::Call(_)) || written(e) || self.hinted_arm(func, e).is_some() {
             return matches!(want, Ty::Fn(_) | Ty::Union(_) | Ty::Any);
         }
         if matches!(strip(e), ast::Expr::Ident(i) if self.is_generic(func, &i.sym)) {
@@ -173,7 +213,7 @@ impl<'a> Compiler<'a> {
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         let mut c = c.clone();
         c.type_args = None;
-        for (i, (a, want)) in c.args.iter_mut().zip(wants).enumerate() {
+        for (i, (a, want)) in c.args.iter_mut().zip(wants).enumerate().filter(|(_, (a, _))| a.spread.is_none()) {
             let name = format!("%want{i}");
             let span = a.expr.span();
             env.insert(name.clone(), want);
