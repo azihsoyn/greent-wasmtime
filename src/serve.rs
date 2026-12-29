@@ -687,6 +687,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let io = runtime.handle().clone();
         let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
+        exec.steal_at_once();
         if let Some(lengths) = lengths.clone() {
             exec.preempt_for_wakes(PREEMPT_AFTER);
             if worker_io {
