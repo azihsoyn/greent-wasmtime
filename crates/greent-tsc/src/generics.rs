@@ -375,6 +375,15 @@ impl<'a> Compiler<'a> {
         if (1..ERASED).contains(&self.any_classes.0) { self.unknown() } else { Ty::Obj(c) }
     }
 
+    /// `unknown[]` for a type parameter `K extends unknown[] = unknown[]`.
+    fn any_list(&self, p: &ast::TsTypeParam) -> Option<Ty> {
+        p.constraint.as_ref().filter(|_| !self.in_javascript)?;
+        match self.ty(p.default.as_ref()?) {
+            Ok(list @ Ty::Arr(k)) if self.is_unknown(self.elem(k)) => Some(list),
+            _ => None,
+        }
+    }
+
     /// The type arguments `given`, and the defaults of those left out.
     pub(super) fn with_defaults(&self, i: &ast::Ident, params: &Option<Box<ast::TsTypeParamDecl>>, given: &[Box<ast::TsType>]) -> R<Vec<Ty>> {
         let params = params.as_ref().map_or(&[][..], |p| &p.params[..]);
@@ -392,6 +401,13 @@ impl<'a> Compiler<'a> {
         let values = !self.generic_classes.contains_key(&*i.sym);
         let arg = |t: &ast::TsType| if values && field(t) { Ok(Ty::Undef) } else { self.ty(t) };
         let mut args: Vec<Ty> = given.iter().map(|t| arg(t)).collect::<R<_>>()?;
+        // `Filters<any>` of a `Filters<K extends unknown[] = unknown[]>`
+        let any = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+        for (at, p) in params.iter().enumerate().take(given.len()).filter(|(at, _)| !self.in_javascript && any(&given[*at])) {
+            if let Some(list) = self.any_list(p) {
+                args[at] = list;
+            }
+        }
         for p in &params[given.len()..] {
             let env = params.iter().map(|p| p.name.sym.to_string()).zip(args.iter().copied()).collect();
             self.type_env.borrow_mut().push(env);
@@ -407,6 +423,12 @@ impl<'a> Compiler<'a> {
     fn class_instance(&self, i: &ast::Ident, mut args: Vec<Ty>) -> R<usize> {
         if self.erased(&i.sym) {
             args.fill(self.unknown());
+            let params = self.generic_classes.get(&*i.sym).and_then(|c| c.type_params.as_ref());
+            for (at, p) in params.iter().flat_map(|p| &p.params).enumerate() {
+                if let (Some(list), Some(to)) = (self.any_list(p), args.get_mut(at)) {
+                    *to = list;
+                }
+            }
         } else if let Some(params) = self.erases_object(&i.sym) {
             self.erase(params, &mut args);
         }
@@ -772,6 +794,47 @@ impl<'a> Compiler<'a> {
         Some(open.map(|p| (p.name.sym.to_string(), self.unknown())).collect::<HashMap<_, _>>()).filter(|o| !o.is_empty())
     }
 
+    /// `find(["k", 1])` of a `find<K extends readonly unknown[]>(key: K): Item`:
+    /// if only `key` is a `K`, it is any such list, so that `{ key }` can go
+    /// where a list of anything is wanted.
+    fn widen_keys(&self, f: &ast::Function, pats: &[&ast::Pat], args: &[ast::ExprOrSpread], env: &mut HashMap<String, Ty>) {
+        for p in f.type_params.iter().flat_map(|t| &t.params) {
+            let name = &*p.name.sym;
+            let (Some(of), Some(Ty::Arr(now))) = (&p.constraint, env.get(name)) else { continue };
+            if self.is_unknown(self.elem(*now)) || f.return_type.as_ref().is_none_or(|t| names_type(&**t, name)) {
+                continue;
+            }
+            // `Told<D, K>`, which looks for a mark that a list may have, asks
+            // nothing of its elements.
+            let marks = |q: &ast::Pat| {
+                struct Asks<'c, 'a>(&'c Compiler<'a>, &'c str, bool);
+                impl swc_ecma_visit::Visit for Asks<'_, '_> {
+                    fn visit_ts_type_ref(&mut self, r: &ast::TsTypeRef) {
+                        let alias = r.type_name.as_ident().and_then(|i| self.0.aliases.get(&*i.sym));
+                        let marked = alias.is_some_and(|a| matches!(super::strip_ts(&a.type_ann), ast::TsType::TsConditionalType(c) if matches!(super::strip_ts(&c.extends_type), ast::TsType::TsTypeRef(e) if generic_name(&c.extends_type).is_none_or(|n| !matches!(n, "Array" | "ReadonlyArray")) && e.type_name.is_ident())));
+                        self.2 |= r.type_name.as_ident().is_some_and(|i| *i.sym == *self.1);
+                        if !marked {
+                            swc_ecma_visit::VisitWith::visit_children_with(r, self);
+                        }
+                    }
+                }
+                let mut asks = Asks(self, name, false);
+                swc_ecma_visit::VisitWith::visit_with(q, &mut asks);
+                asks.2
+            };
+            let mut its = pats.iter().zip(args).filter(|(q, _)| marks(q));
+            let (Some((ast::Pat::Ident(q), a)), None) = (its.next(), its.next()) else { continue };
+            let bare = q.type_ann.as_ref().is_some_and(|t| bare_name(&t.type_ann) == Some(name));
+            if bare && matches!(super::strip(&a.expr), ast::Expr::Array(_)) {
+                if let Ok(list @ Ty::Arr(k)) = self.ty(of) {
+                    if self.is_unknown(self.elem(k)) {
+                        env.insert(name.to_string(), list);
+                    }
+                }
+            }
+        }
+    }
+
     /// The type arguments of call `c` of `f`, given or inferred. `env` is
     /// what the type parameters around `f` stand for.
     pub(super) fn type_args(
@@ -859,6 +922,7 @@ impl<'a> Compiler<'a> {
                 self.infer(func, &pats, &c.args, &tps, &mut env)?;
             }
             if !self.in_javascript {
+                self.widen_keys(f, &pats, &c.args, &mut env);
                 self.bind_arms(func, &f.type_params, &pats, &c.args, &mut env);
                 // `keyof T` is known once `T` is.
                 self.bind_literals(f, &c.args, &mut env);

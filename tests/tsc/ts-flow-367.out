@@ -1,0 +1,82 @@
+c
+3 2
+c
+1 x
+3 3
+1 s 2 1
+{ v: 1 }
+{ v: 1 } { v: 2 }
+1 2
+1
+c
+1
+c
+c
+2
+2
+2
+2 [ { key: [ 'b' ] } ]
+["k",1] ["k"] 2 2
+1
+{ x: 1, y: 2 } { x: 1, y: 2 }
+{ x: 5 } [ 'x' ]
+[1] undefined
+[1] undefined
+[1] undefined
+[1] undefined
+[1]
+[1]
+[1] undefined
+[1] undefined
+[1] undefined
+true false false
+5
+8
+-1
+10
+1 -1 4
+2 -1 4
+2
+3
+B A 4
+0 own sig 1 1
+0 1 0 sig 1
+own s
+0 ownm 1 ownm [ 'client', 'meta', 'signal' ]
+1
+{ k: 'a', v: 1 } { k: 'a', v: 1 }
+1 s
+1
+5 5
+5 3
+2 9
+2 went
+s
+k,v,go,k,w
+z
+[ 'k', 'set w', 'w' ] [ 'k', 'w' ]
+k a
+v 1
+k b
+v 2
+w s
+[ undefined, 's' ]
+true false
+false true
+true
+undefined
+{ a: 1, s: 1, t: 1 } { s: 2, t: 1 }
+{ t: 1 } 1
+{ a: 1, t: 1 }
+{ a: 3 }
+H 1 false
+H 7 k 7 z
+9
+q 5 true z
+2
+a
+undefined s
+x 0
+x 1
+1
+2

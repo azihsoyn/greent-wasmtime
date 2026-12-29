@@ -96,6 +96,15 @@ impl Compiler<'_> {
     fn strings_at(&self, func: &Func, so_far: &[(String, Ty)], x: &ast::Expr) -> Option<Vec<String>> {
         match strip(x) {
             ast::Expr::Ident(i) => self.strings_of(func, &i.sym).cloned(),
+            // `x === undefined ? 0 : x`, for a parameter `x: number | "auto" = 0`
+            ast::Expr::Cond(c) => {
+                let of = |e: &ast::Expr| match strip(e) {
+                    ast::Expr::Lit(ast::Lit::Str(_)) => literal_text(e).map(|l| vec![l]),
+                    ast::Expr::Lit(ast::Lit::Num(_) | ast::Lit::Bool(_) | ast::Lit::Null(_)) => Some(Vec::new()),
+                    e => self.strings_at(func, so_far, e),
+                };
+                Some([of(&c.cons)?, of(&c.alt)?].concat()).filter(|all| !all.is_empty())
+            }
             ast::Expr::Member(m) => {
                 let name = field_name(&m.prop)?;
                 let (key, ty) = self.path_after(func, so_far, &m.obj)?;

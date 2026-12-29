@@ -895,6 +895,186 @@ impl VisitMut for OwnTypes {
     }
 }
 
+/// `const add = (x: object) => { Object.defineProperties(x, { ... }) }`, and
+/// `const c: Omit<Context, "signal"> = { ... }; add(c); return c as Context;`:
+/// the literal has these properties from the start.
+struct Defined;
+
+/// A property that such a function defines: its name, and its value or getter.
+type Defines = Vec<(ast::PropName, Result<ast::Expr, ast::Expr>)>;
+
+/// The name and the properties of such a function. They must be enumerable.
+fn defines(s: &ast::Stmt) -> Option<(String, Defines)> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Arrow(a) = strip(init) else { return None };
+    let ([ast::Pat::Ident(x)], ast::ArrowFunctionBody::FunctionBody(b), false) = (&a.params[..], &*a.body, a.is_async) else { return None };
+    let [ast::Stmt::Expr(ast::ExprStmt { expr, .. })] = &b.stmts[..] else { return None };
+    let ast::Expr::Call(c) = strip(expr) else { return None };
+    let [to, of] = &c.args[..] else { return None };
+    let all = super::is_member(&c.callee, "Object", "defineProperties") && matches!(strip(&to.expr), ast::Expr::Ident(i) if i.sym == x.id.sym);
+    let ast::Expr::Object(o) = strip(&of.expr) else { return None };
+    if !all || v.kind != ast::VarDeclKind::Const || o.props.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(kv) = &**p else { return None };
+        let ast::Expr::Object(about) = strip(&kv.value) else { return None };
+        let part = |name: &str| {
+            about.props.iter().find_map(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Ident(k) if &*k.sym == name) => Some(&*kv.value),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let listed = matches!(part("enumerable"), Some(ast::Expr::Lit(ast::Lit::Bool(b))) if b.value);
+        let value = match (part("value"), part("get")) {
+            (Some(v), None) => Ok(v.clone()),
+            (None, Some(g @ ast::Expr::Arrow(_))) => Err(g.clone()),
+            _ => return None,
+        };
+        if !listed || about.props.len() != 2 {
+            return None;
+        }
+        let mut read = Names::default();
+        kv.visit_with(&mut read);
+        if read.0.contains(&*x.id.sym) {
+            return None;
+        }
+        out.push((kv.key.clone(), value));
+    }
+    Some((name.id.sym.to_string(), out))
+}
+
+/// Puts the properties into the literals.
+struct Defining<'d>(&'d str, &'d Defines);
+
+impl VisitMut for Defining<'_> {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        all.visit_mut_children_with(self);
+        let mut at = 0;
+        while at + 2 < all.len() {
+            if let Some(made) = self.joined(&all[at..at + 3]) {
+                all.splice(at..at + 3, made);
+            }
+            at += 1;
+        }
+    }
+}
+
+impl Defining<'_> {
+    fn joined(&self, three: &[ast::Stmt]) -> Option<Vec<ast::Stmt>> {
+        let [ast::Stmt::Decl(ast::Decl::Var(v)), ast::Stmt::Expr(call), ast::Stmt::Return(ret)] = three else { return None };
+        let [ast::VarDeclarator { name: ast::Pat::Ident(x), init: Some(init), .. }] = &v.decls[..] else { return None };
+        let is = |e: &ast::Expr, name: &str| matches!(strip(e), ast::Expr::Ident(i) if *i.sym == *name);
+        let ast::Expr::Object(o) = strip(init) else { return None };
+        let ast::Expr::Call(c) = strip(&call.expr) else { return None };
+        let ast::Expr::TsAs(cast) = strip(ret.arg.as_deref()?) else { return None };
+        let calls = matches!(&c.callee, ast::Callee::Expr(f) if is(f, self.0)) && matches!(&c.args[..], [a] if is(&a.expr, &x.id.sym));
+        if !calls || !is(&cast.expr, &x.id.sym) {
+            return None;
+        }
+        let (span, mut o, mut out) = (o.span, o.clone(), Vec::new());
+        for (i, (key, value)) in self.1.iter().enumerate() {
+            let prop = match value {
+                Ok(v) => ast::Prop::KeyValue(ast::KeyValueProp { key: key.clone(), value: Box::new(v.clone()) }),
+                // The function stays outside: its `this` is that of the code
+                // around it.
+                Err(get) => {
+                    let name = format!("{}$get{i}", self.0);
+                    let id = ast::BindingIdent::from(ast::Ident::new_no_ctxt(name.as_str().into(), span));
+                    let decl = ast::VarDeclarator { span, name: ast::Pat::Ident(id), init: Some(Box::new(get.clone())), definite: false };
+                    out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() }))));
+                    let read = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(&name, span))), ..Default::default() };
+                    let give = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Call(read))) });
+                    ast::Prop::Getter(ast::GetterProp { span, key: key.clone(), function: Box::new(ast::Function { span, body: Some(ast::FunctionBody { span, stmts: vec![give], ..Default::default() }), ..Default::default() }) })
+                }
+            };
+            o.props.push(ast::PropOrSpread::Prop(Box::new(prop)));
+        }
+        let made = ast::TsAsExpr { expr: Box::new(ast::Expr::Object(o)), ..cast.clone() };
+        out.push(ast::Stmt::Return(ast::ReturnStmt { span: ret.span, arg: Some(Box::new(ast::Expr::TsAs(made))) }));
+        Some(out)
+    }
+}
+
+impl VisitMut for Defined {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        let mut at = 0;
+        while at < all.len() {
+            if let Some((name, props)) = defines(&all[at]) {
+                let mut bound = Bound::default();
+                all.visit_with(&mut bound);
+                if bound.0.iter().filter(|b| **b == name).count() == 1 {
+                    all[at + 1..].iter_mut().for_each(|s| s.visit_mut_with(&mut Defining(&name, &props)));
+                    let mut used = Names::default();
+                    all[at + 1..].iter().for_each(|s| s.visit_with(&mut used));
+                    if !used.0.contains(&name) {
+                        all.remove(at);
+                        continue;
+                    }
+                }
+            }
+            at += 1;
+        }
+        all.visit_mut_children_with(self);
+    }
+}
+
+/// `Object.defineProperties(x, ...)` of an `x: object` or `x: T`, any object at
+/// all, only throws yet: packages have it where they seldom come.
+#[derive(Default)]
+struct DefinesOnAny(Vec<HashSet<String>>);
+
+impl VisitMut for DefinesOnAny {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let types: HashSet<&str> = f.type_params.iter().flat_map(|t| t.params.iter().map(|p| &*p.name.sym)).collect();
+        let any = |t: &ast::TsType| match super::strip_ts(t) {
+            ast::TsType::TsKeywordType(k) => k.kind == ast::TsKeywordTypeKind::TsObjectKeyword,
+            ast::TsType::TsTypeRef(r) => matches!(&r.type_name, ast::TsEntityName::Ident(i) if types.contains(&*i.sym)),
+            _ => false,
+        };
+        let params = f.params.iter().filter_map(|p| match &p.pat {
+            ast::Pat::Ident(b) if b.type_ann.as_ref().is_some_and(|t| any(&t.type_ann)) => Some(b.id.sym.to_string()),
+            _ => None,
+        });
+        let params = params.collect();
+        self.0.push(params);
+        f.visit_mut_children_with(self);
+        self.0.pop();
+    }
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let on = super::is_member(&c.callee, "Object", "defineProperties") && matches!(&c.args[..], [x, _] if matches!(strip(&x.expr), ast::Expr::Ident(i) if self.0.last().is_some_and(|p| p.contains(&*i.sym))));
+        if on {
+            c.callee = ast::Callee::Expr(Box::new(ident("__definesOf", c.span)));
+            c.args.truncate(1);
+        }
+    }
+}
+
+/// `result: Result = undefined!` of a class is `result!: Result`.
+struct LaterFields;
+
+impl VisitMut for LaterFields {
+    fn visit_mut_class_member(&mut self, m: &mut ast::ClassMember) {
+        m.visit_mut_children_with(self);
+        let (value, definite, typed) = match m {
+            ast::ClassMember::ClassProp(p) => (&mut p.value, &mut p.definite, p.type_ann.is_some()),
+            ast::ClassMember::PrivateProp(p) => (&mut p.value, &mut p.definite, p.type_ann.is_some()),
+            _ => return,
+        };
+        let later = matches!(value.as_deref().map(strip), Some(ast::Expr::TsNonNull(n)) if matches!(strip(&n.expr), ast::Expr::Ident(i) if &*i.sym == "undefined"));
+        if later && typed {
+            (*value, *definite) = (None, true);
+        }
+    }
+}
+
 /// `Object.getOwnPropertySymbols(x)`
 struct Symbols;
 
@@ -920,7 +1100,10 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     if !makers.0.is_empty() {
         m.visit_mut_with(&mut makers);
     }
+    m.visit_mut_with(&mut LaterFields);
     m.visit_mut_with(&mut OwnTypes);
+    m.visit_mut_with(&mut Defined);
+    m.visit_mut_with(&mut DefinesOnAny::default());
     m.visit_mut_with(&mut SureTargets);
     m.visit_mut_with(&mut Ends);
     m.visit_mut_with(&mut Gathered);

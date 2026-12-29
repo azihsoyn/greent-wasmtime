@@ -25,7 +25,12 @@ use super::{strip, unions, Class, Compiler, Func, Kind, Ty, TyKey, R};
 const FIELD: char = '\u{1}';
 const LITERAL: char = '\u{2}';
 /// The type that a spread is taken as (`wide_spread`).
-const KIND: &str = "%kind";
+pub(super) const KIND: &str = "%kind";
+
+/// Whether this is the name of one of the types of a union.
+pub(super) fn is_kind_name(t: &ast::TsType) -> bool {
+    matches!(t, ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if i.sym.starts_with(KIND)))
+}
 /// Among the literals of a tuple's element: it can be left out. Those of
 /// types start with `s`, `n` or `b`.
 pub(super) const LEFT_OUT: &str = "?";
@@ -1406,6 +1411,27 @@ impl<'a> Compiler<'a> {
             })
     }
 
+    /// Whether a value of type `got` is a `want` but for fields that it may
+    /// lack: `{ name?: string }` as `{ name: string }`.
+    pub(super) fn fits_but_missing(&self, want: usize, got: usize) -> bool {
+        let plain = |c: usize| self.record_value(Ty::Obj(c)).is_none() && !self.is_tuple(c);
+        let fits = |name: &str, ty: Ty| match self.field(got, name) {
+            Some((_, t)) => {
+                let other = matches!((self.classes[want].literals.get(name), self.classes[got].literals.get(name)), (Some(w), Some(g)) if !g.iter().any(|l| w.contains(l)));
+                !other && (self.is_unknown(t) || self.assignable(ty, t) || self.assignable(ty, self.non_nullish_undefined(t)))
+            }
+            None => self.has_member(want, got, name, ty),
+        };
+        want != got
+            && self.classes[want].object.is_some()
+            && plain(want)
+            && plain(got)
+            && !self.subclass(got, want)
+            && !self.conforms(want, got)
+            && self.classes[want].fields.iter().any(|(n, _)| self.field(got, n).is_some())
+            && self.classes[want].fields.iter().all(|(n, t)| fits(n, *t))
+    }
+
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
         if let Some((_, t)) = self.field(got, name) {
             let literals = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
@@ -1612,6 +1638,18 @@ impl<'a> Compiler<'a> {
     /// Whether nothing extends class `c`.
     pub(super) fn last(&self, c: usize) -> bool {
         self.leaf(c)
+    }
+
+    /// Whether the object in local `x`, one of `kinds`, is a `c`. One of
+    /// another kind that a cast takes as a `c` is none.
+    pub(super) fn is_kind(&self, x: &str, c: usize, kinds: &[usize]) -> String {
+        let mut out = format!("local.get {x}\n{}", self.is_class(c));
+        for &k in kinds.iter().filter(|&&k| k != c && self.classes[k].object.is_some()) {
+            if self.spec.flows.contains(&(self.classes[k].name.clone(), self.classes[c].name.clone())) {
+                let _ = write!(out, "\nlocal.get {x}\nref.test (ref ${})\ni32.eqz\ni32.and", self.cname(k));
+            }
+        }
+        out
     }
 
     /// Whether the `eqref` on the stack is a value of class `c`.
@@ -2780,6 +2818,47 @@ impl<'a> Compiler<'a> {
             },
             ast::PropOrSpread::Spread(s) => chosen(&s.expr) || matches!(strip(&s.expr), ast::Expr::Ident(_)),
         };
+        // `{ ...this.defaults, ...x }`, where `x` is one of several: what comes
+        // before it is computed first, into variables.
+        let made = |p: &ast::PropOrSpread| match p {
+            ast::PropOrSpread::Spread(s) if matches!(strip(&s.expr), ast::Expr::Member(_) | ast::Expr::Call(_)) => Some((*s.expr).clone()),
+            _ => None,
+        };
+        let several = |this: &mut Self, func: &mut Func, p: &ast::PropOrSpread| match p {
+            ast::PropOrSpread::Spread(s) if !chosen(&s.expr) => matches!(this.type_aside(func, &s.expr), Ok(Ty::Union(u)) if {
+                let all = this.members(u);
+                all.len() > 1 && all.iter().all(|m| matches!(m, Ty::Obj(c) if !this.is_tuple(*c)) && this.record_value(*m).is_none())
+            }),
+            _ => false,
+        };
+        if let Some(first) = o.props.iter().position(|p| !simple(p)) {
+            if o.props[..].iter().all(|p| simple(p) || made(p).is_some()) {
+                let at = (first + 1..o.props.len()).find(|&i| several(self, func, &o.props[i]));
+                if let Some(at) = at {
+                    let before = func.code.clone();
+                    func.scopes.push(HashMap::new());
+                    let mut o = o.clone();
+                    for p in &mut o.props[..at] {
+                        if simple(p) {
+                            continue;
+                        }
+                        let e = made(p).expect("asked above");
+                        let name = format!("%first{}", func.label_ids);
+                        func.label_ids += 1;
+                        let ty = self.expr(func, &e)?;
+                        self.bind_local(func, &name, ty);
+                        let span = e.span();
+                        *p = ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr: Box::new(ident(&name, span)) });
+                    }
+                    let got = self.wide_spread(func, &o, hint);
+                    func.scopes.pop();
+                    if !matches!(got, Ok(Some(_))) {
+                        func.code = before;
+                    }
+                    return got;
+                }
+            }
+        }
         for (i, p) in o.props.iter().enumerate() {
             let ast::PropOrSpread::Spread(s) = p else { continue };
             if chosen(&s.expr) || !o.props[..i].iter().all(simple) {
@@ -2879,7 +2958,7 @@ impl<'a> Compiler<'a> {
             code = if code.is_empty() {
                 arm
             } else {
-                format!("local.get {x}\n{}\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.is_class(*k), self.wt(to))
+                format!("{}\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.is_kind(&x, *k, kinds), self.wt(to))
             };
         }
         func.scopes.pop();
@@ -3186,12 +3265,21 @@ impl<'a> Compiler<'a> {
         for (i, p) in o.props.iter().enumerate() {
             let ast::PropOrSpread::Spread(s) = p else { continue };
             let there = all_there(&s.expr);
-            if self.in_javascript || there.is_none() && !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+            if self.in_javascript || there.is_none() && !matches!(strip(&s.expr), ast::Expr::Ident(_) | ast::Expr::Member(_) | ast::Expr::Call(_) | ast::Expr::OptChain(_)) {
                 continue;
             }
             let ty = self.type_aside(func, &s.expr)?;
             let one = matches!((ty, self.non_nullish(ty)), (Ty::Union(_), t @ Ty::Obj(_)) if self.record_value(t).is_none());
-            if one {
+            if one && has_call(&s.expr) {
+                // `...f()?.x` as `...((of = f()?.x) ? { ...of } : {})`
+                let (span, name) = (s.expr.span(), format!("%of{}", func.label_ids));
+                func.label_ids += 1;
+                func.declare(&name, ty);
+                let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(name.as_str().into(), span).into()));
+                let test = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: s.expr.clone() });
+                let to: &mut ast::ObjectLit = new.get_or_insert_with(|| o.clone());
+                to.props[i] = super::pairs::if_so(s, &test, &ident(&name, span));
+            } else if one {
                 let to: &mut ast::ObjectLit = new.get_or_insert_with(|| o.clone());
                 to.props[i] = super::pairs::if_so(s, &s.expr, there.as_ref().unwrap_or(&s.expr));
             }
@@ -3632,6 +3720,22 @@ fn one_order(literals: &[Vec<String>], mut names: Vec<String>) -> Vec<String> {
         out.push(names.remove(next));
     }
     out
+}
+
+/// Whether computing `e` calls something.
+fn has_call(e: &ast::Expr) -> bool {
+    struct Calls(bool);
+    impl Visit for Calls {
+        fn visit_call_expr(&mut self, _: &ast::CallExpr) {
+            self.0 = true;
+        }
+        fn visit_opt_call(&mut self, _: &ast::OptCall) {
+            self.0 = true;
+        }
+    }
+    let mut calls = Calls(false);
+    e.visit_with(&mut calls);
+    calls.0
 }
 
 /// `a.b?.c` as `a.b.c`, for where it is known to be there.

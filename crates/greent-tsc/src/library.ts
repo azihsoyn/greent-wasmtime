@@ -8371,6 +8371,11 @@ function __looseTexts(x: any): any {
   return out;
 }
 
+// `Object.defineProperties(x, ...)` of any object in TypeScript.
+function __definesOf(x: unknown): any {
+  throw new TypeError("Object.defineProperties of any object is not supported yet");
+}
+
 // `Object.create(x)` of an object in TypeScript.
 function __createOf(x: unknown): any {
   throw new TypeError("Object.create with this prototype is not supported yet");

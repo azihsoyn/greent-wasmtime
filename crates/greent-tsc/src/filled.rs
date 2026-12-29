@@ -424,7 +424,8 @@ impl Compiler<'_> {
                 // What an async function gives is known one compile later.
                 for At { guess, .. } in at.iter().filter(|g| g.path.is_empty()) {
                     let weak = format!("{guess}?");
-                    if self.known_as(guess).is_none() && self.known_as(&weak).is_none() {
+                    // A number is only what stands for something not known yet.
+                    if self.known_as(guess).is_none() && self.known_as(&weak).is_none_or(|t| t == Ty::Num && matches!(got, Ty::Obj(_))) {
                         // As a `Promise<undefined>` it would say what the
                         // function has to give.
                         self.learn_fill(weak, if got == Ty::Void { Ty::Undef } else { self.unknown() });

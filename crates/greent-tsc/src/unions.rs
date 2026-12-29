@@ -114,6 +114,8 @@ impl<'a> Compiler<'a> {
             Ty::Union(_) | Ty::Any => {}
             Ty::Null => func.emit("drop\nref.null none"),
             Ty::Undef => func.emit("drop\nglobal.get $undef"),
+            // `pages?: never`, which has no value
+            Ty::Void => func.emit("unreachable"),
             t => func.emit(&format!("ref.cast {}", self.wt(t))),
         }
     }

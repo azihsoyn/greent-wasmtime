@@ -525,7 +525,7 @@ impl<'a> Compiler<'a> {
             }
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
             env.extend(tps.iter().cloned().zip(keys.iter().map(|k| self.key_ty(k))));
-            if !self.names_fit(m.type_params.as_deref(), &env) {
+            if !self.names_fit(m.type_params.as_deref(), &env) || !self.lists_fit(m.type_params.as_deref(), &env) {
                 continue;
             }
             self.type_env.borrow_mut().push(env);
@@ -534,6 +534,25 @@ impl<'a> Compiler<'a> {
             out.push((format!("{name}__g{i}"), ty?));
         }
         Ok(out)
+    }
+
+    /// Whether what stands for an `A extends unknown[]` is a list. The
+    /// functions of an object share their instances, so that of another one
+    /// can come here.
+    fn lists_fit(&self, params: Option<&ast::TsTypeParamDecl>, env: &HashMap<String, Ty>) -> bool {
+        fn list(t: &ast::TsType) -> bool {
+            match super::strip_ts(t) {
+                ast::TsType::TsArrayType(_) | ast::TsType::TsTupleType(_) => true,
+                ast::TsType::TsTypeOperator(o) => o.op == ast::TsTypeOperatorOp::ReadOnly && list(&o.type_ann),
+                ast::TsType::TsTypeRef(r) => r.type_name.as_ident().is_some_and(|i| matches!(&*i.sym, "Array" | "ReadonlyArray")),
+                _ => false,
+            }
+        }
+        params.iter().flat_map(|p| &p.params).filter(|p| p.constraint.as_ref().is_some_and(|c| list(c))).all(|p| match env.get(&*p.name.sym) {
+            Some(Ty::Arr(_)) | None => true,
+            Some(Ty::Obj(c)) => self.is_tuple(*c) || self.list_of(Ty::Obj(*c)).is_some(),
+            Some(t) => self.is_unknown(*t),
+        })
     }
 
     /// Generic method `name` of object type `c`, and what the type parameters
@@ -916,7 +935,20 @@ impl<'a> Compiler<'a> {
         own.as_ref()?;
         let (tps, sig) = (Self::type_param_names(own), self.sig_of(f));
         let mut found = HashMap::new();
-        for (p, t) in params.into_iter().zip(&sig.params) {
+        for (i, (p, t)) in params.into_iter().zip(&sig.params).enumerate() {
+            // `...xs: T` of `<T extends unknown[]>`: all that are left.
+            if let (ast::Pat::Rest(ast::RestPat { type_ann: Some(ann), .. }), false) = (p, sig.rest) {
+                let name = match super::strip_ts(&ann.type_ann) {
+                    ast::TsType::TsTypeRef(r) if r.type_params.is_none() => r.type_name.as_ident().map(|n| n.sym.to_string()),
+                    _ => None,
+                };
+                if let Some(name) = name.filter(|n| tps.contains(n)) {
+                    if let Ok(all) = self.tuple_of(ann.span, &sig.params[i..]) {
+                        found.insert(name, all);
+                    }
+                    continue;
+                }
+            }
             let p = if let ast::Pat::Assign(a) = p { &*a.left } else { p };
             let ann = match p {
                 ast::Pat::Ident(b) => &b.type_ann,

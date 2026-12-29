@@ -493,7 +493,7 @@ impl<'a> Compiler<'a> {
                         }
                         let member = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj, prop: m.prop.clone() }));
                         let there = match (ty, &m.prop) {
-                            (Some(Ty::Obj(c)), ast::MemberProp::Ident(p)) => self.classes[c].methods.contains_key(&*p.sym),
+                            (Some(Ty::Obj(c)), ast::MemberProp::Ident(p)) => self.classes[c].methods.contains_key(&*p.sym) || self.classes[c].generic_methods.contains_key(&*p.sym),
                             (Some(Ty::Str | Ty::Arr(_)), ast::MemberProp::Ident(_)) => true,
                             _ => false,
                         };

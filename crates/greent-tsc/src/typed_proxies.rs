@@ -3,7 +3,7 @@
 //! each member, which call the handler's `get` and `set`. That of a function
 //! is a function that calls its `apply`.
 
-use swc_common::{BytePos, Span};
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{VisitMut, VisitMutWith};
@@ -89,6 +89,55 @@ impl Compiler<'_> {
             (None, Some(h)) if empty && matches!(&*target.expr, ast::Expr::Object(_)) && !self.is_unknown(h) => h,
             _ => self.type_aside(func, &target.expr)?,
         };
+        let Ty::Union(u) = ty else { return self.proxy_of(func, n, (ty, ty), &target.expr, &handler.expr) };
+        // One of several objects: a proxy of the one that it is.
+        let kinds: Vec<usize> = self.members(u).into_iter().filter_map(|m| if let Ty::Obj(c) = m { Some(c) } else { None }).collect();
+        if kinds.len() != self.members(u).len() {
+            return self.err(n.span, format!("a Proxy of {} is not supported yet", self.tn(ty)));
+        }
+        let span = n.span;
+        let id = func.label_ids;
+        func.label_ids += 1;
+        let (from, with, kind) = (format!("%target{id}"), format!("%handler{id}"), format!("{}{id}", super::objects::KIND));
+        func.scopes.push(Default::default());
+        let got = self.expr_hint(func, &target.expr, Some(ty))?;
+        self.coerce(func, target.expr.span(), ty, got)?;
+        self.bind_local(func, &from, ty);
+        let mut env = self.env();
+        env.insert(kind.clone(), ty);
+        self.type_env.borrow_mut().push(env);
+        let of = ast::TsTypeParamInstantiation { span, params: vec![Box::new(super::library::type_named(&kind, span))] };
+        let of = ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(ast::Ident::new_no_ctxt("ProxyHandler".into(), span)), type_params: Some(Box::new(of)) };
+        let handles = self.ty(&ast::TsType::TsTypeRef(of));
+        self.type_env.borrow_mut().pop();
+        let handles = handles?;
+        let got = self.expr_hint(func, &handler.expr, Some(handles))?;
+        self.coerce(func, handler.expr.span(), handles, got)?;
+        self.bind_local(func, &with, handles);
+        let mut arms = Vec::new();
+        for k in &kinds {
+            let mut env = self.env();
+            env.insert(kind.clone(), Ty::Obj(*k));
+            self.type_env.borrow_mut().push(env);
+            let one = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ident(&from, span)), type_ann: Box::new(super::library::type_named(&kind, span)) });
+            let before = std::mem::take(&mut func.code);
+            let made = self.proxy_of(func, n, (Ty::Obj(*k), ty), &one, &ident(&with, span)).and_then(|got| self.coerce(func, span, ty, got));
+            arms.push(std::mem::replace(&mut func.code, before));
+            self.type_env.borrow_mut().pop();
+            made?;
+        }
+        let x = func.binding(&from).map(|b| b.0.clone()).expect("bound above");
+        let mut code = String::new();
+        for (k, arm) in kinds.iter().zip(arms).rev() {
+            code = if code.is_empty() { arm } else { format!("{}\nif (result {})\n{arm}\nelse\n{code}\nend\n", self.is_kind(&x, *k, &kinds), self.wt(ty)) };
+        }
+        func.scopes.pop();
+        func.code.push_str(&code);
+        Ok(ty)
+    }
+
+    /// A proxy of a `ty`, whose handler is one for a `whole`.
+    fn proxy_of(&mut self, func: &mut Func, n: &ast::NewExpr, (ty, whole): (Ty, Ty), target: &ast::Expr, handler: &ast::Expr) -> R<Ty> {
         let body = match ty {
             Ty::Fn(f) => {
                 let sig = self.sig_of(f);
@@ -135,14 +184,15 @@ impl Compiler<'_> {
             _ => "__px_h.apply || __px_h.has || __px_h.deleteProperty || __px_h.ownKeys",
         };
         let text = format!(
-            "(__px_t: __PxT, __px_h: ProxyHandler<__PxT>): __PxT => {{ \
+            "(__px_t: __PxT, __px_h: ProxyHandler<__PxW>): __PxT => {{ \
              if ({other} || __px_h.construct || __px_h.defineProperty || __px_h.getOwnPropertyDescriptor || __px_h.getPrototypeOf) __proxyTraps(); \
              const __px_own: __PxT[] = [__px_t]; const __px_p: __PxT = {body}; __px_own[0] = __px_p; __proxied(__px_p, __px_t); return __px_p; }}"
         );
         let make = Box::new(ast::Expr::Paren(ast::ParenExpr { span: n.span, expr: Box::new(parsed(&text, n.span)) }));
-        let made = ast::CallExpr { span: n.span, callee: ast::Callee::Expr(make), args: vec![target.clone(), handler.clone()], ..Default::default() };
+        let made = ast::CallExpr { span: n.span, callee: ast::Callee::Expr(make), args: vec![arg(target.clone()), arg(handler.clone())], ..Default::default() };
         let mut env = self.env();
         env.insert("__PxT".into(), ty);
+        env.insert("__PxW".into(), whole);
         self.type_env.borrow_mut().push(env);
         let made = self.expr_hint(func, &ast::Expr::Call(made), Some(ty));
         self.type_env.borrow_mut().pop();

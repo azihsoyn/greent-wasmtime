@@ -3801,6 +3801,11 @@ impl<'a> Compiler<'a> {
                         return Ok(got);
                     }
                 }
+                // One of the types of a union that was tested for (`union_copy`).
+                if objects::is_kind_name(&a.type_ann) && matches!(got, Ty::Union(u) if self.members(u).contains(&want)) {
+                    self.from_union(func, want);
+                    return Ok(want);
+                }
                 self.cast(func, a.span, want, got)
             }
             E::TsConstAssertion(a) => {
@@ -4158,6 +4163,17 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `options as Defaulted` of one of several, of which some may lack
+            // what it has.
+            (Ty::Obj(w), Ty::Union(u)) if !self.in_javascript && !func.name.starts_with("__") && self.members(u).iter().any(|m| matches!(m, Ty::Obj(g) if self.fits_but_missing(w, *g))) => {
+                for m in self.members(u) {
+                    if matches!(m, Ty::Obj(g) if self.fits_but_missing(w, g) || self.assignable(want, m)) {
+                        self.flow(want, m);
+                    }
+                }
+                self.from_union(func, want);
+                Ok(want)
+            }
             (want, Ty::Union(_)) if self.assignable(got, want) => {
                 self.from_union(func, want);
                 Ok(want)
@@ -4223,6 +4239,11 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
+                Ok(want)
+            }
+            // The same of an object that may lack it.
+            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.fits_but_missing(w, g) => {
+                self.flow(want, got);
                 Ok(want)
             }
             // `get as () => T` of a `() => T | undefined`: a function that

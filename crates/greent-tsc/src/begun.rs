@@ -138,11 +138,25 @@ impl Compiler<'_> {
         if self.field(c, &p.sym).is_some() {
             return Ok(self.begun(c, &p.sym).then(|| direct(a)));
         }
-        let (class, name) = (self.classes[c].name.clone(), p.sym.to_string());
-        let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
-        self.spec.more_fields.entry(class.clone()).or_default().insert(name.clone(), key);
-        self.spec.begun.insert((class, name));
+        self.add_field(c, &p.sym, ty);
         self.err(m.span, format!("`{}` has no field `{}`", self.classes[c].shown, p.sym))
+    }
+
+    /// Gives object type `c` a field that comes later, in the next compile.
+    fn add_field(&mut self, c: usize, name: &str, ty: Ty) {
+        let class = self.classes[c].name.clone();
+        let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+        self.spec.more_fields.entry(class.clone()).or_default().insert(name.to_string(), key);
+        self.spec.begun.insert((class, name.to_string()));
+    }
+
+    /// `Object.assign(o, x)` where `x` has a field `name` that the type `c` of
+    /// `o` does not have: `o` has it from then on.
+    pub(super) fn add_assigned(&mut self, func: &Func, c: usize, name: &str, ty: Ty) {
+        let own = self.classes[c].object.is_some() && !self.is_tuple(c);
+        if own && !self.in_javascript && !func.name.starts_with("__") && !name.contains(['#', '%', '.', '@']) && !ty.nullish() {
+            self.add_field(c, name, ty);
+        }
     }
 
     /// Whether `a` and `b` are object types with fields of the same names.

@@ -1992,6 +1992,9 @@ impl<'a> Compiler<'a> {
             }
             for (name, value, maybe) in values {
                 if self.field(id, &name).is_none() {
+                    if let Ok(t) = self.type_aside(func, &value) {
+                        self.add_assigned(func, id, &name, t);
+                    }
                     return self.err(f.span(), format!("`{}` has no field `{name}`", self.classes[id].shown));
                 }
                 let left = ast::MemberProp::Ident(ast::IdentName::new(name.as_str().into(), c.span));
