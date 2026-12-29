@@ -6,19 +6,19 @@ servers = dict(s.split("=", 1) for s in servers)
 SECS = 6
 ROUNDS = int(os.environ.get('ROUNDS', 3))
 # The loads to run, all by default.
-ONLY = os.environ.get('LOADS', 'one four sixteen busy mixed mixed1 pair sparse after500').split()
+ONLY = os.environ.get('LOADS', 'one four sixteen busy mixed mixed1 pair crowd sparse after500').split()
 TICK = os.sysconf("SC_CLK_TCK")
 def unit(s):
     n, u = re.match(r"([\d.]+)(us|ms|s|m)", s).groups()
     return float(n) * {"us": 1e-3, "ms": 1, "s": 1e3, "m": 6e4}[u]
 def wrk(path, conns, secs=SECS):
-    return subprocess.Popen(["taskset", "-c", "3", "wrk", "-t1", f"-c{conns}", f"-d{secs}s", "--latency", f"http://127.0.0.1:{PORT}{path}"], stdout=subprocess.PIPE, text=True)
+    return subprocess.Popen(["taskset", "-c", "3", "wrk", "-t1", f"-c{conns}", f"-d{secs}s", "--timeout", "10s", "--latency", f"http://127.0.0.1:{PORT}{path}"], stdout=subprocess.PIPE, text=True)
 def result(p):
     out = p.communicate()[0]
     if "Non-2xx" in out or "Socket errors" in out:
         print("ERRORS", out)
     def q(n):
-        m = re.search(rf"^ +{n}%\s+(\S+)$", out, re.M)
+        m = re.search(rf"^ +{n}%\s+(\S+)\s*$", out, re.M)
         return unit(m[1]) if m else 0
     return float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1]), q(50), q(99)
 def cpu(pid):
@@ -52,7 +52,7 @@ def switches(pid):
     return n
 print(subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout.strip())
 SWITCHES = {}
-rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'mixed1': 'long/s', 'pair': 'long/s', 'sparse': 'idle ms/s', 'after500': 'RSS_MB'}
+rows, PORT, UNIT = {}, 8100, {'mixed': 'long/s', 'mixed1': 'long/s', 'pair': 'long/s', 'crowd': 'long/s', 'sparse': 'idle ms/s', 'after500': 'RSS_MB'}
 for _ in range(ROUNDS):
     for name in random.sample(list(servers), len(servers)):
         PORT += 1
@@ -88,6 +88,11 @@ for _ in range(ROUNDS):
             time.sleep(0.5)
             short = result(wrk("/", 1, SECS - 1))
             rows.setdefault(("pair", name), []).append((*short, result(long)[0]))
+        if 'crowd' in ONLY:
+            long = wrk("/fib/32", 6)
+            time.sleep(0.5)
+            short = result(wrk("/", 64, SECS - 1))
+            rows.setdefault(("crowd", name), []).append((*short, result(long)[0]))
         if 'sparse' in ONLY:
             c = cpu(s.pid)
             time.sleep(2)
