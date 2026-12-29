@@ -1,0 +1,213 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index 9bce763e..d7f65741 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -198,6 +198,11 @@ struct Shared {
+     /// With `preempt_for_wakes`, those that did so fewer than
+     /// `LONG_PREEMPTIONS` times in a row and so may be about to finish.
+     preempted_short: Injector<Arc<Task>>,
++    /// For `preempted_short` and `preempted`: tasks put in, taken out, and put
++    /// in long enough ago to be continued before others.
++    pushed: [AtomicU64; 2],
++    popped: [AtomicU64; 2],
++    due: [AtomicU64; 2],
+     stealers: Vec<Stealer<Arc<Task>>>,
+     runnext: Vec<RunNext<Task>>,
+     stats: Vec<WorkerStats>,
+@@ -406,7 +411,7 @@ const PREEMPTED_PER_WORKER: usize = 4;
+ /// Per worker: the tasks it had begun at the last tick, and how many ticks in
+ /// a row that number stayed (`Executor::preempt_long_running`).
+ #[derive(Default)]
+-pub struct Slices(Vec<(u64, u32)>);
++pub struct Slices(Vec<(u64, u32)>, std::collections::VecDeque<[u64; 2]>);
+ 
+ impl Slices {
+     /// Notes how many tasks worker `id` had begun by this tick. Returns for how
+@@ -589,6 +594,8 @@ struct WorkerCtx {
+     eager_wakes: Cell<u32>,
+     /// When this worker last looked at `preempted_short` first, in ns since `epoch`.
+     short_at: Cell<u64>,
++    /// The last task taken was one that had waited for long.
++    aged: Cell<bool>,
+     /// Finished tasks nobody else holds, and the blocks of finished futures,
+     /// for the next spawns on this worker.
+     spare_tasks: RefCell<Vec<Arc<Task>>>,
+@@ -991,6 +998,7 @@ fn release_chain(ctx: &WorkerCtx) {
+             t.state.reschedule();
+         }
+         if ctx.requeue_global.get() == Arc::as_ptr(&t) {
++            ctx.exec.pushed[1].fetch_add(1, Ordering::Relaxed);
+             ctx.exec.preempted.push(t);
+         } else {
+             ctx.local.push(t);
+@@ -1056,6 +1064,9 @@ impl Executor {
+             injector: Injector::new(),
+             preempted: Injector::new(),
+             preempted_short: Injector::new(),
++            pushed: Default::default(),
++            popped: Default::default(),
++            due: Default::default(),
+             stealers: locals.iter().map(Worker::stealer).collect(),
+             runnext: (0..workers).map(|_| RunNext::default()).collect(),
+             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
+@@ -1285,6 +1296,14 @@ impl Executor {
+     pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
+         let s = &*self.shared;
+         slices.0.resize(s.threads.len(), (0, 0));
++        let age = x_age();
++        if age > 0 {
++            slices.1.push_back([0, 1].map(|i| s.pushed[i].load(Ordering::Relaxed)));
++            while slices.1.len() > age {
++                let due = slices.1.pop_front().unwrap();
++                (0..2).for_each(|i| s.due[i].store(due[i], Ordering::Relaxed));
++            }
++        }
+         let queued = s.has_visible_work();
+         for id in 0..s.threads.len() {
+             let ran = slices.ticks(id, s.stats[id].runs.load(Ordering::Relaxed));
+@@ -1494,8 +1513,10 @@ fn run_task(ctx: &WorkerCtx, task: Arc<Task>) {
+             io.long.store(LONG_TICKS, Ordering::Relaxed);
+         }
+         if n < LONG_PREEMPTIONS && ctx.exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
++            ctx.exec.pushed[0].fetch_add(1, Ordering::Relaxed);
+             ctx.exec.preempted_short.push(task);
+         } else {
++            ctx.exec.pushed[1].fetch_add(1, Ordering::Relaxed);
+             ctx.exec.preempted.push(task);
+         }
+         ctx.exec.wake_one();
+@@ -1514,9 +1535,25 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
+     }
+ }
+ 
++fn x_age() -> usize {
++    static A: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *A.get_or_init(|| std::env::var("GREENT_X_AGE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
++}
++
+ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let runnext = &exec.runnext[ctx.id];
++    if !ctx.aged.replace(false) {
++        for (i, q) in [&exec.preempted_short, &exec.preempted].into_iter().enumerate() {
++            if exec.due[i].load(Ordering::Relaxed) > exec.popped[i].load(Ordering::Relaxed)
++                && let Some(t) = steal_counted(q, &exec.popped[i])
++            {
++                ctx.aged.set(true);
++                exec.batch_since[ctx.id].store(exec.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
++                return Some(t);
++            }
++        }
++    }
+     if !exec.preempted_short.is_empty() {
+         let now = exec.epoch.elapsed().as_nanos() as u64;
+         if now - ctx.short_at.get() >= SHORT_EVERY {
+@@ -1586,9 +1623,17 @@ fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
+ 
+ /// One at a time: a batch would land in the local queue, ahead of woken tasks.
+ fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
++    steal_counted(&exec.preempted_short, &exec.popped[0])
++        .or_else(|| steal_counted(&exec.preempted, &exec.popped[1]))
++}
++
++fn steal_counted(q: &Injector<Arc<Task>>, popped: &AtomicU64) -> Option<Arc<Task>> {
+     loop {
+-        match exec.preempted_short.steal().or_else(|| exec.preempted.steal()) {
+-            Steal::Success(t) => return Some(t),
++        match q.steal() {
++            Steal::Success(t) => {
++                popped.fetch_add(1, Ordering::Relaxed);
++                return Some(t);
++            }
+             Steal::Empty => return None,
+             Steal::Retry => {}
+         }
+@@ -1620,6 +1665,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+         deferred_at: Cell::new(None),
+         eager_wakes: Cell::new(0),
+         short_at: Cell::new(0),
++        aged: Cell::new(false),
+         spare_tasks: RefCell::new(Vec::new()),
+         spare_futures: RefCell::new(SpareBlocks::default()),
+     });
+@@ -1727,7 +1773,7 @@ mod tests {
+ 
+     #[test]
+     fn slices_count_the_ticks_of_one_task() {
+-        let mut s = Slices(vec![(0, 0); 2]);
++        let mut s = Slices(vec![(0, 0); 2], Default::default());
+         // The first tick that finds a task running does not count.
+         assert_eq!([s.ticks(0, 5), s.ticks(0, 5), s.ticks(0, 5)], [0, 1, 2]);
+         // Workers are apart, and the next task begins anew.
+diff --git a/src/serve.rs b/src/serve.rs
+index 1e386bcf..b46be082 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -351,6 +351,8 @@ struct Lengths {
+     short: AtomicU64,
+     even: AtomicU64,
+     long: AtomicU64,
++    /// Up to 0.5, 1, 2, 4 and 8 ms.
++    classes: [AtomicU64; 5],
+ }
+ 
+ impl Lengths {
+@@ -363,9 +365,17 @@ impl Lengths {
+             &self.long
+         };
+         n.fetch_add(1, Ordering::Relaxed);
++        if let Some(i) = (0..5).find(|i| d >= EVEN.start && d < Duration::from_micros(500 << i)) {
++            self.classes[i].fetch_add(1, Ordering::Relaxed);
++        }
+     }
+ }
+ 
++fn x_even() -> u64 {
++    static A: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *A.get_or_init(|| std::env::var("GREENT_X_EVEN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
++}
++
+ /// The ticker's view of `Lengths`.
+ #[derive(Default)]
+ struct Recent {
+@@ -375,6 +385,9 @@ struct Recent {
+     /// Sums that halve in about 11 ticks.
+     even: f64,
+     long: f64,
++    seen_classes: [u64; 5],
++    /// `even` for each class and, last, for all requests of 0.25 ms or more.
++    sums: [f64; 6],
+ }
+ 
+ impl Recent {
+@@ -385,7 +398,30 @@ impl Recent {
+         self.short = if new(0) > 0.0 { SHORT_TICKS } else { self.short.saturating_sub(1) };
+         self.even += new(1) - self.even / 16.0;
+         self.long += new(2) - self.long / 16.0;
++        let computed = new(1) + new(2);
+         self.seen = now;
++        let max: u64 = x_even();
++        if max > 0 {
++            let now = [0, 1, 2, 3, 4].map(|i| l.classes[i].load(Ordering::Relaxed));
++            for i in 0..5 {
++                self.sums[i] += (now[i] - self.seen_classes[i]) as f64 - self.sums[i] / 16.0;
++            }
++            self.sums[5] += computed - self.sums[5] / 16.0;
++            self.seen_classes = now;
++            let (all, mut upto) = (self.sums[5], 0.0);
++            if self.short > 0 || all <= 1.0 {
++                return 0;
++            }
++            for i in 0..5 {
++                upto += self.sums[i];
++                if upto >= all * 7.0 / 8.0 {
++                    let far_shorter: f64 = self.sums[..i.saturating_sub(2)].iter().sum();
++                    let ticks = if i < 2 { 2 } else { 1 << (i - 1) };
++                    return if far_shorter <= all / 8.0 && ticks <= max { ticks as u32 } else { 0 };
++                }
++            }
++            return 0;
++        }
+         if self.short == 0 && self.even > 1.0 && self.even > 7.0 * self.long { EVEN_SLICE } else { 0 }
+     }
+ }
