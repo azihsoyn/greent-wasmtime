@@ -107,9 +107,22 @@ impl Spaces {
     }
 }
 
+/// Whether `declare namespace N { ... }` has only types.
+fn only_types(t: &ast::TsModuleDecl) -> bool {
+    let Some(ast::TsNamespaceBody::TsModuleBlock(b)) = &t.body else { return false };
+    b.body.iter().all(|i| {
+        let d = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+            _ => return false,
+        };
+        matches!(d, ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_))
+    })
+}
+
 /// Takes the namespaces out of `m`. Also gives the new names with the old ones.
 pub(super) fn flatten(m: &mut ast::Module) -> R<(Vec<Space>, Vec<(String, String)>)> {
-    let named = |t: &ast::TsModuleDecl| !t.declare && !t.global && t.body.is_some() && matches!(t.id, ast::TsModuleName::Ident(_));
+    let named = |t: &ast::TsModuleDecl| (!t.declare || only_types(t)) && !t.global && t.body.is_some() && matches!(t.id, ast::TsModuleName::Ident(_));
     let decl = |i: &ast::ModuleItem| match i {
         ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsModule(t))) => named(t),
         ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => matches!(&e.decl, ast::Decl::TsModule(t) if named(t)),
@@ -129,7 +142,15 @@ pub(super) fn flatten(m: &mut ast::Module) -> R<(Vec<Space>, Vec<(String, String
             ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::TsModule(t), .. })) => (t, true),
             _ => unreachable!(),
         };
-        let (ast::TsModuleName::Ident(i), Some(body)) = (t.id, t.body) else { unreachable!() };
+        let (ast::TsModuleName::Ident(i), Some(mut body)) = (t.id, t.body) else { unreachable!() };
+        // All of a declared one is exported.
+        if let (true, ast::TsNamespaceBody::TsModuleBlock(b)) = (t.declare, &mut body) {
+            for i in &mut b.body {
+                if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = i {
+                    *i = ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { span: d.span(), decl: d.clone() }));
+                }
+            }
+        }
         let at = spaces.space(&i.sym, i.span, exported);
         let stmts = spaces.block(at, body)?;
         m.body.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));

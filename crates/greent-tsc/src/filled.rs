@@ -2,6 +2,8 @@
 //! array that begins empty, without a type, are what the program puts into it.
 //! Each compile notes what the one before did not know (`Spec::guesses`).
 //! `const counts = {}; counts[k] = 1;` makes a record in the same way.
+//! `const all = new Map(); return all;` has the type of the first place that
+//! it goes to.
 use swc_ecma_ast as ast;
 
 use super::{strip, Compiler, Func, Ty};
@@ -10,6 +12,9 @@ use super::{strip, Compiler, Func, Ty};
 #[derive(Default)]
 pub(super) struct Filled {
     all: Vec<(String, String, String, String, swc_common::Span, Kind)>,
+    /// The variables that begin as `new Map()`: the function, the key and the
+    /// guess.
+    bare: Vec<(String, String, String)>,
     changed: bool,
     /// Whether a type of one was not there yet: the next compile has it.
     missing: bool,
@@ -102,9 +107,34 @@ impl Compiler<'_> {
         self.guess_key(&format!("[] {}", d.span.lo.0))
     }
 
+    /// Whether `d` is `x = new Map()`, of a generic class.
+    fn begins_bare(&self, d: &ast::VarDeclarator) -> bool {
+        let Some(ast::Expr::New(n)) = d.init.as_deref().map(strip) else { return false };
+        let empty = n.type_args.is_none() && n.args.as_ref().is_none_or(|a| a.is_empty());
+        let bare = matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
+        empty && bare && !self.in_javascript && n.callee.as_ident().is_some_and(|c| self.generic_classes.contains_key(&*c.sym))
+    }
+
+    /// Notes that `x`, which began as `new Map()`, goes where a `want` is
+    /// expected, such as a `Map<string, number>`.
+    fn wants_bare(&mut self, func: &Func, e: &ast::Expr, want: Ty) {
+        let (ast::Expr::Ident(i), Ty::Obj(to)) = (strip(e), self.non_nullish(want)) else { return };
+        let Some((key, Ty::Obj(now))) = self.var_key(func, &i.sym) else { return };
+        let of = if func.binding(&i.sym).is_some() { &*func.name } else { "" };
+        let Some(guess) = self.filled.bare.iter().rev().find(|b| b.0 == of && b.1 == key).map(|b| b.2.clone()) else { return };
+        let (Some((a, from)), Some((b, args))) = (&self.classes[now].generic, &self.classes[to].generic) else { return };
+        let open = from.iter().all(|t| self.is_unknown(*t)) && !args.iter().all(|t| self.is_unknown(*t));
+        if a == b && open && !self.spec.guesses.contains_key(&guess) {
+            self.learn_fill(guess, Ty::Obj(to));
+        }
+    }
+
     /// The type of the array that `d` declares, if an earlier compile saw
     /// something put into it.
     pub(super) fn filled_type(&mut self, func: &Func, d: &ast::VarDeclarator) -> Option<Ty> {
+        if self.begins_bare(d) {
+            return self.known_as(&self.filled_name(d));
+        }
         let kind = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__"))?;
         let guess = self.filled_name(d);
         // Errors before what is put into it may come from that.
@@ -153,9 +183,13 @@ impl Compiler<'_> {
 
     /// Notes variable `name`, which `d` has just declared.
     pub(super) fn note_filled(&mut self, func: &Func, name: &str, d: &ast::VarDeclarator, top: bool) {
+        let of = if top { String::new() } else { func.name.clone() };
+        if self.begins_bare(d) {
+            let guess = self.filled_name(d);
+            return self.filled.bare.extend(self.var_key(func, name).map(|(key, _)| (of, key, guess)));
+        }
         let Some(kind) = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__")) else { return };
         let Some((key, _)) = self.var_key(func, name) else { return };
-        let of = if top { String::new() } else { func.name.clone() };
         self.filled.all.push((of, key, name.into(), self.filled_name(d), d.span, kind));
     }
 
@@ -213,10 +247,25 @@ impl Compiler<'_> {
     /// their own types do not tell are different: `{ kind: "a" | "b" }` for a
     /// `{ kind: string }`.
     pub(super) fn wants_filled(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) {
+        if !self.filled.bare.is_empty() {
+            self.wants_bare(func, e, want);
+        }
         if self.filled.all.is_empty() || !matches!(strip(e), ast::Expr::Ident(_)) {
             return;
         }
-        let Ty::Arr(to) = self.non_nullish(want) else { return };
+        let to = self.non_nullish(want);
+        // `defaults%list` (`published.rs`), which only this names, has the type
+        // of the place it goes to. Others can still get their elements.
+        let taken = matches!(strip(e), ast::Expr::Ident(i) if i.sym.contains('%'));
+        if let Some(at) = self.filled_one(func, e).filter(|_| taken).filter(|a| self.known_as(&a.guess).is_none() && self.known_as(&fixed(&a.guess)).is_none()) {
+            let elem = self.inside(to, if at.table { Kind::Record } else { Kind::List }).filter(|t| !self.is_unknown(*t));
+            // `const y = { list: xs }` only has what is taken for `xs` until then.
+            let open = at.table || self.known_as(&format!("{}?", at.guess)).is_some_and(|now| !self.assignable(want, self.array(now)));
+            if let (Some(elem), true, true) = (elem, open, at.path.is_empty()) {
+                return self.learn_fill(fixed(&at.guess), elem);
+            }
+        }
+        let Ty::Arr(to) = to else { return };
         let Some(at) = self.filled_one(func, e).filter(|a| !a.table && self.known_as(&fixed(&a.guess)).is_none()) else { return };
         let Some(now) = self.known_as(&at.guess) else { return };
         let to = self.elem(to);

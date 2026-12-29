@@ -49,7 +49,7 @@ fn constructs(name: &str, f: &ast::Function) -> bool {
 
 /// `A.prototype.m.call(this, x)` as `super.m(x)` in the methods of a class
 /// that extends `A`.
-struct Super<'p>(&'p str);
+pub(super) struct Super<'p>(pub(super) &'p str);
 
 impl VisitMut for Super<'_> {
     fn visit_mut_function(&mut self, _: &mut ast::Function) {}
@@ -863,7 +863,7 @@ pub(super) fn any_marked(files: &[Vec<ast::Stmt>]) -> bool {
 }
 
 /// The value of a descriptor with only a value, and whether it is enumerable.
-fn plain_value(o: &ast::Expr) -> Option<(ast::Expr, bool)> {
+pub(super) fn plain_value(o: &ast::Expr) -> Option<(ast::Expr, bool)> {
     let ast::Expr::Object(o) = o else { return None };
     let (mut value, mut shown) = (None, false);
     for p in &o.props {

@@ -114,6 +114,8 @@ mod quoted;
 mod read_only;
 mod overloads;
 mod private;
+mod declared_classes;
+mod published;
 mod queries;
 mod patterns;
 mod pow10;
@@ -287,10 +289,14 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
     let cm: Lrc<SourceMap> = Default::default();
     cycles::everywhere(false);
     let joined = modules::join(&cm, filename, source.into(), load)?;
+    let doubts = Cell::new(false);
     let (any, recursive) = (Cell::new(false), cycles::everywhere(false));
-    let e = match compile_module(&cm, &joined.module, &joined.needs, (0, &any)) {
+    let e = match compile_module(&cm, &joined.module, &joined.needs, (0, &any, &doubts)) {
+        // It compiles, but a `Box<number>` would trap where a `Box<unknown>`
+        // is taken from an `any`.
+        Ok(out) if doubts.get() => Ok(out),
         Ok(out) => return Ok(out),
-        Err(e) => joined.own_names(e),
+        Err(e) => Err(joined.own_names(e)),
     };
     let any_or_recursive = any.get() || recursive;
     // Types that TypeScript takes as one can differ here. The second time some
@@ -298,15 +304,18 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
     cycles::everywhere(true);
     let joined = modules::join(&cm, filename, source.into(), load);
     cycles::everywhere(false);
-    let Ok(joined) = joined else { return Err(e) };
-    let again = |how: u8| compile_module(&cm, &joined.module, &joined.needs, (how, &any));
+    let Ok(joined) = joined else { return e };
+    let again = |how: u8| compile_module(&cm, &joined.module, &joined.needs, (how, &any, &doubts));
     // The third time also the arrays that are made of a `Json` (`array`), and
     // the last time a generic class is one class, whatever it is of (`erased`).
+    if e.is_ok() {
+        return again(generics::ERASED).or(e);
+    }
     let first = if any_or_recursive { again(1) } else { Err(String::new()) };
-    first.or_else(|_| if recursive { again(2) } else { Err(String::new()) }).or_else(|_| again(generics::ERASED)).map_err(|_| e)
+    first.or_else(|_| if recursive { again(2) } else { Err(String::new()) }).or_else(|_| again(generics::ERASED)).or(e)
 }
 
-fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (u8, &Cell<bool>)) -> R<String> {
+fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (u8, &Cell<bool>, &Cell<bool>)) -> R<String> {
     let at = |span: Span| modules::position(cm, span);
     // Compile until the guesses about integers and side effects hold; they
     // only ever narrow, so this ends.
@@ -321,6 +330,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let stored_names = aliases::stored(module, &|s| at(s).starts_with("library.ts:"));
     let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
     loop {
+        any_classes.2.set(false);
         let mut c = Compiler {
             at: &at,
             fns: HashMap::new(),
@@ -984,7 +994,9 @@ struct Compiler<'a> {
     untyped_fields: Vec<(usize, String, &'a ast::Expr)>,
     /// Whether a `Box<any>` is an `any` (1), and `Json[]` always an `unknown[]`
     /// (2); and whether there is a `Box<any>` (`or_any`).
-    any_classes: (u8, &'a Cell<bool>),
+    /// The last: whether a cast can meet an instance that it does not know
+    /// (`other_instances`).
+    any_classes: (u8, &'a Cell<bool>, &'a Cell<bool>),
     /// Whether the last compile learned what an async function gives.
     relearn: bool,
     /// The top-level variables, and those that a closure used before they

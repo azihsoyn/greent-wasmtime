@@ -625,6 +625,12 @@ impl<'a> Compiler<'a> {
                     // A class can be in what is said to be a function.
                     let other = matches!(ty, Ty::Union(_)) && !now.iter().all(|m| m.nullish());
                     let fits = other || self.is_unknown(want) || now.contains(&Ty::Any) || now.iter().any(|m| self.is_unknown(*m) || self.assignable(*m, want));
+                    if let (true, Ty::Obj(c)) = (fits, want) {
+                        if self.has_siblings(c) {
+                            // It can be one of those.
+                            self.any_classes.2.set(true);
+                        }
+                    }
                     fits.then_some(want)
                 }
             }

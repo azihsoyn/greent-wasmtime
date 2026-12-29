@@ -4832,6 +4832,7 @@ class __Timer {
   }
   before(t: __Timer): boolean { return this.due < t.due || (this.due === t.due && this.order < t.order); }
   hasRef(): boolean { return this.kept; }
+  [Symbol.toPrimitive](): number { return this.order; }
   ref(): __Timer {
     if (!this.kept) { this.kept = true; if (this.job !== null) __loop.waiting++; }
     return this;
@@ -5757,12 +5758,15 @@ class ArrayBuffer {
     return all;
   }
 }
+// `x === s`, where `s` is the only symbol that `x` can be (`published.rs`).
+function __isOnly(x: unknown, s: __Symbol): x is __Symbol { return x === s; }
 function __ArrayBuffer_isView(x: unknown): boolean {
   //%1 if (x instanceof __BigTyped) return true;
   return x instanceof __Typed || x instanceof DataView;
 }
 type ArrayBufferLike = ArrayBuffer;
 type ArrayBufferView = __Typed;
+type BufferSource = ArrayBuffer | __Typed;
 
 // Any buffer can be shared; this one says that it is.
 class SharedArrayBuffer extends ArrayBuffer {}

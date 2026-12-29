@@ -65,6 +65,28 @@ impl<'a> Compiler<'a> {
         }))
     }
 
+    /// Whether this is a `Box<unknown>`, or an array of them, and the program
+    /// also has a `Box<number>`: TypeScript takes it as one.
+    fn other_instances(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Arr(k) if k >= super::typed::STORES.len() => self.other_instances(self.elem(k)),
+            Ty::Obj(c) => {
+                let any = self.classes[c].generic.as_ref().is_some_and(|(_, args)| args.iter().any(|t| self.is_unknown(*t)));
+                any && self.has_siblings(c)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the program has other instances of the generic class that `c`
+    /// is one of.
+    pub(super) fn has_siblings(&self, c: usize) -> bool {
+        let class = &self.classes[c];
+        let Some((g, _)) = &class.generic else { return false };
+        let own = !self.in_javascript && class.object.is_none() && !g.starts_with("__") && !self.of_library(g);
+        own && (0..self.classes.len()).any(|o| o != c && self.classes[o].generic.as_ref().is_some_and(|(n, _)| n == g))
+    }
+
     /// The function `$take_<n>`.
     pub(super) fn take_func(&mut self, n: usize) -> R<String> {
         let ty = self.takes.borrow()[n];
@@ -73,6 +95,9 @@ impl<'a> Compiler<'a> {
         func.scopes[0].insert(VALUE.into(), ("$p_v".into(), unknown, Slot::Param(0)));
         func.scopes.push(HashMap::new());
         let wants = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+        if wants.iter().any(|t| self.other_instances(*t)) {
+            self.any_classes.2.set(true);
+        }
         for t in wants {
             match t {
                 Ty::Obj(c) => self.flow_unknown(c),

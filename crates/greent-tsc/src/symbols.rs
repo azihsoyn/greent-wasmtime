@@ -269,7 +269,7 @@ pub(super) fn interfaces(m: &mut ast::Module) {
             t.visit_mut_with(&mut Symbols::default());
         }
         if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
-            if c.ident.sym.ends_with("DisposableStack") || c.ident.sym == *"RegExp" {
+            if c.ident.sym.ends_with("DisposableStack") || matches!(&*c.ident.sym, "RegExp" | "__Timer") {
                 c.visit_mut_with(&mut Symbols::default());
             }
         }

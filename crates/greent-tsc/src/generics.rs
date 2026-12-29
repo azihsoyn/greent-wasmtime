@@ -456,7 +456,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether the generic class, object type or function `name` is one of the
     /// library.
-    fn of_library(&self, name: &str) -> bool {
+    pub(super) fn of_library(&self, name: &str) -> bool {
         let span = match (self.generic_classes.get(name), self.aliases.get(name), self.generics.get(name)) {
             (Some(c), ..) => c.span,
             (_, Some(a), _) => a.span,

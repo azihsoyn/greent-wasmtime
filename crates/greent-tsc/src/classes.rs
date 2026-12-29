@@ -3188,7 +3188,8 @@ local.set $x
             if self.classes[k].decl.is_abstract || !self.subclass(k, c) {
                 continue;
             }
-            let d = self.classes[k].methods[name].1;
+            // A class with an error has none of its own yet.
+            let Some(&(_, d)) = self.classes[k].methods.get(name) else { continue };
             match out.iter_mut().find(|(e, _)| *e == d) {
                 Some((_, ks)) => ks.push(k),
                 None => out.push((d, vec![k])),

@@ -290,6 +290,9 @@ enum From {
 struct File {
     /// Stands for a `namespace` of another file (`namespaces.rs`).
     space: bool,
+    /// The namespaces of this file that have the name of a type or class of
+    /// it: `interface A { .. } declare namespace A { .. }`.
+    merged: HashMap<String, usize>,
     /// 0 for the program, or 1 more than the number of the `Worker` file it
     /// is for: each has its own copy of what it imports.
     of: usize,
@@ -590,6 +593,8 @@ impl Joiner<'_> {
             self.spaces.borrow_mut().extend(spaces);
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
+                super::declared_classes::rewrite(&mut module);
+                super::published::rewrite(&mut module);
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::ambient(&mut module);
                 super::browser::rewrite(&mut module);
@@ -927,6 +932,15 @@ impl Joiner<'_> {
         if file.javascript {
             super::untyped::var_names(&file.stmts, &mut file.decls);
         }
+        let same: Vec<String> = file.imports.iter().filter(|(n, s)| file.decls.contains(*n) && matches!(s.from, From::Namespace(f) if self.files[f].space)).map(|(n, _)| n.clone()).collect();
+        for name in same {
+            let source = file.imports.remove(&name).expect("it is from there");
+            let From::Namespace(f) = source.from else { unreachable!("checked above") };
+            if let Some(e) = file.exports.get_mut(&name).filter(|e| matches!(e.from, From::Namespace(_))) {
+                e.from = From::Local(name.clone());
+            }
+            file.merged.insert(name, f);
+        }
         // An import that a local variable hides somewhere gets another name.
         let mut locals = Locals::default();
         file.stmts.iter().for_each(|s| locals.top(s));
@@ -997,7 +1011,13 @@ impl Joiner<'_> {
             if matches!((&before.from, &from), (From::Local(a), From::Local(b)) if a == b) {
                 return Ok(());
             }
-            return self.err(span, format!("`{name}` is exported twice"));
+            // So are an interface and the namespace with its other types.
+            let space = |from: &From| matches!(from, From::Namespace(f) if self.files[*f].space);
+            match (&before.from, &from) {
+                (From::Local(n), of) if *n == name && space(of) => return Ok(()),
+                (of, From::Local(n)) if *n == name && space(of) => {}
+                _ => return self.err(span, format!("`{name}` is exported twice")),
+            }
         }
         file.exports.insert(name, Source { from, span });
         Ok(())
@@ -1290,9 +1310,6 @@ impl Joiner<'_> {
     fn check(&self) -> R<()> {
         for (id, file) in self.files.iter().enumerate() {
             for (name, source) in file.imports.iter().filter(|(n, _)| file.decls.contains(*n)) {
-                if matches!(source.from, From::Namespace(f) if self.files[f].space) {
-                    return self.err(source.span, format!("`{name}` is a namespace and something else, which is not supported yet"));
-                }
                 return self.err(source.span, format!("`{name}` is both imported and declared"));
             }
             for source in file.imports.values().chain(file.exports.values()) {
@@ -2447,7 +2464,11 @@ impl Rename<'_> {
     /// `export * as name from "./file.js"` in that of `ns`.
     fn namespace(&self, e: &ast::Expr) -> Option<usize> {
         let entity = match e {
-            ast::Expr::Ident(i) => self.names.get(&*i.sym).cloned()?,
+            ast::Expr::Ident(i) => match self.names.get(&*i.sym) {
+                Some(Entity::Decl(f, n)) => return self.joiner.files[*f].merged.get(n).copied(),
+                Some(e) => e.clone(),
+                None => return self.joiner.files[self.id].merged.get(&*i.sym).copied(),
+            },
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
                 let f = self.namespace(obj)?;
                 // All paths are those of POSIX here.
@@ -2464,6 +2485,11 @@ impl Rename<'_> {
     /// The declaration that `ns.name` stands for, if `ns` is a namespace.
     fn member(&mut self, ns: &ast::Expr, name: &ast::IdentName) -> Option<ast::Ident> {
         let f = &self.namespace(ns)?;
+        // `C.x` can also be a static member of the class `C`.
+        let merged = matches!(ns, ast::Expr::Ident(i) if !matches!(self.names.get(&*i.sym), Some(Entity::Namespace(_))));
+        if merged && !self.joiner.files[*f].exports.contains_key(&*name.sym) {
+            return None;
+        }
         let own = self.joiner.files[*f].exports.contains_key(super::commonjs::OWN_DEFAULT);
         let wanted = match &*name.sym {
             "default" | super::compiled::EITHER_DEFAULT if own => super::commonjs::OWN_DEFAULT,

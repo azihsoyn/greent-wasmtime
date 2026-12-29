@@ -848,6 +848,15 @@ impl<'a> Compiler<'a> {
             }
         }
         let parts: Vec<Ty> = t.types.iter().map(|t| self.ty(t)).collect::<R<_>>()?;
+        if parts.iter().all(|p| *p == parts[0]) {
+            return Ok(parts[0]);
+        }
+        // `(boolean | "always" | undefined) & (boolean | undefined)`
+        if parts.iter().any(|p| matches!(p, Ty::Union(u) if self.members(*u).iter().any(|m| !matches!(m, Ty::Obj(_)) && !m.nullish()))) {
+            if let Some(ty) = parts[1..].iter().try_fold(parts[0], |a, b| self.common(a, *b)) {
+                return Ok(ty);
+            }
+        }
         // `number[] & { length: N }`: the rest only says more of the array.
         let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
         if let Some(list) = parts.iter().find(|p| matches!(p, Ty::Arr(_))) {
@@ -917,7 +926,10 @@ impl<'a> Compiler<'a> {
             all = next;
         }
         // The next compile has all that are missing.
-        let made: Vec<R<Ty>> = all.into_iter().map(|m| self.shape(t.span, m)).collect();
+        let made: Vec<R<Ty>> = all.into_iter().map(|m| match &m[..] {
+            [f] if f.name == CALL => Ok(f.ty),
+            _ => self.shape(t.span, m),
+        }).collect();
         let mut made: Vec<Ty> = made.into_iter().collect::<R<_>>()?;
         Ok(if made.len() == 1 { made.remove(0) } else if made.is_empty() { Ty::Void } else { self.union_of(made) })
     }
@@ -970,12 +982,47 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `((to: Observer) => End) & ((next: Next, end?: Stop) => End)`: a
+    /// function that takes what either of them takes.
+    fn either(&self, a: Ty, b: Ty) -> Option<Ty> {
+        let split = |t: Ty| {
+            let all = if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
+            all.into_iter().partition::<Vec<Ty>, _>(|t| matches!(t, Ty::Fn(_)))
+        };
+        let ((x, more), (y, others)) = (split(a), split(b));
+        let ([Ty::Fn(f)], [Ty::Fn(g)], false) = (&x[..], &y[..], self.in_javascript) else { return None };
+        let (f, g) = (self.sig_of(*f), self.sig_of(*g));
+        if f.this != g.this || f.rest || g.rest || f.infer || g.infer || f.tells != g.tells {
+            return None;
+        }
+        let params = (0..f.params.len().max(g.params.len())).filter_map(|i| match (f.params.get(i), g.params.get(i)) {
+            (Some(x), Some(y)) if x == y => Some(*x),
+            (Some(x), Some(y)) => Some(self.union_of(vec![*x, *y])),
+            (t, None) | (None, t) => t.map(|t| self.optional(*t)),
+        });
+        let params = params.collect();
+        let ret = match (f.ret, g.ret) {
+            (x, y) if x == y => x,
+            (Ty::Void, _) | (_, Ty::Void) => return None,
+            (x, y) => self.union_of(vec![x, y]),
+        };
+        let mut all = vec![self.fn_type(super::Sig { params, ret, ..f })];
+        all.extend(more.into_iter().filter(|t| others.contains(t)));
+        Some(self.union_of(all))
+    }
+
     /// `members` and those of another type that is joined with `&`; if a name
     /// is in both with different types, that name and whether these are
     /// literals that have none in common.
     fn with_members(&self, span: Span, mut members: Vec<Member>, own: &[Member], within: &mut Vec<(Ty, Ty)>) -> R<Result<Vec<Member>, (String, bool)>> {
         for m in own {
             members.iter_mut().filter(|o| o.name == m.name).for_each(|o| o.given |= m.given);
+            // `T & { [K in "a"]: {} }`: `a` is there.
+            let nothing = |t: Ty| self.is_unknown(t) || matches!(t, Ty::Obj(c) if matches!(&self.classes[c].object, Some(Object::Shape(m)) if m.is_empty()));
+            if let Some(o) = members.iter_mut().find(|o| o.name == m.name && o.ty != m.ty && nothing(m.ty)) {
+                o.ty = self.non_nullish(o.ty);
+                continue;
+            }
             match members.iter_mut().find(|o| o.name == m.name) {
                 Some(o) if o.ty == m.ty && (o.literals.is_empty() || m.literals.is_empty() || o.literals == m.literals) => {
                     if o.literals.is_empty() {
@@ -989,7 +1036,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 // `{ note?: string } & { note: string }`: what both allow.
-                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)).or_else(|| self.longer(o.ty, m.ty)) {
+                Some(o) => match self.objects_joined(span, o.ty, m.ty, within)?.or_else(|| self.common(o.ty, m.ty)).or_else(|| self.longer(o.ty, m.ty)).or_else(|| self.either(o.ty, m.ty)) {
                     Some(ty) => {
                         o.ty = ty;
                         if o.literals.is_empty() {
