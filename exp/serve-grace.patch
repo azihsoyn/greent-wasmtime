@@ -1,0 +1,28 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index 03d4372a..f3034469 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -1502,6 +1502,14 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
+     }
+ }
+ 
++fn grace() -> Duration {
++    static G: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *G.get_or_init(|| {
++        let ns = std::env::var("GREENT_X_GRACE_NS").ok().and_then(|v| v.parse().ok());
++        ns.map_or(LOCAL_QUEUE_GRACE, Duration::from_nanos)
++    })
++}
++
+ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let runnext = &exec.runnext[ctx.id];
+@@ -1549,7 +1557,7 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let t = (1..n)
+         .find_map(|i| {
+             let victim = &exec.stealers[(ctx.id + i) % n];
+-            if victim.is_empty() || spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty()) {
++            if victim.is_empty() || (!grace().is_zero() && spin_for(grace(), || victim.is_empty())) {
+                 return None;
+             }
+             steal_into(ctx, |l| victim.steal_batch_and_pop(l))
