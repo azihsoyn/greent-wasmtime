@@ -446,7 +446,7 @@ fn once_here(c: &ast::Class, name: &str) -> bool {
 }
 
 /// `const C = class { ... }` as the class.
-fn declaration(v: &ast::VarDecl) -> Option<ast::ClassDecl> {
+pub(super) fn declaration(v: &ast::VarDecl) -> Option<ast::ClassDecl> {
     let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { return None };
     let ast::Expr::Class(c) = &**init else { return None };
     let same = c.ident.as_ref().is_none_or(|own| own.sym == i.id.sym);
@@ -655,6 +655,46 @@ impl VisitMut for Blocks {
     }
 }
 
+/// Declares the classes that are values before the statement they are in, and
+/// adds their new names to `names`.
+fn expressions(stmts: &mut Vec<ast::Stmt>, names: &mut Vec<(String, String)>) {
+    let mut at = 0;
+    while at < stmts.len() {
+        let mut found = Expressions::default();
+        stmts[at].visit_mut_with(&mut found);
+        let n = found.classes.len();
+        stmts.splice(at..at, found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))));
+        names.append(&mut found.names);
+        at += n + 1;
+    }
+}
+
+/// The same for the statements of a function of TypeScript, where
+/// `const C = class { ... }` is declared as `C`.
+pub(super) fn values_declared(stmts: &mut Vec<ast::Stmt>, names: &mut Vec<(String, String)>) {
+    for s in stmts.iter_mut() {
+        if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+            if let Some(c) = declaration(v) {
+                *s = ast::Stmt::Decl(ast::Decl::Class(c));
+            }
+        }
+    }
+    expressions(stmts, names);
+}
+
+/// `() => class { ... }` with statements, where the class can be declared.
+pub(super) fn returned(f: &mut ast::ArrowExpr, names: &mut Vec<(String, String)>) {
+    let ast::ArrowFunctionBody::Expr(e) = &mut *f.body else { return };
+    let mut found = Expressions::default();
+    e.visit_mut_with(&mut found);
+    if !found.classes.is_empty() {
+        let mut stmts: Vec<ast::Stmt> = found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))).collect();
+        stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
+        names.append(&mut found.names);
+        *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts, ..Default::default() });
+    }
+}
+
 struct Lift {
     javascript: bool,
     /// What the functions and blocks around declare.
@@ -687,15 +727,7 @@ impl Lift {
 
     /// Declares the classes that are values before the statement they are in.
     fn expressions(&mut self, stmts: &mut Vec<ast::Stmt>) {
-        let mut at = 0;
-        while at < stmts.len() {
-            let mut found = Expressions::default();
-            stmts[at].visit_mut_with(&mut found);
-            let n = found.classes.len();
-            stmts.splice(at..at, found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))));
-            self.names.append(&mut found.names);
-            at += n + 1;
-        }
+        expressions(stmts, &mut self.names);
     }
 
     /// Takes the classes out of the statements of a function or block.
@@ -826,17 +858,7 @@ impl VisitMut for Lift {
         self.within(bound(f), f);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
-        if let ast::ArrowFunctionBody::Expr(e) = &mut *f.body {
-            // `() => class { ... }`
-            let mut found = Expressions::default();
-            e.visit_mut_with(&mut found);
-            if !found.classes.is_empty() {
-                let mut stmts: Vec<ast::Stmt> = found.classes.into_iter().map(|c| ast::Stmt::Decl(ast::Decl::Class(c))).collect();
-                stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
-                self.names.append(&mut found.names);
-                *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts, ..Default::default() });
-            }
-        }
+        returned(f, &mut self.names);
         self.within(bound(f), f);
     }
     fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
@@ -1346,6 +1368,21 @@ fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<S
 /// Takes the classes of a file out of its functions. Gives their new names,
 /// each with the old one.
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    if !javascript {
+        let mut with = m.clone();
+        let mut names = super::made_statics::take(&mut with);
+        if super::made_statics::left(&with) {
+            names.append(&mut lift_all(&mut with, false));
+            if !super::made_statics::left(&with) {
+                *m = with;
+                return names;
+            }
+        }
+    }
+    lift_all(m, javascript)
+}
+
+fn lift_all(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
     m.visit_mut_with(&mut super::private::Outer(Vec::new(), javascript));
     let mut bare = super::prototypes::Bare::default();
     let mut inside = Inside::default();
@@ -1399,6 +1436,7 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
         lift.names.append(&mut capture.names);
     }
     if !javascript {
+        m.visit_mut_with(&mut Blocks);
         // Those at the top level; `Lift` finds the others.
         let mut body = Vec::new();
         for mut i in std::mem::take(&mut m.body) {
@@ -1409,7 +1447,9 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
             lift.names.append(&mut found.names);
         }
         m.body = body;
-        m.visit_mut_with(&mut super::around_types::AroundTypes::default());
+        let mut around = super::around_types::AroundTypes::default();
+        m.visit_mut_with(&mut around);
+        lift.names.append(&mut around.renamed);
         let mut capture = super::captures::Capture { typescript: true, ..Default::default() };
         m.visit_mut_with(&mut capture);
         lift.names.append(&mut capture.names);

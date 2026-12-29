@@ -5,3 +5,8 @@ one [ 'x', 'y' ]
 { x: 'one', y: 'one', z: 'two' }
 4 [ 'C', 'f', 'one', 'two' ]
 { n: 'one' } none two { a: 'b' }
+2 1 1 1
+6 [ 'mixed', 'name' ]
+b 2 /
+x/y
+false true

@@ -12,6 +12,16 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::objects::{prop_name, Object};
 use super::{desugar::uncast, Compiler, Func, Ty, R};
 
+/// The `undefined` that a field was given.
+pub(super) const GIVEN: &str = "(global $given (ref $Und) (struct.new $Und))\n";
+pub(super) const GIVEN_FUNC: &str = "(func $given (param $v eqref) (result eqref) (if (result eqref) (ref.test (ref $Und) (local.get $v)) (then (global.get $given)) (else (local.get $v))))\n";
+
+/// Whether `code` ends with a value that is not `undefined`.
+fn surely_there(code: &str) -> bool {
+    let last = code.trim_end().rsplit('\n').next().unwrap_or("").trim();
+    matches!(last, "struct.new $Num" | "ref.i31" | "ref.null none") || last.starts_with("call $lit") || last.starts_with("struct.new $C_")
+}
+
 const BOOL: &str = "(func $begun_bool (param $v i32) (result eqref) (if (result eqref) (i32.eq (local.get $v) (i32.const 2)) (then (global.get $undef)) (else (ref.i31 (local.get $v)))))\n";
 const REF: &str = "(func $begun_ref (param $v eqref) (result eqref) (if (result eqref) (ref.is_null (local.get $v)) (then (global.get $undef)) (else (local.get $v))))\n";
 
@@ -138,11 +148,25 @@ impl Compiler<'_> {
         if self.field(c, &p.sym).is_some() {
             return Ok(self.begun(c, &p.sym).then(|| direct(a)));
         }
-        let (class, name) = (self.classes[c].name.clone(), p.sym.to_string());
-        let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
-        self.spec.more_fields.entry(class.clone()).or_default().insert(name.clone(), key);
-        self.spec.begun.insert((class, name));
+        self.add_field(c, &p.sym, ty);
         self.err(m.span, format!("`{}` has no field `{}`", self.classes[c].shown, p.sym))
+    }
+
+    /// Gives object type `c` a field that comes later, in the next compile.
+    fn add_field(&mut self, c: usize, name: &str, ty: Ty) {
+        let class = self.classes[c].name.clone();
+        let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+        self.spec.more_fields.entry(class.clone()).or_default().insert(name.to_string(), key);
+        self.spec.begun.insert((class, name.to_string()));
+    }
+
+    /// `Object.assign(o, x)` where `x` has a field `name` that the type `c` of
+    /// `o` does not have: `o` has it from then on.
+    pub(super) fn add_assigned(&mut self, func: &Func, c: usize, name: &str, ty: Ty) {
+        let own = self.classes[c].object.is_some() && !self.is_tuple(c);
+        if own && !self.in_javascript && !func.name.starts_with("__") && !name.contains(['#', '%', '.', '@']) && !ty.nullish() {
+            self.add_field(c, name, ty);
+        }
     }
 
     /// Whether `a` and `b` are object types with fields of the same names.
@@ -198,6 +222,22 @@ impl Compiler<'_> {
         if !order.iter().any(|o| o == name) {
             order.push(name.to_string());
         }
+    }
+
+    /// Marks the value on the stack, for field `idx` of a `c`: an `undefined`
+    /// that the program gives to a field that need not be there is `$given`.
+    /// `$undef` means there that the object has no such field. Everything
+    /// else takes both as `undefined`, as they are of one type.
+    pub(super) fn give_field(&self, func: &mut Func, c: usize, idx: usize) {
+        if self.marks(func, c, idx) && !surely_there(&func.code) {
+            func.emit("call $given");
+        }
+    }
+
+    /// Whether `undefined` in field `idx` of a `c` needs the mark.
+    fn marks(&self, func: &Func, c: usize, idx: usize) -> bool {
+        let (name, ty) = &self.classes[c].fields[idx - 1];
+        !self.in_javascript && !self.moving && !func.name.starts_with("__") && matches!(ty, Ty::Union(_)) && self.can_lack(c, name, *ty)
     }
 
     /// Turns such a field into any value: `undefined` if it is not there.

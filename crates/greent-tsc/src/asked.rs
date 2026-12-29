@@ -11,7 +11,8 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::strip;
 
-/// What the body asks of `name`: `Array`, or a class of typed arrays.
+/// What the body asks of `name`: `Array`, a class of typed arrays, `Set`,
+/// `Map`, or `string`.
 struct Asked<'n>(&'n str, BTreeSet<String>);
 
 impl Asked<'_> {
@@ -29,8 +30,14 @@ impl Visit for Asked<'_> {
     }
     fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
         if let (ast::BinaryOp::InstanceOf, true, ast::Expr::Ident(c)) = (b.op, self.is(&b.left), strip(&b.right)) {
-            if &*c.sym == "Array" || super::typed::names().any(|n| *n == *c.sym) {
+            if matches!(&*c.sym, "Array" | "Set" | "Map") || super::typed::names().any(|n| *n == *c.sym) {
                 self.1.insert(c.sym.to_string());
+            }
+        }
+        // `typeof x === "string"`
+        if let (ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, .. }), ast::Expr::Lit(ast::Lit::Str(s))) = (strip(&b.left), strip(&b.right)) {
+            if self.is(arg) && s.value.as_str() == Some("string") {
+                self.1.insert("string".into());
             }
         }
         b.visit_children_with(self);
@@ -47,18 +54,48 @@ fn widen(p: &mut ast::Pat, asks: impl Fn(&mut Asked)) -> bool {
         _ => return false,
     };
     let Some(ann) = &mut i.type_ann else { return false };
-    let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(n), type_params: Some(of), .. }) = super::strip_ts(&ann.type_ann) else { return false };
-    let (true, Some(item)) = (&*n.sym == "Iterable", of.params.first().cloned()) else { return false };
+    use ast::TsKeywordTypeKind as K;
+    let mut types = match super::strip_ts(&ann.type_ann) {
+        ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.clone(),
+        _ => vec![ann.type_ann.clone()],
+    };
+    let item = types.iter().find_map(|t| match super::strip_ts(t) {
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(n), type_params: Some(of), .. }) if &*n.sym == "Iterable" => of.params.first().cloned(),
+        _ => None,
+    });
+    let Some(item) = item else { return false };
     let mut asked = Asked(&i.id.sym, BTreeSet::new());
     asks(&mut asked);
-    if asked.1.is_empty() {
+    let span: Span = ann.span;
+    let keyword = |t: &ast::TsType, of: &[K]| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if of.contains(&k.kind));
+    let list = |t: &ast::TsType| super::strip_ts(t).is_ts_array_type();
+    let of_any = keyword(&item, &[K::TsUnknownKeyword, K::TsAnyKeyword]);
+    let mut more = Vec::new();
+    for c in asked.1 {
+        let other = |c: &str, n: usize| {
+            let params = vec![item.clone(); n];
+            let type_params = (n > 0).then(|| Box::new(ast::TsTypeParamInstantiation { span, params }));
+            let name = ast::TsEntityName::Ident(ast::Ident::new_no_ctxt(c.into(), span));
+            Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: name, type_params }))
+        };
+        let there = |name: &str| types.iter().any(|t| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == name));
+        more.push(match &*c {
+            "Array" if types.iter().any(|t| list(t)) || there("Array") => continue,
+            "Array" => Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: item.clone() })),
+            // A `Set<number>` is an `Iterable<number>` itself.
+            "Set" | "Map" if !of_any || there(&c) => continue,
+            "Set" => other(&c, 1),
+            "Map" => other(&c, 2),
+            "string" if types.iter().any(|t| keyword(t, &[K::TsStringKeyword])) || !of_any && !keyword(&item, &[K::TsStringKeyword]) => continue,
+            "string" => Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: K::TsStringKeyword })),
+            _ if there(&c) => continue,
+            _ => Box::new(super::library::type_named(&c, span)),
+        });
+    }
+    if more.is_empty() {
         return false;
     }
-    let span: Span = ann.span;
-    let mut types = vec![ann.type_ann.clone()];
-    for c in asked.1 {
-        types.push(Box::new(if c == "Array" { ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: item.clone() }) } else { super::library::type_named(&c, span) }));
-    }
+    types.extend(more);
     ann.type_ann = Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })));
     true
 }

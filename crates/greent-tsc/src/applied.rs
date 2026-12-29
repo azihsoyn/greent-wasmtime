@@ -98,6 +98,12 @@ pub(super) fn given_this(t: Option<&ast::TsTypeAnn>) -> bool {
         && !matches!(&*t.type_ann, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == "ThisParameterType"))
 }
 
+/// The same for the type of a function: `(this: any, x: X) => Y` can hold one
+/// that uses its `this`.
+pub(super) fn typed_this(t: Option<&ast::TsTypeAnn>) -> bool {
+    given_this(t) || t.is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword))
+}
+
 /// The function `e` with `this` as its first parameter, for a place that says
 /// what it is; `None` if it has it.
 pub(super) fn taking_this(e: &ast::Expr) -> Option<ast::Expr> {
@@ -118,11 +124,46 @@ pub(super) fn taking_this(e: &ast::Expr) -> Option<ast::Expr> {
     Some(e)
 }
 
+/// The function expression `e` as an arrow function, for a place where both
+/// have the same `this`; `None` if it has its own `arguments` or name.
+fn arrow_of(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Fn(f) = super::strip(e) else { return None };
+    let own = &f.function;
+    let named = f.ident.as_ref().is_some_and(|n| super::desugar::uses(&own.body, &n.sym));
+    if own.is_generator || named || super::desugar::uses(&own.body, "arguments") {
+        return None;
+    }
+    Some(ast::Expr::Arrow(ast::ArrowExpr {
+        span: own.span,
+        ctxt: own.ctxt,
+        params: own.params.iter().map(|p| p.pat.clone()).collect(),
+        body: Box::new(ast::ArrowFunctionBody::FunctionBody(own.body.clone()?)),
+        is_async: own.is_async,
+        is_generator: false,
+        type_params: own.type_params.clone(),
+        return_type: own.return_type.clone(),
+    }))
+}
+
 /// `function (this: T, x: X) {}` as a function with a parameter for `this`,
 /// where it is no method of a class.
 struct Taken;
 
 impl VisitMut for Taken {
+    // `xs.map(function (x) { return this.k * x; }, this)`: an arrow function
+    // has the same `this`.
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        let of_list = matches!(&c.callee, ast::Callee::Expr(f) if matches!(super::strip(f), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })
+            if matches!(&*p.sym, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap")));
+        if let (true, [f, this]) = (of_list, &mut c.args[..]) {
+            if this.expr.is_this() && f.spread.is_none() {
+                if let Some(arrow) = arrow_of(&f.expr) {
+                    *f.expr = arrow;
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
     fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
         m.function.visit_mut_children_with(self);
     }
@@ -445,6 +486,18 @@ fn binds(s: &ast::Stmt) -> Option<String> {
     (to.obj.is_this() && this.expr.is_this() && ast::Expr::Member(to.clone()).eq_ignore_span(f)).then(|| p.sym.to_string())
 }
 
+/// `this.name();`, or `super.name();`
+fn calls_own(s: &ast::Stmt, name: &str, above: bool) -> bool {
+    let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return false };
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = &**expr else { return false };
+    args.is_empty()
+        && match &**f {
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => !above && obj.is_this() && *p.sym == *name,
+            ast::Expr::SuperProp(ast::SuperPropExpr { prop: ast::SuperProp::Ident(p), .. }) => above && *p.sym == *name,
+            _ => false,
+        }
+}
+
 /// Whether this is the function that `Classes` makes for method `name`.
 pub(super) fn of_bound(f: &ast::ArrowExpr, name: &str) -> bool {
     let ast::ArrowFunctionBody::Expr(e) = &*f.body else { return false };
@@ -456,8 +509,21 @@ impl VisitMut for Classes {
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
         c.visit_mut_children_with(self);
         let span = c.class.span;
-        let Some(ast::ClassMember::Constructor(make)) = c.class.body.iter().find(|m| matches!(m, ast::ClassMember::Constructor(k) if k.body.is_some())) else { return };
-        let bound: Vec<String> = make.body.iter().flat_map(|b| b.stmts.iter().filter_map(binds)).collect();
+        let make = c.class.body.iter().find_map(|m| match m {
+            ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) => Some(&b.stmts[..]),
+            _ => None,
+        });
+        let mut bound: Vec<String> = make.iter().flat_map(|b| b.iter().filter_map(binds)).collect();
+        // `this.bindMethods()`, a method that does only that.
+        for m in &c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let (ast::PropName::Ident(name), Some(b), false) = (&m.key, &m.function.body, m.is_static) else { continue };
+            let above = b.stmts.iter().any(|s| calls_own(s, &name.sym, true));
+            let called = above || make.is_some_and(|b| b.iter().any(|s| calls_own(s, &name.sym, false)));
+            if called && m.function.params.is_empty() && b.stmts.iter().all(|s| calls_own(s, &name.sym, true) || binds(s).is_some()) {
+                bound.extend(b.stmts.iter().filter_map(binds));
+            }
+        }
         for name in bound {
             if self.shared(&c.ident.sym, &name) {
                 continue;
@@ -496,8 +562,13 @@ impl VisitMut for Classes {
             let key = ast::PropName::Ident(ast::IdentName::new(name.as_str().into(), at));
             c.class.body.push(ast::ClassMember::ClassProp(ast::ClassProp { span: at, key, value: Some(Box::new(value)), ..Default::default() }));
             for m in &mut c.class.body {
-                if let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m {
-                    b.stmts.retain(|s| binds(s).as_ref() != Some(&name));
+                let body = match m {
+                    ast::ClassMember::Constructor(k) => k.body.as_mut().map(|b| &mut b.stmts),
+                    ast::ClassMember::Method(k) => k.function.body.as_mut().map(|b| &mut b.stmts),
+                    _ => None,
+                };
+                if let Some(b) = body {
+                    b.retain(|s| binds(s).as_ref() != Some(&name));
                     b.visit_mut_with(&mut Unbound(&c.ident.sym, &name));
                 }
             }

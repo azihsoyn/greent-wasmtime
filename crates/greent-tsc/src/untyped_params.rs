@@ -280,8 +280,11 @@ impl VisitMut for Untyped {
     }
     fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {
         for p in &mut c.params {
-            if let ast::ParamOrTsParamProp::Param(p) = p {
-                typed(&mut p.pat);
+            match p {
+                ast::ParamOrTsParamProp::Param(p) => typed(&mut p.pat),
+                // `constructor(public strict?) {}`
+                ast::ParamOrTsParamProp::TsParamProp(ast::TsParamProp { param: ast::TsParamPropParam::Ident(b), .. }) if b.type_ann.is_none() => b.type_ann = any(b.id.span, false),
+                _ => {}
             }
         }
         c.visit_mut_children_with(self);

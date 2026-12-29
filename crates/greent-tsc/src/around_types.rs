@@ -80,6 +80,8 @@ pub(super) struct AroundTypes {
     /// The type parameters around, and all that is declared there.
     types: Vec<ast::TsTypeParam>,
     names: Vec<HashSet<String>>,
+    /// The new names of classes that were values, and the old ones.
+    pub(super) renamed: Vec<(String, String)>,
 }
 
 impl AroundTypes {
@@ -92,10 +94,11 @@ impl AroundTypes {
         self.types = before;
     }
 
-    fn list(&mut self, stmts: &mut [ast::Stmt]) {
+    fn list(&mut self, stmts: &mut Vec<ast::Stmt>) {
         if self.types.is_empty() {
             return;
         }
+        super::nested::values_declared(stmts, &mut self.renamed);
         // One that uses another needs what that one needs.
         let mut found: Vec<String> = Vec::new();
         loop {
@@ -155,6 +158,9 @@ impl VisitMut for AroundTypes {
         self.within(&f.type_params.clone(), bound(f), f);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        if !self.types.is_empty() || f.type_params.is_some() {
+            super::nested::returned(f, &mut self.renamed);
+        }
         self.within(&f.type_params.clone(), bound(f), f);
     }
     fn visit_mut_constructor(&mut self, c: &mut ast::Constructor) {

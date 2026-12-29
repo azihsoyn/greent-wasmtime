@@ -1,7 +1,9 @@
 //! `const api = { a() { ... api.b() ... }, b() { ... } }`: an object whose
-//! methods use the variable that it is stored in. The variable is declared
-//! first, and gets the type of what is stored in it
-//! (`Compiler::evolving_type`). One with a type is split in `desugar.rs`.
+//! methods use the variable that it is stored in, or a `new` whose arguments
+//! do. The variable is declared first, and gets the type of what is stored in
+//! it (`Compiler::evolving_type`). One with a type is split in `desugar.rs`.
+
+use std::collections::HashSet;
 
 use swc_common::DUMMY_SP;
 use swc_ecma_ast as ast;
@@ -138,11 +140,37 @@ impl VisitMut for Satisfied {
     }
 }
 
+/// Whether `e` is a `new Sub((v) => ... sub.stop() ...)`, where the arguments
+/// say what the type arguments are.
+fn made(e: &ast::Expr, open: &HashSet<String>) -> bool {
+    matches!(e, ast::Expr::New(n) if n.type_args.is_none() && n.callee.as_ident().is_some_and(|c| open.contains(&*c.sym)))
+}
+
+/// Classes that have type parameters, or may have, as they are of other files.
+fn open(m: &ast::Module) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for i in &m.body {
+        let decl = match i {
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) if !i.src.value.to_string_lossy().starts_with("node:") => {
+                names.extend(i.specifiers.iter().filter_map(|s| s.as_named()).map(|s| s.local.sym.to_string()));
+                continue;
+            }
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
+            _ => continue,
+        };
+        if let Some(c) = decl.as_class().filter(|c| c.class.type_params.is_some()) {
+            names.insert(c.ident.sym.to_string());
+        }
+    }
+    names
+}
+
 /// The statement that stores the object, if `v` is to be split.
-fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
+fn split(v: &mut ast::VarDecl, open: &HashSet<String>) -> Option<ast::Stmt> {
     let [d] = v.decls.as_mut_slice() else { return None };
     let ast::Pat::Ident(b) = &d.name else { return None };
-    if v.kind != ast::VarDeclKind::Const || b.type_ann.is_some() || !d.init.as_deref().is_some_and(|e| e.is_object() || satisfied(e).is_some()) {
+    if v.kind != ast::VarDeclKind::Const || b.type_ann.is_some() || !d.init.as_deref().is_some_and(|e| e.is_object() || satisfied(e).is_some() || made(e, open)) {
         return None;
     }
     let mut later = Later { name: &b.id.sym, inside: false, found: false };
@@ -158,13 +186,19 @@ fn split(v: &mut ast::VarDecl) -> Option<ast::Stmt> {
     Some(ast::Stmt::Expr(ast::ExprStmt { span: DUMMY_SP, expr: Box::new(set) }))
 }
 
-pub(super) struct OwnName;
+/// With the names that `open` gives.
+struct OwnName(HashSet<String>);
+
+pub(super) fn rewrite(m: &mut ast::Module) {
+    let names = open(m);
+    m.visit_mut_with(&mut OwnName(names));
+}
 
 impl VisitMut for OwnName {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         for i in (0..stmts.len()).rev() {
             let set = match &mut stmts[i] {
-                ast::Stmt::Decl(ast::Decl::Var(v)) => split(v),
+                ast::Stmt::Decl(ast::Decl::Var(v)) => split(v, &self.0),
                 _ => None,
             };
             stmts.splice(i + 1..i + 1, set);
@@ -174,8 +208,8 @@ impl VisitMut for OwnName {
     fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
         for i in (0..items.len()).rev() {
             let set = match &mut items[i] {
-                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => split(v),
-                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => split(v),
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => split(v, &self.0),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => split(v, &self.0),
                 _ => None,
             };
             items.splice(i + 1..i + 1, set.map(ast::ModuleItem::Stmt));

@@ -35,6 +35,11 @@ impl Filled {
         self.missing
     }
 
+    /// Whether the elements of some list are only guessed so far.
+    pub(super) fn unsure(&self) -> bool {
+        self.unsure
+    }
+
     /// Those that nothing was put into: numbers, as nothing else is known.
     pub(super) fn never_filled(&mut self) -> Vec<String> {
         std::mem::take(&mut self.open).into_iter().map(|g| g + "?").collect()
@@ -353,6 +358,35 @@ impl Compiler<'_> {
         self.learn_fill(at.guess, to);
     }
 
+    /// `out.push({ x })`, where an earlier compile did not know the type of
+    /// `x`, and this one does: `out` has what the same place gives now.
+    fn refine(&mut self, guess: &str, e: &ast::Expr, got: Ty) {
+        if !strip(e).is_object() {
+            return;
+        }
+        let place = (guess.to_string(), swc_common::Spanned::span(e).lo.0);
+        let known = self.known_as(guess);
+        if let (Some(before), Some(now)) = (self.spec.pushed.get(&place).cloned(), known) {
+            if self.key_ty(&before) == now && self.says_more(got, now) {
+                self.learn_fill(guess.to_string(), got);
+            }
+        }
+        if known.is_none_or(|t| t == got || self.says_more(got, t)) {
+            let key = self.ty_key(got);
+            self.spec.pushed.insert(place, key);
+        }
+    }
+
+    /// Whether `got` is `now` but for fields that are unknown there.
+    fn says_more(&self, got: Ty, now: Ty) -> bool {
+        let (Ty::Obj(g), Ty::Obj(n)) = (got, now) else { return false };
+        let (new, old) = (&self.classes[g].fields, &self.classes[n].fields);
+        g != n
+            && new.len() == old.len()
+            && old.iter().all(|(name, t)| new.iter().any(|f| f.0 == *name && (f.1 == *t || self.is_unknown(*t))))
+            && old.iter().any(|(name, t)| self.is_unknown(*t) && new.iter().any(|f| f.0 == *name && !self.is_unknown(f.1)))
+    }
+
     /// Notes that it gets a `[]` or `{}`, which says little of what will be in
     /// that.
     fn fill_empty(&mut self, at: At, kind: Kind) {
@@ -420,11 +454,13 @@ impl Compiler<'_> {
                 }
             }
         } else if let Ok(got) = self.type_aside(func, e) {
+            at.iter().filter(|g| g.path.is_empty()).for_each(|g| self.refine(&g.guess, e, got));
             if self.is_vague(got) && matches!(strip(e), ast::Expr::Call(_) | ast::Expr::Await(_) | ast::Expr::Ident(_)) && !matches!(strip(e), ast::Expr::Ident(i) if &*i.sym == "undefined") {
                 // What an async function gives is known one compile later.
                 for At { guess, .. } in at.iter().filter(|g| g.path.is_empty()) {
                     let weak = format!("{guess}?");
-                    if self.known_as(guess).is_none() && self.known_as(&weak).is_none() {
+                    // A number is only what stands for something not known yet.
+                    if self.known_as(guess).is_none() && self.known_as(&weak).is_none_or(|t| t == Ty::Num && matches!(got, Ty::Obj(_))) {
                         // As a `Promise<undefined>` it would say what the
                         // function has to give.
                         self.learn_fill(weak, if got == Ty::Void { Ty::Undef } else { self.unknown() });

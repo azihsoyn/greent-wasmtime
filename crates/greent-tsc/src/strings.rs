@@ -1194,6 +1194,7 @@ const EXTRA: &[(&str, &[&str], &str)] = &[
     ("$u_eq", &[], r#"
 ;; `===` of what two unions hold: numbers and strings by value.
 (func $u_eq (param $a eqref) (param $b eqref) (result i32)
+  (if (ref.test (ref $Und) (local.get $a)) (then (return (ref.test (ref $Und) (local.get $b)))))
   (if (ref.eq (local.get $a) (local.get $b))
     (then (return (if (result i32) (ref.test (ref $Num) (local.get $a))
       (then (f64.eq (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a))) (struct.get $Num 0 (ref.cast (ref $Num) (local.get $a)))))

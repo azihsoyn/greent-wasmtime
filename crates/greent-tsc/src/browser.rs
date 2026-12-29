@@ -13,6 +13,9 @@ const KNOWN: [(&str, &str, &str); 2] = [
     ("cancelAnimationFrame", "__cancelFrame", "__CancelFrame"),
 ];
 
+/// Objects of a page, which are not there.
+const ABSENT: [&str; 7] = ["CSS", "document", "localStorage", "navigator", "screen", "sessionStorage", "window"];
+
 /// Functions of timers as values, which are functions of the library.
 const TIMERS: [(&str, &str); 7] = [
     ("setTimeout", "__setTimeoutOf"),
@@ -30,7 +33,7 @@ struct Uses(bool, Vec<String>);
 
 impl Visit for Uses {
     fn visit_ident(&mut self, i: &ast::Ident) {
-        self.0 |= KNOWN.iter().any(|k| k.0 == &*i.sym) || TIMERS.iter().any(|t| t.0 == &*i.sym) || CLOCKS.contains(&&*i.sym);
+        self.0 |= ABSENT.contains(&&*i.sym) || KNOWN.iter().any(|k| k.0 == &*i.sym) || TIMERS.iter().any(|t| t.0 == &*i.sym) || CLOCKS.contains(&&*i.sym);
     }
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
         self.1.push(i.id.sym.to_string());
@@ -110,6 +113,12 @@ impl VisitMut for Reads {
             _ => {}
         }
         if let ast::Expr::Ident(i) = e {
+            if ABSENT.contains(&&*i.sym) && !self.0.iter().any(|n| **n == *i.sym) {
+                let name = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: i.span, value: (&*i.sym).into(), raw: None }));
+                let f = ast::Callee::Expr(Box::new(ident("__absent", i.span)));
+                *e = ast::Expr::Call(ast::CallExpr { span: i.span, callee: f, args: vec![super::records::arg(name)], ..Default::default() });
+                return;
+            }
             if let Some(k) = self.known(i) {
                 let f = ast::Callee::Expr(Box::new(ident(k.1, i.span)));
                 *e = ast::Expr::Call(ast::CallExpr { span: i.span, callee: f, ..Default::default() });
@@ -201,7 +210,62 @@ impl VisitMut for Folds {
     }
 }
 
+/// Types that only browsers have, of which nothing is known here.
+const PAGES: [&str; 16] = [
+    "BeforeUnloadEvent", "CSSStyleDeclaration", "Document", "Element", "HTMLElement", "HTMLInputElement", "KeyboardEvent", "MouseEvent", "Navigator", "Node", "PopStateEvent", "ResizeObserver", "ResizeObserverEntry", "Storage", "TouchEvent",
+    "Window",
+];
+
+/// The types that a file declares or imports.
+#[derive(Default)]
+struct Declared(Vec<String>);
+
+impl Visit for Declared {
+    fn visit_decl(&mut self, d: &ast::Decl) {
+        match d {
+            ast::Decl::Class(c) => self.0.push(c.ident.sym.to_string()),
+            ast::Decl::TsInterface(i) => self.0.push(i.id.sym.to_string()),
+            ast::Decl::TsTypeAlias(a) => self.0.push(a.id.sym.to_string()),
+            _ => {}
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_ts_type_param(&mut self, p: &ast::TsTypeParam) {
+        self.0.push(p.name.sym.to_string());
+        p.visit_children_with(self);
+    }
+    fn visit_import_decl(&mut self, i: &ast::ImportDecl) {
+        self.0.extend(i.specifiers.iter().map(|s| s.local().sym.to_string()));
+    }
+}
+
+/// Makes `any` of `Window`, and of a `Pick<Window, "setTimeout">`.
+struct Pages(Vec<String>);
+
+impl VisitMut for Pages {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        t.visit_mut_children_with(self);
+        let is_any = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+        // `Element & Pick<Window, "scrollX">`
+        if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(i)) = &*t {
+            if let Some(any) = i.types.iter().find(|t| is_any(t)) {
+                *t = (**any).clone();
+            }
+            return;
+        }
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(i), type_params }) = &*t else { return };
+        let of_page = PAGES.contains(&&*i.sym) && type_params.is_none();
+        let part = matches!(&*i.sym, "Pick" | "Omit" | "Partial") && type_params.as_ref().and_then(|p| p.params.first()).is_some_and(|t| is_any(t));
+        if (of_page || part) && !self.0.iter().any(|n| **n == *i.sym) {
+            *t = ast::TsType::TsKeywordType(ast::TsKeywordType { span: *span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+        }
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    let mut declared = Declared::default();
+    m.visit_with(&mut declared);
+    m.visit_mut_with(&mut Pages(declared.0));
     m.visit_mut_with(&mut Folds);
     let mut uses = Uses(false, Vec::new());
     m.visit_with(&mut uses);

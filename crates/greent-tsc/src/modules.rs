@@ -216,6 +216,16 @@ pub(super) struct Needs {
     pub(super) long_lists: super::long_lists::Lists,
 }
 
+/// Whether something is stored in a field `stack`, as in an error.
+struct StoresStack(bool);
+
+impl Visit for StoresStack {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.0 |= matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "stack"));
+        a.visit_children_with(self);
+    }
+}
+
 /// Finds those.
 struct Bare<'c>(&'c SourceMap, HashSet<u32>);
 
@@ -584,6 +594,7 @@ impl Joiner<'_> {
         if javascript {
             let own = super::undeclared::declared_in(&module);
             super::natives::rewrite(&mut module, &own);
+            super::kinds::in_javascript(&mut module, &own);
             super::quoted::fields(&mut module);
         }
         if !javascript {
@@ -594,11 +605,15 @@ impl Joiner<'_> {
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
                 super::declared_classes::rewrite(&mut module);
-                super::published::rewrite(&mut module);
+                let named = super::published::rewrite(&mut module);
+                self.lifted.borrow_mut().extend(named);
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::ambient(&mut module);
                 super::browser::rewrite(&mut module);
                 super::named_literals::rewrite(&mut module.body, &mut []);
+                super::call_forms::rewrite(&mut module);
+                super::constructor_types::rewrite(&mut module);
+                super::constructor_types::chained(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
@@ -693,7 +708,7 @@ impl Joiner<'_> {
         }
         let typed = name != "library.ts" && !name.starts_with("node:");
         if typed {
-            module.visit_mut_with(&mut super::own_name::OwnName);
+            super::own_name::rewrite(&mut module);
         }
         let mut simpler = desugar::File::default();
         simpler.typed = typed;
@@ -753,16 +768,22 @@ impl Joiner<'_> {
         let jobs_first = id == 0 && !commonjs && module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
         // A class is no value, and a function is better not to be one.
         let mut fixed = HashSet::new();
+        // Nor is a type, also with a constant of the same name.
+        let (mut types, mut changing) = (HashSet::new(), HashSet::new());
         for item in &module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => d,
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => &e.decl,
                 _ => continue,
             };
-            if matches!(d, ast::Decl::Class(_) | ast::Decl::Fn(_)) {
-                declared(d, &mut fixed);
+            match d {
+                ast::Decl::Class(_) | ast::Decl::Fn(_) => declared(d, &mut fixed),
+                ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_) => declared(d, &mut types),
+                ast::Decl::Var(v) if v.kind != ast::VarDeclKind::Const => declared(d, &mut changing),
+                _ => {}
             }
         }
+        fixed.extend(types.into_iter().filter(|n| !changing.contains(n)));
         for item in module.body {
             let d = match item {
                 ast::ModuleItem::Stmt(s) => {
@@ -1242,7 +1263,9 @@ impl Joiner<'_> {
         let (mut files, mut seen) = (vec![id], HashSet::new());
         while let Some(f) = files.pop() {
             let file = &self.files[f];
-            if file.mixed() || file.javascript || file.space {
+            // The default export of a module of Node can be all of it.
+            let whole = file.built_in && file.exports.contains_key(DEFAULT);
+            if file.commonjs || whole || file.javascript || file.space {
                 return None;
             }
             if seen.insert(f) {
@@ -1252,7 +1275,14 @@ impl Joiner<'_> {
         }
         let mut out = Vec::new();
         for name in names {
-            let Entity::Decl(f, own) = self.exported(id, &name, Span::default(), &mut HashSet::new()).ok()?? else { return None };
+            let (f, own) = match self.exported(id, &name, Span::default(), &mut HashSet::new()).ok()?? {
+                Entity::Decl(f, own) => (f, own),
+                // `export * as inner from "./inner.js"`
+                inner => {
+                    out.push((name, inner));
+                    continue;
+                }
+            };
             if constants[f].contains(&own) {
                 out.push((name, Entity::Decl(f, own)));
             } else if !constants[f].contains(&format!("type {own}")) {
@@ -1475,7 +1505,26 @@ impl Joiner<'_> {
             // The objects for the namespaces that this file uses as values.
             let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].javascript {
                 true => HashMap::new(),
-                false => meanings[id].values().filter_map(|e| if let Entity::Namespace(f) = e { Some((*f, self.whole_space(*f, &constants)?)) } else { None }).collect(),
+                false => {
+                    let mut all = HashMap::new();
+                    let mut waiting: Vec<usize> = meanings[id].values().filter_map(|e| if let Entity::Namespace(f) = e { Some(*f) } else { None }).collect();
+                    let mut seen = HashSet::new();
+                    while let Some(f) = waiting.pop() {
+                        if !seen.insert(f) {
+                            continue;
+                        }
+                        // `ns.inner` can be a value where `ns` cannot.
+                        for source in self.files[f].exports.values() {
+                            if let Ok(Entity::Namespace(inner)) = self.entity(f, source, &mut HashSet::new()) {
+                                waiting.push(inner);
+                            }
+                        }
+                        if let Some(has) = self.whole_space(f, &constants) {
+                            all.insert(f, has);
+                        }
+                    }
+                    all
+                }
             };
             let mut stmts = std::mem::take(&mut self.files[id].stmts);
             let mut locals = Locals::default();
@@ -1508,6 +1557,9 @@ impl Joiner<'_> {
         if self.proxies.get() {
             library_text = library_text.replace("//%y ", "");
         }
+        if super::by_name::asks_iterators(&body) {
+            library_text = library_text.replace("//%C ", "");
+        }
         if self.contexts.get() {
             library_text = library_text.replace("//%K ", "");
         }
@@ -1519,6 +1571,13 @@ impl Joiner<'_> {
         let mut on_errors = super::untyped::on_errors(&scripts);
         let mut replaced: &[&str] = &[];
         let mut with_setters = Vec::new();
+        let mut script_values = false;
+        if scripts.is_empty() && super::by_name::finds_methods(&body) {
+            let mut names = MethodNames::default();
+            body.iter().for_each(|i| i.visit_with(&mut names));
+            names.choose();
+            methods = names.find_in(&mut library_text);
+        }
         if !scripts.is_empty() {
             super::js_enums::rewrite(&mut scripts, &mut body);
             super::named_literals::rewrite(&mut body, &mut scripts);
@@ -1527,6 +1586,7 @@ impl Joiner<'_> {
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
             let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
             renamed.splice(0..0, names);
+            script_values = values;
             if values {
                 replaced = &super::class_values::ASKED;
                 library_text = library_text.replace("//%c ", "");
@@ -1546,26 +1606,7 @@ impl Joiner<'_> {
                 if !on_values {
                     names.texts.clear();
                 }
-                methods = names.classes.union(&names.texts).cloned().collect();
-                let case = |(i, n): (usize, &String)| {
-                    // What these do depends on how many arguments there are.
-                    let few = match n.as_str() {
-                        "sort" => format!("a[0] === undefined ? of.{NAMED}{i}() : "),
-                        "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
-                        _ => String::new(),
-                    };
-                    let value = names.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", names.of_value(n)));
-                    let of_class = names.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
-                    format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
-                };
-                // By their lengths first, which takes one comparison.
-                let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
-                for m in methods.iter().enumerate() {
-                    lengths.entry(m.1.encode_utf16().count()).or_default().push_str(&case(m));
-                }
-                let cases: String = lengths.iter().map(|(n, all)| format!(" case {n}: switch (key) {{{all} }} return undefined;")).collect();
-                let none = "function __methodNamed(x: any, key: string): unknown {";
-                library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key.length) {{{cases} }}"), 1);
+                methods = names.find_in(&mut library_text);
             }
             (library_text, with_setters) = super::grown::with_setters(library_text, &scripts);
             if super::prototypes::any_marked(&scripts) {
@@ -1650,6 +1691,9 @@ impl Joiner<'_> {
         }
         if places.is_empty() {
             super::globals::generic_functions(&mut body);
+            if !self.files.iter().any(|f| f.javascript) {
+                super::given_back::rewrite(&mut body);
+            }
             super::globals::argument_counts(&mut body);
             super::globals::method_argument_counts(&mut body);
         }
@@ -1677,8 +1721,9 @@ impl Joiner<'_> {
         }
         super::ctors::types(&mut body);
         let mut promises = false;
-        // A program without JavaScript: `typed` has done this for the others.
-        if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
+        // Where no JavaScript has classes as values: `typed` has done this for
+        // the others.
+        if with_setters.is_empty() && !script_values {
             let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
             for (n, (name, needed, shown)) in made.functions.into_iter().enumerate() {
                 self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (n + 1));
@@ -1751,6 +1796,12 @@ impl Joiner<'_> {
         }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
+        }
+        // `err.stack = ...`
+        let mut stores = StoresStack(false);
+        body.iter().for_each(|i| i.visit_with(&mut stores));
+        if stores.0 {
+            library_text = library_text.replace("  get stack(): string { return this.toString()", "  __ownStack(): string { return this.toString()").replace("//%B ", "");
         }
         let mut bare = Bare(self.cm, HashSet::new());
         body.iter().for_each(|i| i.visit_with(&mut bare));
@@ -1887,6 +1938,13 @@ impl Joiner<'_> {
         if !plain {
             throws = super::again::rewrite(&mut body);
         }
+        if plain {
+            for (name, parent) in super::grown_results::rewrite(&mut body) {
+                let shown = renamed.iter().find(|(n, _)| *n == parent).map_or(parent, |(_, old)| old.clone());
+                renamed.retain(|(n, _)| *n != name);
+                renamed.insert(0, (name, shown));
+            }
+        }
         super::heirs::records(&mut body);
         super::heirs::getters(&mut body);
         super::heirs::arrows(&mut body);
@@ -1997,6 +2055,31 @@ impl MethodNames {
         let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
         let is = |n: &str| self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())));
         self.texts = tables().flat_map(|t| t.1).filter(|n| is(n)).map(|n| n.to_string()).collect();
+    }
+
+    /// Lets the library's `__methodNamed` find these methods.
+    fn find_in(&self, library_text: &mut String) -> Vec<String> {
+        let methods: Vec<String> = self.classes.union(&self.texts).cloned().collect();
+        let case = |(i, n): (usize, &String)| {
+            // What these do depends on how many arguments there are.
+            let few = match n.as_str() {
+                "sort" => format!("a[0] === undefined ? of.{NAMED}{i}() : "),
+                "fill" | "splice" => format!("a.length === 1 ? of.{NAMED}{i}(a[0]) : a.length === 2 ? of.{NAMED}{i}(a[0], a[1]) : "),
+                _ => String::new(),
+            };
+            let value = self.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", self.of_value(n)));
+            let of_class = self.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
+            format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
+        };
+        // By their lengths first, which takes one comparison.
+        let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
+        for m in methods.iter().enumerate() {
+            lengths.entry(m.1.encode_utf16().count()).or_default().push_str(&case(m));
+        }
+        let cases: String = lengths.iter().map(|(n, all)| format!(" case {n}: switch (key) {{{all} }} return undefined;")).collect();
+        let none = "function __methodNamed(x: any, key: string): unknown {";
+        *library_text = library_text.replacen(none, &format!("{none} const of: any = x; switch (key.length) {{{cases} }}"), 1);
+        methods
     }
 
     /// The condition that `x` is a value with the method `name`.
@@ -2497,7 +2580,7 @@ impl Rename<'_> {
             n => n,
         };
         match self.joiner.exported(*f, wanted, name.span, &mut HashSet::new()) {
-            Ok(Some(e)) => match self.name_of(&e) {
+            Ok(Some(e)) => match self.whole(&e, name.span).or_else(|| self.name_of(&e)) {
                 Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
                 None => self.fail(name.span, format!("`{}` is a namespace; only its members are supported yet", name.sym)),
             },
@@ -2532,13 +2615,31 @@ impl Rename<'_> {
 
     /// The name of the constant with what the namespace `e` has.
     fn whole(&mut self, e: &Entity, span: Span) -> Option<String> {
+        self.whole_in(e, span, &mut Vec::new())
+    }
+
+    /// `around` are the namespaces that this one is in.
+    fn whole_in(&mut self, e: &Entity, span: Span, around: &mut Vec<usize>) -> Option<String> {
         let Entity::Namespace(f) = e else { return None };
         let spaces = self.spaces;
-        let name = format!("%space{f}_{}", self.id);
+        // Those inside come first in the order of the names.
+        let depth = 9usize.checked_sub(around.len())?;
+        let name = format!("%space{depth}{f}_{}", self.id);
+        if around.contains(f) {
+            return None;
+        }
         if !self.used.contains_key(&name) {
             let mut props = Vec::new();
             for (key, e) in spaces.get(f)? {
-                let value = Box::new(super::records::ident(&self.name_of(e)?, span));
+                let value = if let Entity::Namespace(_) = e {
+                    around.push(*f);
+                    let inner = self.whole_in(e, span, around);
+                    around.pop();
+                    inner?
+                } else {
+                    self.name_of(e)?
+                };
+                let value = Box::new(super::records::ident(&value, span));
                 let key = ast::PropName::Ident(ast::IdentName::new(key.as_str().into(), span));
                 props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value }))));
             }

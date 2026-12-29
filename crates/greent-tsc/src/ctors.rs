@@ -36,14 +36,43 @@ impl VisitMut for Anys {
     }
 }
 
+/// `(message?: string, options?: ErrorOptions)`, if `name` is a class of
+/// errors that the language has.
+fn of_error(name: &str, span: Span) -> Option<Vec<ast::Pat>> {
+    if !matches!(name, "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError") {
+        return None;
+    }
+    let of = |name: &str, t: ast::TsType| {
+        let mut id = ast::Ident::new_no_ctxt(name.into(), span);
+        id.optional = true;
+        ast::Pat::Ident(ast::BindingIdent { id, type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(t) })) })
+    };
+    let text = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsStringKeyword });
+    let unknown = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
+    // `{ cause?: unknown }`
+    let cause = ast::TsPropertySignature {
+        span,
+        readonly: false,
+        key: Box::new(ident("cause", span)),
+        computed: false,
+        optional: true,
+        type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(unknown) })),
+    };
+    let options = ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsPropertySignature(cause)] });
+    Some(vec![of("message", text), of("options", options)])
+}
+
 /// The parameters of the constructor of `c`, or of the one that it inherits;
 /// `None` if they cannot be copied.
-fn params(classes: &HashMap<String, ast::Class>, c: &ast::Class) -> Option<Vec<ast::Pat>> {
+pub(super) fn params(classes: &HashMap<String, ast::Class>, c: &ast::Class) -> Option<Vec<ast::Pat>> {
     let own = c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { k.body.as_ref().map(|_| k) } else { None });
     let Some(k) = own else {
         return match c.super_class.as_deref() {
             None => Some(Vec::new()),
-            Some(ast::Expr::Ident(p)) => params(classes, classes.get(&*p.sym)?),
+            Some(ast::Expr::Ident(p)) => match classes.get(&*p.sym) {
+                Some(parent) => params(classes, parent),
+                None => of_error(&p.sym, p.span),
+            },
             _ => None,
         };
     };
@@ -51,6 +80,27 @@ fn params(classes: &HashMap<String, ast::Class>, c: &ast::Class) -> Option<Vec<a
         ast::ParamOrTsParamProp::Param(ast::Param { pat: pat @ ast::Pat::Ident(i), .. }) if i.type_ann.is_some() => Some(pat.clone()),
         ast::ParamOrTsParamProp::Param(ast::Param { pat: pat @ ast::Pat::Rest(r), .. }) if r.type_ann.is_some() => Some(pat.clone()),
         _ => None,
+    };
+    // `x = 1` is one that can be left out.
+    let typed = |p: &ast::ParamOrTsParamProp| match p {
+        ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Assign(a), .. }) => {
+            use ast::{Lit, TsKeywordTypeKind as K};
+            let ast::Pat::Ident(i) = &*a.left else { return None };
+            let mut i = i.clone();
+            i.id.optional = true;
+            if i.type_ann.is_none() {
+                let kind = match &*a.right {
+                    ast::Expr::Lit(Lit::Num(_)) => K::TsNumberKeyword,
+                    ast::Expr::Lit(Lit::Str(_)) => K::TsStringKeyword,
+                    ast::Expr::Lit(Lit::Bool(_)) => K::TsBooleanKeyword,
+                    _ => return None,
+                };
+                let ty = ast::TsType::TsKeywordType(ast::TsKeywordType { span: a.span, kind });
+                i.type_ann = Some(Box::new(ast::TsTypeAnn { span: a.span, type_ann: Box::new(ty) }));
+            }
+            Some(ast::Pat::Ident(i))
+        }
+        p => typed(p),
     };
     let mut all: Vec<ast::Pat> = k.params.iter().map(typed).collect::<Option<_>>()?;
     let mut anys = Anys(c.type_params.iter().flat_map(|t| &t.params).map(|p| p.name.sym.to_string()).collect());

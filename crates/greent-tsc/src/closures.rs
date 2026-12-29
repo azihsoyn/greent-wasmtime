@@ -296,13 +296,17 @@ impl<'a> Compiler<'a> {
 
     /// Whether a function of type `got` can be called as one of type `want`.
     pub(super) fn fn_fits(&self, want: usize, got: usize) -> bool {
-        let (mut want, got) = (self.sig_of(want), self.sig_of(got));
+        let (mut want, mut got) = (self.sig_of(want), self.sig_of(got));
         if want.this != got.this {
-            // One that does not take it is not given it.
-            if got.this {
+            // One that does not take it is not given it, and a `this: any` is
+            // `undefined` then.
+            if !got.this {
+                want.params.remove(0);
+            } else if self.in_javascript || !self.takes_undefined(got.params[0]) {
                 return false;
+            } else {
+                got.params.remove(0);
             }
-            want.params.remove(0);
         }
         // A rest parameter can give the others one by one.
         let one_by_one = want.rest && !got.rest;
@@ -343,9 +347,11 @@ impl<'a> Compiler<'a> {
         if !self.adapters.borrow_mut().insert((w, g)) || self.adapting.get() {
             return;
         }
-        let (mut want, got) = (self.sig_of(w), self.sig_of(g));
+        let (mut want, mut got) = (self.sig_of(w), self.sig_of(g));
         if want.this && !got.this {
             want.params.remove(0);
+        } else if got.this && !want.this {
+            got.params.remove(0);
         }
         let item = |sig: &super::Sig, i: usize| match sig.params.get(i) {
             Some(Ty::Arr(k)) if sig.rest && i + 1 == sig.params.len() => Some(self.elem(*k)),
@@ -409,7 +415,7 @@ impl<'a> Compiler<'a> {
             };
             done.insert((w, g));
             self.note_adapted(w, g);
-            let (mut want, got) = (self.sig_of(w), self.sig_of(g));
+            let (mut want, mut got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
             let table = if self.own_properties() { "\nref.null none" } else { "" };
             let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f{table}\nstruct.new $CL)");
@@ -423,6 +429,9 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "\n(local $f (ref null $CL))\nlocal.get $env\nstruct.get $CL 2\nref.cast (ref $CL)\nlocal.tee $f");
             let own = (want.this && !got.this) as usize;
             want.params.drain(..own);
+            if got.this && !want.this {
+                let _ = writeln!(out, "{}", self.undefined_of(got.params.remove(0)));
+            }
             let one_by_one = want.rest && !got.rest;
             for (i, t) in got.params.iter().enumerate() {
                 if let (true, false, Ty::Arr(k)) = (got.rest && i + 1 == got.params.len(), want.rest, *t) {
@@ -952,7 +961,17 @@ impl<'a> Compiler<'a> {
                 _ => match any {
                     Some(t) => t,
                     None if self.in_javascript => self.unknown(),
-                    None => return self.err(p.span(), format!("`{name}` needs a type")),
+                    // `(max = this.height()) => ...`
+                    None => match default_of(&name, &body) {
+                        Some(d) => {
+                            let ty = self.type_aside(func, d)?;
+                            if ty.nullish() || ty == Ty::Void {
+                                return self.err(p.span(), format!("`{name}` needs a type"));
+                            }
+                            self.optional(if ty == Ty::Int { Ty::Num } else { ty })
+                        }
+                        None => return self.err(p.span(), format!("`{name}` needs a type")),
+                    },
                 },
             };
             params.push((name, ty));
@@ -1416,4 +1435,17 @@ impl<'a> Compiler<'a> {
         }
         out
     }
+}
+
+/// `d` of the `let x = %d0 === undefined ? d : %d0;` that `desugar.rs` made of
+/// a parameter `x = d`, now called `name`.
+fn default_of<'b>(name: &str, body: &Body<'b>) -> Option<&'b ast::Expr> {
+    let Body::Block(b) = body else { return None };
+    let is = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Ident(i) if *i.sym == *name);
+    b.stmts.iter().take_while(|_| name.starts_with("%d")).find_map(|s| {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+        let ast::Expr::Cond(c) = super::strip(v.decls.first()?.init.as_deref()?) else { return None };
+        let test = matches!(super::strip(&c.test), ast::Expr::Bin(b) if b.op == ast::BinaryOp::EqEqEq && is(&b.left));
+        (test && is(&c.alt)).then_some(&*c.cons)
+    })
 }

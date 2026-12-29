@@ -337,7 +337,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         get
                     };
-                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.test (ref $Und) {get})) (then (return (call $lit{empty})))) ");
+                    let _ = write!(inner, "(if (i32.and (i32.eqz (local.get $all)) (ref.eq (global.get $undef) {get})) (then (return (call $lit{empty})))) ");
                 }
                 let _ = writeln!(inner, "(return (call $lit{}))))", lits[from + i]);
             }
@@ -395,7 +395,8 @@ impl<'a> Compiler<'a> {
                 if let (true, Ty::Fn(f)) = (name.starts_with("get."), *ty) {
                     // What the getter of an object literal gives.
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
-                    let to = unions::to_union_code(self.sig_of(f).ret).replace('\n', " ");
+                    let ret = self.sig_of(f).ret;
+                    let to = if ret == Ty::Void { "(global.get $undef)".to_string() } else { unions::to_union_code(ret).replace('\n', " ") };
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
                     continue;
                 }

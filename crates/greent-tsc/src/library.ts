@@ -15,6 +15,9 @@ class Error {
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
   // Where it was made is not known.
+  //%B __stack: string | undefined = undefined;
+  //%B set stack(s: string) { this.__stack = s; }
+  //%B get stack(): string { return this.__stack ?? this.__ownStack(); }
   get stack(): string { return this.toString() + "\n    at <anonymous>"; }
 }
 
@@ -3756,6 +3759,7 @@ function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%C if (key === "@iterator" && __kind(x) === 6) return true;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
@@ -4258,6 +4262,7 @@ function __indexed(x: unknown, k: unknown): unknown {
   //%a if (typeof k === "number" && x instanceof __Typed) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__num(k) : undefined;
   //%1 if (typeof k === "number" && x instanceof __BigTyped) return k >= 0 && k < x.length && Math.floor(k) === k ? x.__big(k) : undefined;
   const key = __keyText(k);
+  //%C if (key === "@iterator") return (x as any)[Symbol.iterator];
   const v = __property(x, key);
   return v === undefined ? __methodNamed(x, key) : v;
 }
@@ -4306,6 +4311,10 @@ function __takePromise<T>(x: unknown): Promise<T> {
 function __takeAsync<T>(x: unknown): AsyncIterable<T> { return __itemsAsync<T>(x); }
 function* __itemsIn<T>(x: any): Generator<T, void, unknown> { for (const v of x) yield v as T; }
 function __takeIterable<T>(x: unknown): Iterable<T> { return __itemsIn<T>(x); }
+function __iterates(x: unknown): boolean {
+  if (typeof x === "string" || __kind(x) === 6) return true;
+  return __kind(x) === 7 && (__collection(x) !== "" || __kind(__ownItems(x)) === 6 || __property(x, "@iterator") !== undefined);
+}
 function __takeMap<K, V>(x: unknown): Map<K, V> {
   const out = new Map<K, V>();
   for (const e of __itemsOf(x)) out.set(__valueAt(e, 0) as K, __valueAt(e, 1) as V);
@@ -4355,6 +4364,7 @@ function __property(x: unknown, key: string): unknown {
     if (typeof x === "string") return x.length;
     if (kind === 6) return __size(x);
   }
+  //%C if (key === "@iterator" && (kind === 6 || typeof x === "string")) return __listIterator(x);
   //%q const own = kind === 5 ? __ownOf(x) : null;
   //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
@@ -5309,6 +5319,7 @@ type DOMHighResTimeStamp = number;
 type FrameRequestCallback = (time: number) => void;
 type __RequestFrame = (callback: FrameRequestCallback) => number;
 type __CancelFrame = (handle: number) => void;
+function __absent(name: string): any { throw new ReferenceError(name + " is not defined"); }
 function __requestFrame(): __RequestFrame { throw new ReferenceError("requestAnimationFrame is not defined"); }
 function __cancelFrame(): __CancelFrame { throw new ReferenceError("cancelAnimationFrame is not defined"); }
 type PromiseConstructorLike = (executor: (resolve: (value?: any) => void, reject: (reason?: any) => void) => void) => Promise<any>;
@@ -7189,6 +7200,33 @@ function __ofObject(name: unknown): boolean {
   return k === "toString" || k === "valueOf" || k === "hasOwnProperty" || k === "isPrototypeOf" || k === "propertyIsEnumerable" || k === "toLocaleString" || k === "constructor" || k === "__proto__" ||
     k === "__defineGetter__" || k === "__defineSetter__" || k === "__lookupGetter__" || k === "__lookupSetter__";
 }
+// Whether `x` has `key` from its prototype, for a class of the language.
+function __inherits(x: unknown, key: string): boolean {
+  const kind = __kind(x);
+  if (kind === 7 && __typeName(x) === "__Record") return __recordInherits(x, key);
+  if (__ofObject(key)) return true;
+  if (kind === 5) return __inNames(key, " apply bind call ");
+  if (kind === 6) return __inNames(key, " at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced unshift values with ");
+  if (kind !== 7) return false;
+  if (x instanceof Error) return __inNames(key, " message name stack ");
+  const name = __typeName(x);
+  if (name === "Map") return __inNames(key, " get set has delete clear size forEach keys values entries ");
+  if (name === "Set") return __inNames(key, " add has delete clear size forEach keys values entries ");
+  if (name === "Promise") return __inNames(key, " then catch finally ");
+  if (name === "Date") return __inNames(key, " getTime toISOString toJSON ");
+  return name === "RegExp" && __inNames(key, " exec test source flags global ");
+}
+// The same for a record.
+function __recordInherits(x: unknown, key: string): boolean {
+  // By their lengths first: most keys are none of these.
+  const n = key.length;
+  if (n < 7 || n === 10 || n === 12 || n === 15 || n > 20) return false;
+  const c = key.charCodeAt(0);
+  if (c !== 116 && c !== 118 && c !== 104 && c !== 105 && c !== 112 && c !== 99 && c !== 95 || !__ofObject(key)) return false;
+  //%b if (__valueAt(x, 3) === true) return false;
+  return true;
+}
+function __inNames(key: string, names: string): boolean { return names.includes(" " + key + " "); }
 function __never(x: unknown): boolean { return false; }
 // `typeof x.toString`, given `x.toString`.
 function __typeofCommon(x: unknown, f: unknown): string { return f === undefined && !(__typeName(x) === "__Record" && (x as Record<string, unknown>).__has("toString")) ? "function" : typeof f; }
@@ -8369,6 +8407,11 @@ function __looseTexts(x: any): any {
   const out: unknown[] = [], n = __size(x);
   for (let i = 0; i < n; i++) out.push(__valueAt(x, i));
   return out;
+}
+
+// `Object.defineProperties(x, ...)` of any object in TypeScript.
+function __definesOf(x: unknown): any {
+  throw new TypeError("Object.defineProperties of any object is not supported yet");
 }
 
 // `Object.create(x)` of an object in TypeScript.

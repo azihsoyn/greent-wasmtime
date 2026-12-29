@@ -78,6 +78,15 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether this is a `Box<number>` where a `Box<any>` is an `any` (`or_any`):
+    /// one of those that the program makes may come here.
+    fn may_be_any(&self, ty: Ty) -> bool {
+        let Ty::Obj(c) = ty else { return false };
+        let of = |o: usize| self.classes[o].generic.as_ref();
+        (1..super::generics::ERASED).contains(&self.any_classes.0) && self.has_siblings(c)
+            && (0..self.classes.len()).any(|o| of(o).is_some_and(|(n, args)| Some(n) == of(c).map(|g| &g.0) && args.iter().any(|t| self.is_unknown(*t))))
+    }
+
     /// Whether the program has other instances of the generic class that `c`
     /// is one of.
     pub(super) fn has_siblings(&self, c: usize) -> bool {
@@ -95,7 +104,7 @@ impl<'a> Compiler<'a> {
         func.scopes[0].insert(VALUE.into(), ("$p_v".into(), unknown, Slot::Param(0)));
         func.scopes.push(HashMap::new());
         let wants = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
-        if wants.iter().any(|t| self.other_instances(*t)) {
+        if wants.iter().any(|t| self.other_instances(*t) || self.may_be_any(*t)) {
             self.any_classes.2.set(true);
         }
         for t in wants {
@@ -296,6 +305,14 @@ impl<'a> Compiler<'a> {
                 func.emit("return\nend");
             }
             self.build(func, last)?;
+            func.emit("return\nend");
+        }
+        // An array, a string or a `Set` for the `Iterable` of a union.
+        let iterable = members.iter().copied().find(|t| !self.in_javascript && self.iteration(*t).is_some_and(|i| !i.0));
+        if let Some(t) = iterable {
+            self.expr(func, &ast::Expr::Call(call("__iterates", vec![ident(VALUE, DUMMY_SP)])))?;
+            func.emit("if");
+            self.build(func, t)?;
             func.emit("return\nend");
         }
         let Some(last) = objects.pop() else {

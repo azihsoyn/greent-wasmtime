@@ -17,8 +17,10 @@
 //! In TypeScript the fields and parameters need types. They are those that the
 //! variables turn out to have where the instances are made, as with the values
 //! of `yield` (`resume.rs`): `#k: %Y..; constructor(k: %Y..)`, and
-//! `new A(__learn("%Y..", k))`. There, a class that is used as a value stays an
-//! error, and so does one whose variables change and are declared in a pattern.
+//! `new A(__learn("%Y..", k))`. The function that a class is as a value has the
+//! types of its constructor there, and `instanceof` asks which call of the
+//! function around made the class (`maker`). A class whose variables change and
+//! are declared in a pattern stays an error.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -602,6 +604,44 @@ impl Visit for Values<'_> {
 /// variables.
 pub(super) const BOUND: &str = "%bound";
 
+/// The variable for the object that holds the function that a class, which
+/// starts at `at`, is as a value: `instanceof` asks for it, as each call of the
+/// function around makes another class.
+fn maker(at: u32) -> String {
+    format!("%of{at}{TYPED}{at}_0")
+}
+
+/// What the name of its field starts with.
+pub(super) fn maker_field(at: u32) -> String {
+    format!("#%of{at}{TYPED}")
+}
+
+/// `const name: { f: unknown } = { f: undefined }`
+fn declared_maker(name: &str, span: Span) -> ast::Stmt {
+    let unknown = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
+    let key = Box::new(ast::Expr::Ident(ident("f", span)));
+    let field = ast::TsPropertySignature { span, readonly: false, key, computed: false, optional: false, type_ann: Some(annotation(unknown, span)) };
+    let ty = ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsPropertySignature(field)] });
+    let prop = ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new("f".into(), span)), value: Box::new(read("undefined", span)) };
+    let value = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(prop)))] });
+    let name = ast::Pat::Ident(ast::BindingIdent { id: ident(name, span), type_ann: Some(annotation(ty, span)) });
+    let decl = ast::VarDeclarator { span, name, init: Some(Box::new(value)), definite: false };
+    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
+}
+
+/// Whether class `name` is used as a value in `stmts`, apart from where it is
+/// declared.
+pub(super) fn is_value(stmts: &[ast::Stmt], name: &str, with: &HashSet<String>) -> bool {
+    let mut others = Values { class: name, with, found: false };
+    for s in stmts {
+        match s {
+            ast::Stmt::Decl(ast::Decl::Class(c)) => c.class.visit_with(&mut others),
+            s => s.visit_with(&mut others),
+        }
+    }
+    others.found
+}
+
 /// Replaces the uses that `Values` finds.
 struct Bind<'n>(&'n str, &'n str);
 
@@ -640,6 +680,7 @@ impl VisitMut for Bind<'_> {
         p.visit_mut_children_with(self);
     }
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    fn visit_mut_ts_entity_name(&mut self, _: &mut ast::TsEntityName) {}
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
         if *i.sym == *self.0 {
             i.sym = self.1.into();
@@ -650,10 +691,19 @@ impl VisitMut for Bind<'_> {
 /// What the name of a class ends with while its uses are looked at.
 const OWN: &str = "%own";
 
+/// Whether type parameter `p` of class `c` is its own, not one of the functions
+/// around (`around_types.rs`).
+fn own_type(c: &ast::Class, p: &ast::TsTypeParam) -> bool {
+    c.span.lo <= p.name.span.lo && p.name.span.lo < c.span.hi
+}
+
 /// Declares class `name`, whose constructor has `params` parameters, as a
 /// function after it in `stmts`, for its uses as a value. `None` if one of
 /// those is in a class.
-fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: Option<usize>) -> Option<()> {
+///
+/// In TypeScript `typed` has those parameters, and the object `made_by` gets
+/// the function.
+fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: Option<usize>, typed: Option<Vec<ast::Pat>>, made_by: Option<&str>) -> Option<()> {
     // A static method would need the variables, too.
     if !with.is_empty() {
         return None;
@@ -676,28 +726,86 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
     out.iter_mut().filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))).for_each(|s| s.visit_mut_with(&mut Bind(&marked, &bound)));
     out.iter_mut().for_each(|s| s.visit_mut_with(&mut Rename(&marked, name)));
     let at = out.iter().position(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == *name))?;
-    let ast::Stmt::Decl(ast::Decl::Class(c)) = &out[at] else { return None };
+    let ast::Stmt::Decl(ast::Decl::Class(c)) = out[at].clone() else { return None };
     // Types and functions are known by where they start: these are places in
     // the word `class` or `function`, where nothing else does.
     let place = |n: u32| Span::new(c.class.span.lo + swc_common::BytePos(n), c.class.span.hi);
     // `Give` adds the variables.
     let mut args: Vec<ast::ExprOrSpread> = Vec::new();
     let mut takes = Vec::new();
-    match params {
-        Some(n) => {
+    let typescript = typed.is_some();
+    match (typed, params) {
+        (Some(typed), _) => {
+            for (i, mut p) in typed.into_iter().enumerate() {
+                let id = ident(&format!("%a{i}"), place(2));
+                match &mut p {
+                    ast::Pat::Ident(b) => {
+                        b.id = ast::Ident { optional: b.id.optional, ..id.clone() };
+                        args.push(arg(ast::Expr::Ident(id)));
+                    }
+                    ast::Pat::Rest(r) => {
+                        *r.arg = ast::Pat::Ident(id.clone().into());
+                        args.push(ast::ExprOrSpread { spread: Some(place(2)), expr: Box::new(ast::Expr::Ident(id)) });
+                    }
+                    _ => return None,
+                }
+                takes.push(p);
+            }
+        }
+        (None, Some(n)) => {
             for i in 0..n {
                 takes.push(ast::Pat::Ident(ident(&format!("%a{i}"), place(2)).into()));
                 args.push(arg(read(&format!("%a{i}"), place(2))));
             }
         }
-        None => {
+        (None, None) => {
             takes.push(ast::Pat::Rest(ast::RestPat { span: place(2), dot3_token: place(2), arg: Box::new(ast::Pat::Ident(ident("%a", place(2)).into())), type_ann: None }));
             args.push(ast::ExprOrSpread { spread: Some(place(2)), expr: Box::new(read("%a", place(2))) });
         }
     }
-    let new = ast::Expr::New(ast::NewExpr { span: place(3), callee: Box::new(read(name, place(3))), args: Some(args), ..Default::default() });
-    let made = ast::ArrowExpr { span: place(1), params: takes, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() };
-    out.insert(at + 1, constant(&bound, ast::Expr::Arrow(made), place(3)));
+    // Those of the functions around are what they are there.
+    let type_args = c.class.type_params.as_ref().filter(|_| typescript).map(|t| {
+        let of = |p: &ast::TsTypeParam| {
+            let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span: place(4), kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+            let same = ast::TsType::TsTypeRef(ast::TsTypeRef { span: place(4), type_name: ast::TsEntityName::Ident(ident(&p.name.sym, place(4))), type_params: None });
+            Box::new(if own_type(&c.class, p) { any } else { same })
+        };
+        Box::new(ast::TsTypeParamInstantiation { span: place(4), params: t.params.iter().map(of).collect() })
+    });
+    let of_class = |type_params| ast::TsType::TsTypeRef(ast::TsTypeRef { span: place(4), type_name: ast::TsEntityName::Ident(ident(name, place(4))), type_params });
+    let return_type = typescript.then(|| annotation(of_class(type_args.clone()), place(4)));
+    let new = ast::Expr::New(ast::NewExpr { span: place(3), callee: Box::new(read(name, place(3))), args: Some(args), type_args, ..Default::default() });
+    let made = ast::ArrowExpr { span: place(1), return_type, params: takes, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() };
+    // With its static members (`made_statics.rs`).
+    let statics = out.iter().position(|s| super::made_statics::of(s, name).is_some());
+    let mut made = ast::Expr::Arrow(made);
+    if let Some(all) = statics.and_then(|i| super::made_statics::of(&out[i], name)) {
+        let assign = ast::MemberExpr { span: place(5), obj: Box::new(read("Object", place(5))), prop: ast::MemberProp::Ident(ast::IdentName::new("assign".into(), place(5))) };
+        let accessor = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_)));
+        made = match &*all.expr {
+            // `Object.assign` would only take what a getter gives now.
+            ast::Expr::Object(o) if o.props.iter().any(accessor) => {
+                let key = ast::PropName::Ident(ast::IdentName::new(super::objects::CALL.into(), place(5)));
+                let mut o = o.clone();
+                o.props.insert(0, ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(made) }))));
+                ast::Expr::Object(o)
+            }
+            _ => ast::Expr::Call(ast::CallExpr { span: place(5), callee: ast::Callee::Expr(Box::new(ast::Expr::Member(assign))), args: vec![arg(made), all.clone()], ..Default::default() }),
+        };
+    }
+    let after = constant(&bound, made, place(3));
+    let at = match statics {
+        Some(i) => {
+            out[i] = ast::Stmt::Empty(ast::EmptyStmt { span: place(5) });
+            i
+        }
+        None => at,
+    };
+    if let Some(made) = made_by {
+        let f = ast::MemberExpr { span: place(5), obj: Box::new(read(made, place(5))), prop: ast::MemberProp::Ident(ast::IdentName::new("f".into(), place(5))) };
+        out.insert(at + 1, set(f, read(&bound, place(5))));
+    }
+    out.insert(at + 1, after);
     *stmts = out;
     Some(())
 }
@@ -853,6 +961,25 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
             // The type of one that does not say it is learned from its value.
             let typed = |name: &str, ann: &mut Option<Box<ast::TsTypeAnn>>, v: ast::Expr| {
                 if !typescript || ann.is_some() {
+                    return v;
+                }
+                // Of a variable or a literal it is known before the constructor
+                // is compiled.
+                use ast::TsKeywordTypeKind as K;
+                let plain = match &v {
+                    ast::Expr::Ident(i) if env.iter().any(|n| *n == *i.sym) => type_of(class, &i.sym, span),
+                    ast::Expr::Lit(ast::Lit::Num(_)) => Some(annotation(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: K::TsNumberKeyword }), span)),
+                    ast::Expr::Lit(ast::Lit::Str(_)) => Some(annotation(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: K::TsStringKeyword }), span)),
+                    ast::Expr::Lit(ast::Lit::Bool(_)) => Some(annotation(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: K::TsBooleanKeyword }), span)),
+                    // `new Set<string>()`
+                    ast::Expr::New(ast::NewExpr { callee, type_args: Some(args), .. }) => match &**callee {
+                        ast::Expr::Ident(c) => Some(annotation(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: Some(args.clone()) }), span)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if plain.is_some() {
+                    *ann = plain;
                     return v;
                 }
                 let of = env.iter().find_map(|n| n.split_once(OF)).map_or(String::new(), |(_, t)| format!("{OF}{}", t.split('%').next().unwrap_or_default()));
@@ -1039,7 +1166,7 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
         env.insert(c.ident.sym.to_string(), (marked, names));
     }
     // A class also needs what those that it uses need.
-    loop {
+    let spread = |env: &mut HashMap<String, (BTreeSet<String>, HashSet<String>)>| loop {
         let before: usize = env.values().map(|e| e.0.len()).sum();
         let all: HashMap<String, BTreeSet<String>> = env.iter().map(|(n, e)| (n.clone(), e.0.clone())).collect();
         for (marked, names) in env.values_mut() {
@@ -1048,6 +1175,21 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
         if env.values().map(|e| e.0.len()).sum::<usize>() == before {
             break;
         }
+    };
+    spread(&mut env);
+    let mut makers = Vec::new();
+    for c in &classes {
+        let marked = &mut env.get_mut(&*c.ident.sym).expect("just put in").0;
+        // The static members alone can use them.
+        let statics = stmts.iter().any(|s| super::made_statics::of(s, &c.ident.sym).is_some());
+        if (statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
+            let name = maker(c.class.span.lo.0);
+            marked.insert(name.clone());
+            makers.push(declared_maker(&name, c.class.span));
+        }
+    }
+    if !makers.is_empty() {
+        spread(&mut env);
     }
     let env: Needs = env.into_iter().filter(|(_, e)| !e.0.is_empty()).map(|(n, e)| (n, e.0.into_iter().collect())).collect();
     if env.is_empty() {
@@ -1069,27 +1211,38 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
         with.insert(name, statics.collect());
     }
     // What a class makes comes first: it uses the variables, too.
-    let mut out = stmts.to_vec();
+    let mut out = makers;
+    out.extend(stmts.iter().cloned());
     for (name, own) in &env {
         let mut values = Values { class: name, with: &with[name], found: false };
         out.iter().for_each(|s| s.visit_with(&mut values));
         // The class's own name is where it is declared.
         if values.found {
-            let mut others = Values { class: name, with: &with[name], found: false };
-            for s in &out {
-                match s {
-                    ast::Stmt::Decl(ast::Decl::Class(c)) => c.class.visit_with(&mut others),
-                    s => s.visit_with(&mut others),
-                }
-            }
-            if others.found {
+            if is_value(&out, name, &with[name]) {
                 let class = &classes.iter().find(|c| *c.ident.sym == **name).expect("it is one of them").class;
                 let params = match (takes(class), &class.super_class) {
                     _ if has_rest(class) => None,
                     (None, None) => Some(0),
                     (n, _) => n,
                 };
-                if own.iter().any(|n| n.contains(TYPED)) || bind(&mut out, name, &with[name], params).is_none() {
+                let typed = if own.iter().any(|n| n.contains(TYPED)) {
+                    let mut all = tops.clone();
+                    all.extend(classes.iter().map(|c| (c.ident.sym.to_string(), (*c.class).clone())));
+                    // What is on the class itself is not on the function.
+                    let on_class = class.body.iter().any(|m| matches!(m, ast::ClassMember::Method(ast::ClassMethod { is_static: true, .. }) | ast::ClassMember::ClassProp(ast::ClassProp { is_static: true, .. })));
+                    let mut own = (**class).clone();
+                    if let Some(t) = &mut own.type_params {
+                        t.params.retain(|p| own_type(class, p));
+                    }
+                    match super::ctors::params(&all, &own) {
+                        Some(p) if !on_class => Some(p),
+                        _ => return Needs::new(),
+                    }
+                } else {
+                    None
+                };
+                let maker = maker(class.span.lo.0);
+                if bind(&mut out, name, &with[name], params, typed, own.contains(&maker).then_some(&*maker)).is_none() {
                     return Needs::new();
                 }
             }

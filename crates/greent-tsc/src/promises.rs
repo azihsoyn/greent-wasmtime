@@ -77,12 +77,25 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether class `c` or one above it declares method `name`, also a
+    /// generic one.
+    fn method_of_class(&self, c: usize, name: &str) -> bool {
+        let mut at = Some(c);
+        while let Some(c) = at {
+            if self.classes[c].decl.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if !m.is_static && m.key.as_ident().is_some_and(|k| &*k.sym == name))) {
+                return true;
+            }
+            at = self.classes[c].parent;
+        }
+        false
+    }
+
     /// Whether a `ty` is an object with a `then` that is no promise.
     fn thenable(&self, ty: Ty) -> bool {
         match ty {
             // A dictionary may have one, in a program that has any.
             Ty::Obj(_) if self.record_value(ty).is_some() => self.fns.contains_key("__thenable"),
-            Ty::Obj(k) => self.promise_item(ty).is_none() && (self.classes[k].methods.contains_key("then") || self.field(k, "then").is_some()),
+            Ty::Obj(k) => self.promise_item(ty).is_none() && (self.classes[k].methods.contains_key("then") || self.classes[k].object.is_none() && self.method_of_class(k, "then") || self.field(k, "then").is_some()),
             Ty::Union(u) => self.members(u).into_iter().any(|m| self.thenable(m)),
             _ => false,
         }

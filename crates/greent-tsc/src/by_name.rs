@@ -92,6 +92,67 @@ impl Visit for Texts {
     }
 }
 
+thread_local! {
+    /// Whether methods are not looked up, and whether some were.
+    static METHODS: (std::cell::Cell<bool>, std::cell::Cell<bool>) = const { (std::cell::Cell::new(false), std::cell::Cell::new(false)) };
+}
+
+/// Sets whether TypeScript goes without the look-up of methods by name. Gives
+/// whether there was one since the last call.
+pub(super) fn without_methods(without: bool) -> bool {
+    METHODS.with(|m| {
+        m.0.set(without);
+        m.1.replace(false)
+    })
+}
+
+/// Whether the library's `__methodNamed` is needed in TypeScript.
+pub(super) fn finds_methods(body: &[ast::ModuleItem]) -> bool {
+    METHODS.with(|m| {
+        let finds = !m.0.get() && reads_any(body);
+        m.1.set(m.1.get() || finds);
+        finds
+    })
+}
+
+/// Whether TypeScript reads `x[k]` of an `x: any`, with a key that is only
+/// known as it runs: `(this as any)["on" + name]`.
+fn reads_any(body: &[ast::ModuleItem]) -> bool {
+    fn is_any(t: &ast::TsType) -> bool {
+        matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword)
+    }
+    #[derive(Default)]
+    struct Reads {
+        /// The names that are declared as `any`, and those whose elements
+        /// are read.
+        any: HashSet<String>,
+        of: HashSet<String>,
+        found: bool,
+    }
+    impl Visit for Reads {
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            if i.type_ann.as_ref().is_some_and(|t| is_any(&t.type_ann)) {
+                self.any.insert(i.id.sym.to_string());
+            }
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            m.visit_children_with(self);
+            let ast::MemberProp::Computed(k) = &m.prop else { return };
+            if matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Unary(_)) {
+                return;
+            }
+            match super::strip(&m.obj) {
+                ast::Expr::TsAs(a) => self.found |= is_any(&a.type_ann),
+                ast::Expr::Ident(i) => drop(self.of.insert(i.sym.to_string())),
+                _ => {}
+            }
+        }
+    }
+    let mut r = Reads::default();
+    body.iter().for_each(|i| i.visit_with(&mut r));
+    r.found || !r.any.is_disjoint(&r.of)
+}
+
 const MATH: [&str; 35] = [
     "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2",
     "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
@@ -241,6 +302,45 @@ fn iterator_of(m: &ast::MemberExpr) -> Option<&ast::Expr> {
         _ => false,
     };
     is.then_some(&*m.obj)
+}
+
+/// Whether a file of TypeScript looks for `Symbol.iterator` in something,
+/// which may be an array or a string behind an `any`, or keeps that name in a
+/// variable.
+pub(super) fn asks_iterators(body: &[ast::ModuleItem]) -> bool {
+    struct Asks(bool);
+    impl Visit for Asks {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.0 |= iterator_of(m).is_some();
+            m.visit_children_with(self);
+        }
+        fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+            self.0 |= b.op == ast::BinaryOp::In && is_iterator(&b.left);
+            b.visit_children_with(self);
+        }
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            self.0 |= d.init.as_deref().is_some_and(names_iterator);
+            d.visit_children_with(self);
+        }
+        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+            self.0 |= r.arg.as_deref().is_some_and(names_iterator);
+            r.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= c.args.iter().any(|a| names_iterator(&a.expr));
+            c.visit_children_with(self);
+        }
+    }
+    fn names_iterator(e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Cond(c) => names_iterator(&c.cons) || names_iterator(&c.alt),
+            ast::Expr::Bin(b) => names_iterator(&b.left) || names_iterator(&b.right),
+            e => is_iterator(e),
+        }
+    }
+    let mut asks = Asks(false);
+    body.iter().for_each(|i| i.visit_with(&mut asks));
+    asks.0
 }
 
 /// `own`, which is `x[Symbol.iterator]`, or the one of an array or string.

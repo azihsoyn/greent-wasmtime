@@ -303,6 +303,26 @@ impl<'a> Compiler<'a> {
     /// Makes an `Iterable` or `Iterator`, whichever `want` is, of the value
     /// on the stack if it is something else that can be iterated.
     pub(super) fn to_iteration(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
+        // What is `null` stays that.
+        let null = !self.in_javascript && !func.name.starts_with("__") && matches!((want, got), (Ty::Obj(_), Ty::Obj(_) | Ty::Arr(_))) && self.iteration(want).is_some() && !self.assignable(want, got);
+        if !null {
+            return self.to_iteration_of(func, span, want, got);
+        }
+        let x = func.temp(got);
+        let before = std::mem::take(&mut func.code);
+        func.emit(&format!("local.get {x}"));
+        let made = self.to_iteration_of(func, span, want, got);
+        let code = std::mem::replace(&mut func.code, before);
+        let made = made?;
+        if let Some(t) = made {
+            func.emit(&format!("local.tee {x}\nref.is_null\nif (result {})\nref.null none\nelse", self.wt(t)));
+            func.code.push_str(&code);
+            func.emit("end");
+        }
+        Ok(made)
+    }
+
+    fn to_iteration_of(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<Option<Ty>> {
         // An `Iterable<T> | T[]` of an `Iterable<T>` (`asked.rs`).
         if let (Ty::Union(u), Some((false, item)), true) = (want, self.iteration(got), self.generics.contains_key("__original")) {
             let all = self.members(u);
@@ -321,13 +341,53 @@ impl<'a> Compiler<'a> {
                 return Ok(Some(want));
             }
         }
+        // `number[] | Set<number> | null` as an `Iterable<any> | null`: only those
+        // that can be iterated become something else.
+        if let (Ty::Union(w), Ty::Union(g), false) = (want, got, self.in_javascript || want == got || self.is_unknown(want) || self.is_unknown(got)) {
+            let wants = self.members(w);
+            let to = wants.iter().find_map(|m| self.iteration(*m).filter(|i| !i.0).map(|i| (*m, i.1)));
+            if let Some((to, item)) = to {
+                let given = |m: Ty| match m {
+                    Ty::Arr(k) => Some(self.elem(k)),
+                    Ty::Str => Some(Ty::Str),
+                    m => self.iterated(m),
+                };
+                let all = self.members(g);
+                let as_is = |m: Ty| wants.contains(&m) || self.in_union(w, m) && !matches!(m, Ty::Obj(c) if self.iteration(m).is_some() || self.classes[c].object.is_none() && self.iterated(m).is_some());
+                let from: Vec<Ty> = all.iter().copied().filter(|m| !as_is(*m) && given(*m).is_some_and(|own| self.assignable(item, own))).collect();
+                let others: Vec<Ty> = all.iter().copied().filter(|m| !from.contains(m)).collect();
+                let rest = if others.is_empty() { Ty::Null } else { self.union_of(others) };
+                if !from.is_empty() && !all.contains(&to) && self.assignable(want, rest) {
+                    let x = func.temp(got);
+                    func.emit(&format!("local.set {x}"));
+                    for m in &from {
+                        func.emit(&format!("local.get {x}"));
+                        self.test_any(func, &[*m]);
+                        func.emit(&format!("if (result {})\nlocal.get {x}", self.wt(want)));
+                        self.from_union(func, *m);
+                        let made = self.to_iteration(func, span, to, *m)?.unwrap_or(*m);
+                        self.coerce(func, span, want, made)?;
+                        func.emit("else");
+                    }
+                    func.emit(&format!("local.get {x}"));
+                    if !matches!(rest, Ty::Union(_)) {
+                        self.from_union(func, rest);
+                    }
+                    self.coerce(func, span, want, rest)?;
+                    from.iter().for_each(|_| func.emit("end"));
+                    return Ok(Some(want));
+                }
+            }
+        }
         // The other way: whichever of them it is.
-        if let (Ty::Union(u), Some((false, _)), true) = (got, self.iteration(want), self.generics.contains_key("__original")) {
+        if let (Ty::Union(u), Some((false, item))) = (got, self.iteration(want)) {
             let all = self.members(u);
-            if !self.in_javascript && !func.name.starts_with("__") && all.contains(&want) && all.iter().all(|m| *m == want || matches!(m, Ty::Arr(_)) || self.is_typed(*m)) {
+            if !self.in_javascript && !func.name.starts_with("__") && all.iter().all(|m| *m == want || matches!(m, Ty::Arr(_)) || self.is_typed(*m) || self.iteration(*m).is_some_and(|i| !i.0 && self.assignable(item, i.1))) {
                 let x = func.temp(got);
                 func.emit(&format!("local.set {x}"));
-                let others: Vec<Ty> = all.into_iter().filter(|m| *m != want).collect();
+                // An `Iterable<number> | number[]` as an `Iterable<unknown>`.
+                let last = if all.contains(&want) { want } else { all.iter().copied().find(|m| self.iteration(*m).is_some()).unwrap_or(all[0]) };
+                let others: Vec<Ty> = all.into_iter().filter(|m| *m != last).collect();
                 for m in &others {
                     func.emit(&format!("local.get {x}"));
                     self.test_any(func, &[*m]);
@@ -338,14 +398,20 @@ impl<'a> Compiler<'a> {
                     func.emit("else");
                 }
                 func.emit(&format!("local.get {x}"));
-                self.from_union(func, want);
+                self.from_union(func, last);
+                if last != want {
+                    let made = self.to_iteration(func, span, want, last)?.unwrap_or(last);
+                    self.coerce(func, span, want, made)?;
+                }
                 others.iter().for_each(|_| func.emit("end"));
                 return Ok(Some(want));
             }
         }
         // `AsyncIterable<T> | Iterable<T>`, for what is only the second.
         let want = match want {
-            Ty::Union(u) if !self.in_javascript && !matches!(got, Ty::Union(_)) && !self.assignable(want, got) => {
+            // An array for an `ArrayLike<any> | Iterable<any>` stays one.
+            Ty::Union(u) if !self.in_javascript && matches!(got, Ty::Arr(_)) && self.members(u).iter().any(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) => return Ok(None),
+            Ty::Union(u) if !self.in_javascript && !matches!(got, Ty::Union(_)) && !self.takes_iterable(u, got) => {
                 match self.members(u).into_iter().find(|m| self.iteration(*m).is_some()) {
                     Some(m) => m,
                     None => return Ok(None),
@@ -404,6 +470,15 @@ impl<'a> Compiler<'a> {
         let r = self.library_of(func, span, name, vec![ident(&it, span)], &[item]);
         func.scopes.pop();
         r.map(Some)
+    }
+
+    /// Whether a member of the union `u` is what `got` is. An object type
+    /// without fields, as an interface that only has a `[Symbol.observable]`,
+    /// would take anything.
+    fn takes_iterable(&self, u: usize, got: Ty) -> bool {
+        let empty = |m: &Ty| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.classes[*c].fields.is_empty() && self.record_value(*m).is_none());
+        let given = matches!(got, Ty::Obj(c) if self.classes[c].object.is_none()) && self.iterated(got).is_some();
+        self.in_union(u, got) && !(given && self.members(u).iter().all(|m| *m == Ty::Null || empty(m) || !self.assignable(*m, got)))
     }
 
     /// `T` of an `AsyncIterable<T>`.

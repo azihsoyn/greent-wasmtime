@@ -795,7 +795,7 @@ struct Makers(std::collections::HashMap<String, ast::Expr>);
 /// The `new Map()` in `() => new Map()`.
 fn maker(e: &ast::Expr) -> Option<&ast::Expr> {
     let ast::Expr::Arrow(a) = strip(e) else { return None };
-    let ast::BlockStmtOrExpr::Expr(made) = &*a.body else { return None };
+    let ast::ArrowFunctionBody::Expr(made) = &*a.body else { return None };
     let ast::Expr::New(n) = strip(made) else { return None };
     let bare = a.params.is_empty() && !a.is_async && a.return_type.is_none() && n.type_args.is_none() && n.args.as_ref().is_none_or(|a| a.is_empty());
     let known = matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set"));
@@ -895,6 +895,186 @@ impl VisitMut for OwnTypes {
     }
 }
 
+/// `const add = (x: object) => { Object.defineProperties(x, { ... }) }`, and
+/// `const c: Omit<Context, "signal"> = { ... }; add(c); return c as Context;`:
+/// the literal has these properties from the start.
+struct Defined;
+
+/// A property that such a function defines: its name, and its value or getter.
+type Defines = Vec<(ast::PropName, Result<ast::Expr, ast::Expr>)>;
+
+/// The name and the properties of such a function. They must be enumerable.
+fn defines(s: &ast::Stmt) -> Option<(String, Defines)> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Arrow(a) = strip(init) else { return None };
+    let ([ast::Pat::Ident(x)], ast::ArrowFunctionBody::FunctionBody(b), false) = (&a.params[..], &*a.body, a.is_async) else { return None };
+    let [ast::Stmt::Expr(ast::ExprStmt { expr, .. })] = &b.stmts[..] else { return None };
+    let ast::Expr::Call(c) = strip(expr) else { return None };
+    let [to, of] = &c.args[..] else { return None };
+    let all = super::is_member(&c.callee, "Object", "defineProperties") && matches!(strip(&to.expr), ast::Expr::Ident(i) if i.sym == x.id.sym);
+    let ast::Expr::Object(o) = strip(&of.expr) else { return None };
+    if !all || v.kind != ast::VarDeclKind::Const || o.props.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(kv) = &**p else { return None };
+        let ast::Expr::Object(about) = strip(&kv.value) else { return None };
+        let part = |name: &str| {
+            about.props.iter().find_map(|p| match p {
+                ast::PropOrSpread::Prop(p) => match &**p {
+                    ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Ident(k) if &*k.sym == name) => Some(&*kv.value),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let listed = matches!(part("enumerable"), Some(ast::Expr::Lit(ast::Lit::Bool(b))) if b.value);
+        let value = match (part("value"), part("get")) {
+            (Some(v), None) => Ok(v.clone()),
+            (None, Some(g @ ast::Expr::Arrow(_))) => Err(g.clone()),
+            _ => return None,
+        };
+        if !listed || about.props.len() != 2 {
+            return None;
+        }
+        let mut read = Names::default();
+        kv.visit_with(&mut read);
+        if read.0.contains(&*x.id.sym) {
+            return None;
+        }
+        out.push((kv.key.clone(), value));
+    }
+    Some((name.id.sym.to_string(), out))
+}
+
+/// Puts the properties into the literals.
+struct Defining<'d>(&'d str, &'d Defines);
+
+impl VisitMut for Defining<'_> {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        all.visit_mut_children_with(self);
+        let mut at = 0;
+        while at + 2 < all.len() {
+            if let Some(made) = self.joined(&all[at..at + 3]) {
+                all.splice(at..at + 3, made);
+            }
+            at += 1;
+        }
+    }
+}
+
+impl Defining<'_> {
+    fn joined(&self, three: &[ast::Stmt]) -> Option<Vec<ast::Stmt>> {
+        let [ast::Stmt::Decl(ast::Decl::Var(v)), ast::Stmt::Expr(call), ast::Stmt::Return(ret)] = three else { return None };
+        let [ast::VarDeclarator { name: ast::Pat::Ident(x), init: Some(init), .. }] = &v.decls[..] else { return None };
+        let is = |e: &ast::Expr, name: &str| matches!(strip(e), ast::Expr::Ident(i) if *i.sym == *name);
+        let ast::Expr::Object(o) = strip(init) else { return None };
+        let ast::Expr::Call(c) = strip(&call.expr) else { return None };
+        let ast::Expr::TsAs(cast) = strip(ret.arg.as_deref()?) else { return None };
+        let calls = matches!(&c.callee, ast::Callee::Expr(f) if is(f, self.0)) && matches!(&c.args[..], [a] if is(&a.expr, &x.id.sym));
+        if !calls || !is(&cast.expr, &x.id.sym) {
+            return None;
+        }
+        let (span, mut o, mut out) = (o.span, o.clone(), Vec::new());
+        for (i, (key, value)) in self.1.iter().enumerate() {
+            let prop = match value {
+                Ok(v) => ast::Prop::KeyValue(ast::KeyValueProp { key: key.clone(), value: Box::new(v.clone()) }),
+                // The function stays outside: its `this` is that of the code
+                // around it.
+                Err(get) => {
+                    let name = format!("{}$get{i}", self.0);
+                    let id = ast::BindingIdent::from(ast::Ident::new_no_ctxt(name.as_str().into(), span));
+                    let decl = ast::VarDeclarator { span, name: ast::Pat::Ident(id), init: Some(Box::new(get.clone())), definite: false };
+                    out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() }))));
+                    let read = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(&name, span))), ..Default::default() };
+                    let give = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Call(read))) });
+                    ast::Prop::Getter(ast::GetterProp { span, key: key.clone(), function: Box::new(ast::Function { span, body: Some(ast::FunctionBody { span, stmts: vec![give], ..Default::default() }), ..Default::default() }) })
+                }
+            };
+            o.props.push(ast::PropOrSpread::Prop(Box::new(prop)));
+        }
+        let made = ast::TsAsExpr { expr: Box::new(ast::Expr::Object(o)), ..cast.clone() };
+        out.push(ast::Stmt::Return(ast::ReturnStmt { span: ret.span, arg: Some(Box::new(ast::Expr::TsAs(made))) }));
+        Some(out)
+    }
+}
+
+impl VisitMut for Defined {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        let mut at = 0;
+        while at < all.len() {
+            if let Some((name, props)) = defines(&all[at]) {
+                let mut bound = Bound::default();
+                all.visit_with(&mut bound);
+                if bound.0.iter().filter(|b| **b == name).count() == 1 {
+                    all[at + 1..].iter_mut().for_each(|s| s.visit_mut_with(&mut Defining(&name, &props)));
+                    let mut used = Names::default();
+                    all[at + 1..].iter().for_each(|s| s.visit_with(&mut used));
+                    if !used.0.contains(&name) {
+                        all.remove(at);
+                        continue;
+                    }
+                }
+            }
+            at += 1;
+        }
+        all.visit_mut_children_with(self);
+    }
+}
+
+/// `Object.defineProperties(x, ...)` of an `x: object` or `x: T`, any object at
+/// all, only throws yet: packages have it where they seldom come.
+#[derive(Default)]
+struct DefinesOnAny(Vec<HashSet<String>>);
+
+impl VisitMut for DefinesOnAny {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let types: HashSet<&str> = f.type_params.iter().flat_map(|t| t.params.iter().map(|p| &*p.name.sym)).collect();
+        let any = |t: &ast::TsType| match super::strip_ts(t) {
+            ast::TsType::TsKeywordType(k) => k.kind == ast::TsKeywordTypeKind::TsObjectKeyword,
+            ast::TsType::TsTypeRef(r) => matches!(&r.type_name, ast::TsEntityName::Ident(i) if types.contains(&*i.sym)),
+            _ => false,
+        };
+        let params = f.params.iter().filter_map(|p| match &p.pat {
+            ast::Pat::Ident(b) if b.type_ann.as_ref().is_some_and(|t| any(&t.type_ann)) => Some(b.id.sym.to_string()),
+            _ => None,
+        });
+        let params = params.collect();
+        self.0.push(params);
+        f.visit_mut_children_with(self);
+        self.0.pop();
+    }
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let on = super::is_member(&c.callee, "Object", "defineProperties") && matches!(&c.args[..], [x, _] if matches!(strip(&x.expr), ast::Expr::Ident(i) if self.0.last().is_some_and(|p| p.contains(&*i.sym))));
+        if on {
+            c.callee = ast::Callee::Expr(Box::new(ident("__definesOf", c.span)));
+            c.args.truncate(1);
+        }
+    }
+}
+
+/// `result: Result = undefined!` of a class is `result!: Result`.
+struct LaterFields;
+
+impl VisitMut for LaterFields {
+    fn visit_mut_class_member(&mut self, m: &mut ast::ClassMember) {
+        m.visit_mut_children_with(self);
+        let (value, definite, typed) = match m {
+            ast::ClassMember::ClassProp(p) => (&mut p.value, &mut p.definite, p.type_ann.is_some()),
+            ast::ClassMember::PrivateProp(p) => (&mut p.value, &mut p.definite, p.type_ann.is_some()),
+            _ => return,
+        };
+        let later = matches!(value.as_deref().map(strip), Some(ast::Expr::TsNonNull(n)) if matches!(strip(&n.expr), ast::Expr::Ident(i) if &*i.sym == "undefined"));
+        if later && typed {
+            (*value, *definite) = (None, true);
+        }
+    }
+}
+
 /// `Object.getOwnPropertySymbols(x)`
 struct Symbols;
 
@@ -913,14 +1093,355 @@ impl VisitMut for Symbols {
     }
 }
 
-pub(super) fn rewrite(m: &mut ast::Module) {
+/// `Maybe<{}>`: a `{}` is also a number or a string.
+struct Something;
+
+impl VisitMut for Something {
+    fn visit_mut_ts_type_param_instantiation(&mut self, p: &mut ast::TsTypeParamInstantiation) {
+        p.visit_mut_children_with(self);
+        for t in &mut p.params {
+            if let ast::TsType::TsTypeLit(ast::TsTypeLit { span, members }) = &**t {
+                if members.is_empty() {
+                    **t = ast::TsType::TsKeywordType(ast::TsKeywordType { span: *span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
+                }
+            }
+        }
+    }
+    // `<T extends {}>`
+    fn visit_mut_ts_type_param(&mut self, p: &mut ast::TsTypeParam) {
+        p.visit_mut_children_with(self);
+        if let Some(ast::TsType::TsTypeLit(l)) = p.constraint.as_deref() {
+            if l.members.is_empty() {
+                p.constraint = Some(Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: l.span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword })));
+            }
+        }
+    }
+    fn visit_mut_ts_type_ref(&mut self, r: &mut ast::TsTypeRef) {
+        // `Partial<{}>` and the like ask for its members.
+        let utility = matches!(&r.type_name, ast::TsEntityName::Ident(i) if matches!(&*i.sym, "Partial" | "Required" | "Readonly" | "Pick" | "Omit" | "Record" | "NonNullable" | "Exclude" | "Extract"));
+        match &mut r.type_params {
+            Some(p) if utility => p.visit_mut_children_with(self),
+            p => p.visit_mut_with(self),
+        }
+    }
+}
+
+/// The declaration in `i`, exported or not.
+fn declaration(i: &mut ast::ModuleItem) -> Option<&mut ast::Decl> {
+    match i {
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => Some(d),
+        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => Some(&mut e.decl),
+        _ => None,
+    }
+}
+
+/// How often each name is used, as a type or a value.
+#[derive(Default)]
+struct Named {
+    types: HashMap<String, usize>,
+    values: HashSet<String>,
+}
+
+impl Visit for Named {
+    fn visit_ts_entity_name(&mut self, n: &ast::TsEntityName) {
+        if let ast::TsEntityName::Ident(i) = n {
+            *self.types.entry(i.sym.to_string()).or_default() += 1;
+        }
+        n.visit_children_with(self);
+    }
+    fn visit_ts_expr_with_type_args(&mut self, e: &ast::TsExprWithTypeArgs) {
+        if let ast::Expr::Ident(i) = &*e.expr {
+            *self.types.entry(i.sym.to_string()).or_default() += 1;
+        }
+        e.type_args.visit_with(self);
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Ident(i) = e {
+            self.values.insert(i.sym.to_string());
+        }
+        e.visit_children_with(self);
+    }
+}
+
+/// `export const Maybe: MaybeConstructor = Impl as MaybeConstructor;` of a
+/// class `Impl` and an interface with its `new (...)` and static methods: the
+/// class by another name. `declare class Tagged { private readonly [tag]: "a" }`,
+/// which only types name, is an interface.
+fn constructors(m: &mut ast::Module) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    // `declare const tag: unique symbol; interface I<T> { [tag]: T }`: no
+    // object has such a field.
+    let mut tags = HashSet::new();
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::Var(v) = d {
+            let unique = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::Unique);
+            let names = v.decls.iter().filter(|_| v.declare).filter_map(|d| d.name.as_ident()).filter(|b| b.type_ann.as_ref().is_some_and(|t| unique(&t.type_ann)));
+            tags.extend(names.map(|b| b.id.sym.to_string()));
+        }
+    }
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::TsInterface(i) = d {
+            i.body.body.retain(|m| !matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.computed && p.key.as_ident().is_some_and(|k| tags.contains(&*k.sym))));
+        }
+    }
+    let mut named = Named::default();
+    m.visit_with(&mut named);
+    let (mut classes, mut makers) = (HashSet::new(), HashSet::new());
+    for d in m.body.iter_mut().filter_map(declaration) {
+        match d {
+            ast::Decl::Class(c) if !c.declare => {
+                classes.insert(c.ident.sym.to_string());
+                // `declare readonly [tag]: T;` is only there for the types.
+                c.class.body.retain(|m| !matches!(m, ast::ClassMember::ClassProp(p) if p.declare && !p.is_static && p.key.is_computed()));
+            }
+            ast::Decl::TsInterface(i) if i.extends.is_empty() => {
+                let made = i.body.body.len() > 1 && i.body.body.iter().any(|m| m.is_ts_construct_signature_decl());
+                // `{ ok: typeof Impl.ok }`
+                let member = |m: &ast::TsTypeElement| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsTypeQuery(q) if matches!(&q.expr_name, ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::TsQualifiedName(_))))));
+                if made || !i.body.body.is_empty() && i.body.body.iter().all(member) {
+                    makers.insert(i.id.sym.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut done: HashMap<String, usize> = HashMap::new();
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::Class(c) = d {
+            let fields = c.class.super_class.is_none() && c.class.type_params.is_none() && c.class.body.iter().all(|m| matches!(m, ast::ClassMember::ClassProp(p) if !p.is_static));
+            if !c.declare || !fields || named.values.contains(&*c.ident.sym) {
+                continue;
+            }
+            let member = |m: &ast::ClassMember| {
+                let ast::ClassMember::ClassProp(p) = m else { return None };
+                let ast::PropName::Ident(k) = &p.key else { return None };
+                let key = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(k.sym.clone(), k.span)));
+                Some(ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { span: p.span, readonly: p.readonly, key, computed: false, optional: p.is_optional, type_ann: p.type_ann.clone() }))
+            };
+            let body = ast::TsInterfaceBody { span: c.class.span, body: c.class.body.iter().filter_map(member).collect() };
+            *d = ast::Decl::TsInterface(Box::new(ast::TsInterfaceDecl { span: c.class.span, id: c.ident.clone(), declare: false, type_params: None, extends: Vec::new(), body }));
+            continue;
+        }
+        let ast::Decl::Var(v) = d else { continue };
+        for d in v.decls.iter_mut().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (ast::Pat::Ident(name), Some(init)) = (&mut d.name, &mut d.init) else { continue };
+            let maker = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if makers.contains(&*i.sym)).then(|| t.as_ts_type_ref().and_then(|r| r.type_name.as_ident()).map(|i| i.sym.to_string())).flatten();
+            let ann = name.type_ann.as_ref().and_then(|t| maker(&t.type_ann));
+            let (cast, class) = match strip(init) {
+                ast::Expr::TsAs(a) => (maker(&a.type_ann), strip(&a.expr)),
+                e => (None, e),
+            };
+            let Some(class) = class.as_ident().filter(|c| classes.contains(&*c.sym) && (ann.is_some() || cast.is_some())).cloned() else { continue };
+            ann.into_iter().chain(cast).for_each(|i| *done.entry(i).or_default() += 1);
+            name.type_ann = None;
+            names.push((name.id.sym.to_string(), class.sym.to_string()));
+            *init = Box::new(ast::Expr::Ident(class));
+        }
+    }
+    // Nothing else names the interface: what it has is not looked at.
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::TsInterface(i) = d {
+            if done.get(&*i.id.sym).is_some_and(|n| named.types.get(&*i.id.sym) == Some(n)) {
+                i.type_params = None;
+                i.body.body.clear();
+            }
+        }
+    }
+    names
+}
+
+/// The names that `m` declares, in any scope, and how often.
+#[derive(Default)]
+struct Declares(HashMap<String, usize>);
+
+impl Declares {
+    fn add(&mut self, i: &ast::Ident) {
+        *self.0.entry(i.sym.to_string()).or_default() += 1;
+    }
+}
+
+impl Visit for Declares {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.add(&i.id);
+        i.visit_children_with(self);
+    }
+    fn visit_ts_type_param(&mut self, p: &ast::TsTypeParam) {
+        self.add(&p.name);
+        p.visit_children_with(self);
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.add(&p.key.id);
+        p.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.add(&f.ident);
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.add(&c.ident);
+        c.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        f.ident.iter().for_each(|i| self.add(i));
+        f.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        c.ident.iter().for_each(|i| self.add(i));
+        c.visit_children_with(self);
+    }
+    fn visit_import_decl(&mut self, d: &ast::ImportDecl) {
+        d.specifiers.iter().for_each(|s| self.add(s.local()));
+    }
+}
+
+/// Whether `t` is the type `name<A, B>` for one of `names`, with just the
+/// parameters `own`, or a union of such types.
+fn is_one_of(t: &ast::TsType, own: &[String], names: &HashSet<String>) -> bool {
+    match t {
+        ast::TsType::TsParenthesizedType(p) => is_one_of(&p.type_ann, own, names),
+        ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().all(|t| is_one_of(t, own, names)),
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params, .. }) => {
+            let given: Vec<_> = type_params.iter().flat_map(|p| &p.params).collect();
+            let same = |(t, n): (&&Box<ast::TsType>, &String)| matches!(&***t, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if &*i.sym == n);
+            names.contains(&*i.sym) && given.len() == own.len() && given.iter().zip(own).all(same)
+        }
+        _ => false,
+    }
+}
+
+fn param_names(p: &Option<Box<ast::TsTypeParamDecl>>) -> Vec<String> {
+    p.iter().flat_map(|p| &p.params).map(|p| p.name.sym.to_string()).collect()
+}
+
+/// A class that the file only shows by another name, `export const M = C;`,
+/// has that name, also where `type M<T>` is no more than `C<T>`. Gives each
+/// new name with the one in the source.
+fn shown_as(m: &mut ast::Module, names: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut declares = Declares::default();
+    m.visit_with(&mut declares);
+    let mut done: Vec<(String, String)> = Vec::new();
+    for (new, old) in names {
+        let once = |n: &String| declares.0.get(n) == Some(&1);
+        let exported = m.body.iter().any(|i| match i {
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => matches!(&e.decl, ast::Decl::Class(c) if *c.ident.sym == *old),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(e)) => e.src.is_none() && e.specifiers.iter().any(|s| matches!(s, ast::ExportSpecifier::Named(n) if n.orig.atom().as_str() == old)),
+            _ => false,
+        });
+        let is_const = |d: &ast::Decl| matches!(d, ast::Decl::Var(v) if v.decls.len() == 1 && matches!(&v.decls[0].name, ast::Pat::Ident(b) if *b.id.sym == *new));
+        if exported || !once(&new) || !once(&old) || done.iter().any(|(_, o)| *o == old) || !m.body.iter_mut().filter_map(declaration).any(|d| is_const(d)) {
+            continue;
+        }
+        // The types that are the class with the same parameters.
+        let mut same = HashSet::from([old.clone()]);
+        let mut fits = true;
+        for _ in 0..3 {
+            for d in m.body.iter_mut().filter_map(declaration) {
+                match d {
+                    ast::Decl::TsTypeAlias(a) => {
+                        let is = is_one_of(&a.type_ann, &param_names(&a.type_params), &same);
+                        fits &= *a.id.sym != *new || is || same.len() == 1;
+                        if is {
+                            same.insert(a.id.sym.to_string());
+                        }
+                    }
+                    ast::Decl::TsInterface(i) => fits &= *i.id.sym != *new,
+                    _ => {}
+                }
+            }
+        }
+        let typed = m.body.iter_mut().filter_map(declaration).any(|d| matches!(d, ast::Decl::TsTypeAlias(a) if *a.id.sym == *new));
+        if !fits || typed && !same.contains(&new) {
+            continue;
+        }
+        let shows = m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) if is_const(&e.decl)));
+        m.body.retain_mut(|i| !declaration(i).is_some_and(|d| is_const(d) || matches!(d, ast::Decl::TsTypeAlias(a) if *a.id.sym == *new)));
+        m.visit_mut_with(&mut super::nested::Global(&old, &new));
+        for i in &mut m.body {
+            if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d @ ast::Decl::Class(_))) = i {
+                if shows && d.as_class().is_some_and(|c| *c.ident.sym == *new) {
+                    let (span, decl) = (swc_common::Spanned::span(d), d.clone());
+                    *i = ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { span, decl }));
+                }
+            }
+        }
+        done.push((new, old));
+    }
+    done
+}
+
+/// `interface Ok<T> extends Omit<Impl<T>, "error"> { isOk: true; ... }` of a
+/// class `Impl` that has every member which the interface names: what a cast
+/// of an `Impl` gives, so it is the class. `Ok<T> | Err<T>` is one type then.
+fn faces(m: &mut ast::Module) {
+    let mut classes: HashMap<String, HashSet<String>> = HashMap::new();
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::Class(c) = d {
+            let name = |m: &ast::ClassMember| match m {
+                ast::ClassMember::Method(m) if !m.is_static => m.key.as_ident().map(|k| k.sym.to_string()),
+                ast::ClassMember::ClassProp(p) if !p.is_static => p.key.as_ident().map(|k| k.sym.to_string()),
+                _ => None,
+            };
+            if !c.declare {
+                classes.insert(c.ident.sym.to_string(), c.class.body.iter().filter_map(name).collect());
+            }
+        }
+    }
+    // `Omit<C, "a">` as `C`
+    let omits = |e: &ast::TsExprWithTypeArgs| {
+        let of = e.type_args.as_ref().filter(|_| e.expr.as_ident().is_some_and(|n| &*n.sym == "Omit"))?;
+        matches!(&of.params[..], [_, _]).then(|| of.params[0].clone())
+    };
+    let class_of = |t: &ast::TsType| match t {
+        ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(c), .. }) => Some(c.sym.to_string()),
+        _ => None,
+    };
+    let mut shown = HashSet::new();
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::TsInterface(i) = d {
+            shown.extend(i.extends.iter().filter_map(omits).filter_map(|t| class_of(&t)));
+        }
+    }
+    for d in m.body.iter_mut().filter_map(declaration) {
+        let ast::Decl::TsInterface(i) = d else { continue };
+        let [e] = &i.extends[..] else { continue };
+        // Beside such an interface, one that `extends Impl<T>`.
+        let whole = || {
+            let c = e.expr.as_ident().filter(|c| shown.contains(&*c.sym))?;
+            Some(Box::new(ast::TsType::TsTypeRef(ast::TsTypeRef { span: e.span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: e.type_args.clone() })))
+        };
+        let Some(of) = omits(e).or_else(whole) else { continue };
+        let Some(c) = class_of(&of) else { continue };
+        let Some(has) = classes.get(&c) else { continue };
+        let named = |m: &ast::TsTypeElement| {
+            let key = match m {
+                ast::TsTypeElement::TsPropertySignature(p) => &p.key,
+                ast::TsTypeElement::TsMethodSignature(m) => &m.key,
+                _ => return false,
+            };
+            key.as_ident().is_some_and(|k| has.contains(&*k.sym))
+        };
+        if i.body.body.iter().all(named) {
+            let (id, type_params, type_ann) = (i.id.clone(), i.type_params.clone(), of);
+            *d = ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span: i.span, declare: false, id, type_params, type_ann }));
+        }
+    }
+}
+
+pub(super) fn rewrite(m: &mut ast::Module) -> Vec<(String, String)> {
+    m.visit_mut_with(&mut Something);
+    let names = constructors(m);
+    faces(m);
+    let names = shown_as(m, names);
     m.visit_mut_with(&mut Symbols);
     m.visit_mut_with(&mut Maps);
     let mut makers = Makers::of(m);
     if !makers.0.is_empty() {
         m.visit_mut_with(&mut makers);
     }
+    m.visit_mut_with(&mut LaterFields);
     m.visit_mut_with(&mut OwnTypes);
+    m.visit_mut_with(&mut Defined);
+    m.visit_mut_with(&mut DefinesOnAny::default());
     m.visit_mut_with(&mut SureTargets);
     m.visit_mut_with(&mut Ends);
     m.visit_mut_with(&mut Gathered);
@@ -940,4 +1461,5 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         m.visit_mut_with(&mut Only(name.clone()));
     }
     m.visit_mut_with(&mut found);
+    names
 }

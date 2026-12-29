@@ -453,7 +453,16 @@ impl<'a> Compiler<'a> {
                 r => r?,
             }
         }
-        (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
+        for id in 0..self.classes.len() {
+            if let Err(e) = self.check_implements(id) {
+                if !self.unlearned.get() {
+                    return Err(e);
+                }
+                // What its fields have is learned where the class is made.
+                self.postponed.get_or_insert(e);
+            }
+        }
+        Ok(())
     }
 
     /// Whether field `name` of the parent of class `id` is one that it only
@@ -682,6 +691,12 @@ impl<'a> Compiler<'a> {
                 }
                 ast::ClassMember::Empty(_) => {}
                 m => return self.err(m.span(), "this class member is not supported yet"),
+            }
+        }
+        // `o.x = 1` through an interface with an `x?: number`.
+        for (name, key) in self.spec.more_fields.get(&self.classes[id].name).cloned().unwrap_or_default() {
+            if !fields.iter().any(|f| f.0 == name) && !methods.contains_key(&name) {
+                fields.push((name, self.key_ty(&key)));
             }
         }
         let c = &mut self.classes[id];
@@ -969,7 +984,15 @@ impl<'a> Compiler<'a> {
                 unreachable!()
             };
             for (method, env) in self.method_versions(id, &key.sym) {
-                self.infer_method(id, &method)?;
+                if let Err(e) = self.infer_method(id, &method) {
+                    if self.in_javascript || !self.unlearned.get() {
+                        return Err(e);
+                    }
+                    // What its fields have is learned where the class is made.
+                    self.postponed.get_or_insert(e);
+                    self.skipped += 1;
+                    continue;
+                }
                 self.type_env.borrow_mut().push(env);
                 let sig = self.classes[id].methods[&method].0.clone();
                 let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);
@@ -1003,6 +1026,16 @@ impl<'a> Compiler<'a> {
 
     /// The initializers of the fields the class declares.
     fn field_inits(&mut self, func: &mut Func, id: usize) -> R<()> {
+        // They do not see the constructor's parameters.
+        let plain = |n: &String| !self.in_javascript && !func.name.starts_with("__") && !n.contains('%');
+        let hidden: Vec<_> = func.scopes[0].iter().filter(|(n, _)| plain(n)).map(|(n, b)| (n.clone(), b.clone())).collect();
+        hidden.iter().for_each(|(n, _)| _ = func.scopes[0].remove(n));
+        let done = self.field_values(func, id);
+        func.scopes[0].extend(hidden);
+        done
+    }
+
+    fn field_values(&mut self, func: &mut Func, id: usize) -> R<()> {
         let class = self.classes[id].decl;
         for m in &class.body {
             let ast::ClassMember::ClassProp(p) = m else {
@@ -1040,9 +1073,28 @@ impl<'a> Compiler<'a> {
                 "`super(...)` must be called once, in the constructor",
             );
         }
+        // `super(it)` of a `Map` or `Set`, which take anything to iterate.
+        let mut args = c.args.clone();
+        let of_library = self.classes[p].shown.starts_with("Map<") || self.classes[p].shown.starts_with("Set<");
+        if let (true, false, [a]) = (of_library, self.in_javascript, &mut args[..]) {
+            if a.spread.is_none() && !matches!(super::strip(&a.expr), ast::Expr::Array(_)) {
+                let ty = self.type_aside(func, &a.expr)?;
+                let one = self.non_nullish(ty);
+                if !matches!(one, Ty::Arr(_)) && !ty.nullish() {
+                    let span = a.span();
+                    let mut from = a.expr.clone();
+                    // It can be `null`.
+                    if one != ty || matches!(ty, Ty::Obj(_)) {
+                        let right = Box::new(ast::Expr::Array(ast::ArrayLit { span, elems: Vec::new() }));
+                        from = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: from, right }));
+                    }
+                    *a.expr = ast::Expr::Array(ast::ArrayLit { span, elems: vec![Some(ast::ExprOrSpread { spread: Some(span), expr: from })] });
+                }
+            }
+        }
         func.emit("local.get $this");
         let key = format!("{}.constructor", self.classes[self.ctor_owner(p)].name);
-        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone(), self.classes[p].ctor_rest, key)?;
+        self.args(func, c.span, &args, &self.classes[p].ctor.clone(), self.classes[p].ctor_rest, key)?;
         func.emit(&format!("call $ctor_{}", self.classes[p].name));
         self.field_inits(func, id)?;
         func.inits_done = true;
@@ -1313,6 +1365,18 @@ impl<'a> Compiler<'a> {
                 return Ok(h);
             }
         }
+        // `at = given as Clock` where both can be `undefined`: it stays that.
+        if let (Some(h), ast::Expr::TsAs(a), false) = (hint, super::strip(e), self.in_javascript || func.name.starts_with("__")) {
+            if self.takes_undefined(h) && !self.is_unknown(h) && matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                let got = self.type_aside(func, &a.expr).ok().filter(|t| matches!(t, Ty::Union(u) if self.in_union(*u, Ty::Undef)) && !self.is_unknown(*t));
+                let to = self.ty(&a.type_ann).ok().filter(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && self.assignable(h, *t));
+                if let (Some(_), Some(to)) = (got, to) {
+                    let want = self.union_of(vec![to, Ty::Undef]);
+                    let got = self.expr(func, &a.expr)?;
+                    return self.cast(func, a.span, want, got);
+                }
+            }
+        }
         // `(r.next(), { kind: "hr" })`
         if let (Some(_), ast::Expr::Seq(s), false) = (hint, super::strip(e), self.in_javascript) {
             let (last, rest) = s.exprs.split_last().expect("a sequence has expressions");
@@ -1561,7 +1625,13 @@ impl<'a> Compiler<'a> {
                 // of several arrays, the one that can hold the elements.
                 if fit.len() > 1 && matches!(fit[0], Ty::Fn(_) | Ty::Arr(_)) && !self.in_javascript {
                     let mut best = 0;
+                    // `[x]` with an `x: any` is an `any[]` and not a `number[]`.
+                    let loose = fit.iter().position(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k))));
+                    let loose = loose.filter(|i| self.aside_hint(func, e, None).is_ok_and(|(t, _)| t == fit[*i]));
                     for (i, m) in fit.iter().enumerate() {
+                        if loose.is_some_and(|l| l != i) {
+                            continue;
+                        }
                         if matches!(self.aside_hint(func, e, Some(*m)), Ok((t, _)) if self.assignable(*m, t)) {
                             best = i;
                             break;
@@ -1571,7 +1641,9 @@ impl<'a> Compiler<'a> {
                 }
                 // `[["a", 1]]` for an `Iterable<[string, number]> | undefined`
                 let items = |m: &Ty| !self.in_javascript && matches!(super::strip(e), ast::Expr::Array(_)) && self.iterated(*m).is_some_and(|item| !self.is_unknown(item));
-                let list = if fit.is_empty() { self.members(u).into_iter().find(items) } else { None };
+                // An `Iterable<any>` takes any.
+                let takes_any = self.members(u).iter().any(|m| self.iteration(*m).is_some_and(|i| !i.0 && self.is_unknown(i.1)));
+                let list = if fit.is_empty() && !takes_any { self.members(u).into_iter().find(items) } else { None };
                 fit.first().copied().or(list).or(hint.filter(|h| any && self.is_unknown(*h)))
             }
             // `object` says nothing of what is in it.
@@ -2373,7 +2445,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.element_or(func, k, &v, &i, Missing::Lost))
             }
             // Past the end of an array that can hold `undefined`, too.
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::Mark | Missing::Lost | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
                 let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
@@ -2479,6 +2551,15 @@ impl<'a> Compiler<'a> {
                     let all = self.members(u);
                     self.each_member(func, m.span, obj, all, |this, func, one, _| this.expr(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(one), ..m.clone() })))
                 }
+                // Without type arguments, not all that TypeScript knows is known.
+                None if self.erases()
+                    && self.members(u).iter().any(|t| t.nullish())
+                    && self.members(u).iter().any(|t| matches!(t, Ty::Obj(c) if self.classes[*c].generic.as_ref().is_some_and(|g| g.1.iter().any(|a| self.is_unknown(*a))))) =>
+                {
+                    let rest = self.non_nullish(obj);
+                    self.from_union(func, rest);
+                    self.with_value(func, m.span, rest, |this, func, x| this.expr(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })))
+                }
                 None if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
                 None => self.err(m.span, format!("this property of {} is not supported yet", self.tn(obj))),
             },
@@ -2506,7 +2587,15 @@ impl<'a> Compiler<'a> {
                     this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(one), ..m.clone() }), missing)
                 })
             }
+            // `x[i]` of a `[number, string] | []`.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c))) => {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                self.any_member(func, m.span, &m.prop, unknown)
+            }
             (Ty::Union(u), ast::MemberProp::Computed(_)) if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
+            // `x[key]` of one of several objects: what is there can be anything.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && Self::dynamic_key(m) && self.members(u).iter().all(|t| matches!(t, Ty::Undef | Ty::Null) || matches!(t, Ty::Obj(c) if !self.is_tuple(*c))) => self.any_member(func, m.span, &m.prop, obj),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
             // One that the program gave it.
@@ -3181,7 +3270,12 @@ local.set $x
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
-        let all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
+        let mut all = self.method_overloads(self.classes[cid].methods[&name].1, &name);
+        if c.span.is_dummy() && func.name.starts_with("dm_") {
+            // The call of a method of an `any` (`dynamic.rs`) has converted the
+            // arguments for the method itself.
+            all.clear();
+        }
         let (want, wants) = if all.is_empty() {
             (None, Vec::new())
         } else {
@@ -3420,7 +3514,10 @@ local.set $x
     pub(super) fn place_set(&mut self, func: &mut Func, p: &Place, ty: Ty, keep: bool) {
         let (op, var) = match p {
             Place::Var(v) => return self.set(func, v, keep),
-            Place::Field { set, .. } => (set.clone(), None::<()>),
+            Place::Field { set, class, idx, .. } => {
+                self.give_field(func, *class, *idx);
+                (set.clone(), None::<()>)
+            }
             Place::Elem { ty, .. } => (format!("array.set ${ty}"), None),
         };
         let _ = var;
