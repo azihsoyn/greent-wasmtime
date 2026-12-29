@@ -54,13 +54,11 @@ jobs:
           git submodule update --init --depth 1 vendor/wasmtime-src
           T="$RUNNER_TEMP"
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
-          cp "$T/lto/release/greent" "$T/b-main"
-          git apply ../exp/serve-quiet.patch
+          git apply ../exp/serve-lens.patch
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-new"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
-          ls -l "$T/b-main"
+          ls -l "$T/b-new"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
           # Wasmtime's own release profile, from the commit greent is based on.
@@ -83,7 +81,7 @@ jobs:
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
           N="env GREENT_X_SPIN"
-          ROUNDS=9 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-main serve" "again=$T/b-main serve" "quiet=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/tail.py "$T/spin.wasm" "main=env GREENT_X_DUMP=1 $T/b-new serve" "fair3=env GREENT_X_DUMP=1 GREENT_X_FAIR_US=3000 $T/b-new serve" "iothread=env GREENT_X_DUMP=1 GREENT_SERVE_WORKER_IO=false $T/b-new serve" "tokio=env GREENT_SERVE_EXECUTOR=tokio $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'

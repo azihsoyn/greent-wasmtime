@@ -1,0 +1,136 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index 18c8c423..c1498110 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -1215,6 +1215,14 @@ impl Executor {
+         rang
+     }
+ 
++    /// Prototype: injector, preempted, local queues, long.
++    pub fn lens(&self) -> String {
++        let s = &*self.shared;
++        let l: Vec<_> = s.stealers.iter().map(|x| x.len()).collect();
++        let long = s.io.get().map_or(0, |io| io.long.load(Ordering::Relaxed) as u64);
++        format!("inj {} pre {} local {l:?} long {long}", s.injector.len(), s.preempted.len())
++    }
++
+     /// For a ticker: has the I/O thread wait if nobody has since the last tick.
+     pub fn io_tick(&self) {
+         let Some(io) = self.shared.io.get() else { return };
+@@ -1483,6 +1491,16 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
+ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let runnext = &exec.runnext[ctx.id];
++    // Prototype: a preempted task at least every GREENT_X_FAIR_US.
++    if fair_us() != 0 && !exec.preempted.is_empty() {
++        let now = exec.epoch.elapsed().as_micros() as u64;
++        if now - LAST.get() >= fair_us() {
++            LAST.set(now);
++            if let Some(t) = take_preempted(ctx) {
++                return Some(t);
++            }
++        }
++    }
+     if tick % FAIRNESS_INTERVAL == 0 {
+         if let Some(t) = take_preempted(ctx) {
+             return Some(t);
+@@ -1530,6 +1548,14 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     t
+ }
+ 
++thread_local!(static LAST: Cell<u64> = const { Cell::new(0) });
++
++fn fair_us() -> u64 {
++    static F: std::sync::LazyLock<u64> =
++        std::sync::LazyLock::new(|| std::env::var("GREENT_X_FAIR_US").map_or(0, |v| v.parse().unwrap()));
++    *F
++}
++
+ fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let t = steal_preempted(exec)?;
+diff --git a/src/serve.rs b/src/serve.rs
+index c972d683..5ddb55ea 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -390,6 +390,11 @@ impl Recent {
+     }
+ }
+ 
++// Prototype counters.
++static IN_REQ: AtomicU64 = AtomicU64::new(0);
++static IN_SLOT: AtomicU64 = AtomicU64::new(0);
++static IN_INST: AtomicU64 = AtomicU64::new(0);
++
+ struct Server {
+     spawner: Spawner,
+     lengths: Option<Arc<Lengths>>,
+@@ -454,10 +459,14 @@ impl HandlerState for Server {
+     type WorkerState = Worker;
+ 
+     async fn instantiate(&self) -> wasmtime::Result<Instance<Host, Expiration, Worker>> {
++        IN_SLOT.fetch_add(1, Ordering::Relaxed);
+         let slot = self.instances.clone().acquire_owned().await?;
++        IN_SLOT.fetch_sub(1, Ordering::Relaxed);
++        IN_INST.fetch_add(1, Ordering::Relaxed);
+         let instance_id = self.next_instance.fetch_add(1, Ordering::Relaxed);
+         let mut store = self.new_store(instance_id)?;
+         let proxy = self.pre.instantiate_async(&mut store).await?;
++        IN_INST.fetch_sub(1, Ordering::Relaxed);
+         let request = self.args.timeout.unwrap_or(Duration::MAX);
+         Ok(Instance {
+             store,
+@@ -686,7 +695,7 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+     let (runtime, spawner) = if greent_executor {
+         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+         let io = runtime.handle().clone();
+-        let exec = Executor::new(std::thread::available_parallelism()?.get(), None);
++        let exec = Executor::new(std::env::var("GREENT_X_WORKERS").map_or(std::thread::available_parallelism()?.get(), |v| v.parse().unwrap()), None);
+         if let Some(lengths) = lengths.clone() {
+             exec.preempt_for_wakes(PREEMPT_AFTER);
+             if worker_io {
+@@ -702,12 +711,21 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
+                 let mut recent = Recent::default();
+                 let mut slices = Default::default();
+                 let mut quiet = 0;
++                let dump = std::env::var_os("GREENT_X_DUMP").is_some();
+                 loop {
+                     exec.next_tick(YIELD_EVERY, &mut quiet);
+                     ticks += 1;
+                     exec.io_tick();
+                     exec.tick();
+                     let slice = recent.slice(&lengths);
++                    if dump && ticks % 100 == 0 {
++                        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
++                        eprintln!(
++                            "LENS {ticks} slice {slice} {} req {} slotwait {} inst {} done {:?}",
++                            exec.lens(), g(&IN_REQ), g(&IN_SLOT), g(&IN_INST),
++                            [&lengths.short, &lengths.even, &lengths.long].map(g)
++                        );
++                    }
+                     match check_every {
+                         Some(n) if ticks % n == 0 => exec.preempt_all(),
+                         _ => exec.preempt_long_running(&mut slices, slice),
+@@ -816,6 +834,7 @@ async fn serve(
+                 async move {
+                     let server = handler.state();
+                     let _request = server.requests.acquire().await.expect("never closed");
++                    IN_REQ.fetch_add(1, Ordering::Relaxed);
+                     let mut req = req.map(|body| body.map_err(Into::into).boxed_unsync());
+                     // Repeating a name on the command line gives several values.
+                     for (name, _) in &server.args.headers {
+@@ -824,10 +843,12 @@ async fn serve(
+                     for (name, value) in &server.args.headers {
+                         req.headers_mut().append(name.clone(), value.clone());
+                     }
+-                    Ok::<_, std::convert::Infallible>(match handler.handle((), req).await {
++                    let r = match handler.handle((), req).await {
+                         Ok(response) => response,
+                         Err(e) => error_response(e),
+-                    })
++                    };
++                    IN_REQ.fetch_sub(1, Ordering::Relaxed);
++                    Ok::<_, std::convert::Infallible>(r)
+                 }
+             });
+             let builder = auto::Builder::new(executor);
