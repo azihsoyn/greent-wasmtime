@@ -5,8 +5,8 @@
 //!   If the waker keeps running instead, an idle worker steals it after
 //!   `runnext::RUNNEXT_GRACE` (Go's `runqsteal` with `stealRunNextG`).
 //! - Tasks woken alongside it go to the local queue, which thieves also leave
-//!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there), unless
-//!   `steal_at_once` is set.
+//!   alone for `LOCAL_QUEUE_GRACE` (Go does not wait there).
+//!   `steal_early` shortens the first wait and drops the second.
 //! - A preempted task goes to its own global queue, which workers look at
 //!   after their own queues and the global one (and first every
 //!   `FAIRNESS_INTERVAL` ticks), so a task that I/O or another task woke runs
@@ -51,7 +51,7 @@ use std::thread::Thread;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::idle::{self, Idle};
-use crate::runnext::RunNext;
+use crate::runnext::{RUNNEXT_GRACE, RUNNEXT_GRACE_EARLY, RunNext};
 use crate::saved_stack::SavedStack;
 use crate::sync::spin_for;
 use crate::task_state::{TaskState, Woken};
@@ -234,8 +234,8 @@ struct Shared {
     /// A preempted task runs at least this long (ns) before a task that a
     /// thread outside the workers wakes stops it; `u64::MAX` for never.
     prompt_after: AtomicU64,
-    /// Set by `steal_at_once`.
-    no_grace: AtomicBool,
+    /// Set by `steal_early`.
+    early: AtomicBool,
     epoch: Instant,
     io: std::sync::OnceLock<Io>,
     #[cfg(target_os = "linux")]
@@ -1075,7 +1075,7 @@ impl Executor {
             deferred: AtomicBool::new(false),
             batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             prompt_after: AtomicU64::new(u64::MAX),
-            no_grace: AtomicBool::new(false),
+            early: AtomicBool::new(false),
             epoch: Instant::now(),
             io: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
@@ -1145,10 +1145,11 @@ impl Executor {
     }
 
     /// Lets thieves take tasks from another worker's local queue without the
-    /// `LOCAL_QUEUE_GRACE`: for tasks that do not wait for each other, such as
-    /// requests, waiting only delays them and costs CPU time.
-    pub fn steal_at_once(&self) {
-        self.shared.no_grace.store(true, Ordering::Relaxed);
+    /// `LOCAL_QUEUE_GRACE`, and the one it runs next after a shorter wait: for
+    /// tasks that do not wait for each other, such as requests, waiting only
+    /// delays them and costs CPU time.
+    pub fn steal_early(&self) {
+        self.shared.early.store(true, Ordering::Relaxed);
     }
 
     /// Has idle workers wait for I/O through `block_on`, so the task it wakes
@@ -1557,16 +1558,17 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
         return None;
     }
     let n = exec.stealers.len();
-    let grace = !exec.no_grace.load(Ordering::Relaxed);
+    let early = exec.early.load(Ordering::Relaxed);
+    let next_grace = if early { RUNNEXT_GRACE_EARLY } else { RUNNEXT_GRACE };
     let t = (1..n)
         .find_map(|i| {
             let victim = &exec.stealers[(ctx.id + i) % n];
-            if victim.is_empty() || (grace && spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty())) {
+            if victim.is_empty() || (!early && spin_for(LOCAL_QUEUE_GRACE, || victim.is_empty())) {
                 return None;
             }
             steal_into(ctx, |l| victim.steal_batch_and_pop(l))
         })
-        .or_else(|| (1..n).find_map(|i| exec.runnext[(ctx.id + i) % n].steal()));
+        .or_else(|| (1..n).find_map(|i| exec.runnext[(ctx.id + i) % n].steal(next_grace)));
     if t.is_some() {
         inc(&exec.stats[ctx.id].steals);
     }

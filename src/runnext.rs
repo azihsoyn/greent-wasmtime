@@ -1,5 +1,5 @@
 //! A worker's `runnext` slot: the task it runs next, which other workers may
-//! steal once it has sat there for `RUNNEXT_GRACE` (Go's `runqsteal` with
+//! steal once it has sat there for a while (Go's `runqsteal` with
 //! `stealRunNextG`). Each task goes out of the slot exactly once, through
 //! `take` or `steal`.
 
@@ -10,6 +10,9 @@ use crate::sync::{Arc, AtomicPtr, Ordering, spin_for};
 /// How long a thief leaves a running worker's `runnext` task alone, so that a
 /// waker about to park can still run it on its own core (Go waits 3 us too).
 pub const RUNNEXT_GRACE: Duration = Duration::from_micros(3);
+/// The same with `Executor::steal_early`. With no wait at all, `greent serve`
+/// got slower with four connections on a Xeon 6973P.
+pub const RUNNEXT_GRACE_EARLY: Duration = Duration::from_micros(1);
 
 /// Holds an `Arc<T>` turned into a raw pointer. Only the owning worker puts a
 /// task in; any worker may take it out.
@@ -36,10 +39,10 @@ impl<T> RunNext<T> {
         self.0.load(Ordering::Relaxed).is_null()
     }
 
-    /// Takes the task if it is still in the slot after `RUNNEXT_GRACE`.
-    pub fn steal(&self) -> Option<Arc<T>> {
+    /// Takes the task if it is still in the slot after `grace`.
+    pub fn steal(&self, grace: Duration) -> Option<Arc<T>> {
         let seen = self.0.load(Ordering::Acquire);
-        if seen.is_null() || spin_for(RUNNEXT_GRACE, || self.0.load(Ordering::Relaxed) != seen) {
+        if seen.is_null() || spin_for(grace, || self.0.load(Ordering::Relaxed) != seen) {
             return None;
         }
         let won = self.0.compare_exchange(seen, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
