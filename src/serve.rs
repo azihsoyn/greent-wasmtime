@@ -701,8 +701,9 @@ pub fn run(bytes: &[u8], args: ServeArgs) -> wasmtime::Result<()> {
                 let mut ticks: u128 = 0;
                 let mut recent = Recent::default();
                 let mut slices = Default::default();
+                let mut quiet = 0;
                 loop {
-                    std::thread::sleep(YIELD_EVERY);
+                    exec.next_tick(YIELD_EVERY, &mut quiet);
                     ticks += 1;
                     exec.io_tick();
                     exec.tick();

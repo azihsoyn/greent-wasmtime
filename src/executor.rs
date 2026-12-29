@@ -229,6 +229,8 @@ struct Shared {
     prompt_after: AtomicU64,
     epoch: Instant,
     io: std::sync::OnceLock<Io>,
+    #[cfg(target_os = "linux")]
+    alarm: std::sync::OnceLock<Alarm>,
 }
 
 /// Runs a future on the calling thread and handles I/O while it is pending.
@@ -315,6 +317,73 @@ impl Io {
         self.want.store(true, Ordering::Release);
         if let Some(t) = self.thread.get() {
             t.unpark();
+        }
+    }
+}
+
+/// The ticker's alarm clock while it has nothing to do (`Executor::next_tick`):
+/// a worker that starts a task moves the alarm ahead, so it rings only once a
+/// task runs for a tick. Every tick would disturb the only busy worker, which
+/// with one connection cost up to a third of the requests.
+#[cfg(target_os = "linux")]
+struct Alarm {
+    timer: std::os::fd::OwnedFd,
+    /// Whether the ticker waits for the alarm.
+    on: AtomicBool,
+    /// When a worker last moved it, in ns since `Shared::epoch`.
+    moved: AtomicU64,
+    period: AtomicU64,
+}
+
+/// Ticks in a row with nothing to do before the ticker waits for the alarm.
+#[cfg(target_os = "linux")]
+const QUIET_TICKS: u32 = 16;
+
+#[cfg(target_os = "linux")]
+impl Alarm {
+    fn new() -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain syscall; the descriptor it returns has no other owner.
+        let timer = unsafe {
+            let fd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+            (fd >= 0).then(|| std::os::fd::OwnedFd::from_raw_fd(fd))
+        }?;
+        Some(Self { timer, on: AtomicBool::new(false), moved: AtomicU64::new(0), period: AtomicU64::new(0) })
+    }
+
+    /// Has the alarm ring `ns` from now instead of when it would have.
+    fn set(&self, ns: u64) {
+        use std::os::fd::AsRawFd;
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let at = libc::timespec { tv_sec: (ns / 1_000_000_000) as _, tv_nsec: (ns % 1_000_000_000) as _ };
+        let spec = libc::itimerspec { it_interval: zero, it_value: at };
+        // SAFETY: `timer` is open and `spec` outlives the call.
+        unsafe { libc::timerfd_settime(self.timer.as_raw_fd(), 0, &spec, std::ptr::null_mut()) };
+    }
+
+    /// Waits until the alarm rings; false on an error.
+    fn wait(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut n = 0u64;
+        // SAFETY: reads 8 bytes into `n`.
+        unsafe { libc::read(self.timer.as_raw_fd(), (&raw mut n).cast(), 8) == 8 }
+    }
+
+    /// A worker is about to run a task. A syscall only every quarter period.
+    fn task_starts(&self, exec: &Shared) {
+        if !self.on.load(Ordering::Relaxed) {
+            return;
+        }
+        // With others awake the short tasks of one must not hide another's
+        // long one: the alarm rings, and the ticks go on.
+        if exec.idle.busy() > 1 {
+            return;
+        }
+        let now = exec.epoch.elapsed().as_nanos() as u64;
+        let period = self.period.load(Ordering::Relaxed);
+        if now.saturating_sub(self.moved.load(Ordering::Relaxed)) >= period / 4 {
+            self.moved.store(now, Ordering::Relaxed);
+            self.set(period);
         }
     }
 }
@@ -988,6 +1057,8 @@ impl Executor {
             prompt_after: AtomicU64::new(u64::MAX),
             epoch: Instant::now(),
             io: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            alarm: std::sync::OnceLock::new(),
         });
         let waiting = Mutex::new(Some(Waiting { locals, compact_every, on_start }));
         Arc::new(Self { shared, started: AtomicBool::new(false), waiting })
@@ -1102,6 +1173,46 @@ impl Executor {
         });
         let thread = thread.expect("spawn the I/O thread").thread().clone();
         let _ = self.shared.io.get().expect("set above").thread.set(thread);
+    }
+
+    /// For the ticker of an executor with `drive_io`, in place of sleeping for
+    /// `period`: waits longer while at most one worker is awake and runs only
+    /// tasks shorter than that. `quiet` is the ticker's, 0 at first.
+    pub fn next_tick(&self, period: Duration, quiet: &mut u32) {
+        #[cfg(target_os = "linux")]
+        if self.wait_for_alarm(period, quiet) {
+            return;
+        }
+        let _ = quiet;
+        std::thread::sleep(period);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_alarm(&self, period: Duration, quiet: &mut u32) -> bool {
+        let s = &*self.shared;
+        let Some(io) = s.io.get() else { return false };
+        let calm = s.idle.busy() <= 1
+            && io.long.load(Ordering::Relaxed) == 0
+            && s.injector.is_empty()
+            && s.preempted.is_empty();
+        *quiet = if calm { quiet.saturating_add(1) } else { 0 };
+        if *quiet < QUIET_TICKS {
+            return false;
+        }
+        if s.alarm.get().is_none() {
+            let Some(alarm) = Alarm::new() else { return false };
+            let _ = s.alarm.set(alarm);
+        }
+        let alarm = s.alarm.get().expect("set above");
+        let period = period.as_nanos() as u64;
+        alarm.period.store(period, Ordering::Relaxed);
+        // Also with every worker asleep: longer waits then let x86 CPUs sleep
+        // more deeply, and the next request took up to 0.07 ms longer.
+        alarm.set(period);
+        alarm.on.store(true, Ordering::Relaxed);
+        let rang = alarm.wait();
+        alarm.on.store(false, Ordering::Relaxed);
+        rang
     }
 
     /// For a ticker: has the I/O thread wait if nobody has since the last tick.
@@ -1491,6 +1602,10 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
         ) else {
             break;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(alarm) = exec.alarm.get() {
+            alarm.task_starts(&exec);
+        }
         run_task(&ctx, t);
     }
     exec.live_workers.fetch_sub(1, Ordering::SeqCst);
@@ -1593,8 +1708,9 @@ mod tests {
         let ticker = std::thread::spawn({
             let (ex, stop) = (ex.clone(), stop.clone());
             move || {
+                let mut quiet = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1));
+                    ex.next_tick(Duration::from_millis(1), &mut quiet);
                     ex.io_tick();
                     ex.tick();
                 }
@@ -1627,6 +1743,20 @@ mod tests {
                 let last = rx.recv_timeout(Duration::from_secs(60)).expect("a task was not woken");
                 assert_eq!(last, (2000 % 256) as u8);
             }
+        }
+        // A task that blocks its worker, with the ticker waiting for longer
+        // than a tick: another worker still runs the one it queued.
+        for idle in [0, 50, 250] {
+            std::thread::sleep(Duration::from_millis(idle));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (done, blocked) = std::sync::mpsc::channel::<()>();
+            let ex2 = ex.clone();
+            ex.spawn(async move {
+                ex2.spawn(async move { tx.send(()).unwrap() });
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            });
+            rx.recv_timeout(Duration::from_secs(2)).expect("the ticker did not notice a long task");
+            drop(done);
         }
         stop.store(true, Ordering::Relaxed);
         ticker.join().unwrap();
