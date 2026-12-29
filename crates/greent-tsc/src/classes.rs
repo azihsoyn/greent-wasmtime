@@ -446,7 +446,7 @@ impl<'a> Compiler<'a> {
             let depth = self.type_env.borrow().len();
             match self.declare_members(id) {
                 // `f!: typeof x`: the other classes help to find the type.
-                Err(e) if !self.used_early.borrow().is_empty() => {
+                Err(e) if self.asks_early() => {
                     self.type_env.borrow_mut().truncate(depth);
                     self.late_error.get_or_insert(e);
                 }
@@ -596,7 +596,7 @@ impl<'a> Compiler<'a> {
                     }
                     let mut sig = match self.signature(&m.function) {
                         // `typeof x`, as for functions (`lib.rs`).
-                        Err(e) if !self.used_early.borrow().is_empty() => {
+                        Err(e) if self.asks_early() => {
                             self.late_error.get_or_insert(e);
                             continue;
                         }
@@ -662,7 +662,16 @@ impl<'a> Compiler<'a> {
                             return self
                                 .err(c.span, "parameter properties are not supported yet");
                         };
-                        match self.binding(&p.pat)? {
+                        let bound = match self.binding(&p.pat) {
+                            // As for methods.
+                            Err(e) if self.asks_early() => {
+                                self.late_error.get_or_insert(e);
+                                ctor.push(self.unknown());
+                                continue;
+                            }
+                            bound => bound?,
+                        };
+                        match bound {
                             (_, Some(ty)) if !matches!(ty, Ty::Void | Ty::Null) => {
                                 ctor.push(ty)
                             }
@@ -1211,6 +1220,9 @@ impl<'a> Compiler<'a> {
                 return self.expr_hint(func, &ast::Expr::Arrow(arrow), hint);
             }
         }
+        if let Some(ty) = self.reads_fields(func, e, hint)? {
+            return Ok(ty);
+        }
         if let Some(made) = self.typed_class(func, e, hint) {
             return self.expr_hint(func, &made, hint);
         }
@@ -1249,7 +1261,7 @@ impl<'a> Compiler<'a> {
         }
         let r = self.expr_hint_in(func, e, hint);
         let r = match (r, hint) {
-            (Ok(got @ Ty::Arr(_)), Some(want)) => self.fresh_as(func, e, false, want, got),
+            (Ok(got @ (Ty::Arr(_) | Ty::Obj(_))), Some(want)) if got != want => self.fresh_as(func, e, false, want, got),
             (r, _) => r,
         };
         self.in_javascript = before;
@@ -2233,6 +2245,15 @@ impl<'a> Compiler<'a> {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
             return self.any_member(func, m.span, &m.prop, unknown);
+        }
+        // `x[k as keyof T]`, where `T` turns out to be an array and `k` text.
+        if let (Ty::Arr(_), ast::MemberProp::Computed(c)) = (obj, &m.prop) {
+            if let ast::Expr::TsAs(a) = super::strip(&c.expr) {
+                let key = matches!(super::strip_ts(&a.type_ann), ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf);
+                if key && !matches!(self.type_aside(func, &a.expr)?, Ty::Int | Ty::Num) {
+                    return self.any_element(func, m.span, &a.expr, obj);
+                }
+            }
         }
         if let (true, ast::MemberProp::Computed(c)) = (self.is_big_typed(obj), &m.prop) {
             return self.big_item(func, m.span, obj, &c.expr, missing);

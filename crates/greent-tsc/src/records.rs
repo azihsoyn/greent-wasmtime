@@ -2321,11 +2321,13 @@ impl<'a> Compiler<'a> {
         let fields = self.members_of(c, t.span)?;
         let mut picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         // What a getter gives.
-        let gives = |n: &String| self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret);
+        let gives = |n: &String| match self.in_javascript {
+            true => self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret),
+            false => self.type_of_method(c, &format!("get.{}", &n[1..])),
+        };
         picked.extend(names.iter().filter_map(gives));
         // A method of a class.
-        let method = |n: &String| self.classes[c].methods.get(&n[1..]).filter(|m| !m.0.infer && !self.in_javascript).map(|m| self.fn_type(m.0.clone()));
-        picked.extend(names.iter().filter_map(method));
+        picked.extend(names.iter().filter_map(|n| self.type_of_method(c, &n[1..])));
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
         }

@@ -993,6 +993,23 @@ impl<'a> Compiler<'a> {
                 *found = each;
                 return Ok(true);
             }
+            // `Tag<unknown, infer V>` of an alias that depends on what is given.
+            ast::TsType::TsConditionalType(t) if infers(want) => {
+                if infers(&t.check_type) || infers(&t.extends_type) {
+                    return Ok(false);
+                }
+                let (of, names) = (self.ty(&t.check_type)?, self.literals(&t.check_type, 0));
+                let yes = self.extends(of, &names, &t.extends_type, &mut Found::default())?;
+                return self.extends(ty, literals, if yes { &t.true_type } else { &t.false_type }, found);
+            }
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsIntersectionType(all)) if infers(want) => {
+                for t in &all.types {
+                    if !self.extends(ty, literals, t, found)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
             // `{ required: true } | { default: unknown }`
             ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))
                 if matches!(ty, Ty::Obj(_)) && u.types.iter().all(|t| matches!(strip_ts(t), ast::TsType::TsTypeLit(_))) =>

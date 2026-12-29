@@ -255,7 +255,8 @@ impl<'a> Compiler<'a> {
                         ty = self.array(self.unknown());
                     }
                     // `...args: [...A]` of a program that takes `A` as any type
-                    if self.erases() && self.is_unknown(ty) {
+                    // or of one that was given no parameters.
+                    if self.erases() && (self.is_unknown(ty) || ty == Ty::Void) {
                         ty = self.array(self.unknown());
                     }
                     // `...args: [A, B]` are two parameters.
@@ -267,7 +268,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if !matches!(ty, Ty::Arr(_)) {
-                        return self.err(r.span, "a rest parameter must be an array");
+                        return self.err(r.span, format!("a rest parameter must be an array, not {}", self.tn(ty)));
                     }
                     params.push(ty);
                     continue;
@@ -460,7 +461,9 @@ impl<'a> Compiler<'a> {
                         }
                         let _ = write!(out, "local.get $a{}\n{}", i + own, self.given(*p, *t));
                     }
-                    None => out.push_str("global.get $undef\n"),
+                    None if self.takes_undefined(*t) || self.wt(*t) == "eqref" => _ = writeln!(out, "{}", self.undefined_of(*t)),
+                    // `(v as () => T)()` of a function that needs a number.
+                    None => out.push_str("unreachable\n"),
                 }
             }
             let _ = writeln!(out, "local.get $f\nstruct.get $CL 0\ncall_indirect $fns (type $FT{g})");

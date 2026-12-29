@@ -1651,6 +1651,7 @@ impl Joiner<'_> {
         if places.is_empty() {
             super::globals::generic_functions(&mut body);
             super::globals::argument_counts(&mut body);
+            super::globals::method_argument_counts(&mut body);
         }
         super::error_classes::rewrite(&mut body);
         super::heirs::wider_params(&mut body);

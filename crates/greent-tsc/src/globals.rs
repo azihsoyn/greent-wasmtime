@@ -887,12 +887,106 @@ pub(super) fn argument_counts(body: &mut Vec<ast::ModuleItem>) {
             continue;
         }
         let span = f.ident.span;
-        let number = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword });
-        let mut p = ast::BindingIdent::from(ast::Ident::new_no_ctxt(COUNT.into(), span));
-        p.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(number) }));
-        f.function.params.insert(0, ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Ident(p) });
+        f.function.params.insert(0, count_param(span));
         f.function.body.iter_mut().for_each(|b| b.visit_mut_children_with(&mut Counted));
     }
+}
+
+/// Where the names are in a program: all of the places, and those that are
+/// calls as `x.name(a, b)`.
+struct Members<'n> {
+    of: &'n HashSet<String>,
+    named: HashMap<String, usize>,
+    called: HashMap<String, usize>,
+}
+
+/// The name in `x.name(a, b)`.
+fn called_member(c: &ast::CallExpr) -> Option<&str> {
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    match &**f {
+        ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if c.args.iter().all(|a| a.spread.is_none()) => Some(&p.sym),
+        _ => None,
+    }
+}
+
+impl Members<'_> {
+    fn name(&mut self, n: &str) {
+        if self.of.contains(n) {
+            *self.named.entry(n.to_string()).or_default() += 1;
+        }
+    }
+}
+
+impl Visit for Members<'_> {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let Some(n) = called_member(c).filter(|n| self.of.contains(*n)) {
+            *self.called.entry(n.to_string()).or_default() += 1;
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_ident_name(&mut self, i: &ast::IdentName) {
+        self.name(&i.sym);
+    }
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.name(&i.sym);
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        self.name(&s.value.to_string_lossy());
+    }
+}
+
+struct TellMember<'n>(&'n HashSet<String>);
+
+impl VisitMut for TellMember<'_> {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        if called_member(c).is_some_and(|n| self.0.contains(n)) {
+            let count = ast::Number { span: c.span, value: c.args.len() as f64, raw: None };
+            c.args.insert(0, super::records::arg(ast::Expr::Lit(ast::Lit::Num(count))));
+        }
+    }
+    fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
+        m.visit_mut_children_with(self);
+        if !matches!(&m.key, ast::PropName::Ident(k) if self.0.contains(&*k.sym)) {
+            return;
+        }
+        m.function.params.insert(0, count_param(m.span));
+        m.function.body.iter_mut().for_each(|b| b.visit_mut_children_with(&mut Counted));
+    }
+}
+
+fn count_param(span: swc_common::Span) -> ast::Param {
+    let number = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword });
+    let mut p = ast::BindingIdent::from(ast::Ident::new_no_ctxt(COUNT.into(), span));
+    p.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(number) }));
+    ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Ident(p) }
+}
+
+/// `argument_counts` for methods whose name nothing else in the program has.
+pub(super) fn method_argument_counts(body: &mut Vec<ast::ModuleItem>) {
+    #[derive(Default)]
+    struct Find(HashSet<String>);
+    impl Visit for Find {
+        fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+            m.visit_children_with(self);
+            let ast::PropName::Ident(k) = &m.key else { return };
+            let mut uses = Arguments::default();
+            m.function.params.visit_with(&mut uses);
+            m.function.body.visit_with(&mut uses);
+            if m.kind == ast::MethodKind::Method && m.function.this_param.is_none() && uses.lengths > 0 && uses.lengths == uses.all {
+                self.0.insert(k.sym.to_string());
+            }
+        }
+    }
+    let mut found = Find::default();
+    body.iter().for_each(|i| i.visit_with(&mut found));
+    if found.0.is_empty() {
+        return;
+    }
+    let mut members = Members { of: &found.0, named: HashMap::new(), called: HashMap::new() };
+    body.iter().for_each(|i| i.visit_with(&mut members));
+    let own: HashSet<String> = found.0.iter().filter(|n| members.named.get(*n).copied() == Some(1 + members.called.get(*n).copied().unwrap_or(0))).cloned().collect();
+    body.iter_mut().for_each(|i| i.visit_mut_with(&mut TellMember(&own)));
 }
 
 /// `aliases` for a file of JavaScript before anything else looks at it.

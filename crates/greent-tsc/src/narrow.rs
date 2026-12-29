@@ -213,6 +213,10 @@ impl Func {
 /// After a key in `Func::never_true`: all numbers that it can be are 0.
 const ZERO: &str = " zero";
 
+/// After the key of a value of which a boolean can only be this one.
+const TRUE: &str = ".%true";
+const FALSE: &str = ".%false";
+
 /// Before a key in `Spec::widened`: only what is after the loop does not know it.
 const AFTER: &str = "%after ";
 
@@ -432,7 +436,7 @@ impl<'a> Compiler<'a> {
             return Vec::new();
         }
         let wide = |k: &String| self.spec.widened.contains(&(func.name.clone(), place, k.clone()));
-        let kept: State = entry.into_iter().filter(|(k, _)| !k.contains('.') && func.narrowed(k).is_none() && !wide(k)).collect();
+        let kept: State = entry.into_iter().filter(|(k, _)| !k.contains(['[', '%', WAS]) && func.narrowed(k).is_none() && !wide(k)).collect();
         func.narrow_to(kept.clone());
         kept
     }
@@ -503,6 +507,11 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
         let got = if got == Ty::Int { Ty::Num } else { got };
+        // What an `any` is, only the declared type says. In the last way, many
+        // things are `unknown` that TypeScript knows more of.
+        if !self.in_javascript && !self.erases() && self.is_unknown(got) && !self.is_unknown(ty) {
+            return;
+        }
         // An `any` stays one where its members could not be used otherwise,
         // e.g. those that the object's type does not have.
         let kept = self.is_unknown(ty)
@@ -613,6 +622,7 @@ impl<'a> Compiler<'a> {
             }
             // `x !== false`
             ast::Expr::Bin(b) if self.not_false(func, b, negate, so_far).is_some() => self.not_false(func, b, negate, so_far).into_iter().collect(),
+            ast::Expr::Bin(b) if self.other_boolean(func, b, negate, so_far).is_some() => self.other_boolean(func, b, negate, so_far).into_iter().collect(),
             ast::Expr::Bin(b) => {
                 // `typeof x === "name"`, `x === null` and `x instanceof C`.
                 let (x, keep): (&ast::Expr, Box<dyn Fn(Ty) -> bool>) = if let Some((arg, name, neg)) = typeof_test(b) {
@@ -671,20 +681,45 @@ impl<'a> Compiler<'a> {
                 let never_true = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&key));
                 let zero = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&format!("{key}{ZERO}")));
                 let only_false = !negate && self.known_path(func, so_far, x).is_some_and(|(_, t)| self.only_false(t));
+                let only = if negate { TRUE } else { FALSE };
+                let none = self.path_after(func, so_far, x).is_some_and(|(key, _)| known(func, so_far, &format!("{key}{only}")).is_some());
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
-                    Ty::Bool if never_true || only_false => false,
+                    Ty::Bool if never_true || only_false || none => false,
                     Ty::Num if zero => false,
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
                 let mut all: Vec<(String, Ty)> = self.kept(func, x, so_far, &keep).map(|(key, kept)| (key, self.union_of(kept))).into_iter().collect();
+                // Of a `number | boolean`, only `true` or only `false` is left.
+                if let Some((key, _)) = all.first().filter(|(_, t)| self.has_boolean(*t)) {
+                    all.push((format!("{key}{}", if negate { FALSE } else { TRUE }), Ty::Bool));
+                }
                 if !func.held.is_empty() {
                     all.extend(self.held_narrowings(func, x, negate, so_far));
                 }
                 all
             }
         }
+    }
+
+    fn has_boolean(&self, ty: Ty) -> bool {
+        !self.in_javascript && !self.is_unknown(ty) && matches!(ty, Ty::Union(u) if self.members(u).contains(&Ty::Bool))
+    }
+
+    /// After `x === true` is false: a boolean is `false`, and there is none if
+    /// it could only be `true`. The same for `x === false`.
+    fn other_boolean(&self, func: &Func, b: &ast::BinExpr, negate: bool, so_far: &[(String, Ty)]) -> Option<(String, Ty)> {
+        use ast::BinaryOp as B;
+        let differs = if negate { b.op == B::EqEqEq } else { b.op == B::NotEqEq };
+        let ast::Expr::Lit(ast::Lit::Bool(l)) = strip(&b.right) else { return None };
+        let (key, now) = self.known_path(func, so_far, &b.left).filter(|(_, t)| differs && self.has_boolean(*t))?;
+        let (this, other) = if l.value { (TRUE, FALSE) } else { (FALSE, TRUE) };
+        if known(func, so_far, &format!("{key}{this}")).is_none() {
+            return Some((format!("{key}{other}"), Ty::Bool));
+        }
+        let Ty::Union(u) = now else { return None };
+        Some((key, self.union_of(self.members(u).into_iter().filter(|m| *m != Ty::Bool).collect())))
     }
 
     /// `x` without its `false`, for a test that says that it is not.

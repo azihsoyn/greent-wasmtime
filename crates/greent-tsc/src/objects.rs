@@ -2496,7 +2496,9 @@ impl<'a> Compiler<'a> {
     fn missing_field(&mut self, func: &mut Func, span: Span, id: usize, idx: usize) -> R<()> {
         let (name, ty) = &self.classes[id].fields[idx - 1].clone();
         if !self.takes_undefined(*ty) {
-            if self.beginning && self.begin_field(func, id, idx) {
+            // One that only `added_through` gave the type comes later.
+            let added = self.begun(id, name) && self.spec.more_fields.get(&self.classes[id].name).is_some_and(|f| f.contains_key(name));
+            if (self.beginning || added) && self.begin_field(func, id, idx) {
                 return Ok(());
             }
             return self.err(span, format!("`{name}` of `{}` is missing", self.classes[id].shown));
@@ -3205,6 +3207,8 @@ impl<'a> Compiler<'a> {
             Some(x) => (x.ty, x.literals, x.given) = (m.ty, m.literals, m.given),
             None => out.push(m),
         };
+        // `{ filter: undefined, ...query }`, where `query` may have a `filter`.
+        let mut bare: HashMap<String, Ty> = HashMap::new();
         // Methods without a return type come last: they may use the others.
         let untyped = |p: &&ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::Method(m) if m.function.return_type.is_none()));
         let (last, first): (Vec<_>, Vec<_>) = o.props.iter().partition(untyped);
@@ -3235,7 +3239,11 @@ impl<'a> Compiler<'a> {
                         }
                         let ty = if ty == Ty::Int { Ty::Num } else { ty };
                         let literals = self.classes[c].literals.get(&name).cloned().unwrap_or_default();
-                        add(Member { name, ty, literals, strings: Vec::new(), given }, self.takes_undefined(ty) && !given, self);
+                        let optional = self.takes_undefined(ty) && !given;
+                        match bare.remove(&name).filter(|_| optional) {
+                            Some(t) => add(Member { name, ty: self.union_of(vec![t, ty]), literals, strings: Vec::new(), given }, false, self),
+                            None => add(Member { name, ty, literals, strings: Vec::new(), given }, optional, self),
+                        }
                     }
                 }
                 ast::PropOrSpread::Prop(p) => {
@@ -3249,6 +3257,10 @@ impl<'a> Compiler<'a> {
                     let ty = if ty == Ty::Int { Ty::Num } else { ty };
                     if ty == Ty::Void {
                         return self.err(p.span(), format!("`{name}` needs a type: give the object one"));
+                    }
+                    bare.remove(&name);
+                    if ty.nullish() && !self.in_javascript {
+                        bare.insert(name.clone(), ty);
                     }
                     // `null` alone does not say what else the field can hold.
                     let ty = if ty.nullish() { self.unknown() } else { ty };

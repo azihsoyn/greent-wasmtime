@@ -444,6 +444,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             top_vars: HashMap::new(),
             split_values: HashMap::new(),
             used_early: RefCell::new(BTreeSet::new()),
+            asked_methods: RefCell::new(BTreeSet::new()),
             late_error: None,
             heir: Cell::new(None),
             asked_returns: RefCell::default(),
@@ -581,6 +582,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         // The error may be that `undefined` was taken for a value.
         if out.is_err() && c.spec.begun != spec.begun {
             spec.begun = c.spec.begun;
+            // `added_through` gives fields to types.
+            spec.more_fields = c.spec.more_fields;
             spec.num_fields = c.spec.num_fields;
             continue;
         }
@@ -1004,6 +1007,9 @@ struct Compiler<'a> {
     top_vars: HashMap<String, &'a ast::VarDeclarator>,
     split_values: HashMap<String, &'a ast::Expr>,
     used_early: RefCell<BTreeSet<String>>,
+    /// Methods without a return type that a type names, as `C["get"]`, before
+    /// it is known: a class, and the name in its `methods`.
+    asked_methods: RefCell<BTreeSet<(usize, String)>>,
     /// What a class lacked, if `find_types` can find it.
     late_error: Option<String>,
     /// What `this` is in the interface that the next `object_members` reads,
@@ -1386,7 +1392,7 @@ impl<'a> Compiler<'a> {
         }
         match self.declare_classes(&stmts) {
             // `f!: typeof x`: as for functions below.
-            Err(e) if !self.used_early.borrow().is_empty() => _ = self.late_error.get_or_insert(e),
+            Err(e) if self.asks_early() => _ = self.late_error.get_or_insert(e),
             r => r?,
         }
         let mut inside = narrow::AssignedInside::default();
@@ -1410,7 +1416,7 @@ impl<'a> Compiler<'a> {
                     }
                     // `typeof x` of a variable that calls one of the others:
                     // `find_types` needs these.
-                    Err(e) if !self.used_early.borrow().is_empty() => {
+                    Err(e) if self.asks_early() => {
                         later.get_or_insert(e);
                         continue;
                     }
@@ -1422,6 +1428,7 @@ impl<'a> Compiler<'a> {
             }
         }
         self.infer_early();
+        self.answer_methods();
         if let Some(e) = later {
             return Err(e);
         }
@@ -3095,6 +3102,9 @@ impl<'a> Compiler<'a> {
             A::OrAssign => return self.logical_assign(func, a, ast::BinaryOp::LogicalOr, keep),
             A::NullishAssign => return self.logical_assign(func, a, ast::BinaryOp::NullishCoalescing, keep),
             _ => {}
+        }
+        if let Some(direct) = self.added_through(func, a)? {
+            return self.assign(func, &direct, keep);
         }
         if let ast::Expr::Member(m) = assign_target(a) {
             if self.is_length(func, &m)? {

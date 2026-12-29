@@ -10,7 +10,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::objects::{prop_name, Object};
-use super::{desugar::uncast, Compiler, Func, Ty};
+use super::{desugar::uncast, Compiler, Func, Ty, R};
 
 const BOOL: &str = "(func $begun_bool (param $v i32) (result eqref) (if (result eqref) (i32.eq (local.get $v) (i32.const 2)) (then (global.get $undef)) (else (ref.i31 (local.get $v)))))\n";
 const REF: &str = "(func $begun_ref (param $v eqref) (result eqref) (if (result eqref) (ref.is_null (local.get $v)) (then (global.get $undef)) (else (local.get $v))))\n";
@@ -112,6 +112,37 @@ impl Compiler<'_> {
     /// Whether `e as T` begins an object.
     pub(super) fn begins(&self, func: &Func, e: &ast::Expr, want: Ty) -> bool {
         !self.in_javascript && !func.name.starts_with("__") && matches!(uncast(e), ast::Expr::Object(_)) && matches!(want, Ty::Obj(c) if self.classes[c].object.is_some())
+    }
+
+    /// `(atom as unknown as Atom).set = f`, where the type of `atom` has no
+    /// `set`: that type gets the field, as one that comes later, and the store
+    /// is `atom.set = f`.
+    pub(super) fn added_through(&mut self, func: &mut Func, a: &ast::AssignExpr) -> R<Option<ast::AssignExpr>> {
+        if self.in_javascript || func.name.starts_with("__") || a.op != ast::AssignOp::Assign {
+            return Ok(None);
+        }
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return Ok(None) };
+        let (ast::Expr::TsAs(cast), ast::MemberProp::Ident(p)) = (super::strip(&m.obj), &m.prop) else { return Ok(None) };
+        let inner = uncast(&cast.expr);
+        let own = |this: &Self, t: Ty| match t {
+            Ty::Obj(c) if this.classes[c].object.is_some() && !this.is_tuple(c) && this.record_value(t).is_none() => Some(c),
+            _ => None,
+        };
+        let (Ok(from), Ok(to)) = (self.type_aside(func, inner), self.ty(&cast.type_ann)) else { return Ok(None) };
+        let (Some(c), Some(w)) = (own(self, from), own(self, to)) else { return Ok(None) };
+        let Some((_, ty)) = self.field(w, &p.sym).filter(|_| c != w) else { return Ok(None) };
+        let direct = |a: &ast::AssignExpr| {
+            let left = ast::MemberExpr { obj: Box::new(inner.clone()), ..m.clone() };
+            ast::AssignExpr { left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(left)), ..a.clone() }
+        };
+        if self.field(c, &p.sym).is_some() {
+            return Ok(self.begun(c, &p.sym).then(|| direct(a)));
+        }
+        let (class, name) = (self.classes[c].name.clone(), p.sym.to_string());
+        let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
+        self.spec.more_fields.entry(class.clone()).or_default().insert(name.clone(), key);
+        self.spec.begun.insert((class, name));
+        self.err(m.span, format!("`{}` has no field `{}`", self.classes[c].shown, p.sym))
     }
 
     /// Whether `a` and `b` are object types with fields of the same names.

@@ -472,6 +472,67 @@ impl Visit for Uses {
     }
 }
 
+/// The same, without the blocks, loops and functions that declare another
+/// variable of that name.
+fn uses_outer(s: &ast::Stmt, name: &str) -> bool {
+    struct Outer<'n>(&'n str, bool);
+    impl Outer<'_> {
+        fn is(&self, p: &ast::Pat) -> bool {
+            matches!(p, ast::Pat::Ident(b) if *b.id.sym == *self.0)
+        }
+        fn declares(&self, d: &ast::Decl) -> bool {
+            match d {
+                ast::Decl::Var(v) => v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)),
+                ast::Decl::Class(c) => *c.ident.sym == *self.0,
+                ast::Decl::Fn(f) => *f.ident.sym == *self.0,
+                _ => false,
+            }
+        }
+        fn head(&self, h: &ast::ForHead) -> bool {
+            matches!(h, ast::ForHead::VarDecl(v) if v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)))
+        }
+    }
+    impl Visit for Outer<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= *i.sym == *self.0;
+        }
+        fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+            if !b.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(d) if self.declares(d))) {
+                b.visit_children_with(self);
+            }
+        }
+        fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
+            if !self.head(&f.left) {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
+            if !self.head(&f.left) {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+            let own = matches!(&f.init, Some(ast::VarDeclOrExpr::VarDecl(v)) if v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)));
+            if !own {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+            if !a.params.iter().any(|p| self.is(p)) {
+                a.visit_children_with(self);
+            }
+        }
+        fn visit_function(&mut self, f: &ast::Function) {
+            if !f.params.iter().any(|p| self.is(&p.pat)) {
+                f.visit_children_with(self);
+            }
+        }
+    }
+    let mut u = Outer(name, false);
+    s.visit_with(&mut u);
+    u.1
+}
+
 /// Rewrites one file.
 #[derive(Default)]
 pub(super) struct File {
@@ -786,13 +847,13 @@ impl File {
             let found = match &stmts[i] {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
                     [ast::VarDeclarator { name: ast::Pat::Ident(b), init, .. }] => {
-                        let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
+                        let first = stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym));
                         // `new Map([["a", 1]])` does not show its type.
                         let made = matches!(init.as_deref().map(super::strip), Some(ast::Expr::New(n)) if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty())
                             && matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(&*c.sym)));
                         let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).filter(|_| !made).map(ann));
                         let empty = init.as_deref().is_none_or(|e| matches!(super::strip(e), ast::Expr::Array(a) if a.elems.is_empty()));
-                        let found = || stmts[..i].iter().position(|s| super::own_name::used_inside(s, &b.id.sym));
+                        let found = || stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym) && super::own_name::used_inside(s, &b.id.sym));
                         match t {
                             None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
                             t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),

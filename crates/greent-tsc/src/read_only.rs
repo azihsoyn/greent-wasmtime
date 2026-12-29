@@ -403,8 +403,16 @@ impl Compiler<'_> {
             }
         }
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return Ok(got) };
+        // `Object.fromEntries(m)` as a `Record<string, any>`
+        if matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && &*p.sym == "fromEntries" && !func.name.starts_with("__") {
+            let to = self.non_nullish(want);
+            if self.record_value(to).is_some() && self.record_value(got).is_some() && !self.assignable(want, got) && self.copies_items((to, got)) {
+                self.copy_as(func, c.span, (to, got))?;
+                return Ok(to);
+            }
+        }
         // `Object.entries(o)`
-        let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values");
+        let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values" | "keys");
         // `Array.from({ length: 3 }, (_, i) => ({ i }))` as an `unknown[]`
         let from = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Array") && matches!(&*p.sym, "from" | "of");
         if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) && !listed && !from {
@@ -485,7 +493,8 @@ impl Compiler<'_> {
         if let Some(to) = self.record_value(want) {
             let of = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
             return match (self.record_value(got), got) {
-                (Some(from), _) => self.assignable(to, from),
+                // Each value of a `Record<string, any>` is checked.
+                (Some(from), _) => self.assignable(to, from) || self.is_unknown(from),
                 (None, Ty::Obj(c)) => {
                     self.classes[c].object.is_some()
                         && !self.is_tuple(c)

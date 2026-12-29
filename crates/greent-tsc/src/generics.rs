@@ -788,11 +788,18 @@ impl<'a> Compiler<'a> {
             env.remove(p);
         }
         if let Some(ta) = &c.type_args {
-            if ta.params.len() != tps.len() {
+            let own = f.type_params.iter().flat_map(|p| &p.params);
+            let defaults: Vec<&ast::TsType> = own.skip(ta.params.len()).map_while(|p| p.default.as_deref()).collect();
+            if ta.params.len() + defaults.len() != tps.len() {
                 return self.err(span, format!("`{name}` takes {} type argument{}", tps.len(), if tps.len() == 1 { "" } else { "s" }));
             }
             for (p, t) in tps.iter().zip(&ta.params) {
                 let ty = self.ty(t)?;
+                env.insert(p.clone(), if ty == Ty::Int { Ty::Num } else { ty });
+            }
+            // `get<number>(key)` of a `get<D, E = Error, F = D>`
+            for (p, t) in tps[ta.params.len()..].iter().zip(defaults) {
+                let ty = self.with_types(env.clone(), HashMap::new(), || self.ty(t))?;
                 env.insert(p.clone(), if ty == Ty::Int { Ty::Num } else { ty });
             }
         } else {
@@ -1326,6 +1333,15 @@ impl<'a> Compiler<'a> {
                 }
                 _ => pairs.extend(args.get(i).map(|a| (t, a))),
             }
+        }
+        // The values of a `type Tree<T> = Map<string, T | Tree<T>>` are
+        // `unknown`: what another argument says of `T` comes first.
+        let nested = |t: &ast::TsType| match super::strip_ts(t) {
+            ast::TsType::TsTypeRef(r) => r.type_name.as_ident().and_then(|i| self.aliases.get(&*i.sym)).is_some_and(|a| has_cut(&a.type_ann)),
+            _ => false,
+        };
+        if typed && pairs.len() > 1 {
+            pairs.sort_by_key(|(t, _)| nested(t));
         }
         let mut result = Ok(());
         let mut late = None;
@@ -2347,6 +2363,20 @@ where
     let mut n = Names(t, false);
     p.visit_with(&mut n);
     n.1
+}
+
+/// Whether `cycles.rs` made one of several types in it `unknown`.
+fn has_cut(t: &ast::TsType) -> bool {
+    struct Unknown(bool);
+    impl swc_ecma_visit::Visit for Unknown {
+        fn visit_ts_union_type(&mut self, u: &ast::TsUnionType) {
+            self.0 |= u.types.iter().any(|t| matches!(&**t, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUnknownKeyword));
+            swc_ecma_visit::VisitWith::visit_children_with(u, self);
+        }
+    }
+    let mut found = Unknown(false);
+    swc_ecma_visit::VisitWith::visit_with(t, &mut found);
+    found.0
 }
 
 /// `K`, `X` and `T` of `{ [K in X]: T }`.
