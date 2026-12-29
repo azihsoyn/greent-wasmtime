@@ -2,6 +2,10 @@
 // place.
 import * as lists from "./namespace-values/lists.ts";
 import * as mixed from "./namespace-values/mixed.ts";
+import * as nested from "./namespace-values/nested.ts";
+import * as outer from "./namespace-values/outer.ts";
+import * as path from "node:path";
+import * as fs from "node:fs";
 import { type Name, map } from "./namespace-values/names.ts";
 type T = import("./namespace-values/mixed.ts").T;
 type K = keyof typeof lists;
@@ -20,3 +24,14 @@ interface O { n?: Name }
 const o: O = { n: "one" };
 const f = (n: Name | undefined) => n ?? "none";
 console.log(o, f(undefined), f("two"), map);
+// Namespaces in namespaces, and modules of Node.
+const one = (k: K) => nested.lists[k].length;
+console.log(one("one"), one("two"), nested.change(), nested.changing);
+const use = (m: typeof outer) => m.mixed.f(m.name.length);
+console.log(use(outer), Object.keys(outer));
+const tools = { path, outer };
+console.log(tools.path.join("a", "..", "b"), tools.outer.mixed.f(1), tools.path.sep);
+const joined = (p: typeof path, ...parts: string[]) => p.join(...parts);
+console.log(joined(path, "x", "y"));
+const there = (f: Pick<typeof fs, "existsSync">) => f.existsSync("/no/such/file");
+console.log(there(fs), there({ existsSync: () => true }));

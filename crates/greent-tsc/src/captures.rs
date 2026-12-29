@@ -781,7 +781,17 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
     let mut made = ast::Expr::Arrow(made);
     if let Some(all) = statics.and_then(|i| super::made_statics::of(&out[i], name)) {
         let assign = ast::MemberExpr { span: place(5), obj: Box::new(read("Object", place(5))), prop: ast::MemberProp::Ident(ast::IdentName::new("assign".into(), place(5))) };
-        made = ast::Expr::Call(ast::CallExpr { span: place(5), callee: ast::Callee::Expr(Box::new(ast::Expr::Member(assign))), args: vec![arg(made), all.clone()], ..Default::default() });
+        let accessor = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_)));
+        made = match &*all.expr {
+            // `Object.assign` would only take what a getter gives now.
+            ast::Expr::Object(o) if o.props.iter().any(accessor) => {
+                let key = ast::PropName::Ident(ast::IdentName::new(super::objects::CALL.into(), place(5)));
+                let mut o = o.clone();
+                o.props.insert(0, ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(made) }))));
+                ast::Expr::Object(o)
+            }
+            _ => ast::Expr::Call(ast::CallExpr { span: place(5), callee: ast::Callee::Expr(Box::new(ast::Expr::Member(assign))), args: vec![arg(made), all.clone()], ..Default::default() }),
+        };
     }
     let after = constant(&bound, made, place(3));
     let at = match statics {

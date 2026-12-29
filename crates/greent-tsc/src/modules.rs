@@ -611,6 +611,7 @@ impl Joiner<'_> {
                 super::known::ambient(&mut module);
                 super::browser::rewrite(&mut module);
                 super::named_literals::rewrite(&mut module.body, &mut []);
+                super::call_forms::rewrite(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
@@ -1260,7 +1261,9 @@ impl Joiner<'_> {
         let (mut files, mut seen) = (vec![id], HashSet::new());
         while let Some(f) = files.pop() {
             let file = &self.files[f];
-            if file.mixed() || file.javascript || file.space {
+            // The default export of a module of Node can be all of it.
+            let whole = file.built_in && file.exports.contains_key(DEFAULT);
+            if file.commonjs || whole || file.javascript || file.space {
                 return None;
             }
             if seen.insert(f) {
@@ -1270,7 +1273,14 @@ impl Joiner<'_> {
         }
         let mut out = Vec::new();
         for name in names {
-            let Entity::Decl(f, own) = self.exported(id, &name, Span::default(), &mut HashSet::new()).ok()?? else { return None };
+            let (f, own) = match self.exported(id, &name, Span::default(), &mut HashSet::new()).ok()?? {
+                Entity::Decl(f, own) => (f, own),
+                // `export * as inner from "./inner.js"`
+                inner => {
+                    out.push((name, inner));
+                    continue;
+                }
+            };
             if constants[f].contains(&own) {
                 out.push((name, Entity::Decl(f, own)));
             } else if !constants[f].contains(&format!("type {own}")) {
@@ -1493,7 +1503,26 @@ impl Joiner<'_> {
             // The objects for the namespaces that this file uses as values.
             let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].javascript {
                 true => HashMap::new(),
-                false => meanings[id].values().filter_map(|e| if let Entity::Namespace(f) = e { Some((*f, self.whole_space(*f, &constants)?)) } else { None }).collect(),
+                false => {
+                    let mut all = HashMap::new();
+                    let mut waiting: Vec<usize> = meanings[id].values().filter_map(|e| if let Entity::Namespace(f) = e { Some(*f) } else { None }).collect();
+                    let mut seen = HashSet::new();
+                    while let Some(f) = waiting.pop() {
+                        if !seen.insert(f) {
+                            continue;
+                        }
+                        // `ns.inner` can be a value where `ns` cannot.
+                        for source in self.files[f].exports.values() {
+                            if let Ok(Entity::Namespace(inner)) = self.entity(f, source, &mut HashSet::new()) {
+                                waiting.push(inner);
+                            }
+                        }
+                        if let Some(has) = self.whole_space(f, &constants) {
+                            all.insert(f, has);
+                        }
+                    }
+                    all
+                }
             };
             let mut stmts = std::mem::take(&mut self.files[id].stmts);
             let mut locals = Locals::default();
@@ -2539,7 +2568,7 @@ impl Rename<'_> {
             n => n,
         };
         match self.joiner.exported(*f, wanted, name.span, &mut HashSet::new()) {
-            Ok(Some(e)) => match self.name_of(&e) {
+            Ok(Some(e)) => match self.whole(&e, name.span).or_else(|| self.name_of(&e)) {
                 Some(new) => return Some(ast::Ident::new_no_ctxt(new.into(), name.span)),
                 None => self.fail(name.span, format!("`{}` is a namespace; only its members are supported yet", name.sym)),
             },
@@ -2574,13 +2603,31 @@ impl Rename<'_> {
 
     /// The name of the constant with what the namespace `e` has.
     fn whole(&mut self, e: &Entity, span: Span) -> Option<String> {
+        self.whole_in(e, span, &mut Vec::new())
+    }
+
+    /// `around` are the namespaces that this one is in.
+    fn whole_in(&mut self, e: &Entity, span: Span, around: &mut Vec<usize>) -> Option<String> {
         let Entity::Namespace(f) = e else { return None };
         let spaces = self.spaces;
-        let name = format!("%space{f}_{}", self.id);
+        // Those inside come first in the order of the names.
+        let depth = 9usize.checked_sub(around.len())?;
+        let name = format!("%space{depth}{f}_{}", self.id);
+        if around.contains(f) {
+            return None;
+        }
         if !self.used.contains_key(&name) {
             let mut props = Vec::new();
             for (key, e) in spaces.get(f)? {
-                let value = Box::new(super::records::ident(&self.name_of(e)?, span));
+                let value = if let Entity::Namespace(_) = e {
+                    around.push(*f);
+                    let inner = self.whole_in(e, span, around);
+                    around.pop();
+                    inner?
+                } else {
+                    self.name_of(e)?
+                };
+                let value = Box::new(super::records::ident(&value, span));
                 let key = ast::PropName::Ident(ast::IdentName::new(key.as_str().into(), span));
                 props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value }))));
             }

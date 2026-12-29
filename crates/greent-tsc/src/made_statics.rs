@@ -9,8 +9,8 @@
 //! ```
 //!
 //! `captures.rs` puts what `A%statics` has on the function that the class is as
-//! a value. Static fields that are assigned to stay as they are, which is an
-//! error there.
+//! a value. A static field that is assigned to is a getter and a setter of the
+//! variable there, and an error if its type cannot be told from its declaration.
 
 use std::collections::HashSet;
 
@@ -107,6 +107,16 @@ fn moved(class: &str, name: &str) -> String {
 }
 
 impl VisitMut for Moved<'_> {
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        t.visit_mut_children_with(self);
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            let mut e = ast::Expr::Member(m.clone());
+            self.visit_mut_expr(&mut e);
+            if let ast::Expr::Ident(i) = e {
+                *t = ast::SimpleAssignTarget::Ident(i.into());
+            }
+        }
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         if let ast::Expr::Member(m) = e {
@@ -150,6 +160,21 @@ fn type_of(p: &ast::ClassProp) -> Option<ast::TsType> {
 fn var(kind: ast::VarDeclKind, name: ast::BindingIdent, init: Option<Box<ast::Expr>>, span: Span) -> ast::Stmt {
     let decl = ast::VarDeclarator { span, name: ast::Pat::Ident(name), init, definite: false };
     ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind, decls: vec![decl], ..Default::default() })))
+}
+
+/// `get key() { return own; }, set key(v: T) { own = v; }`
+fn accessors(key: &str, own: &str, ty: &ast::TsType, span: Span) -> [ast::PropOrSpread; 2] {
+    let key = ast::PropName::Ident(ast::IdentName::new(key.into(), span));
+    let type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ty.clone()) }));
+    let value = ident("%value", span);
+    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident(own, span).into()));
+    let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(ast::Expr::Ident(value.clone())) });
+    let get = ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Ident(ident(own, span)))) });
+    let param = ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Ident(ast::BindingIdent { id: value, type_ann: type_ann.clone() }) };
+    let function = |params, return_type, s| Box::new(ast::Function { span, params, return_type, body: Some(ast::FunctionBody { span, stmts: vec![s], ..Default::default() }), ..Default::default() });
+    let getter = ast::GetterProp { span, key: key.clone(), function: function(Vec::new(), type_ann, get) };
+    let setter = ast::SetterProp { span, key, function: function(vec![param], None, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(set) })) };
+    [ast::Prop::Getter(getter), ast::Prop::Setter(setter)].map(|p| ast::PropOrSpread::Prop(Box::new(p)))
 }
 
 fn is_static(m: &ast::ClassMember) -> bool {
@@ -196,8 +221,8 @@ impl Statics {
         c.class.body = rest;
         let span = c.class.span;
         let of_static = |m: &ast::ClassMember| match m {
-            ast::ClassMember::Method(m) if m.kind == ast::MethodKind::Method => super::objects::prop_name(&m.key),
-            ast::ClassMember::ClassProp(p) => super::objects::prop_name(&p.key).filter(|n| !self.changed.contains(n)),
+            ast::ClassMember::Method(m) => super::objects::prop_name(&m.key),
+            ast::ClassMember::ClassProp(p) => super::objects::prop_name(&p.key),
             _ => None,
         };
         let all: HashSet<String> = statics.iter().map(of_static).collect::<Option<_>>()?;
@@ -217,6 +242,19 @@ impl Statics {
         out.iter_mut().for_each(|s| s.visit_mut_with(&mut Moved(&marked, &all)));
         let in_class = free(&out[at]);
         let mut before = Vec::new();
+        let mut accessed: HashSet<String> = out.iter().flat_map(free).collect();
+        for m in &statics {
+            let mut m = m.clone();
+            m.visit_mut_children_with(&mut Class(&marked, false));
+            m.visit_mut_with(&mut Moved(&marked, &all));
+            struct Names<'n>(&'n mut HashSet<String>);
+            impl Visit for Names<'_> {
+                fn visit_ident(&mut self, i: &ast::Ident) {
+                    self.0.insert(i.sym.to_string());
+                }
+            }
+            m.visit_with(&mut Names(&mut accessed));
+        }
         let (mut new, mut props) = (Vec::new(), Vec::new());
         for mut m in statics {
             let key = of_static(&m)?;
@@ -226,6 +264,18 @@ impl Statics {
                 ast::ClassMember::Method(m) => {
                     m.function.visit_mut_children_with(&mut this);
                     m.function.visit_mut_with(&mut Moved(&marked, &all));
+                    if m.kind != ast::MethodKind::Method {
+                        // It has no variable that could be read instead.
+                        if this.1 || accessed.contains(&own) {
+                            return None;
+                        }
+                        let (key, function) = (ast::PropName::Ident(ast::IdentName::new(key.into(), span)), m.function.clone());
+                        props.push(ast::PropOrSpread::Prop(Box::new(match m.kind {
+                            ast::MethodKind::Getter => ast::Prop::Getter(ast::GetterProp { span, key, function }),
+                            _ => ast::Prop::Setter(ast::SetterProp { span, key, function }),
+                        })));
+                        continue;
+                    }
                     new.push(ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: ident(&own, m.span), declare: false, function: m.function.clone() })));
                 }
                 ast::ClassMember::ClassProp(p) => {
@@ -240,11 +290,23 @@ impl Statics {
                     // One that does not use the class can come before it.
                     let of_value = free(&value);
                     let alone = !of_value.contains(&marked) && !all.iter().any(|n| of_value.contains(&moved(&marked, n)));
-                    if in_class.contains(&own) && !alone {
+                    let changes = self.changed.contains(&key);
+                    if changes {
+                        let ty = type_of(p)?;
+                        props.extend(accessors(&key, &own, &ty, span));
+                        if alone {
+                            before.push(var(ast::VarDeclKind::Let, typed(ty), Some(value), p.span));
+                            continue;
+                        }
+                    }
+                    if (changes || in_class.contains(&own)) && !alone {
                         new.push(var(ast::VarDeclKind::Let, typed(type_of(p)?), None, p.span));
                         let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident(&own, p.span).into()));
                         let set = ast::Expr::Assign(ast::AssignExpr { span: p.span, op: ast::AssignOp::Assign, left, right: value });
                         new.push(ast::Stmt::Expr(ast::ExprStmt { span: p.span, expr: Box::new(set) }));
+                        if changes {
+                            continue;
+                        }
                     } else {
                         let name = p.type_ann.as_ref().map_or_else(|| ident(&own, p.span).into(), |t| typed((*t.type_ann).clone()));
                         if alone { &mut before } else { &mut new }.push(var(ast::VarDeclKind::Const, name, Some(value), p.span));

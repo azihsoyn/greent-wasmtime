@@ -1073,9 +1073,28 @@ impl<'a> Compiler<'a> {
                 "`super(...)` must be called once, in the constructor",
             );
         }
+        // `super(it)` of a `Map` or `Set`, which take anything to iterate.
+        let mut args = c.args.clone();
+        let of_library = self.classes[p].shown.starts_with("Map<") || self.classes[p].shown.starts_with("Set<");
+        if let (true, false, [a]) = (of_library, self.in_javascript, &mut args[..]) {
+            if a.spread.is_none() && !matches!(super::strip(&a.expr), ast::Expr::Array(_)) {
+                let ty = self.type_aside(func, &a.expr)?;
+                let one = self.non_nullish(ty);
+                if !matches!(one, Ty::Arr(_)) && !ty.nullish() {
+                    let span = a.span();
+                    let mut from = a.expr.clone();
+                    // It can be `null`.
+                    if one != ty || matches!(ty, Ty::Obj(_)) {
+                        let right = Box::new(ast::Expr::Array(ast::ArrayLit { span, elems: Vec::new() }));
+                        from = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: from, right }));
+                    }
+                    *a.expr = ast::Expr::Array(ast::ArrayLit { span, elems: vec![Some(ast::ExprOrSpread { spread: Some(span), expr: from })] });
+                }
+            }
+        }
         func.emit("local.get $this");
         let key = format!("{}.constructor", self.classes[self.ctor_owner(p)].name);
-        self.args(func, c.span, &c.args, &self.classes[p].ctor.clone(), self.classes[p].ctor_rest, key)?;
+        self.args(func, c.span, &args, &self.classes[p].ctor.clone(), self.classes[p].ctor_rest, key)?;
         func.emit(&format!("call $ctor_{}", self.classes[p].name));
         self.field_inits(func, id)?;
         func.inits_done = true;
