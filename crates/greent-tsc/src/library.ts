@@ -1562,7 +1562,7 @@ function __functionKind(f: unknown): string {
 // The number of a class that is a value (`class_values.rs`), or -1. That file
 // gives programs with such classes their own versions of the three below.
 function __classNumber(f: unknown): number { return (__fnKind(f) >> 20) - 1; }
-function __classIs(n: number, x: any): boolean { return false; }
+function __classIs(n: number, x: any, f: any): boolean { return false; }
 function __classMember(n: number, key: string): any { return undefined; }
 function __classOf(x: any): any { return undefined; }
 function __classStore(n: number, key: string, v: any): boolean { return false; }
@@ -1573,7 +1573,8 @@ function __construct(f: unknown, a: unknown[]): any {
 function __isInstance(x: unknown, f: unknown): boolean {
   const n = __classNumber(f);
   if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
-  return __classIs(n, x);
+  //%p x = __unproxied(x);
+  return __classIs(n, x, f);
 }
 function __constructorOf(x: unknown): any {
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
@@ -2765,6 +2766,8 @@ class __Inspector {
     const extended = kind === 5 && __classNumber(x) >= 0 ? __classMember(__classNumber(x), "%extends") : "%";
     if (extended !== "%") {
       const shown = "[class " + (__functionName(x) === "" ? "(anonymous)" : __functionName(x)) + __text(extended ?? "") + "]", fields = __classMember(__classNumber(x), "%fields");
+      //%q const own = __ownOf(x);
+      //%q if (own !== null && own.__keys().length > 0) return shown + " " + this.value(own, level);
       return fields === undefined ? shown : shown + " " + this.value(fields, level);
     }
     if (kind === 5) {
@@ -4356,6 +4359,7 @@ function __propertyOrMethod(x: unknown, key: string, method: unknown): unknown {
 function __hasMethod(x: any, key: string): boolean {
   return false;
 }
+function __refused(text: string): void { throw new TypeError(text); }
 function __property(x: unknown, key: string): unknown {
   //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);

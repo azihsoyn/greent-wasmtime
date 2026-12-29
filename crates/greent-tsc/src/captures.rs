@@ -31,7 +31,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::nested::{direct, heads, Free, Global, Rename, Vars};
 
 /// In the names of variables that classes use, which are unique.
-const MARK: &str = "%c";
+pub(super) const MARK: &str = "%c";
 
 /// In those of TypeScript, whose types are to be learned.
 const TYPED: &str = "%ct";
@@ -687,8 +687,19 @@ pub(super) const BOUND: &str = "%bound";
 /// The variable for the object that holds the function that a class, which
 /// starts at `at`, is as a value: `instanceof` asks for it, as each call of the
 /// function around makes another class.
-fn maker(at: u32) -> String {
-    format!("%of{at}{TYPED}{at}_0")
+fn maker(at: u32, javascript: bool) -> String {
+    if javascript { format!("%of{at}{MARK}{at}") } else { format!("%of{at}{TYPED}{at}_0") }
+}
+
+/// The method that gives this object, in JavaScript.
+pub(super) fn made_by(at: u32) -> String {
+    format!("__madeBy{at}$")
+}
+
+/// The same method of class `c`, if it has one.
+pub(super) fn made_by_of(c: &ast::Class) -> Option<String> {
+    let name = made_by(c.span.lo.0);
+    c.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if matches!(&m.key, ast::PropName::Ident(i) if *i.sym == *name))).then_some(name)
 }
 
 /// What the name of its field starts with.
@@ -718,13 +729,85 @@ pub(super) fn asked(e: &ast::Expr) -> Option<(&ast::Ident, &ast::Ident)> {
 struct Asked<'n> {
     class: &'n str,
     maker: Option<&'n str>,
+    /// In JavaScript, the method that gives the maker.
+    by: Option<String>,
+    /// Whether the file has proxies, which do not have the method.
+    proxies: bool,
     found: bool,
 }
 
+/// Uses of the prototype of class `.0` that are uses of the class as a value:
+/// the variable for it, or in classes what the object `.1` has.
+struct Prototype<'n>(&'n str, &'n str, bool);
+
+impl VisitMut for Prototype<'_> {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        let before = std::mem::replace(&mut self.2, true);
+        c.visit_mut_children_with(self);
+        self.2 = before;
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        let of = |m: &ast::MemberExpr| matches!((&*m.obj, &m.prop), (ast::Expr::Ident(i), ast::MemberProp::Ident(p)) if *i.sym == *self.0 && &*p.sym == "prototype");
+        if let ast::Expr::Member(m) = e {
+            if let ast::Expr::Member(inner) = &*m.obj {
+                if of(inner) {
+                    if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") {
+                        *e = read(self.0, m.span);
+                    }
+                    return;
+                }
+            }
+            if of(m) {
+                if !self.2 {
+                    *m.obj = read(&format!("{}{BOUND}", self.0), m.span);
+                    return;
+                }
+                *m.obj = ast::Expr::Member(ast::MemberExpr { span: m.span, obj: Box::new(read(self.1, m.span)), prop: ast::MemberProp::Ident(ast::IdentName::new("f".into(), m.span)) });
+                return;
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// `x instanceof C && x.by() === maker`
+fn made_here(b: &ast::BinExpr, maker: &str, by: &str) -> ast::Expr {
+    let span = b.span;
+    let bin = |op, left, right| ast::Expr::Bin(ast::BinExpr { span, op, left: Box::new(left), right: Box::new(right) });
+    let test = |x: &ast::Expr| {
+        let f = ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(by.into(), span)) };
+        let own = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), ..Default::default() });
+        let same = bin(ast::BinaryOp::EqEqEq, own, read(maker, span));
+        let all = bin(ast::BinaryOp::LogicalAnd, bin(ast::BinaryOp::InstanceOf, x.clone(), (*b.right).clone()), same);
+        ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(all) })
+    };
+    if matches!(super::strip(&b.left), ast::Expr::Ident(_) | ast::Expr::This(_)) {
+        return test(&b.left);
+    }
+    let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(ident("%x", span).into())], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(test(&read("%x", span))))), ..Default::default() };
+    let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(f)) });
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args: vec![arg((*b.left).clone())], ..Default::default() })
+}
+
 impl VisitMut for Asked<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let (ast::Expr::Bin(b), Some(by), Some(maker)) = (&*e, &self.by, self.maker) {
+            if b.op == ast::BinaryOp::InstanceOf && matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class) {
+                self.found = true;
+                *e = if self.proxies {
+                    // The class as a value is asked.
+                    let right = ast::Expr::Paren(ast::ParenExpr { span: b.span, expr: b.right.clone() });
+                    ast::Expr::Bin(ast::BinExpr { right: Box::new(right), ..b.clone() })
+                } else {
+                    made_here(b, maker, by)
+                };
+            }
+        }
+    }
     fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
         b.visit_mut_children_with(self);
-        if b.op != ast::BinaryOp::InstanceOf || !matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class) {
+        if self.by.is_some() || b.op != ast::BinaryOp::InstanceOf || !matches!(&*b.right, ast::Expr::Ident(i) if *i.sym == *self.class) {
             return;
         }
         self.found = true;
@@ -737,14 +820,17 @@ impl VisitMut for Asked<'_> {
 }
 
 /// `const name: { f: unknown } = { f: undefined }`
-fn declared_maker(name: &str, span: Span) -> ast::Stmt {
+fn declared_maker(name: &str, javascript: bool, span: Span) -> ast::Stmt {
     let unknown = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsUnknownKeyword });
     let key = Box::new(ast::Expr::Ident(ident("f", span)));
     let field = ast::TsPropertySignature { span, readonly: false, key, computed: false, optional: false, type_ann: Some(annotation(unknown, span)) };
     let ty = ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsPropertySignature(field)] });
-    let prop = ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new("f".into(), span)), value: Box::new(read("undefined", span)) };
+    // With a number in it, its type in JavaScript is `any`: a function whose type
+    // is known has no properties of its own.
+    let none = if javascript { ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: 0.0, raw: None })) } else { read("undefined", span) };
+    let prop = ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new("f".into(), span)), value: Box::new(none) };
     let value = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(prop)))] });
-    let name = ast::Pat::Ident(ast::BindingIdent { id: ident(name, span), type_ann: Some(annotation(ty, span)) });
+    let name = ast::Pat::Ident(ast::BindingIdent { id: ident(name, span), type_ann: (!javascript).then(|| annotation(ty, span)) });
     let decl = ast::VarDeclarator { span, name, init: Some(Box::new(value)), definite: false };
     ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
 }
@@ -808,6 +894,11 @@ impl VisitMut for Bind<'_> {
     }
 }
 
+/// The uses of class `name` as a value in the members of `c`, as `new`.
+pub(super) fn bind_values(c: &mut ast::Class, name: &str, new: &str) {
+    c.body.visit_mut_with(&mut Bind(name, new));
+}
+
 /// What the name of a class ends with while its uses are looked at.
 const OWN: &str = "%own";
 
@@ -815,6 +906,34 @@ const OWN: &str = "%own";
 /// around (`around_types.rs`).
 fn own_type(c: &ast::Class, p: &ast::TsTypeParam) -> bool {
     c.span.lo <= p.name.span.lo && p.name.span.lo < c.span.hi
+}
+
+/// `Bind` in classes, with `maker.f` for the class.
+struct BindInClasses<'n>(&'n str, &'n str);
+
+impl VisitMut for BindInClasses<'_> {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        c.body.visit_mut_with(&mut Bind(self.0, HERE));
+        c.body.visit_mut_with(&mut FromMaker(self.1));
+    }
+}
+
+/// What stands for the class in between.
+const HERE: &str = "%here";
+
+struct FromMaker<'n>(&'n str);
+
+impl VisitMut for FromMaker<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Ident(i) = e {
+            if *i.sym == *HERE {
+                let span = i.span;
+                *e = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(read(self.0, span)), prop: ast::MemberProp::Ident(ast::IdentName::new("f".into(), span)) });
+            }
+        }
+    }
 }
 
 /// Declares class `name`, whose constructor has `params` parameters, as a
@@ -832,6 +951,16 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
     let mut out = stmts.clone();
     // Locals can hide it.
     out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &marked)));
+    if typed.is_none() && made_by.is_some() {
+        // The class hides its own name in itself.
+        for s in &mut out {
+            if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+                if *c.ident.sym == *name || *c.ident.sym == *marked {
+                    c.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global(name, &marked)));
+                }
+            }
+        }
+    }
     struct InClasses<'v, 'n>(&'v mut Values<'n>);
     impl Visit for InClasses<'_, '_> {
         fn visit_class(&mut self, c: &ast::Class) {
@@ -840,8 +969,13 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
     }
     let mut values = Values { class: &marked, with, found: false };
     out.iter().for_each(|s| s.visit_with(&mut InClasses(&mut values)));
-    if values.found {
+    // In JavaScript those ask for what the maker has.
+    let asks = made_by.filter(|_| typed.is_none());
+    if values.found && asks.is_none() {
         return None;
+    }
+    if let (true, Some(maker)) = (values.found, asks) {
+        out.iter_mut().for_each(|s| s.visit_mut_with(&mut BindInClasses(&marked, maker)));
     }
     out.iter_mut().filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Class(_)))).for_each(|s| s.visit_mut_with(&mut Bind(&marked, &bound)));
     out.iter_mut().for_each(|s| s.visit_mut_with(&mut Rename(&marked, name)));
@@ -1049,6 +1183,35 @@ fn has_rest(c: &ast::Class) -> bool {
     c.body.iter().any(|m| matches!(m, ast::ClassMember::Constructor(k) if matches!(k.params.last(), Some(ast::ParamOrTsParamProp::Param(p)) if matches!(p.pat, ast::Pat::Rest(_)))))
 }
 
+/// The variables `env` in the defaults of a method's parameters, as fields.
+struct InDefaults<'n> {
+    env: &'n [String],
+    /// Whether some cannot be.
+    wrong: bool,
+}
+
+impl VisitMut for InDefaults<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        if let ast::Expr::Ident(i) = e {
+            if self.env.iter().any(|n| *n == *i.sym) {
+                *e = ast::Expr::Member(private(&i.sym, i.span));
+            }
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        self.wrong |= matches!(p, ast::Prop::Shorthand(i) if self.env.iter().any(|n| *n == *i.sym));
+        p.visit_mut_children_with(self);
+    }
+    // They have a `this` of their own.
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {
+        self.wrong = true;
+    }
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {
+        self.wrong = true;
+    }
+}
+
 /// Gives class `c` the variables `env`, of which its parent takes `up`. `None`
 /// if that is not possible.
 fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Option<usize>, above: Option<&ast::Constructor>, with: &HashSet<String>) -> Option<ast::Class> {
@@ -1176,8 +1339,14 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
             f.params.splice(0..0, env.iter().map(|n| ast::Param { span: f.span, decorators: Vec::new(), pat: typed_pat(class, n, f.span) }));
             continue;
         }
-        if f.params.iter().any(|p| !uses(&free(p)).is_empty()) {
-            return None;
+        // `m(x = k)`
+        let given = |p: &ast::Param| !uses(&free(p)).is_empty();
+        if f.params.iter().any(given) {
+            let mut put = InDefaults { env, wrong: false };
+            f.params.iter_mut().filter(|p| given(p)).for_each(|p| p.visit_mut_with(&mut put));
+            if put.wrong {
+                return None;
+            }
         }
         let body = f.body.as_mut()?;
         body.stmts.splice(0..0, used.iter().map(|n| constant(n, ast::Expr::Member(private(n, span)), span)));
@@ -1268,19 +1437,41 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
     }
     let fields = env.iter().map(|n| ast::ClassMember::PrivateProp(ast::PrivateProp { span, key: ast::PrivateName { span, name: n.as_str().into() }, type_ann: type_of(class, n, span), ..Default::default() }));
     c.body.splice(0..0, fields);
+    let own = maker(span.lo.0, true);
+    if env.contains(&own) {
+        // `infer.rs` knows functions by where they start.
+        let there = Span::new(span.lo + swc_common::BytePos(6), span.hi);
+        let any = || Some(annotation(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }), span));
+        for m in &mut c.body {
+            if let ast::ClassMember::PrivateProp(p) = m {
+                if *p.key.name == *own {
+                    p.type_ann = any();
+                }
+            }
+        }
+        let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Member(private(&own, span)))) })], ..Default::default() };
+        let key = ast::PropName::Ident(ast::IdentName::new(made_by(span.lo.0).into(), span));
+        c.body.push(ast::ClassMember::Method(ast::ClassMethod { span, key, function: Box::new(ast::Function { span: there, body: Some(body), return_type: any(), ..Default::default() }), kind: ast::MethodKind::Method, ..Default::default() }));
+    }
     Some(c)
 }
 
 /// Gives the classes declared in `stmts` the variables that they use, and says
 /// which (by their names in `stmts`). `needs` has those of the classes around,
-/// and `tops` the classes of a TypeScript file.
-pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, again: bool) -> Needs {
+/// and `tops` the classes of a TypeScript file. `javascript` is whether a file
+/// of JavaScript has proxies.
+pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, again: bool, javascript: Option<bool>) -> Needs {
+    let (javascript, proxies) = (javascript.is_some(), javascript == Some(true));
     let mut asks = HashMap::new();
-    if again {
+    let before = javascript.then(|| stmts.clone());
+    if again || javascript {
         let names: Vec<(String, u32)> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some((c.ident.sym.to_string(), c.class.span.lo.0)) } else { None }).collect();
         for (name, at) in names {
-            let maker = maker(at);
-            let mut asked = Asked { class: &name, maker: Some(&maker), found: false };
+            let maker = maker(at, javascript);
+            if javascript && is_value(stmts, &name, &HashSet::new()) {
+                stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Prototype(&name, &maker, false)));
+            }
+            let mut asked = Asked { class: &name, maker: Some(&maker), by: javascript.then(|| made_by(at)), proxies, found: false };
             stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut asked));
             if asked.found {
                 asks.insert(name, maker);
@@ -1288,11 +1479,18 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
         }
     }
     // Where that is not possible, `instance_of` finds no maker, and says so.
-    close_all(stmts, needs, tops, &asks)
+    let closed = close_all(stmts, needs, tops, &asks, javascript);
+    match before {
+        Some(before) if closed.is_empty() => {
+            *stmts = before;
+            close_all(stmts, needs, tops, &HashMap::new(), false)
+        }
+        _ => closed,
+    }
 }
 
 /// The same, where `x instanceof C` asks for the makers of the classes `asks`.
-fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, asks: &HashMap<String, String>) -> Needs {
+fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, asks: &HashMap<String, String>, javascript: bool) -> Needs {
     let classes: Vec<ast::ClassDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.clone()) } else { None }).collect();
     let mut env: HashMap<String, (BTreeSet<String>, HashSet<String>)> = HashMap::new();
     for c in &classes {
@@ -1320,10 +1518,10 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
         let marked = &mut env.get_mut(&*c.ident.sym).expect("just put in").0;
         // The static members alone can use them.
         let statics = stmts.iter().any(|s| super::made_statics::of(s, &c.ident.sym).is_some());
-        if asks.contains_key(&*c.ident.sym) || (statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
-            let name = maker(c.class.span.lo.0);
+        if asks.contains_key(&*c.ident.sym) || (javascript || statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
+            let name = maker(c.class.span.lo.0, javascript);
             marked.insert(name.clone());
-            makers.push(declared_maker(&name, c.class.span));
+            makers.push(declared_maker(&name, javascript, c.class.span));
         }
     }
     if !makers.is_empty() {
@@ -1379,7 +1577,7 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
                 } else {
                     None
                 };
-                let maker = maker(class.span.lo.0);
+                let maker = maker(class.span.lo.0, javascript);
                 if bind(&mut out, name, &with[name], params, typed, own.contains(&maker).then_some(&*maker)).is_none() {
                     return Needs::new();
                 }

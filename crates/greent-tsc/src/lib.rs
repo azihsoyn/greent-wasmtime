@@ -32,6 +32,7 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod array_likes;
 mod aliases;
 mod units;
 mod arms;
@@ -109,8 +110,12 @@ mod again;
 mod given_back;
 mod natives;
 mod peg;
+mod given;
+mod js_statics;
 mod made_statics;
 mod nested;
+mod nested_any;
+mod never_fields;
 mod narrow;
 mod numstr;
 mod objects;
@@ -366,6 +371,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             class_ids: HashMap::new(),
             bare: BTreeSet::new(),
             bound: HashMap::new(),
+            made_rows: false,
+            refusals: BTreeSet::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             texts: RefCell::default(),
             stores: Cell::new(false),
@@ -782,6 +789,8 @@ struct Spec {
     /// match that took no part, or `words[i]` past the end. Such a `null` is
     /// `undefined`, unless `null_casts`.
     lost_strings: bool,
+    /// The same for `undefined as string | number`: `typeof` asks for it.
+    lost_unions: bool,
     null_casts: bool,
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
@@ -803,8 +812,8 @@ struct Spec {
     /// last way only).
     any_instances: BTreeSet<String>,
     /// The variables without a type whose object literals are records or have
-    /// a named type, by their names.
-    record_vars: HashMap<String, BTreeSet<TyKey>>,
+    /// a named type, by their names and the types that they have themselves.
+    record_vars: HashMap<String, BTreeSet<(String, TyKey)>>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -859,6 +868,10 @@ struct Compiler<'a> {
     /// Methods that are read through an optional member of an interface, and
     /// the type of the closures (`bound_method`).
     bound: HashMap<(usize, String), Ty>,
+    /// Whether the array that is cast is one that a `map` has just made.
+    made_rows: bool,
+    /// The functions of `refused`.
+    refusals: BTreeSet<String>,
     bare: BTreeSet<usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
@@ -986,7 +999,7 @@ struct Compiler<'a> {
     /// (`type_maps.rs`).
     any_templates: RefCell<HashSet<u32>>,
     /// See `Spec::record_vars`.
-    record_vars: RefCell<HashMap<String, BTreeSet<TyKey>>>,
+    record_vars: RefCell<HashMap<String, BTreeSet<(String, TyKey)>>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -1245,6 +1258,8 @@ struct Func {
     /// The variables that can be `undefined`, though TypeScript does not
     /// say so: a `return` gives it on, and other reads miss it.
     perhaps: HashSet<String>,
+    /// The parameters whose types say that they are never `null` (`decided.rs`).
+    never_null: HashSet<String>,
     /// How many literals one with spreads may still become (`wide_spread`).
     copies: usize,
     /// The constants (by their keys) that are never `true`: of
@@ -1330,6 +1345,7 @@ impl Func {
             resume: None,
             tested: Default::default(),
             perhaps: HashSet::new(),
+            never_null: HashSet::new(),
             copies: MOST_COPIES,
             never_true: HashSet::new(),
             rights: HashMap::new(),
@@ -1540,7 +1556,7 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
-                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d)).or_else(|| self.null_type(&start, &name, d, v.kind));
+                        let ann = ann.or_else(|| self.record_var(&mut start, &name, d)).or_else(|| self.filled_type(&start, d)).or_else(|| self.null_type(&start, &name, d, v.kind));
                         let ty = match &d.init {
                             Some(init) => {
                                 let mut missing = start.tested.missing(&name);
@@ -1705,7 +1721,7 @@ impl<'a> Compiler<'a> {
                 // `Handler<string>` as a `Handler<any>`, can need adapters,
                 // and these can need more of what is above.
                 if !self.in_javascript && !self.accesses.borrow().is_empty() {
-                    let sizes = |this: &Self| (this.fn_types.borrow().len(), this.arrays.borrow().len(), this.classes.len());
+                    let sizes = |this: &Self| (this.library.len(), this.lifted.len(), this.fn_types.borrow().len(), this.arrays.borrow().len(), this.classes.len());
                     let before = sizes(self);
                     self.access_funcs()?;
                     if taken < self.takes.borrow().len() || sizes(self) != before {
@@ -2065,6 +2081,9 @@ impl<'a> Compiler<'a> {
             let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { self.plain_param(name, i, ty.unwrap()) };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
+            if decided::never_null(f, &p.pat) {
+                func.never_null.insert(wasm.clone());
+            }
             self.note_param(&mut func, &p.pat);
             params.push((wasm, ty));
         }
@@ -2601,7 +2620,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d)).or_else(|| self.null_type(func, &name, d, v.kind));
+                    let ann = ann.or_else(|| self.record_var(func, &name, d)).or_else(|| self.filled_type(func, d)).or_else(|| self.null_type(func, &name, d, v.kind));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -3368,7 +3387,8 @@ impl<'a> Compiler<'a> {
         self.evolve(func, &assign_target(a), got);
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
-        self.narrow_assigned(func, &assign_target(a), got);
+        let known = self.cast_in_place(func, a, got);
+        self.narrow_assigned(func, &assign_target(a), known);
         // `(m = new Map())` is a `Map`, though `m` can be undefined.
         if let (Ty::Union(_), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), true, false) = (ty, got, keep, self.in_javascript) {
             self.from_union(func, got);
@@ -3936,7 +3956,10 @@ impl<'a> Compiler<'a> {
                     self.from_union(func, want);
                     return Ok(want);
                 }
-                self.cast(func, a.span, want, got)
+                self.made_rows = matches!(strip(&a.expr), E::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(strip(f), E::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym == *"map"))));
+                let ty = self.cast(func, a.span, want, got);
+                self.made_rows = false;
+                ty
             }
             E::TsConstAssertion(a) => {
                 let hint = match self.fixed_rows(func, &a.expr)? {
@@ -3965,6 +3988,10 @@ impl<'a> Compiler<'a> {
                     if own && self.type_aside(func, &a.expr).is_ok() {
                         return self.expr(func, &a.expr);
                     }
+                }
+                // `Object.freeze({ .. }) satisfies T` can have more than a `T`.
+                if matches!(strip(&a.expr), ast::Expr::Call(_)) && !self.in_javascript && self.type_aside(func, &a.expr).is_ok() {
+                    return self.expr(func, &a.expr);
                 }
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.check(a.span, want, got)?;
@@ -4379,13 +4406,13 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
-            (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
-                func.emit(&format!("ref.cast {}", self.wt(want)));
-                Ok(want)
-            }
-            // The same of an object that may lack it.
+            // `validated as Curve` of an object that may lack some of it.
             (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.fits_but_missing(w, g) => {
                 self.flow(want, got);
+                Ok(want)
+            }
+            (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
+                func.emit(&format!("ref.cast {}", self.wt(want)));
                 Ok(want)
             }
             // `get as () => T` of a `() => T | undefined`: a function that
@@ -4461,7 +4488,9 @@ impl<'a> Compiler<'a> {
             }
             // `xs.map(f) as [number, number]`: a tuple of the elements.
             (Ty::Obj(c), Ty::Arr(k)) if self.is_tuple(c) => {
-                let casts = !self.in_javascript && matches!(self.elem(k), Ty::Union(_)) && self.classes[c].fields.iter().any(|f| !self.assignable(f.1, self.elem(k)));
+                // `rows.map((r) => [...r]) as [[number, number], [number, number]]`
+                let rows = matches!(self.elem(k), Ty::Arr(_)) && std::mem::take(&mut self.made_rows);
+                let casts = !self.in_javascript && (matches!(self.elem(k), Ty::Union(_)) || rows) && self.classes[c].fields.iter().any(|f| !self.assignable(f.1, self.elem(k)));
                 let from = format!("%list{}", func.label_ids);
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
@@ -5484,6 +5513,9 @@ impl<'a> Compiler<'a> {
         if let Some(ty) = self.promise_call(func, c, None)? {
             return Ok(ty);
         }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__given") {
+            return self.given_object(func, c, None);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__learn") {
             return self.learn(func, c);
         }
@@ -5610,6 +5642,11 @@ impl<'a> Compiler<'a> {
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let ast::Expr::Ident(name) = &**callee else { unreachable!() };
+        if let Some(f) = self.generics.get(&*name.sym).copied().filter(|_| self.is_generic(func, &name.sym)) {
+            if let Some(each) = self.by_each_key(func, c, f, &HashMap::new()) {
+                return self.expr(func, &each);
+            }
+        }
         let callee = if self.is_generic(func, &name.sym) {
             self.instance(func, c, &name.sym, name.span)?
         } else {

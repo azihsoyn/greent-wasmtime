@@ -218,6 +218,10 @@ impl Visit for Find {
     }
 
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        // `get(o, k)`
+        if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) {
+            c.args.iter().filter(|a| strip(&a.expr).is_ident()).for_each(|a| self.key(&a.expr));
+        }
         // `(["a", "b"] as const).map((k) => x[k])`
         let list = match &c.callee {
             ast::Callee::Expr(f) => match strip(f) {

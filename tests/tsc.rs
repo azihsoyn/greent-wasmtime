@@ -636,6 +636,11 @@ fn js_tags_match_node() {
 }
 
 #[test]
+fn js_made_classes_match_node() {
+    run_file("js-made-classes", "js");
+}
+
+#[test]
 fn js_reflect_matches_node() {
     run_file("js-reflect", "js");
     run_file("js-created", "js");
@@ -2104,7 +2109,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=110 {
+    for i in 1..=111 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2122,7 +2127,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=380 {
+    for i in 1..=383 {
         run(&format!("ts-flow-{i}"));
     }
 }

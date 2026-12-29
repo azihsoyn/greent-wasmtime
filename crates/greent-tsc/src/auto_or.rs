@@ -66,6 +66,7 @@ impl Compiler<'_> {
         let p = if let ast::Pat::Assign(a) = p { &*a.left } else { p };
         let ast::Pat::Ident(b) = p else { return };
         self.note_phantom(func, &b.id.sym, b.type_ann.as_ref().map(|t| &*t.type_ann), None);
+        self.note_never_null(func, &b.id.sym, b.type_ann.as_ref().map(|t| &*t.type_ann), None);
         let strings = b.type_ann.as_ref().map_or(Vec::new(), |t| self.only_strings(&t.type_ann));
         if !strings.is_empty() {
             func.param_strings.insert(b.id.sym.to_string(), strings);
@@ -76,6 +77,7 @@ impl Compiler<'_> {
     pub(super) fn note_variable(&self, func: &mut Func, name: &str, d: &ast::VarDeclarator) {
         let ast::Pat::Ident(b) = &d.name else { return };
         self.note_phantom(func, name, b.type_ann.as_ref().map(|t| &*t.type_ann), d.init.as_deref());
+        self.note_never_null(func, name, b.type_ann.as_ref().map(|t| &*t.type_ann), d.init.as_deref());
         let strings = match (&b.type_ann, d.init.as_deref()) {
             (Some(t), _) => self.only_strings(&t.type_ann),
             (None, Some(init)) => self.strings_at(func, &[], init).unwrap_or_default(),

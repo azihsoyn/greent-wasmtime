@@ -670,6 +670,11 @@ impl Joiner<'_> {
                 super::constructor_types::chained(&mut module);
                 super::field_types::rewrite(&mut module);
                 super::frozen_classes::rewrite(&mut module);
+                super::given::rewrite(&mut module);
+                super::guards::other_names(&mut module);
+                super::never_fields::rewrite(&mut module);
+                super::nested_any::rewrite(&mut module);
+                super::array_likes::rewrite(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
@@ -1213,6 +1218,30 @@ impl Joiner<'_> {
         Vec::new()
     }
 
+    /// Whether the file at `path` is a source in TypeScript of a package, or
+    /// names one: `./node_modules/@noble/curves/src/ed25519.ts`. What it
+    /// imports from packages then comes from their sources too, as JavaScript
+    /// says no types, and so that no package is there twice.
+    fn takes_sources(&self, path: &Path) -> bool {
+        let source = |p: &Path| p.extension().is_some_and(|e| e == "ts") && p.components().any(|c| c.as_os_str() == "node_modules");
+        let names = |t: String| t.split(['"', '\'']).skip(1).step_by(2).any(|s| s.starts_with('.') && source(Path::new(s)));
+        source(path) || path.extension().is_some_and(|e| e == "ts") && (self.load)(path).is_some_and(names)
+    }
+
+    /// `src/x.ts` in the package for its `x.js`, `dist/x.js` or `lib/x.js`.
+    fn sources_of(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let of = |p: &PathBuf| {
+            let text = p.to_string_lossy();
+            let at = text.rfind("node_modules/")? + "node_modules/".len();
+            let parts = if text[at..].starts_with('@') { 2 } else { 1 };
+            let (i, _) = text[at..].match_indices('/').nth(parts - 1)?;
+            let (base, file) = (&text[..at + i], text[at + i + 1..].strip_suffix(".js")?);
+            let file = file.strip_prefix("dist/").or(file.strip_prefix("lib/")).unwrap_or(file);
+            Some(PathBuf::from(format!("{base}/src/{file}.ts")))
+        };
+        paths.iter().filter_map(of).filter(|p| (self.load)(p).is_some()).collect()
+    }
+
     /// The paths that `./x` can stand for: a file, or a folder, of which
     /// `package.json` can name the file.
     fn relative(&self, base: PathBuf) -> Vec<PathBuf> {
@@ -1257,7 +1286,9 @@ impl Joiner<'_> {
                 [self.paths(base, false), more.into()].concat()
             }
         } else {
-            self.packages(path, &spec, file.commonjs)
+            let paths = self.packages(path, &spec, file.commonjs);
+            let sources = if self.takes_sources(path) { self.sources_of(&paths) } else { Vec::new() };
+            [sources, paths].concat()
         };
         if paths.is_empty() {
             return self.err(src.span, format!("cannot import `{spec}`: it is not in `node_modules`, and not one of Node's modules that are supported yet"));
@@ -1808,7 +1839,7 @@ impl Joiner<'_> {
                     }
                 }
             } else if !made.classes.is_empty() {
-                for (none, some) in [("__classIs(n: number, x: any): boolean {", &made.is), ("__classMember(n: number, key: string): any {", &made.member)] {
+                for (none, some) in [("__classIs(n: number, x: any, f: any): boolean {", &made.is), ("__classMember(n: number, key: string): any {", &made.member)] {
                     library_text = library_text.replacen(none, &format!("{none}{some}"), 1);
                 }
                 with_setters.extend(made.classes);

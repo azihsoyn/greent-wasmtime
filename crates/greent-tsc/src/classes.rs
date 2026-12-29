@@ -1249,6 +1249,27 @@ impl<'a> Compiler<'a> {
         Some(ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() }))
     }
 
+    /// `return undefined as T;`, where a `T` cannot be `undefined`; false for
+    /// anything else.
+    fn missing_as(&mut self, func: &mut Func, a: &ast::TsAsExpr, want: Ty) -> R<bool> {
+        let nothing = matches!(super::desugar::uncast(&a.expr), ast::Expr::Ident(i) if &*i.sym == "undefined") && func.binding("undefined").is_none();
+        if !nothing || self.in_javascript || func.name.starts_with("__") || self.takes_undefined(want) || self.ty(&a.type_ann)? != want {
+            return Ok(false);
+        }
+        if want == Ty::Str && !self.lose_strings(func) {
+            return Ok(false);
+        }
+        func.emit(if want == Ty::Str { "ref.null none" } else { "global.get $undef" });
+        if matches!(want, Ty::Union(_)) {
+            self.spec.lost_unions = true;
+        } else if want != Ty::Str {
+            // Such a value cannot be `undefined`: it traps, as other casts to
+            // what a value is not.
+            self.take(func, want);
+        }
+        Ok(true)
+    }
+
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
@@ -1276,6 +1297,11 @@ impl<'a> Compiler<'a> {
                 let params = names.into_iter().map(|n| ast::Pat::Ident(n.into())).collect();
                 let arrow = ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() };
                 return self.expr_hint(func, &ast::Expr::Arrow(arrow), hint);
+            }
+        }
+        if let (Some(want @ (Ty::Str | Ty::Union(_) | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Bool)), ast::Expr::TsAs(a)) = (hint, super::strip(e)) {
+            if self.missing_as(func, a, want)? {
+                return Ok(want);
             }
         }
         if let Some(ty) = self.reads_fields(func, e, hint)? {
@@ -2219,6 +2245,13 @@ impl<'a> Compiler<'a> {
     /// that is taken as an `A`.
     fn cast_member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<Ty>> {
         let (ast::Expr::TsAs(a), ast::MemberProp::Ident(p), false) = (super::strip(&m.obj), &m.prop, self.in_javascript || func.name.starts_with("__")) else { return Ok(None) };
+        // `(values as ArrayLike<any>).length` of a `bigint[]`, or of a string:
+        // reading the length makes no other list of it.
+        if &*p.sym == "length" && matches!(self.ty(&a.type_ann)?, Ty::Arr(_)) {
+            if matches!(self.type_aside(func, &a.expr), Ok(Ty::Arr(_) | Ty::Str)) {
+                return self.member(func, &ast::MemberExpr { obj: a.expr.clone(), ..m.clone() }).map(Some);
+            }
+        }
         if !a.type_ann.is_ts_type_lit() {
             return Ok(None);
         }

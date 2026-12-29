@@ -710,6 +710,8 @@ struct Lift {
     tops: HashMap<String, ast::Class>,
     /// Whether what is visited can run more than once.
     again: bool,
+    /// Whether the file has proxies.
+    proxies: bool,
 }
 
 impl Lift {
@@ -745,8 +747,11 @@ impl Lift {
         if self.javascript {
             super::prototypes::classes(stmts);
             later(stmts);
+            if self.again {
+                super::js_statics::take_out(stmts, super::captures::MARK);
+            }
         }
-        let needs = super::captures::close(stmts, &self.needs, &self.tops, self.again && !self.javascript);
+        let needs = super::captures::close(stmts, &self.needs, &self.tops, self.again && !self.javascript, (self.again && self.javascript).then_some(self.proxies));
         if !self.javascript {
             super::closed::close(stmts, &self.around, &self.changed);
         }
@@ -1370,8 +1375,7 @@ fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<S
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
     if !javascript {
         let mut with = m.clone();
-        let mut names = super::made_statics::take(&mut with);
-        if super::made_statics::left(&with) {
+        if let Some(mut names) = super::made_statics::take(&mut with) {
             names.append(&mut lift_all(&mut with, false));
             if !super::made_statics::left(&with) {
                 *m = with;
@@ -1418,7 +1422,12 @@ fn lift_all(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), again: false, changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
+    let mut used = Used::default();
+    if javascript {
+        m.visit_with(&mut used);
+    }
+    let proxies = used.0.contains("Proxy");
+    let mut lift = Lift { javascript, proxies, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), again: false, changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();

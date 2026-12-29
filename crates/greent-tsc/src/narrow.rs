@@ -397,6 +397,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// What a variable holds after `a`, which stores a `got`: a `T` after
+    /// `x = x as T`, though `got` is still what it was before.
+    pub(super) fn cast_in_place(&self, func: &Func, a: &ast::AssignExpr, got: Ty) -> Ty {
+        let (ast::Expr::TsAs(cast), false) = (strip(&a.right), self.in_javascript) else { return got };
+        let (ast::Expr::Ident(to), ast::Expr::Ident(from)) = (&super::assign_target(a), strip(&cast.expr)) else { return got };
+        if a.op != ast::AssignOp::Assign || to.sym != from.sym || self.var_key(func, &to.sym).is_none() {
+            return got;
+        }
+        self.ty(&cast.type_ann).ok().filter(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && *t == self.non_nullish(got)).unwrap_or(got)
+    }
+
     /// After a store of a `got`: a variable or field declared as a union is
     /// narrowed to it.
     pub(super) fn narrow_assigned(&self, func: &mut Func, target: &ast::Expr, got: Ty) {

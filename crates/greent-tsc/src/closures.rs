@@ -1221,6 +1221,13 @@ impl<'a> Compiler<'a> {
             func.emit("ref.null none");
         }
         func.emit("struct.new $CL");
+        if !self.in_javascript && !func.name.starts_with("__") {
+            match e {
+                ast::Expr::Arrow(a) => self.note_value(&super::read_only::function(a), f),
+                ast::Expr::Fn(e) => self.note_value(&e.function, f),
+                _ => {}
+            }
+        }
         Ok(Ty::Fn(f))
     }
 
@@ -1243,6 +1250,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
+        if let (Some(d), false) = (self.decls.get(name).copied(), name.starts_with("__")) {
+            self.note_value(d, f);
+        }
         // It may be called with any number.
         for (i, ty) in own.iter().enumerate() {
             if *ty == Ty::Num && self.plain_param(name, i, *ty) == Ty::Int {

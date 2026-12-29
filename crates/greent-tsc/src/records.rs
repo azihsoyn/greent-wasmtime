@@ -442,13 +442,19 @@ impl<'a> Compiler<'a> {
     /// gives where there is none.
     /// The record that the object literal of a variable without a type is, as
     /// it is used as one (`Spec::record_vars`).
-    pub(super) fn record_var(&self, name: &str, d: &ast::VarDeclarator) -> Option<Ty> {
-        let all = self.spec.record_vars.get(name)?;
+    pub(super) fn record_var(&mut self, func: &mut Func, name: &str, d: &ast::VarDeclarator) -> Option<Ty> {
+        let mut all: Vec<(String, super::TyKey)> = self.spec.record_vars.get(name)?.iter().cloned().collect();
         let init = match strip(d.init.as_deref()?) {
             ast::Expr::TsConstAssertion(c) => strip(&c.expr),
             e => e,
         };
-        // Other variables can have the same name.
+        // Other variables can have the same name: they have other types.
+        if matches!(init, ast::Expr::Object(_) | ast::Expr::Array(_)) {
+            if let Ok(own) = self.type_aside(func, init) {
+                let own = self.tn(own);
+                all.retain(|(of, _)| *of == own);
+            }
+        }
         let fits = |o: &ast::ObjectLit, t: Ty| {
             let Ty::Obj(c) = t else { return false };
             let name = |p: &ast::PropOrSpread| match p {
@@ -462,7 +468,7 @@ impl<'a> Compiler<'a> {
             };
             self.record_value(t).is_some() || o.props.iter().filter_map(name).all(|n| self.field(c, &n).is_some() || self.classes[c].methods.contains_key(&n))
         };
-        all.iter().map(|k| self.key_ty(k)).find(|t| match (init, t) {
+        all.iter().map(|(_, k)| self.key_ty(k)).find(|t| match (init, t) {
             (ast::Expr::Object(o), t) => fits(o, *t),
             (ast::Expr::Array(a), Ty::Arr(k)) => a.elems.iter().flatten().all(|e| !matches!(strip(&e.expr), ast::Expr::Object(o) if !fits(o, self.elem(*k)))),
             _ => false,
@@ -493,13 +499,13 @@ impl<'a> Compiler<'a> {
             };
             if fits && !self.assignable(want, ty) {
                 let key = self.ty_key(one);
-                self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert(key);
+                self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert((self.tn(ty), key));
             }
             return;
         }
         if self.record_value(ty).is_none() && matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && !self.is_tuple(c)) {
             let key = self.ty_key(one);
-            self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert(key);
+            self.record_vars.borrow_mut().entry(i.sym.to_string()).or_default().insert((self.tn(ty), key));
         }
     }
 

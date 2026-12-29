@@ -24,6 +24,10 @@ const LOOKS: [&str; 6] = ["entries", "forEach", "get", "has", "keys", "values"];
 /// The program has these only as functions that the library gives it.
 const LIBRARY: &str = "%library";
 
+/// Before the type of a function that changes or keeps an array that it takes,
+/// or gives one that is not new.
+const KEEPS: &str = "%keeps ";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Array,
@@ -329,9 +333,11 @@ impl Visit for Uses<'_> {
                 }
             }
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
-                // A callback with three parameters gets the array.
+                // A callback with three parameters gets the array, that of
+                // `reduce` with four.
+                let most = if matches!(&*p.sym, "reduce" | "reduceRight") { 3 } else { 2 };
                 let gets = |a: &ast::ExprOrSpread| match super::strip(&a.expr) {
-                    ast::Expr::Arrow(f) => f.params.len() > 2 || f.params.iter().any(|p| matches!(p, ast::Pat::Rest(_))),
+                    ast::Expr::Arrow(f) => f.params.len() > most || f.params.iter().any(|p| matches!(p, ast::Pat::Rest(_))),
                     ast::Expr::Fn(_) => true,
                     _ => false,
                 };
@@ -601,7 +607,9 @@ impl Compiler<'_> {
         let ast::Callee::Expr(f) = &c.callee else { return Ok(got) };
         // `find(test, nodes)`, which gives an `any[]` of its own.
         if let (ast::Expr::Ident(i), Ty::Arr(g), Ty::Arr(k), false) = (super::strip(f), got, self.non_nullish(want), self.in_javascript || func.name.starts_with("__")) {
-            let known = self.is_unknown(self.elem(g)) && !self.is_unknown(self.elem(k)) && func.binding(&i.sym).is_none();
+            // `invert(xs) as bigint[]` of a `(bigint | undefined)[]`
+            let fewer = cast && matches!(self.elem(g), Ty::Union(_)) && self.elem(k) == self.non_nullish(self.elem(g)) && self.elem(k) != self.elem(g);
+            let known = (self.is_unknown(self.elem(g)) || fewer) && !self.is_unknown(self.elem(k)) && func.binding(&i.sym).is_none();
             if known && super::fresh_lists::call_gives_new([&self.generics, &self.decls], &i.sym) {
                 let to = self.non_nullish(want);
                 let unknown = self.unknown();
@@ -832,7 +840,9 @@ impl Compiler<'_> {
             }
             let only = uses.given.into_iter().all(|(name, i, dropped)| {
                 let Some(Some(all)) = named.get(&name) else { return false };
-                !seen.insert((name, i, dropped)) || all.iter().all(|f| self.only_reads(f, i, kind, dropped, seen))
+                // The overloads of a function only say its types.
+                let some = all.iter().any(|f| f.body.is_some());
+                !seen.insert((name, i, dropped)) || all.iter().filter(|f| !some || f.body.is_some()).all(|f| self.only_reads(f, i, kind, dropped, seen))
             });
             if !only {
                 return false;
@@ -880,6 +890,10 @@ impl Compiler<'_> {
         if self.in_javascript || self.spec.changing.is_empty() {
             return;
         }
+        if !self.plain_function(g) {
+            let name = format!("{KEEPS}{}", self.tn(Ty::Fn(w)));
+            self.spec.changing.insert(name);
+        }
         let (want, got) = (self.sig_of(w), self.sig_of(g));
         for (to, from) in want.params.iter().zip(&got.params) {
             if self.spec.changing.contains(&self.changing_name(*from)) || self.is_unknown(*from) && self.spec.changing.contains(LIBRARY) {
@@ -888,10 +902,35 @@ impl Compiler<'_> {
         }
     }
 
+    /// Function `f` is a value of function type `ty`. If it changes or keeps
+    /// one of the arrays that it takes, or gives one that something else may
+    /// have too, it cannot do with copies (`plain_function`).
+    pub(super) fn note_value(&mut self, f: &ast::Function, ty: usize) {
+        // One that the compiler made around another: that is looked at itself.
+        if f.span.is_dummy() {
+            return;
+        }
+        let sig = self.sig_of(ty);
+        let array = |t: Ty| matches!(self.non_nullish(t), Ty::Arr(_));
+        let own = sig.this as usize;
+        let params: Vec<usize> = (own..sig.params.len()).filter(|&i| array(sig.params[i])).map(|i| i - own).collect();
+        let ret = array(sig.ret);
+        if (ret || !params.is_empty()) && !self.in_javascript && !self.can_copy(f, &params, ret) {
+            let name = format!("{KEEPS}{}", self.tn(Ty::Fn(ty)));
+            self.spec.changing.insert(name);
+        }
+    }
+
+    /// Whether each function of type `ty` that is a value can do with copies of
+    /// the arrays that it takes and gives.
+    pub(super) fn plain_function(&self, ty: usize) -> bool {
+        !self.spec.changing.contains(&format!("{KEEPS}{}", self.tn(Ty::Fn(ty))))
+    }
+
     /// A function of type `f` comes out of an `unknown`: it can be any one of
     /// the program, also one that changes or keeps its parameter.
     pub(super) fn note_taken(&mut self, f: usize) {
-        if self.in_javascript || self.spec.changing.iter().all(|n| n == LIBRARY) {
+        if self.in_javascript || self.spec.changing.iter().all(|n| n == LIBRARY || n.starts_with(KEEPS)) {
             return;
         }
         for t in self.sig_of(f).params.clone() {
@@ -922,6 +961,13 @@ impl Compiler<'_> {
             self.cast(func, span, want, got)?;
         }
         Ok(true)
+    }
+
+    /// Whether a call of `f` can take a copy of the arrays at `params`, and if
+    /// `ret`, give a copy of the one it returns: it only reads them, and it
+    /// returns one that it has just made.
+    pub(super) fn can_copy(&self, f: &ast::Function, params: &[usize], ret: bool) -> bool {
+        params.iter().all(|i| self.only_reads(f, *i, Kind::Array, false, &mut HashSet::new())) && (!ret || super::fresh_lists::gives_new([&self.generics, &self.decls], f))
     }
 
     fn copy_items(&mut self, func: &mut Func, span: Span, all: &[&ast::Function], i: usize, (want, got): (Ty, Ty)) -> R<bool> {

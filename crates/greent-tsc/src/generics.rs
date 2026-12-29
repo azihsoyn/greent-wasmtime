@@ -974,8 +974,16 @@ impl<'a> Compiler<'a> {
                 let is_literal = |a: &ast::ExprOrSpread| gives_literal(&a.expr) || super::strip(&a.expr).is_object();
                 let literal = !self.in_javascript && c.args.iter().any(is_literal);
                 for (p, w) in wide {
+                    // `Uint8Array.from(same(bytes))`, which takes other lists too,
+                    // for a `same<T extends Uint8Array>(x: T): T`.
+                    let bound = f.type_params.iter().flat_map(|t| &t.params).find(|t| *t.name.sym == *p).and_then(|t| t.constraint.as_ref()).filter(|_| !self.in_javascript && !name.starts_with("__"));
+                    let outside = bound.is_some_and(|c| {
+                        let of = self.with_types(env.clone(), HashMap::new(), || self.ty(c));
+                        of.is_ok_and(|of| !self.is_unknown(of) && !self.assignable(of, w) && env.get(&p).is_some_and(|got| self.assignable(of, *got)))
+                    });
                     let fits = match env.get(&p) {
                         None | Some(Ty::Null) => true,
+                        Some(_) if outside => false,
                         // `get(CLOCK)` of a `Token<Clock>` gives a `Clock`,
                         // though a `Clock | null` is expected.
                         Some(_) if !self.in_javascript && f.params.iter().any(|q| self.held_by_class(super::ctors::annotation(&q.pat), &p, 0)) => false,

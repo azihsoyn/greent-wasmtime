@@ -56,6 +56,12 @@ impl Visit for ByKey<'_> {
         }
         p.visit_children_with(self);
     }
+    // `get(o, k)` can give what is there by this key.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let key = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.values.contains(&&*i.sym));
+        self.found |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) && c.args.iter().any(key);
+        c.visit_children_with(self);
+    }
 }
 
 /// Whether what the function gives depends on a key that it takes.
@@ -639,6 +645,13 @@ impl<'a> Compiler<'a> {
 
     /// `f(x)` of a generic function as a call of its method.
     pub(super) fn generic_call(&mut self, func: &mut Func, c: &ast::CallExpr, f: &ast::Expr) -> R<Ty> {
+        if let Ok(Ty::Obj(id)) = self.type_aside(func, f) {
+            if let Some((of, env)) = self.generic_member(id, CALL) {
+                if let Some(each) = self.by_each_key(func, c, of, &env) {
+                    return self.expr(func, &each);
+                }
+            }
+        }
         let prop = ast::MemberProp::Ident(ast::IdentName::new(CALL.into(), f.span()));
         let m = ast::MemberExpr { span: f.span(), obj: Box::new(f.clone()), prop };
         self.method_call(func, c, &m)
@@ -763,7 +776,11 @@ impl<'a> Compiler<'a> {
             let own = self.fns[&made].params.clone();
             self.note_changes(of, &own);
         }
-        self.fn_value(func, &made)
+        let ty = self.fn_value(func, &made)?;
+        if let (Ty::Fn(f), false) = (ty, name.sym.starts_with("__")) {
+            self.note_value(of, f);
+        }
+        Ok(ty)
     }
 
     /// The literal `o` of type `id` with a property for each version of its

@@ -15,6 +15,8 @@ pub(super) struct Filled {
     /// The variables that begin as `new Map()`: the function, the key and the
     /// guess.
     bare: Vec<(String, String, String)>,
+    /// Those that begin as `new Array(n)`.
+    sized: std::collections::HashSet<String>,
     changed: bool,
     /// Whether a type of one was not there yet: the next compile has it.
     missing: bool,
@@ -82,6 +84,14 @@ fn begins_empty(d: &ast::VarDeclarator) -> Option<Kind> {
     d.init.as_deref().filter(|_| bare).and_then(is_empty)
 }
 
+/// Whether `d` is `x = new Array(n)`. Its elements are any values unless it
+/// goes where a list of some type is expected.
+fn begins_sized(d: &ast::VarDeclarator) -> bool {
+    let bare = matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
+    let Some(ast::Expr::New(n)) = d.init.as_deref().filter(|_| bare).map(strip) else { return false };
+    n.type_args.is_none() && matches!(n.args.as_deref(), Some([a]) if a.spread.is_none()) && matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Array")
+}
+
 /// Whether `d` is `let x = null`, whose type is what `x` is given later.
 pub(super) fn begins_null(d: &ast::VarDeclarator, kind: ast::VarDeclKind) -> bool {
     let bare = matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
@@ -140,6 +150,10 @@ impl Compiler<'_> {
         if self.begins_bare(d) {
             return self.known_as(&self.filled_name(d));
         }
+        if !self.in_javascript && !func.name.starts_with("__") && begins_sized(d) {
+            let elem = self.known_as(&fixed(&self.filled_name(d)))?;
+            return self.container(Kind::List, elem);
+        }
         let kind = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__"))?;
         let guess = self.filled_name(d);
         // Errors before what is put into it may come from that.
@@ -193,8 +207,13 @@ impl Compiler<'_> {
             let guess = self.filled_name(d);
             return self.filled.bare.extend(self.var_key(func, name).map(|(key, _)| (of, key, guess)));
         }
-        let Some(kind) = begins_empty(d).filter(|_| !self.in_javascript && !func.name.starts_with("__")) else { return };
+        let sized = begins_sized(d).then_some(Kind::List);
+        let Some(kind) = begins_empty(d).or(sized).filter(|_| !self.in_javascript && !func.name.starts_with("__")) else { return };
         let Some((key, _)) = self.var_key(func, name) else { return };
+        if sized.is_some() {
+            let guess = self.filled_name(d);
+            self.filled.sized.insert(guess);
+        }
         self.filled.all.push((of, key, name.into(), self.filled_name(d), d.span, kind));
     }
 
@@ -272,7 +291,8 @@ impl Compiler<'_> {
         }
         let Ty::Arr(to) = to else { return };
         let Some(at) = self.filled_one(func, e).filter(|a| !a.table && self.known_as(&fixed(&a.guess)).is_none()) else { return };
-        let Some(now) = self.known_as(&at.guess) else { return };
+        let sized = self.filled.sized.contains(&at.guess);
+        let Some(now) = self.known_as(&at.guess).filter(|_| !sized).or_else(|| sized.then(|| self.unknown())) else { return };
         let to = self.elem(to);
         let list = self.array(now);
         // Of `any`s, which can be anything.
@@ -342,7 +362,7 @@ impl Compiler<'_> {
         if self.is_unknown(got) && !self.unsure.is_empty() {
             return;
         }
-        if self.known_as(&fixed(&at.guess)).is_some() {
+        if self.known_as(&fixed(&at.guess)).is_some() || self.filled.sized.contains(&at.guess) {
             return;
         }
         let known = self.known_as(&at.guess);
@@ -390,6 +410,9 @@ impl Compiler<'_> {
     /// Notes that it gets a `[]` or `{}`, which says little of what will be in
     /// that.
     fn fill_empty(&mut self, at: At, kind: Kind) {
+        if self.filled.sized.contains(&at.guess) {
+            return;
+        }
         let Some(one) = self.container(kind, Ty::Num) else {
             self.filled.missing = true;
             return;

@@ -57,13 +57,19 @@ impl VisitMut for Returns {
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
 }
 
+/// `f` of `xs.map(f)` and `Array.from(xs, f)`.
+fn maker(c: &mut ast::CallExpr) -> Option<&mut ast::ExprOrSpread> {
+    let map = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map")));
+    let from = super::is_member(&c.callee, "Array", "from") && c.args.len() == 2 && c.args[0].spread.is_none();
+    if map { c.args.first_mut() } else { c.args.get_mut(1).filter(|_| from) }
+}
+
 /// `xs.map((x) => [a, b])`
 fn mapped(e: &mut ast::Expr) {
     match e {
         ast::Expr::Paren(p) => mapped(&mut p.expr),
         ast::Expr::Call(c) if c.type_args.is_none() => {
-            let map = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map")));
-            let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut().filter(|_| map) else { return };
+            let Some(ast::ExprOrSpread { spread: None, expr }) = maker(c) else { return };
             let ast::Expr::Arrow(f) = &mut **expr else { return };
             if f.return_type.is_some() {
                 return;
@@ -91,8 +97,10 @@ fn fixed_pairs(c: &mut ast::CallExpr) {
         fn visit_mut_function(&mut self, _: &mut ast::Function) {}
         fn visit_mut_class(&mut self, _: &mut ast::Class) {}
     }
-    let map = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map")));
-    let Some(ast::ExprOrSpread { spread: None, expr }) = c.args.first_mut().filter(|_| map && c.type_args.is_none()) else { return };
+    if c.type_args.is_some() {
+        return;
+    }
+    let Some(ast::ExprOrSpread { spread: None, expr }) = maker(c) else { return };
     let ast::Expr::Arrow(f) = &mut **expr else { return };
     if f.return_type.is_some() {
         return;

@@ -217,6 +217,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // `typeof xs.slice`
+        if let ast::Expr::Member(m) = super::strip(e) {
+            if self.is_list_method(func, m) {
+                self.expr(func, &m.obj)?;
+                func.emit("drop");
+                return Ok(self.string_units(func, "function".encode_utf16().collect()));
+            }
+        }
         // `typeof xs[i]` past the end, and of a field that is not there yet.
         if !self.in_javascript && !func.name.starts_with("__") && matches!(super::strip(e), ast::Expr::Member(_)) {
             func.missing = super::records::Missing::Undefined;
@@ -228,6 +236,13 @@ impl<'a> Compiler<'a> {
             if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
                 let [null, string] = [if self.lost_strings() { "undefined" } else { "object" }, "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
                 func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{string}\nend"));
+                return Ok(Ty::Str);
+            }
+            // `null` has the same type here in a `bigint | null`.
+            let nullable = matches!(ty, Ty::Fn(_)) || matches!(ty, Ty::Obj(_)) && self.type_name(ty) != "object";
+            if nullable && !func.name.starts_with("__") && !self.in_javascript {
+                let [null, other] = ["object", self.type_name(ty)].map(|t| self.lit_index(t.encode_utf16().collect()));
+                func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{other}\nend"));
                 return Ok(Ty::Str);
             }
             if ty != Ty::Void {
@@ -251,6 +266,14 @@ impl<'a> Compiler<'a> {
         names.dedup();
         // Test each name but the last; the last is what is left.
         let last = names.pop().unwrap();
+        let lost = self.spec.lost_unions && !func.name.starts_with("__") && last != "undefined" && !names.contains(&"undefined");
+        if lost {
+            func.emit(&format!("local.get {t}"));
+            self.test(func, Ty::Undef);
+            func.emit("if (result (ref null $S))");
+            self.string_units(func, "undefined".encode_utf16().collect());
+            func.emit("else");
+        }
         for name in &names {
             func.emit(&format!("local.get {t}"));
             self.test_typeof(func, u, name);
@@ -259,10 +282,15 @@ impl<'a> Compiler<'a> {
             func.emit("else");
         }
         self.string_units(func, last.encode_utf16().collect());
-        for _ in &names {
+        for _ in 0..names.len() + usize::from(lost) {
             func.emit("end");
         }
         Ok(Ty::Str)
+    }
+
+    /// `xs.slice`, a method of an array, in TypeScript.
+    fn is_list_method(&mut self, func: &mut Func, m: &ast::MemberExpr) -> bool {
+        !self.in_javascript && super::array_likes::method(&m.prop) && matches!(self.type_aside(func, &m.obj), Ok(Ty::Arr(_)))
     }
 
     /// `typeof x === "name"` (or `!==`) with `x` a union: a test, not a
@@ -276,6 +304,9 @@ impl<'a> Compiler<'a> {
         }
         // A method can come from the prototype.
         if matches!(&*name, "function" | "undefined") && self.may_inherit(func, arg).is_some() {
+            return Ok(None);
+        }
+        if matches!(super::strip(arg), ast::Expr::Member(m) if self.is_list_method(func, m)) {
             return Ok(None);
         }
         let before = std::mem::take(&mut func.code);

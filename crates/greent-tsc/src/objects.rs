@@ -863,9 +863,11 @@ impl<'a> Compiler<'a> {
             }
         }
         // `number[] & { length: N }`: the rest only says more of the array.
-        let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
+        let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| super::array_likes::of_array(m) || matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
         if let Some(list) = parts.iter().find(|p| matches!(p, Ty::Arr(_))) {
-            if t.types.iter().zip(&parts).all(|(t, p)| p == list || says(t)) {
+            // `ArrayLike<T> & ArrayBufferView`: a typed array is given as it is.
+            let view = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_name.as_ident().is_some_and(|i| &*i.sym == "ArrayBufferView" || &*i.sym == "__Typed"));
+            if t.types.iter().zip(&parts).all(|(t, p)| p == list || says(t) || view(t)) {
                 return Ok(*list);
             }
         }
@@ -1479,7 +1481,7 @@ impl<'a> Compiler<'a> {
                 (Some(_), None) => false,
                 (None, _) => true,
             };
-            return literals && self.assignable(ty, t);
+            return literals && (self.assignable(ty, t) || self.other_arrays(want, ty, t));
         }
         // A getter is read as a field is.
         let getter = format!("get.{name}");
@@ -1498,21 +1500,61 @@ impl<'a> Compiler<'a> {
         }
         match (self.classes[got].methods.get(name), self.fn_member(ty)) {
             (Some((sig, def)), Some(f)) => {
+                let want_of = want;
                 let want = self.sig_of(f);
                 let params = sig.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
-                    Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
+                    Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t) || self.other_items(want_of, *w, *t),
                     None => self.takes_undefined(*t),
                 });
                 // What a method without a return type gives is found later.
                 // `update(): this` of a parent gives a `got` here.
                 let itself = || self.method_decl(*def, name).is_some_and(super::classes::gives_this) && self.assignable(want.ret, Ty::Obj(got));
-                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || itself())
+                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || self.other_items(want_of, want.ret, sig.ret) || itself())
             }
             // It is bound when it is read.
             (Some(_), None) => !self.in_javascript && self.is_unknown(ty),
             // `{ make }` is no `{ value: unknown }`.
             (None, _) => self.takes_undefined(ty) && (self.in_javascript || !self.always_there(want, name)),
         }
+    }
+
+    /// The `any[]` of a `Field<any>`, for which a class has a `bigint[]`. It
+    /// is such a field, for all but this method (`access_arm`): one of these
+    /// arrays is never the other, and a copy would not get what is stored.
+    fn other_items(&self, of: usize, want: Ty, got: Ty) -> bool {
+        let (Ty::Arr(w), Ty::Arr(g)) = (want, got) else { return false };
+        let any = |c: usize| self.classes[c].generic.as_ref().is_some_and(|(_, args)| args.iter().any(|t| self.is_unknown(*t)));
+        !self.in_javascript && self.classes[of].object.is_some() && any(of) && self.is_unknown(self.elem(w)) && g >= super::typed::STORES.len()
+    }
+
+    /// Whether function type `got` is a `want` of object type `of` but for
+    /// such arrays.
+    fn other_arrays(&self, of: usize, want: Ty, got: Ty) -> bool {
+        let (Some(w), Ty::Fn(g)) = (self.fn_member(want), got) else { return false };
+        let (want, got) = (self.sig_of(w), self.sig_of(g));
+        let same = |w: Ty, g: Ty| w == g || self.assignable(w, g) || self.assignable(g, w) || self.other_items(of, w, g);
+        let ret = want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.other_items(of, want.ret, got.ret);
+        let other = want.params.iter().zip(&got.params).any(|(w, g)| self.other_items(of, *w, *g)) || self.other_items(of, want.ret, got.ret);
+        other && ret && !want.rest && !got.rest && want.this == got.this && got.params.len() <= want.params.len() && got.params.iter().zip(&want.params).all(|(g, w)| same(*w, *g))
+    }
+
+    /// Whether method `name` of class `id` takes or gives such an array where
+    /// function type `f` of object type `c` has an `any[]`, and a call of it
+    /// cannot do with copies.
+    fn needs_same_items(&self, c: usize, f: usize, id: usize, name: &str, call: bool) -> bool {
+        let Some((sig, def)) = self.classes[id].methods.get(name) else { return false };
+        let want = self.sig_of(f);
+        let other = |w: &Ty, g: &Ty| self.other_items(c, *w, *g) && !self.assignable(*w, *g);
+        let params: Vec<usize> = (0..want.params.len().min(sig.params.len())).filter(|&i| other(&want.params[i], &sig.params[i])).collect();
+        let ret = !sig.infer && other(&want.ret, &sig.ret);
+        (ret || !params.is_empty()) && !(call && self.method_decl(*def, name).is_some_and(|m| self.can_copy(m, &params, ret)))
+    }
+
+    /// The code that makes a new `to` of the array `from` on the stack.
+    fn copied(&self, of: usize, from: Ty, to: Ty) -> Option<String> {
+        let other = self.other_items(of, from, to) || self.other_items(of, to, from);
+        let n = self.take_number(to).filter(|_| other && !self.assignable(to, from))?;
+        Some(format!("call $take_{n}\n"))
     }
 
     /// The function type in `ty`, a function or a union with one.
@@ -1638,8 +1680,9 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if c != want && !hides && !self.classes[c].name.starts_with("__") && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none() && self.conforms(want, c)
-                // What it cannot hold is stored in a copy.
-                && self.classes[want].fields.iter().all(|(n, _)| self.field(c, n).is_some() || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))
+                // What it cannot hold is stored in a copy. Whether that is done
+                // to a method shows later (`access_arm`), which then copies too.
+                && self.classes[want].fields.iter().all(|(n, _)| self.field(c, n).is_some() || method(n) || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))
             {
                 self.flow(Ty::Obj(want), Ty::Obj(c));
                 self.new_flows.borrow_mut().insert(shared());
@@ -1943,7 +1986,36 @@ impl<'a> Compiler<'a> {
         let code = self.render("", &own[1..], &[("$o".to_string(), Ty::Obj(c))], &func);
         self.lifted.push(code);
         self.bound.insert((c, name.to_string()), ty);
+        let decl = self.classes[c].methods.get(name).and_then(|(_, d)| self.method_decl(*d, name));
+        if let (Ty::Fn(f), Some(d)) = (ty, decl) {
+            self.note_value(d, f);
+        }
         Ok(ty)
+    }
+
+    /// The code for a function of type `f` that throws. It stands for `name` of
+    /// an object that is seen as an `open`, for which there is none: a copy of
+    /// all of its fields reads it too, though nothing calls it.
+    fn refused(&mut self, f: usize, name: &str, open: &str) -> R<String> {
+        let own = format!("$refused_{f}_{}", self.lit_index(name.encode_utf16().collect()));
+        if self.refusals.insert(own.clone()) {
+            let mut func = super::Func::new(&own, super::Kind::Plain, Ty::Fn(f));
+            func.scopes.push(HashMap::new());
+            let span = swc_common::DUMMY_SP;
+            let text = super::records::text(&format!("`{name}` has arrays of other elements than that of `{open}`, and cannot be called as that yet"), span);
+            let args = vec![super::records::arg(text)];
+            self.wanted.borrow_mut().insert("__refused".into());
+            self.library.insert("__refused".into());
+            self.spec.impure.insert("__refused".into());
+            let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(super::records::ident("__refused", span))), args, ..Default::default() });
+            let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }), ast::Stmt::Throw(ast::ThrowStmt { span, arg: Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span }))) })], ..Default::default() };
+            let arrow = ast::ArrowExpr { body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() };
+            let got = self.expr_hint(&mut func, &ast::Expr::Arrow(arrow), Some(Ty::Fn(f)))?;
+            func.emit(&self.convert(got, Ty::Fn(f)));
+            let code = self.render("", &own[1..], &[], &func);
+            self.lifted.push(code);
+        }
+        Ok(format!("call {own}\n"))
     }
 
     /// What `a` does with a value of class `id`.
@@ -1961,7 +2033,46 @@ impl<'a> Compiler<'a> {
         };
         let shown = self.classes[id].shown.clone();
         let open = self.classes[c].shown.clone();
+        if let (Access::Get(..) | Access::Call(..), None, Some(m)) = (a, own, self.fn_member(want)) {
+            if self.needs_same_items(c, m, id, &name, true) {
+                if let Access::Get(..) = a {
+                    return Ok(format!("{}{}", self.refused(m, &name, &open)?, self.convert(Ty::Fn(m), want)));
+                }
+                return Err(format!("`{name}` of `{shown}` has arrays of other elements than that of `{open}`, and cannot be used as that yet"));
+            }
+        }
         match a {
+            Access::Get(..) | Access::Call(..) if own.is_some_and(|(_, ty)| !self.assignable(want, ty) && self.other_arrays(c, want, ty)) => {
+                let Some((idx, ty)) = own else { unreachable!("just looked at") };
+                let f = self.fn_member(want).expect("just looked at");
+                if matches!(ty, Ty::Fn(g) if !self.plain_function(g)) {
+                    if let Access::Get(..) = a {
+                        return Ok(format!("{}{}", self.refused(f, &name, &open)?, self.convert(Ty::Fn(f), want)));
+                    }
+                    return Err(format!("`{name}` of `{shown}` has arrays of other elements than that of `{open}`, and cannot be used as that yet"));
+                }
+                let n = self.take_number(Ty::Fn(f)).expect("a function needs one");
+                let (obj, cn) = cast(self, idx);
+                let mut s = format!("{obj}struct.get ${cn} {idx}\ncall $take_{n}\n");
+                if let Access::Get(..) = a {
+                    s.push_str(&self.convert(Ty::Fn(f), want));
+                    return Ok(s);
+                }
+                let t = format!("$fn{f}");
+                if !locals.contains(&format!("(local {t} ")) {
+                    let _ = writeln!(locals, "(local {t} (ref null $CL))");
+                }
+                let _ = writeln!(s, "local.tee {t}");
+                for i in 0..params.len() {
+                    let _ = writeln!(s, "local.get $a{i}");
+                }
+                if self.takes_this() {
+                    self.wanted.borrow_mut().insert("__giveThis".into());
+                    let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
+                }
+                let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
+                Ok(s)
+            }
             Access::Get(..) => match own {
                 Some((idx, ty)) => {
                     if super::leaves_int(want, ty) {
@@ -1988,11 +2099,19 @@ impl<'a> Compiler<'a> {
                         return Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"));
                     };
                     let ty = self.bound_method(id, &name)?;
-                    self.flow(Ty::Fn(f), ty);
                     let (cn, own) = (self.cname(id), self.classes[id].name.clone());
+                    // One that copies the arrays, as an `unknown` that is
+                    // taken as such a function does.
+                    let copies = self.needs_same_items(c, f, id, &name, false);
+                    if let Some(n) = self.take_number(Ty::Fn(f)).filter(|_| copies) {
+                        return Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\ncall $take_{n}\n{}", self.convert(Ty::Fn(f), want)));
+                    }
+                    self.flow(Ty::Fn(f), ty);
                     Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\n{}{}", self.convert(ty, Ty::Fn(f)), self.convert(Ty::Fn(f), want)))
                 }
                 None if self.has_accessor(id, &format!("get.{name}")) => self.accessor_arm(id, &format!("get.{name}"), None, want, locals),
+                // A cast said that it is there.
+                None if matches!(want, Ty::Arr(_) | Ty::Obj(_) | Ty::Fn(_)) => Ok("unreachable\n".into()),
                 None => Ok(format!("global.get $undef\n{}", self.convert(Ty::Undef, want))),
             },
             Access::Set(..) => match own {
@@ -2100,7 +2219,8 @@ impl<'a> Compiler<'a> {
                     if self.assignable(*t, *got) {
                         self.flow(*t, *got);
                     }
-                    let _ = write!(s, "local.get $a{i}\n{}", self.convert(*got, *t));
+                    let copy = self.copied(c, *got, *t);
+                    let _ = write!(s, "local.get $a{i}\n{}", copy.unwrap_or_else(|| self.convert(*got, *t)));
                 }
                 let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
                 match (result, sig.ret) {
@@ -2109,7 +2229,7 @@ impl<'a> Compiler<'a> {
                     (_, Ty::Void) => s.push_str("global.get $undef\n"),
                     (r, t) => {
                         self.flow(r, t);
-                        s.push_str(&self.convert(t, r));
+                        s.push_str(&self.copied(c, t, r).unwrap_or_else(|| self.convert(t, r)));
                     }
                 }
                 Ok(s)
@@ -2715,7 +2835,10 @@ impl<'a> Compiler<'a> {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
         };
         if self.record_value(got).is_some() {
-            return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
+            if self.in_javascript || !methods.is_empty() {
+                return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
+            }
+            return self.spread_record(func, id, (e.span(), got), values, over, names, from);
         }
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
@@ -2811,6 +2934,57 @@ impl<'a> Compiler<'a> {
         if !self.in_javascript && !func.name.starts_with("__") {
             self.spread_more(func, id, (c, &obj), e.span(), values, over, from, methods);
         }
+        Ok(())
+    }
+
+    /// `...r` of a record in a literal of type `id`, with `r` on the stack:
+    /// each field is what `r` has by its name, if it has that, or what it was.
+    /// Other names in `r` are none of the type, and are left out.
+    fn spread_record(&mut self, func: &mut Func, id: usize, (span, got): (Span, Ty), values: &mut [Option<String>], over: &HashSet<String>, names: &mut Vec<String>, from: &mut Copied) -> R<()> {
+        let (record, field) = (format!("%from{}", func.label_ids), format!("%field{}", func.label_ids));
+        func.label_ids += 1;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &record, got);
+        let env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        for (i, (name, ty)) in self.classes[id].fields.clone().into_iter().enumerate() {
+            if over.contains(&name) || accessor_of(&name).is_some() || name.starts_with("__") || name == CALL {
+                continue;
+            }
+            let idx = i + 1;
+            let ty = if ty == Ty::Int { Ty::Num } else { ty };
+            let key = || Box::new(super::records::text(&name, span));
+            let read = ast::MemberExpr { span, obj: Box::new(ident(&record, span)), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: key() }) };
+            let value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Member(read)), type_ann: Box::new(super::library::type_named(&field, span)) });
+            // What the type says is there, and nothing before it had, is in the
+            // record.
+            let there = values[idx].is_none() && !self.takes_undefined(ty);
+            let wt = self.wt(self.classes[id].fields[i].1);
+            if !there {
+                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: key(), right: Box::new(ident(&record, span)) });
+                self.expr(func, &test)?;
+                func.emit(&format!("if (result {wt})"));
+            }
+            self.type_env.borrow_mut().push(env.iter().map(|(n, t)| (n.clone(), *t)).chain([(field.clone(), ty)]).collect());
+            let done = self.field_value(func, id, idx, &value);
+            self.type_env.borrow_mut().pop();
+            done?;
+            if !there {
+                func.emit("else");
+                match &values[idx] {
+                    Some(t) => func.emit(&format!("local.get {t}")),
+                    None => self.missing_field(func, span, id, idx)?,
+                }
+                func.emit("end");
+            }
+            let x = func.temp(self.classes[id].fields[i].1);
+            func.emit(&format!("local.set {x}"));
+            values[idx] = Some(x);
+            from.remove(&idx);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        func.scopes.pop();
         Ok(())
     }
 

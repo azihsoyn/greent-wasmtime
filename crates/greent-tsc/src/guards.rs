@@ -178,6 +178,25 @@ pub(super) struct Guards {
     /// type such as `F extends Guard<infer T> ? T : never`.
     asked: bool,
     around: Vec<Span>,
+    /// `const isText = isText_;`: the names, and the code that sees the first.
+    others: Vec<(String, String, Span)>,
+}
+
+/// `const isText: typeof isText_ = isText_;` without the type, which says
+/// nothing.
+pub(super) fn other_names(m: &mut ast::Module) {
+    struct Names;
+    impl swc_ecma_visit::VisitMut for Names {
+        fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+            swc_ecma_visit::VisitMutWith::visit_mut_children_with(d, self);
+            let (ast::Pat::Ident(b), Some(ast::Expr::Ident(of))) = (&mut d.name, d.init.as_deref()) else { return };
+            let itself = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(n)), type_args: None, .. }) if n.sym == of.sym);
+            if b.type_ann.as_ref().is_some_and(|t| itself(&t.type_ann)) {
+                b.type_ann = None;
+            }
+        }
+    }
+    swc_ecma_visit::VisitMutWith::visit_mut_with(m, &mut Names);
 }
 
 impl Guards {
@@ -194,6 +213,13 @@ impl Guards {
             }
         }
         module.visit_with(&mut all);
+        for (name, of, span) in std::mem::take(&mut all.others) {
+            let Some(s) = all.named(&of, span).cloned() else { continue };
+            // The last says what it holds: nothing was known of it.
+            if let Some(known) = all.names.get_mut(&name).and_then(|n| n.iter_mut().rev().find(|n| n.0 == span)) {
+                known.1.get_or_insert(s);
+            }
+        }
         let mut asks = Asks(&all.types, false);
         module.visit_with(&mut asks);
         all.asked = asks.1;
@@ -325,7 +351,12 @@ impl Visit for Guards {
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         match &d.name {
-            ast::Pat::Ident(b) => self.name(&b.id.sym, Source::declared(b.type_ann.as_deref(), d.init.as_deref())),
+            ast::Pat::Ident(b) => {
+                self.name(&b.id.sym, Source::declared(b.type_ann.as_deref(), d.init.as_deref()));
+                if let Some(ast::Expr::Ident(of)) = d.init.as_deref() {
+                    self.others.push((b.id.sym.to_string(), of.sym.to_string(), *self.around.last().expect("the program is around")));
+                }
+            }
             p => p.visit_with(self),
         }
         d.init.visit_with(self);

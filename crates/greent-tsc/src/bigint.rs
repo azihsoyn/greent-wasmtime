@@ -218,13 +218,15 @@ impl Compiler<'_> {
 
     /// `$u_eq` or `$u_truthy` for BigInts, which are of class `c`.
     pub(super) fn with_bigints(&self, name: &str, code: &str, c: usize) -> String {
-        let (class, (at, _)) = (self.cname(c), self.field(c, "__n").expect("it has one"));
+        let (class, (at, ty)) = (self.cname(c), self.field(c, "__n").expect("it has one"));
         let is = |v: &str| format!("(ref.test (ref ${class}) (local.get {v}))");
         let of = |v: &str| format!("(ref.cast (ref ${class}) (local.get {v}))");
         let (last, more) = if name == "$u_eq" {
             ("  (i32.const 0))", format!("  (if (i32.and {} {}) (then (return (call $f___bigSame {} {}))))\n", is("$a"), is("$b"), of("$a"), of("$b")))
         } else {
-            ("  (i32.const 1))", format!("  (if {} (then (return (f64.ne (struct.get ${class} {at} {}) (f64.const 0)))))\n", is("$v"), of("$v")))
+            // The field is an i32 where the program makes no BigInts itself.
+            let num = if ty == Ty::Int { "i32" } else { "f64" };
+            ("  (i32.const 1))", format!("  (if {} (then (return ({num}.ne (struct.get ${class} {at} {}) ({num}.const 0)))))\n", is("$v"), of("$v")))
         };
         let at = code.rfind(last).expect("it ends with that");
         format!("{}{more}{}", &code[..at], &code[at..])

@@ -892,7 +892,13 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
             _ if line.first().is_some_and(|c| super::makers::asks(&c.class)) => (format!("new $C{n}({}).{}()", gives.join(", "), super::makers::MADE), ""),
             _ => (format!("new $C{n}{types}({})", gives.join(", ")), ""),
         };
-        let test = if test.is_empty() { format!("x instanceof $C{n}") } else { test.to_string() };
+        // Each call of the function around makes another class.
+        let by = line.first().and_then(|c| super::captures::made_by_of(&c.class));
+        let test = match by {
+            Some(by) => format!("x instanceof $C{n} && x.{by}().f === f"),
+            None if test.is_empty() => format!("x instanceof $C{n}"),
+            None => test.to_string(),
+        };
         let _ = writeln!(text, "const __class{n}: any = ({}): any => ({make});", takes.join(", "));
         let _ = writeln!(is, "case {n}: return {test};");
         numbers.push((shown(name), length + FIRST * (n + 1)));
@@ -951,7 +957,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
             let _ = writeln!(member, "case {n}: switch (key) {{ {keys} }} break;");
         }
     }
-    let _ = writeln!(text, "function __classIs(n: number, x: any): boolean {{ switch (n) {{ {is} }} return false; }}");
+    let _ = writeln!(text, "function __classIs(n: number, x: any, f: any): boolean {{ switch (n) {{ {is} }} return false; }}");
     let _ = writeln!(text, "function __classMember(n: number, key: string): any {{ switch (n) {{ {member} }} return undefined; }}");
     let _ = writeln!(text, "function __classStore(n: number, key: string, v: any): boolean {{ switch (n) {{ {store_in} }} return false; }}");
     // The classes that extend others first.
@@ -961,8 +967,9 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let taken = |name: &str| by_name.get(name).map_or(0, |c| super::captures::taken(&c.class));
     let of: String = order
         .iter()
-        .map(|n| match taken(&used[*n]) {
-            0 => format!("if (x instanceof $C{n}) return __class{n};\n"),
+        .map(|n| match (taken(&used[*n]), by_name.get(&*used[*n]).and_then(|c| super::captures::made_by_of(&c.class))) {
+            (_, Some(by)) => format!("if (x instanceof $C{n}) return x.{by}().f;\n"),
+            (0, None) => format!("if (x instanceof $C{n}) return __class{n};\n"),
             _ => format!("if (x instanceof $C{n}) throw new TypeError(\"`constructor` of a class that uses variables of a function is not supported yet\");\n"),
         })
         .collect();
