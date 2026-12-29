@@ -268,6 +268,25 @@ pub(super) fn rewrite(m: &mut ast::Module, own: &HashSet<String>) {
     }
 }
 
+/// The same in a file of JavaScript that has a constant for the prototype of
+/// typed arrays: `const PROTO = Uint8Array.prototype;`.
+pub(super) fn in_javascript(m: &mut ast::Module, own: &HashSet<String>) {
+    #[derive(Default)]
+    struct Finds(bool);
+    impl Visit for Finds {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            let typed = |c: &ast::Expr| super::strip(c).as_ident().is_some_and(|i| super::typed::names().any(|n| *n == *i.sym));
+            self.0 |= d.init.as_deref().is_some_and(|e| member_of(e, "prototype").is_some_and(typed));
+            d.visit_children_with(self);
+        }
+    }
+    let mut finds = Finds::default();
+    m.visit_with(&mut finds);
+    if finds.0 {
+        rewrite(m, own);
+    }
+}
+
 /// Whether the program asks for a prototype.
 #[derive(Default)]
 struct Asks(bool);

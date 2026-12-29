@@ -1,0 +1,134 @@
+true,false,true false,true,false true,false,true false,true,false true,false,true true,false,true false,true,false true,false,true false,true,false
+true,false,true true,false,true true,false,true false,true,false true,false,true false,true,false false,true,false true,false,true
+true,false,true,false,false false,true,false,true,true false,true,false,false,true
+true false true true true
+true false true
+false true false true
+/b 2
+/q
+2 4
+true neg
+a: big RangeError true b: s
+true
+3 s undefined
+none
+own Bad: q []
+s:q Bad: q
+3 s undefined
+s 4
+A5 { v: 3 } [ 'v' ]
+1b
+[32,34] 2
+7
+7
+true
+[(0/1), (1/1), (2/1)]
+6 7 B { n: 1, x: 5 } [ 'n', 'x' ]
+2
+1
+2
+2
+B { n: 1 } [ 'n' ] false
+B { n: 1, x: 4 } [ 'n', 'x' ] true
+4,auto undefined
+1,a 1-a [ 1 ]
+2+z undefined
+[ 2, 'z' ]
+2 2
+tail
+null 2
+{ k: 'x', n: 2, id: 1 }
+2
+20 21 3
+[1]
+41
+[ 0, 1 ]
+6
+2
+3
+3
+3
+5
+3
+[ { x: 0 }, { x: 1 }, { x: 2 } ]
+4
+a1
+3
+[ 1, 'b' ]
+[ '0', '1', '2' ] [ 0, 1 ]
+[ { x: 0 }, { x: 1 }, { x: 2 } ]
+[ { x: 0 }, { x: 1 }, { x: 2 } ]
+3
+3
+3
+21
+21
+[ { x: 0 }, { x: 1 }, { x: 2 } ] [ 0 ]
+[ { x: 3 }, { x: 1 } ]
+[ { x: 3 } ]
+21
+21
+21
+21
+2
+B { n: 1 } [ 'n' ]
+B { n: 1, x: 4 } [ 'n', 'x' ]
+undefined 6 true
+3 7 true
+{"n":1,"x":5,"y":true}
+8 9
+3
+4 2 8 10
+6 10 7
+undefined
+0 1
+1
+undefined undefined
+8
+0
+10
+1 2
+5
+5
+2
+auto smooth null null
+auto smooth null null
+auto smooth null
+true 2 false 2 true 2
+run
+1-true 1-true
+run
+2xtrue 2xtrue
+new
+a1 a1
+null 0
+0
+0
+1 2
+cb 1
+2
+2
+6
+n 6
+x
+5 5
+1
+1
+2
+2
+2
+2
+6
+1
+false false false false true true
+false
+false
+false false
+false true true false false
+true false true false
+true ReferenceError: document is not defined
+true true
+true true
+1 x
+5 4
+q

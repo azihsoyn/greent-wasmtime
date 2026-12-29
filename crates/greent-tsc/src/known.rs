@@ -18,7 +18,7 @@ const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearI
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
-const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator localStorage sessionStorage XMLHttpRequest \
+const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator screen CSS localStorage sessionStorage XMLHttpRequest \
     ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [

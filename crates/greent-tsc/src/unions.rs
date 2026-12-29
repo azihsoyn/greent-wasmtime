@@ -62,7 +62,7 @@ impl<'a> Compiler<'a> {
         }
         // `T[] | [O] | [T[]]`, where `T` is any type.
         if self.erases() && flat.iter().any(|t| matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) {
-            flat.retain(|t| !matches!(t, Ty::Obj(c) if self.is_tuple(*c)));
+            flat.retain(|t| !matches!(t, Ty::Obj(c) if self.is_tuple(*c) && self.classes[*c].fields.len() < 2));
         }
         match flat.as_slice() {
             [Ty::Undef, Ty::Num] if opt => return Ty::Opt,

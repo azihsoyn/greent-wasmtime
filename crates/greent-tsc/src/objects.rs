@@ -1411,6 +1411,27 @@ impl<'a> Compiler<'a> {
             })
     }
 
+    /// The type, or that of a union, that an object of the literal type `got`
+    /// is but for fields that hold an `any`. Those are looked at when they are
+    /// read.
+    pub(super) fn fits_with_any(&self, func: &Func, want: Ty, got: Ty) -> Option<Ty> {
+        let Ty::Obj(g) = got else { return None };
+        let own = matches!(self.classes[g].object, Some(Object::Shape(_))) && !self.is_tuple(g) && self.record_value(got).is_none();
+        if self.in_javascript || func.name.starts_with("__") || !own || self.assignable(want, got) {
+            return None;
+        }
+        let all = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
+        all.into_iter().find(|t| {
+            let Ty::Obj(w) = *t else { return false };
+            let of = &self.classes[w];
+            of.object.is_some()
+                && !of.fields.is_empty()
+                && self.record_value(*t).is_none()
+                && !self.is_tuple(w)
+                && of.fields.iter().all(|(n, ty)| self.has_member(w, g, n, *ty) || self.field(g, n).is_some_and(|f| self.is_unknown(f.1) && !of.literals.contains_key(n)))
+        })
+    }
+
     /// Whether a value of type `got` is a `want` but for fields that it may
     /// lack: `{ name?: string }` as `{ name: string }`.
     pub(super) fn fits_but_missing(&self, want: usize, got: usize) -> bool {
@@ -1964,7 +1985,12 @@ impl<'a> Compiler<'a> {
                 // JavaScript throws there.
                 None if self.has_accessor(id, &format!("get.{name}")) => Ok("unreachable\n".into()),
                 // The next compile has it.
-                None if self.classes[id].object.is_some() && !self.in_javascript && !self.is_tuple(id) && self.record_value(Ty::Obj(id)).is_none() => {
+                None if (self.classes[id].object.is_some() || !self.classes[id].name.starts_with("__") && self.takes_undefined(want))
+                    && !self.classes[id].methods.contains_key(&name)
+                    && !self.in_javascript
+                    && !self.is_tuple(id)
+                    && self.record_value(Ty::Obj(id)).is_none() =>
+                {
                     let class = self.classes[id].name.clone();
                     let key = self.ty_key(self.optional(want));
                     self.spec.left_out.insert((class.clone(), name.clone()));
@@ -2294,8 +2320,34 @@ impl<'a> Compiler<'a> {
         let Some(Ty::Obj(c)) = hint else { return None };
         let mut env = HashMap::new();
         let mut new = o.clone();
+        // One with getters has a type of its own, which does not tell what its
+        // functions take: `{ get x() { ... }, set: (v) => { ... } }`.
+        let own = self.own_accessors(o, c);
         for (i, p) in new.props.iter_mut().enumerate() {
             let ast::PropOrSpread::Prop(p) = p else { continue };
+            if own {
+                let (name, mut params): (_, Vec<&mut ast::Pat>) = match &mut **p {
+                    ast::Prop::Method(m) => (prop_name(&m.key), m.function.params.iter_mut().map(|p| &mut p.pat).collect()),
+                    ast::Prop::KeyValue(kv) => match &mut *kv.value {
+                        ast::Expr::Arrow(a) => (prop_name(&kv.key), a.params.iter_mut().collect()),
+                        ast::Expr::Fn(f) => (prop_name(&kv.key), f.function.params.iter_mut().map(|p| &mut p.pat).collect()),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let takes = name.and_then(|n| self.field(c, &n)).and_then(|f| self.fn_member(f.1)).map(|f| self.sig_of(f));
+                if let Some(sig) = takes.filter(|s| !s.this) {
+                    let plain = sig.params.len() - sig.rest as usize;
+                    for (j, (p, ty)) in params.iter_mut().zip(&sig.params[..plain]).enumerate() {
+                        let ast::Pat::Ident(b) = &mut **p else { continue };
+                        if b.type_ann.is_none() {
+                            let (of, span) = (format!("%takes{i}_{j}"), b.id.span);
+                            b.type_ann = Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(super::library::type_named(&of, span)) }));
+                            env.insert(of, if *ty == Ty::Int { Ty::Num } else { *ty });
+                        }
+                    }
+                }
+            }
             let ast::Prop::Method(m) = &mut **p else { continue };
             let (Some(name), [param]) = (prop_name(&m.key), &mut m.function.params[..]) else { continue };
             let (Some(x), ast::Pat::Ident(b)) = (name.strip_prefix("set."), &mut param.pat) else { continue };

@@ -684,6 +684,12 @@ impl<'a> Compiler<'a> {
                 m => return self.err(m.span(), "this class member is not supported yet"),
             }
         }
+        // `o.x = 1` through an interface with an `x?: number`.
+        for (name, key) in self.spec.more_fields.get(&self.classes[id].name).cloned().unwrap_or_default() {
+            if !fields.iter().any(|f| f.0 == name) && !methods.contains_key(&name) {
+                fields.push((name, self.key_ty(&key)));
+            }
+        }
         let c = &mut self.classes[id];
         (c.fields, c.methods, c.generic_methods, c.ctor, c.ctor_rest) = (fields, methods, generic, ctor, ctor_rest);
         self.type_env.borrow_mut().pop();
@@ -1003,6 +1009,16 @@ impl<'a> Compiler<'a> {
 
     /// The initializers of the fields the class declares.
     fn field_inits(&mut self, func: &mut Func, id: usize) -> R<()> {
+        // They do not see the constructor's parameters.
+        let plain = |n: &String| !self.in_javascript && !func.name.starts_with("__") && !n.contains('%');
+        let hidden: Vec<_> = func.scopes[0].iter().filter(|(n, _)| plain(n)).map(|(n, b)| (n.clone(), b.clone())).collect();
+        hidden.iter().for_each(|(n, _)| _ = func.scopes[0].remove(n));
+        let done = self.field_values(func, id);
+        func.scopes[0].extend(hidden);
+        done
+    }
+
+    fn field_values(&mut self, func: &mut Func, id: usize) -> R<()> {
         let class = self.classes[id].decl;
         for m in &class.body {
             let ast::ClassMember::ClassProp(p) = m else {
@@ -2373,7 +2389,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.element_or(func, k, &v, &i, Missing::Lost))
             }
             // Past the end of an array that can hold `undefined`, too.
-            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
+            (Ty::Arr(k), ast::MemberProp::Computed(c)) if matches!(missing, Missing::Undefined | Missing::NaN | Missing::Mark | Missing::Lost | Missing::False | Missing::True | Missing::Flag) || (self.grows(k) && self.takes_undefined(self.elem(k)) && !func.name.starts_with("__")) => {
                 let missing = if missing == Missing::Trap { Missing::Undefined } else { missing };
                 let v = func.temp(obj);
                 func.emit(&format!("local.set {v}"));
@@ -2514,6 +2530,12 @@ impl<'a> Compiler<'a> {
                 self.each_member(func, m.span, obj, all, |this, func, one, _| {
                     this.expr_missing(func, &ast::Expr::Member(ast::MemberExpr { obj: Box::new(one), ..m.clone() }), missing)
                 })
+            }
+            // `x[i]` of a `[number, string] | []`.
+            (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && self.members(u).iter().all(|t| matches!(t, Ty::Arr(_)) || matches!(t, Ty::Obj(c) if self.is_tuple(*c))) => {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                self.any_member(func, m.span, &m.prop, unknown)
             }
             (Ty::Union(u), ast::MemberProp::Computed(_)) if self.apart_by_typeof(u) => self.by_typeof(func, m.span, u, |x| ast::Expr::Member(ast::MemberExpr { obj: Box::new(x), ..m.clone() })),
             // `x[key]` of one of several objects: what is there can be anything.

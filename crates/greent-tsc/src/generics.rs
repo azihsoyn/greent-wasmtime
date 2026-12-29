@@ -431,6 +431,9 @@ impl<'a> Compiler<'a> {
             }
         } else if let Some(params) = self.erases_object(&i.sym) {
             self.erase(params, &mut args);
+            if self.spec.any_instances.contains(&*i.sym) {
+                args.fill(self.unknown());
+            }
         }
         for (at, t) in args.iter_mut().enumerate() {
             if *t == Ty::Void && !i.sym.starts_with("__") && self.keeps(&i.sym, at, 0) {
@@ -1464,6 +1467,14 @@ impl<'a> Compiler<'a> {
                 late.get_or_insert(e);
             }
         }
+        // `memo([a, b], (x, y) => ...)`: the function takes what `[...D]` is.
+        if let (Some((_, of, Some(elems))), true) = (&listed, in_list && typed) {
+            let name = bare_name(of).filter(|n| tps.iter().any(|p| p == n) && !env.contains_key(*n) && !elems.iter().any(|a| is_closure(a)));
+            let types: Option<Vec<Ty>> = name.and_then(|_| elems.iter().map(|a| self.aside(func, &a.expr).ok().map(|t| t.0)).collect());
+            if let (Some(name), Some(types)) = (name, types) {
+                env.insert(name.to_string(), self.tuple_of(swc_common::Spanned::span(*of), &types)?);
+            }
+        }
         let is_closure = |a: &ast::ExprOrSpread| is_closure(a) || calls.contains(&swc_common::Spanned::span(&a.expr));
         if let Some(e) = late.filter(|_| calls.is_empty() && !whole.iter().all(|p| env.contains_key(p))) {
             result = Err(e);
@@ -1476,7 +1487,12 @@ impl<'a> Compiler<'a> {
         if result.is_ok() {
             for (t, a) in pairs.iter().filter(|(_, a)| is_closure(a)) {
                 // The closure's parameters as far as they are known.
-                self.type_env.borrow_mut().push(env.clone());
+                let mut known = env.clone();
+                if self.erases() {
+                    // The type arguments of a class do not say what `T` is.
+                    whole.iter().for_each(|p| _ = known.entry(p.clone()).or_insert(self.unknown()));
+                }
+                self.type_env.borrow_mut().push(known);
                 // `((x: T) => U) | null`.
                 let of = match super::strip_ts(t) {
                     ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -2156,6 +2172,12 @@ impl<'a> Compiler<'a> {
                 all.types.iter().for_each(|t| self.unify(t, got, tps, env));
             }
             (ast::TsType::TsArrayType(a), Ty::Arr(k)) => self.unify(&a.elem_type, self.elem(k), tps, env),
+            // `[...D]` is the tuple `D`.
+            (ast::TsType::TsTupleType(t), got) if !self.in_javascript && matches!(&t.elem_types[..], [one] if one.ty.is_ts_rest_type()) => {
+                if let ast::TsType::TsRestType(r) = &*t.elem_types[0].ty {
+                    self.unify(&r.type_ann, got, tps, env);
+                }
+            }
             // `[w.length, 1]` where nothing said yet that it is a pair.
             (ast::TsType::TsTupleType(t), Ty::Arr(k)) => t.elem_types.iter().for_each(|t| self.unify(&t.ty, self.elem(k), tps, env)),
             (ast::TsType::TsTupleType(t), Ty::Obj(c)) => {

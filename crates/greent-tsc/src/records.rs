@@ -31,6 +31,8 @@ pub(super) enum Missing {
     Lost,
     /// For numbers in an array, where `undefined` counts as NaN: NaN.
     NaN,
+    /// For numbers in an array: `undefined`, as an `Opt`.
+    Mark,
     /// For elements: any value that is false, with the element's type.
     False,
     /// For elements: any value that is true, with the element's type.
@@ -657,6 +659,10 @@ impl<'a> Compiler<'a> {
         let one = missing == Missing::True && matches!(elem, Ty::Num | Ty::Int | Ty::Bool | Ty::Str);
         let nan = missing == Missing::NaN && elem == Ty::Num;
         let lost = missing == Missing::Lost && elem == Ty::Str;
+        if missing == Missing::Mark && elem == Ty::Num {
+            func.emit(&format!("{there}if (result f64)\nlocal.get {v}{items}\nlocal.get {i}\narray.get $A{k}\nelse\n{}\nend", self.undefined_of(Ty::Opt)));
+            return Ty::Opt;
+        }
         let typed = flag || one || nan || lost || missing == Missing::False;
         let ty = if typed { elem } else { self.optional(elem) };
         func.emit(&format!("{there}if (result {})", self.wt(ty)));
@@ -1504,7 +1510,7 @@ impl<'a> Compiler<'a> {
             // Of `Map` and `Set`.
             return self.classes[c].name != "__Record" && self.record_value(Ty::Obj(c)).is_none();
         }
-        if name == super::grown::MORE || self.version(c, name).is_some_and(|(base, first)| base == super::objects::CALL || !first) || name == super::objects::CALL {
+        if name == "__stack" || name == super::grown::MORE || self.version(c, name).is_some_and(|(base, first)| base == super::objects::CALL || !first) || name == super::objects::CALL {
             return true;
         }
         if self.marked(c, name) || self.inner(c, name) {
@@ -1535,6 +1541,10 @@ impl<'a> Compiler<'a> {
             let is = |m: &ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if p.declare && matches!(&p.key, ast::PropName::Ident(k) if *k.sym == *name));
             if self.classes[c].decl.body.iter().any(is) {
                 return self.field(c, name).is_some_and(|f| self.takes_undefined(f.1));
+            }
+            // One that only a store through an interface gives it.
+            if self.classes[c].object.is_none() && self.spec.more_fields.get(&self.classes[c].name).is_some_and(|f| f.contains_key(name)) {
+                return true;
             }
             at = self.classes[c].parent;
         }
@@ -1698,7 +1708,11 @@ impl<'a> Compiler<'a> {
                     Some(t) if t.params.len() == 1 => Some(self.ty(&t.params[0])?),
                     _ => func.expected.filter(|(at, _)| *at == c.span).map(|(_, h)| h),
                 };
-                let hint = hint.filter(|_| !self.in_javascript && matches!(strip(&x.expr), ast::Expr::Object(_) | ast::Expr::Array(_)));
+                let literal = match strip(&x.expr) {
+                    ast::Expr::Object(o) => !self.in_javascript && (o.props.is_empty() || !hint.is_some_and(|h| self.is_unknown(h))),
+                    e => !self.in_javascript && e.is_array(),
+                };
+                let hint = hint.filter(|_| literal);
                 let ty = self.expr_hint(func, &x.expr, hint)?;
                 let known = self.spec.library.contains("__changes");
                 if !known || matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Undef | Ty::Null) {
@@ -2242,6 +2256,8 @@ impl<'a> Compiler<'a> {
         match (name, args) {
             // `Record<never, never>` is `{}`.
             ("Record", [k, _]) if super::type_maps::is_never(k) => self.shape(span, Vec::new()),
+            // What a list goes into as well.
+            ("Record", [k, v]) if self.spec.any_records && any_record(k, v) && !(self.at)(span).starts_with("library.ts") => Ok(self.unknown()),
             ("Record", [_, v]) => self.record(span, self.ty(v)?),
             ("NonNullable", [t]) => Ok(self.non_nullish(self.ty(t)?)),
             ("Partial" | "Required", [t]) => {
@@ -2345,4 +2361,10 @@ impl<'a> Compiler<'a> {
     pub(super) fn dynamic_key(m: &ast::MemberExpr) -> bool {
         matches!(m.prop, ast::MemberProp::Computed(_)) && field_name(&m.prop).is_none()
     }
+}
+
+/// Whether `Record<k, v>` is a `Record<string, any>`.
+fn any_record(k: &ast::TsType, v: &ast::TsType) -> bool {
+    let is = |t: &ast::TsType, kind| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == kind);
+    is(k, ast::TsKeywordTypeKind::TsStringKeyword) && is(v, ast::TsKeywordTypeKind::TsAnyKeyword)
 }

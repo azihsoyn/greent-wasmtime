@@ -317,6 +317,10 @@ impl<'a> Compiler<'a> {
         let empty = matches!(strip(e), ast::Expr::Array(a) if a.elems.is_empty());
         let plain = |t: &Ty| matches!(t, Ty::Num | Ty::Int | Ty::Str | Ty::Bool) || matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some());
         let all = if let Ty::Union(u) = beside { self.members(u) } else { vec![beside] };
+        // Next to a tuple it is a list of nothing, not one of tuples.
+        if empty && !self.in_javascript && all.iter().any(|t| matches!(t, Ty::Obj(c) if self.is_tuple(*c))) && all.iter().all(|t| t.nullish() || matches!(t, Ty::Obj(c) if self.is_tuple(*c))) {
+            return Some(self.array(self.unknown()));
+        }
         (empty && !self.in_javascript && all.iter().all(plain)).then(|| self.array(if beside == Ty::Int { Ty::Num } else { beside }))
     }
 

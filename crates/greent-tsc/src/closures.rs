@@ -952,7 +952,17 @@ impl<'a> Compiler<'a> {
                 _ => match any {
                     Some(t) => t,
                     None if self.in_javascript => self.unknown(),
-                    None => return self.err(p.span(), format!("`{name}` needs a type")),
+                    // `(max = this.height()) => ...`
+                    None => match default_of(&name, &body) {
+                        Some(d) => {
+                            let ty = self.type_aside(func, d)?;
+                            if ty.nullish() || ty == Ty::Void {
+                                return self.err(p.span(), format!("`{name}` needs a type"));
+                            }
+                            self.optional(if ty == Ty::Int { Ty::Num } else { ty })
+                        }
+                        None => return self.err(p.span(), format!("`{name}` needs a type")),
+                    },
                 },
             };
             params.push((name, ty));
@@ -1416,4 +1426,17 @@ impl<'a> Compiler<'a> {
         }
         out
     }
+}
+
+/// `d` of the `let x = %d0 === undefined ? d : %d0;` that `desugar.rs` made of
+/// a parameter `x = d`, now called `name`.
+fn default_of<'b>(name: &str, body: &Body<'b>) -> Option<&'b ast::Expr> {
+    let Body::Block(b) = body else { return None };
+    let is = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Ident(i) if *i.sym == *name);
+    b.stmts.iter().take_while(|_| name.starts_with("%d")).find_map(|s| {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+        let ast::Expr::Cond(c) = super::strip(v.decls.first()?.init.as_deref()?) else { return None };
+        let test = matches!(super::strip(&c.test), ast::Expr::Bin(b) if b.op == ast::BinaryOp::EqEqEq && is(&b.left));
+        (test && is(&c.alt)).then_some(&*c.cons)
+    })
 }

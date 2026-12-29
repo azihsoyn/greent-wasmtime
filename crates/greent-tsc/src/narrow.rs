@@ -787,6 +787,27 @@ impl<'a> Compiler<'a> {
         func.never_true.remove(&key);
         func.never_true.remove(&format!("{key}{ZERO}"));
         if let (ast::Expr::Cond(_), Ty::Union(u), false) = (super::strip(init), ty, self.in_javascript || self.is_unknown(ty)) {
+            // `const b = o.at === true ? "auto" : o.at || null;`
+            if let (ast::Expr::Cond(c), true) = (super::strip(init), self.members(u).contains(&Ty::Bool)) {
+                let is_true = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Lit(ast::Lit::Bool(b)) if b.value);
+                let x = match super::strip(&c.test) {
+                    ast::Expr::Bin(b) if b.op == ast::BinaryOp::EqEqEq && is_true(&b.right) => Some(super::strip(&b.left)),
+                    _ => None,
+                };
+                let same = |e: &ast::Expr| x.is_some_and(|x| self.path_after(func, &[], x).is_some() && swc_common::EqIgnoreSpan::eq_ignore_span(x, super::strip(e)));
+                let other = match super::strip(&c.alt) {
+                    ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing) && same(&b.left) => Some(Some(&*b.right)),
+                    e if same(e) => Some(None),
+                    _ => None,
+                };
+                if let Some(other) = other {
+                    let types: Vec<R<Ty>> = [Some(&*c.cons), other].into_iter().flatten().map(|e| self.type_aside(func, e)).collect();
+                    let boolean = |t: Ty| t == Ty::Bool || self.is_unknown(t) || matches!(t, Ty::Union(u) if self.members(u).contains(&Ty::Bool));
+                    if types.into_iter().all(|t| t.is_ok_and(|t| !boolean(t))) {
+                        func.never_true.insert(key.clone());
+                    }
+                }
+            }
             // `const r = ok ? make() : 0;`: a number is that 0.
             fn arms<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
                 match super::strip(e) {

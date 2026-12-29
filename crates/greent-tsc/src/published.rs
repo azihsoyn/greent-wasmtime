@@ -795,7 +795,7 @@ struct Makers(std::collections::HashMap<String, ast::Expr>);
 /// The `new Map()` in `() => new Map()`.
 fn maker(e: &ast::Expr) -> Option<&ast::Expr> {
     let ast::Expr::Arrow(a) = strip(e) else { return None };
-    let ast::BlockStmtOrExpr::Expr(made) = &*a.body else { return None };
+    let ast::ArrowFunctionBody::Expr(made) = &*a.body else { return None };
     let ast::Expr::New(n) = strip(made) else { return None };
     let bare = a.params.is_empty() && !a.is_async && a.return_type.is_none() && n.type_args.is_none() && n.args.as_ref().is_none_or(|a| a.is_empty());
     let known = matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set"));
@@ -1093,7 +1093,114 @@ impl VisitMut for Symbols {
     }
 }
 
+/// The declaration in `i`, exported or not.
+fn declaration(i: &mut ast::ModuleItem) -> Option<&mut ast::Decl> {
+    match i {
+        ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) => Some(d),
+        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => Some(&mut e.decl),
+        _ => None,
+    }
+}
+
+/// How often each name is used, as a type or a value.
+#[derive(Default)]
+struct Named {
+    types: HashMap<String, usize>,
+    values: HashSet<String>,
+}
+
+impl Visit for Named {
+    fn visit_ts_entity_name(&mut self, n: &ast::TsEntityName) {
+        if let ast::TsEntityName::Ident(i) = n {
+            *self.types.entry(i.sym.to_string()).or_default() += 1;
+        }
+        n.visit_children_with(self);
+    }
+    fn visit_ts_expr_with_type_args(&mut self, e: &ast::TsExprWithTypeArgs) {
+        if let ast::Expr::Ident(i) = &*e.expr {
+            *self.types.entry(i.sym.to_string()).or_default() += 1;
+        }
+        e.type_args.visit_with(self);
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Ident(i) = e {
+            self.values.insert(i.sym.to_string());
+        }
+        e.visit_children_with(self);
+    }
+}
+
+/// `export const Maybe: MaybeConstructor = Impl as MaybeConstructor;` of a
+/// class `Impl` and an interface with its `new (...)` and static methods: the
+/// class by another name. `declare class Tagged { private readonly [tag]: "a" }`,
+/// which only types name, is an interface.
+fn constructors(m: &mut ast::Module) {
+    let mut named = Named::default();
+    m.visit_with(&mut named);
+    let (mut classes, mut makers) = (HashSet::new(), HashSet::new());
+    for d in m.body.iter_mut().filter_map(declaration) {
+        match d {
+            ast::Decl::Class(c) if !c.declare => {
+                classes.insert(c.ident.sym.to_string());
+                // `declare readonly [tag]: T;` is only there for the types.
+                c.class.body.retain(|m| !matches!(m, ast::ClassMember::ClassProp(p) if p.declare && !p.is_static && p.key.is_computed()));
+            }
+            ast::Decl::TsInterface(i) if i.extends.is_empty() => {
+                let made = i.body.body.len() > 1 && i.body.body.iter().any(|m| m.is_ts_construct_signature_decl());
+                // `{ ok: typeof Impl.ok }`
+                let member = |m: &ast::TsTypeElement| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if p.type_ann.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsTypeQuery(q) if matches!(&q.expr_name, ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::TsQualifiedName(_))))));
+                if made || !i.body.body.is_empty() && i.body.body.iter().all(member) {
+                    makers.insert(i.id.sym.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut done: HashMap<String, usize> = HashMap::new();
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::Class(c) = d {
+            let fields = c.class.super_class.is_none() && c.class.type_params.is_none() && c.class.body.iter().all(|m| matches!(m, ast::ClassMember::ClassProp(p) if !p.is_static));
+            if !c.declare || !fields || named.values.contains(&*c.ident.sym) {
+                continue;
+            }
+            let member = |m: &ast::ClassMember| {
+                let ast::ClassMember::ClassProp(p) = m else { return None };
+                let ast::PropName::Ident(k) = &p.key else { return None };
+                let key = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(k.sym.clone(), k.span)));
+                Some(ast::TsTypeElement::TsPropertySignature(ast::TsPropertySignature { span: p.span, readonly: p.readonly, key, computed: false, optional: p.is_optional, type_ann: p.type_ann.clone() }))
+            };
+            let body = ast::TsInterfaceBody { span: c.class.span, body: c.class.body.iter().filter_map(member).collect() };
+            *d = ast::Decl::TsInterface(Box::new(ast::TsInterfaceDecl { span: c.class.span, id: c.ident.clone(), declare: false, type_params: None, extends: Vec::new(), body }));
+            continue;
+        }
+        let ast::Decl::Var(v) = d else { continue };
+        for d in v.decls.iter_mut().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (ast::Pat::Ident(name), Some(init)) = (&mut d.name, &mut d.init) else { continue };
+            let maker = |t: &ast::TsType| matches!(t, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) if makers.contains(&*i.sym)).then(|| t.as_ts_type_ref().and_then(|r| r.type_name.as_ident()).map(|i| i.sym.to_string())).flatten();
+            let ann = name.type_ann.as_ref().and_then(|t| maker(&t.type_ann));
+            let (cast, class) = match strip(init) {
+                ast::Expr::TsAs(a) => (maker(&a.type_ann), strip(&a.expr)),
+                e => (None, e),
+            };
+            let Some(class) = class.as_ident().filter(|c| classes.contains(&*c.sym) && (ann.is_some() || cast.is_some())).cloned() else { continue };
+            ann.into_iter().chain(cast).for_each(|i| *done.entry(i).or_default() += 1);
+            name.type_ann = None;
+            *init = Box::new(ast::Expr::Ident(class));
+        }
+    }
+    // Nothing else names the interface: what it has is not looked at.
+    for d in m.body.iter_mut().filter_map(declaration) {
+        if let ast::Decl::TsInterface(i) = d {
+            if done.get(&*i.id.sym).is_some_and(|n| named.types.get(&*i.id.sym) == Some(n)) {
+                i.type_params = None;
+                i.body.body.clear();
+            }
+        }
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    constructors(m);
     m.visit_mut_with(&mut Symbols);
     m.visit_mut_with(&mut Maps);
     let mut makers = Makers::of(m);

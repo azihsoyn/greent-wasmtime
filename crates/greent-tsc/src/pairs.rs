@@ -596,7 +596,8 @@ pub(super) fn fixed(f: &ast::Expr, ret: &ast::TsType) -> Option<ast::Expr> {
     fn tuple(t: &ast::TsType) -> bool {
         match super::strip_ts(t) {
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::ReadOnly => tuple(&o.type_ann),
-            ast::TsType::TsTupleType(t) => t.elem_types.len() > 1,
+            // `[...D]` too, of which `D` is all.
+            ast::TsType::TsTupleType(t) => t.elem_types.len() > 1 || matches!(&t.elem_types[..], [one] if one.ty.is_ts_rest_type()),
             _ => false,
         }
     }

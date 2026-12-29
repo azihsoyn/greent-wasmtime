@@ -15,6 +15,9 @@ class Error {
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
   // Where it was made is not known.
+  //%B __stack: string | undefined = undefined;
+  //%B set stack(s: string) { this.__stack = s; }
+  //%B get stack(): string { return this.__stack ?? this.__ownStack(); }
   get stack(): string { return this.toString() + "\n    at <anonymous>"; }
 }
 
@@ -5309,6 +5312,7 @@ type DOMHighResTimeStamp = number;
 type FrameRequestCallback = (time: number) => void;
 type __RequestFrame = (callback: FrameRequestCallback) => number;
 type __CancelFrame = (handle: number) => void;
+function __absent(name: string): any { throw new ReferenceError(name + " is not defined"); }
 function __requestFrame(): __RequestFrame { throw new ReferenceError("requestAnimationFrame is not defined"); }
 function __cancelFrame(): __CancelFrame { throw new ReferenceError("cancelAnimationFrame is not defined"); }
 type PromiseConstructorLike = (executor: (resolve: (value?: any) => void, reject: (reason?: any) => void) => void) => Promise<any>;

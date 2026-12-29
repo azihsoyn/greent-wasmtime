@@ -382,6 +382,11 @@ pub(super) fn typed(m: &mut ast::Module) {
     let mut stores = Stores(HashSet::new());
     m.visit_with(&mut stores);
     all.retain(|f, ps| ps.iter().all(|p| stores.0.contains(&variable(f, p))));
+    // Another file may get the function as a value, and use its properties.
+    let exports = |i: &ast::ModuleItem| i.as_module_decl().is_some_and(|d| !d.is_import() && !matches!(d, ast::ModuleDecl::ExportNamed(e) if e.specifiers.is_empty()));
+    if m.body.iter().any(exports) {
+        all.retain(|f, _| !uses.values.contains(f));
+    }
     if !all.is_empty() {
         let mut rewrite = Rewrite(all, true);
         m.visit_mut_with(&mut rewrite);

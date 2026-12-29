@@ -216,6 +216,16 @@ pub(super) struct Needs {
     pub(super) long_lists: super::long_lists::Lists,
 }
 
+/// Whether something is stored in a field `stack`, as in an error.
+struct StoresStack(bool);
+
+impl Visit for StoresStack {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.0 |= matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "stack"));
+        a.visit_children_with(self);
+    }
+}
+
 /// Finds those.
 struct Bare<'c>(&'c SourceMap, HashSet<u32>);
 
@@ -584,6 +594,7 @@ impl Joiner<'_> {
         if javascript {
             let own = super::undeclared::declared_in(&module);
             super::natives::rewrite(&mut module, &own);
+            super::kinds::in_javascript(&mut module, &own);
             super::quoted::fields(&mut module);
         }
         if !javascript {
@@ -1751,6 +1762,12 @@ impl Joiner<'_> {
         }
         if props.0.contains("toJSON") {
             library_text = library_text.replace("//%j ", "");
+        }
+        // `err.stack = ...`
+        let mut stores = StoresStack(false);
+        body.iter().for_each(|i| i.visit_with(&mut stores));
+        if stores.0 {
+            library_text = library_text.replace("  get stack(): string { return this.toString()", "  __ownStack(): string { return this.toString()").replace("//%B ", "");
         }
         let mut bare = Bare(self.cm, HashSet::new());
         body.iter().for_each(|i| i.visit_with(&mut bare));
