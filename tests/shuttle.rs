@@ -113,7 +113,7 @@ fn runnext_each_task_comes_out_once() {
         let slot = Arc::new(runnext::RunNext::<usize>::default());
         let thief = {
             let slot = slot.clone();
-            thread::spawn(move || slot.steal().map(|t| *t))
+            thread::spawn(move || slot.steal(runnext::RUNNEXT_GRACE).map(|t| *t))
         };
         let mut got = Vec::new();
         got.extend(slot.put(Arc::new(1)).map(|t| *t));
@@ -134,7 +134,7 @@ fn runnext_take_and_put_back_races_a_thief() {
         slot.put(Arc::new(7));
         let thief = {
             let slot = slot.clone();
-            thread::spawn(move || slot.steal().map(|t| *t))
+            thread::spawn(move || slot.steal(runnext::RUNNEXT_GRACE).map(|t| *t))
         };
         let mut got = Vec::new();
         if let Some(t) = slot.take() {
