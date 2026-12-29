@@ -16,7 +16,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::records::{arg, ident};
 use super::{Compiler, Func, Ty, R};
 
-const THIS: &str = "%this";
+pub(super) const THIS: &str = "%this";
 
 /// `f.call(x)` as `(f, "call")`.
 fn applied(c: &ast::CallExpr) -> Option<(&ast::Expr, &str)> {
@@ -93,7 +93,9 @@ pub(super) fn is_this(p: &ast::Pat) -> bool {
 /// Whether a function is given a `this` of this type.
 pub(super) fn given_this(t: Option<&ast::TsTypeAnn>) -> bool {
     use ast::TsKeywordTypeKind as K;
-    t.is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsVoidKeyword | K::TsUnknownKeyword | K::TsAnyKeyword | K::TsUndefinedKeyword)))
+    t.is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsVoidKeyword | K::TsUnknownKeyword | K::TsAnyKeyword | K::TsUndefinedKeyword))
+        // What it is of has mostly none.
+        && !matches!(&*t.type_ann, ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if &*i.sym == "ThisParameterType"))
 }
 
 /// The function `e` with `this` as its first parameter, for a place that says
@@ -301,7 +303,13 @@ fn hands_on(f: &mut ast::Function, with: &HashMap<String, ast::Function>) {
     impl VisitMut for Handed<'_> {
         fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
             c.visit_mut_children_with(self);
-            if !matches!(applied(c), Some((ast::Expr::Ident(i), _)) if !self.0.contains_key(&*i.sym)) {
+            let value = applied(c).is_some_and(|(f, _)| match super::strip(f) {
+                ast::Expr::Ident(i) => !self.0.contains_key(&*i.sym),
+                // `(wrap(f) as any).apply(this, a)`
+                ast::Expr::TsAs(a) => matches!(super::strip(&a.expr), ast::Expr::Call(_)),
+                f => f.is_call(),
+            });
+            if !value {
                 return;
             }
             if let Some(a) = c.args.first_mut().filter(|a| a.spread.is_none() && a.expr.is_this()) {
@@ -404,6 +412,29 @@ impl Classes {
     }
 }
 
+/// `this.m === C.prototype.m` in the constructor of `C` that binds `m`, which
+/// nothing extends with another `m`: it is the same until then.
+struct Unbound<'n>(&'n str, &'n str);
+
+impl VisitMut for Unbound<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = &*e else { return };
+        let same = match b.op {
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => true,
+            ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => false,
+            _ => return,
+        };
+        let own = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if obj.is_this() && *p.sym == *self.1);
+        let there = |e: &ast::Expr| super::compared::of_prototype(e) == Some((self.0, self.1));
+        if own(&b.left) && there(&b.right) || own(&b.right) && there(&b.left) {
+            *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: b.span, value: same }));
+        }
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
 /// `m` for `this.m = this.m.bind(this)`.
 fn binds(s: &ast::Stmt) -> Option<String> {
     let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = s else { return None };
@@ -436,7 +467,7 @@ impl VisitMut for Classes {
             let (Some(ast::ClassMember::Method(m)), None) = (found.next(), found.next()) else { continue };
             let nothing = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsVoidKeyword });
             let f = &m.function;
-            if f.type_params.is_some() || f.is_generator {
+            if f.type_params.is_some() {
                 continue;
             }
             let Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ty))) = super::desugar::fn_type(f.params.iter().map(|p| &p.pat), &nothing, span) else { continue };
@@ -467,13 +498,39 @@ impl VisitMut for Classes {
             for m in &mut c.class.body {
                 if let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m {
                     b.stmts.retain(|s| binds(s).as_ref() != Some(&name));
+                    b.visit_mut_with(&mut Unbound(&c.ident.sym, &name));
                 }
             }
         }
     }
 }
 
+/// `super.close.call(this, x)` as `super.close(x)`.
+struct Supers;
+
+impl VisitMut for Supers {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return };
+        let (ast::Expr::SuperProp(_), [this, rest @ ..]) = (super::strip(obj), &c.args[..]) else { return };
+        if !super::strip(&this.expr).is_this() || this.spread.is_some() {
+            return;
+        }
+        let args = match (&*p.sym, rest) {
+            ("call", rest) => rest.to_vec(),
+            ("apply", []) => Vec::new(),
+            ("apply", [list]) => vec![ast::ExprOrSpread { spread: Some(list.span()), expr: list.expr.clone() }],
+            _ => return,
+        };
+        let method = Box::new(super::strip(obj).clone());
+        *f = method;
+        c.args = args;
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Supers);
     m.visit_mut_with(&mut Made);
     let mut classes = Classes::default();
     m.visit_with(&mut classes);

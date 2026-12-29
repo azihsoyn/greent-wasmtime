@@ -1096,8 +1096,106 @@ fn errors(m: &ast::Module) -> HashSet<String> {
     }
 }
 
+/// `E["A"] = "a"` and `E[E["B"] = 1] = "B"`, as keys and values.
+fn enum_member(s: &ast::Stmt, name: &str) -> Option<Vec<(String, ast::Expr)>> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let stored = |e: &ast::Expr| -> Option<(ast::Expr, ast::Expr)> {
+        let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = open(e) else { return None };
+        let key = match &m.prop {
+            ast::MemberProp::Computed(c) => open(&c.expr).clone(),
+            ast::MemberProp::Ident(i) => ast::Expr::Lit(ast::Lit::Str(i.sym.clone().into())),
+            _ => return None,
+        };
+        is_name(&m.obj, name).then(|| (key, open(right).clone()))
+    };
+    let text = |e: &ast::Expr| if let ast::Expr::Lit(ast::Lit::Str(s)) = e { s.value.as_str().map(String::from) } else { None };
+    let number = |e: &ast::Expr| match e {
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
+        ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::Minus, arg, .. }) => if let ast::Expr::Lit(ast::Lit::Num(n)) = open(arg) { Some(-n.value) } else { None },
+        _ => None,
+    };
+    let (key, value) = stored(&e.expr)?;
+    if let Some(key) = text(&key) {
+        return (text(&value).is_some() || number(&value).is_some()).then(|| vec![(key, value)]);
+    }
+    let (own, n) = stored(&key)?;
+    let at = number(&n).filter(|n| n.fract() == 0.0 && n.abs() < 1e9)?;
+    Some(vec![(text(&own)?, n), (format!("{}", at as i64), value)]).filter(|all| text(&all[1].1).is_some())
+}
+
+/// `(function (E) { E["A"] = "a"; ... })(E || (E = {}))`: the object that it
+/// makes of `E`, and what else is given it, `exports.E`.
+fn enum_object(s: &ast::Stmt, name: &str) -> Option<(ast::Expr, Option<ast::AssignTarget>)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Call(c) = open(&e.expr) else { return None };
+    let ast::Callee::Expr(f) = &c.callee else { return None };
+    let (ast::Expr::Fn(f), [given]) = (open(f), &c.args[..]) else { return None };
+    let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::LogicalOr, left, right, .. }) = open(&given.expr) else { return None };
+    let ast::Expr::Assign(a) = open(right) else { return None };
+    let begins = |a: &ast::AssignExpr| {
+        let own = matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if i.id.sym == *name);
+        own && a.op == ast::AssignOp::Assign && matches!(open(&a.right), ast::Expr::Object(o) if o.props.is_empty())
+    };
+    let also = match open(&a.right) {
+        _ if begins(a) => None,
+        ast::Expr::Assign(b) if begins(b) && a.op == ast::AssignOp::Assign => Some(a.left.clone()),
+        _ => return None,
+    };
+    let ([p], Some(body)) = (&f.function.params[..], &f.function.body) else { return None };
+    if !is_name(left, name) || body.stmts.is_empty() {
+        return None;
+    }
+    let inner = &p.pat.as_ident()?.id.sym;
+    let mut all: Vec<(String, ast::Expr)> = Vec::new();
+    for s in &body.stmts {
+        for (key, value) in enum_member(s, inner)? {
+            match all.iter_mut().find(|m| m.0 == key) {
+                Some(m) => m.1 = value,
+                None => all.push((key, value)),
+            }
+        }
+    }
+    // The order that JavaScript lists them in.
+    let index = |k: &str| k.parse::<u32>().ok().filter(|n| n.to_string() == k);
+    all.sort_by_key(|(k, _)| index(k).map_or((1, 0), |n| (0, n)));
+    let props = all.into_iter().map(|(key, value)| {
+        let key = ast::PropName::Str(ast::Str { span: value.span(), value: key.into(), raw: Some(super::js_enums::MARK.into()) });
+        ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) })))
+    });
+    Some((ast::Expr::Object(ast::ObjectLit { span: c.span, props: props.collect() }), also))
+}
+
+/// What TypeScript makes of an `enum`, `var E; (function (E) { ... })(E || (E = {}));`:
+/// an object with its members.
+fn enums(m: &mut ast::Module) {
+    let mut i = 0;
+    while i + 1 < m.body.len() {
+        let (before, after) = m.body.split_at_mut(i + 1);
+        i += 1;
+        let v = match &mut before[i - 1] {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => v,
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ast::ExportDecl { decl: ast::Decl::Var(v), .. })) => v,
+            _ => continue,
+        };
+        let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: init @ None, .. }] = &mut v.decls[..] else { continue };
+        let ast::ModuleItem::Stmt(s) = &mut after[0] else { continue };
+        let Some((object, also)) = enum_object(s, &name.id.sym) else { continue };
+        *init = Some(Box::new(object));
+        let span = s.span();
+        *s = match also {
+            None => ast::Stmt::Empty(ast::EmptyStmt { span }),
+            Some(left) => {
+                let set = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(ast::Expr::Ident(name.id.clone())) };
+                ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Assign(set)) })
+            }
+        };
+    }
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    enums(m);
     inherits(m);
+    super::peg::rewrite(m);
     m.visit_mut_with(&mut Captured);
     let babel = babel(m);
     let assigned = super::captures::assigned(m);

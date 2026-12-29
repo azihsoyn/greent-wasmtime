@@ -553,6 +553,11 @@ impl VisitMut for Pairs {
         f.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
     }
 
+    fn visit_mut_ts_call_signature_decl(&mut self, m: &mut ast::TsCallSignatureDecl) {
+        m.visit_mut_children_with(self);
+        m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));
+    }
+
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         m.visit_mut_children_with(self);
         m.params.retain(|p| !matches!(p, ast::TsFnParam::Ident(b) if &*b.id.sym == "this" && !super::applied::given_this(b.type_ann.as_deref())));

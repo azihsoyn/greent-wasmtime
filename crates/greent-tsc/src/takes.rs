@@ -65,6 +65,28 @@ impl<'a> Compiler<'a> {
         }))
     }
 
+    /// Whether this is a `Box<unknown>`, or an array of them, and the program
+    /// also has a `Box<number>`: TypeScript takes it as one.
+    fn other_instances(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Arr(k) if k >= super::typed::STORES.len() => self.other_instances(self.elem(k)),
+            Ty::Obj(c) => {
+                let any = self.classes[c].generic.as_ref().is_some_and(|(_, args)| args.iter().any(|t| self.is_unknown(*t)));
+                any && self.has_siblings(c)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the program has other instances of the generic class that `c`
+    /// is one of.
+    pub(super) fn has_siblings(&self, c: usize) -> bool {
+        let class = &self.classes[c];
+        let Some((g, _)) = &class.generic else { return false };
+        let own = !self.in_javascript && class.object.is_none() && !g.starts_with("__") && !self.of_library(g);
+        own && (0..self.classes.len()).any(|o| o != c && self.classes[o].generic.as_ref().is_some_and(|(n, _)| n == g))
+    }
+
     /// The function `$take_<n>`.
     pub(super) fn take_func(&mut self, n: usize) -> R<String> {
         let ty = self.takes.borrow()[n];
@@ -73,6 +95,9 @@ impl<'a> Compiler<'a> {
         func.scopes[0].insert(VALUE.into(), ("$p_v".into(), unknown, Slot::Param(0)));
         func.scopes.push(HashMap::new());
         let wants = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+        if wants.iter().any(|t| self.other_instances(*t)) {
+            self.any_classes.2.set(true);
+        }
         for t in wants {
             match t {
                 Ty::Obj(c) => self.flow_unknown(c),
@@ -186,9 +211,24 @@ impl<'a> Compiler<'a> {
         // A tuple is made of an array, any other object type of an object.
         let kind = if self.is_tuple(c) { 6.0 } else { 7.0 };
         self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
-        func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend\ni32.const {c}"));
+        // A function with fields can also be one that was given them as an
+        // `any`.
+        let called = self.field(c, super::objects::CALL).is_some();
+        if called {
+            func.emit("drop");
+        } else {
+            func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend"));
+        }
+        func.emit(&format!("i32.const {c}"));
         for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {
-            self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+            if name == super::objects::CALL {
+                func.emit("local.get $p_v\ncall $is_fn\nif (result eqref)\nlocal.get $p_v\nelse");
+                self.views = true;
+                self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+                func.emit("end");
+            } else {
+                self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;
+            }
             self.take(func, ty);
             if ty == Ty::Int {
                 self.demote_field(c, i + 1);

@@ -430,6 +430,24 @@ impl VisitMut for Typeof<'_> {
     }
 }
 
+/// Takes out `declare const TextEncoder: any;` and the like, as the program
+/// has these.
+pub(super) fn ambient(m: &mut ast::Module) {
+    let has = |n: &str| kind(n).is_some();
+    m.body.retain_mut(|i| {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = i else { return true };
+        match d {
+            ast::Decl::Var(v) if v.declare => {
+                v.decls.retain(|d| !matches!(&d.name, ast::Pat::Ident(i) if has(&i.id.sym)));
+                !v.decls.is_empty()
+            }
+            ast::Decl::Fn(f) => !(f.declare && has(&f.ident.sym)),
+            ast::Decl::Class(c) => !(c.declare && has(&c.ident.sym)),
+            _ => true,
+        }
+    });
+}
+
 /// Answers what a file of TypeScript asks with `typeof`.
 pub(super) fn typeofs(m: &mut ast::Module) {
     // `declare const window: any` declares nothing.
@@ -459,12 +477,13 @@ pub(super) fn kind(name: &str) -> Option<&'static str> {
 
 /// Functions of the language that are values in TypeScript, with the types of
 /// their parameters: `xs.map(Math.floor)`.
-const VALUES: [(&str, &str, &str); 13] = [
+const VALUES: [(&str, &str, &str); 14] = [
     ("Math", "number", "abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp expm1 floor fround log log10 log1p log2 round sign sin sinh sqrt tan tanh trunc"),
     ("Math", "number,number", "atan2 imul pow"),
     ("Math", "...number", "hypot max min"),
     ("Number", "unknown", "isFinite isInteger isNaN isSafeInteger"),
     ("Number", "string", "parseFloat"),
+    ("Number", "string,number?", "parseInt"),
     ("Array", "unknown", "isArray"),
     ("Object", "unknown,unknown", "is"),
     ("String", "...number", "fromCharCode fromCodePoint"),
@@ -568,7 +587,7 @@ impl VisitMut for Values {
         let (mut pats, mut args) = (Vec::new(), Vec::new());
         for (i, t) in params.split(',').filter(|t| !t.is_empty()).enumerate() {
             let id = ast::Ident::new_no_ctxt(format!("%v{i}_{}", span.lo.0).into(), span);
-            let kind = match t.trim_start_matches('.') {
+            let kind = match t.trim_start_matches('.').trim_end_matches('?') {
                 "number" => ast::TsKeywordTypeKind::TsNumberKeyword,
                 "string" => ast::TsKeywordTypeKind::TsStringKeyword,
                 _ => ast::TsKeywordTypeKind::TsUnknownKeyword,
@@ -582,6 +601,7 @@ impl VisitMut for Values {
                 pats.push(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg, type_ann: ann(ty) }));
                 args.push(ast::ExprOrSpread { spread: Some(span), expr: value });
             } else {
+                let id = ast::Ident { optional: t.ends_with('?'), ..id };
                 pats.push(ast::Pat::Ident(ast::BindingIdent { id, type_ann: ann(ty) }));
                 args.push(ast::ExprOrSpread { spread: None, expr: value });
             }

@@ -1,0 +1,85 @@
+-1 false true false false false false false false false false false false
+0 true false false true false true false true false false false true
+1 false true true true false false false true false false false true
+2 false true true true false false false true false false false true
+3 false true false false true true false true false false false true
+4 false true false false true true true false false true false true
+5 false true true true false false false true false false false true
+6 false true false false false false false false false false false false
+7 false true false false false false false false false false false false
+11323ddd 
+[
+  0, 5, 4, 3, 2,
+  1, 0, 0, 0, 0
+]
+[ '12', '+', '3', '-', '45' ]
+bad ?
+11 11
+1 0
+A x x
+1 1 2 2
+yes
+again
+true false
+true
+true
+[
+  [
+    undefined, 97,
+    97,        97,
+    128512,    56832,
+    98,        undefined,
+    97
+  ],
+  [
+    undefined, 55296,
+    55296,     55296,
+    120,       undefined,
+    undefined, undefined,
+    55296
+  ],
+  [
+    undefined, 56320,
+    56320,     56320,
+    undefined, undefined,
+    undefined, undefined,
+    56320
+  ]
+]
+1108
+[ 0, 1, 'b!', 2, 'b!' ]
+3 -1
+10
+-2 false true false true false
+true true
+other
+-1 false true false true true
+true true
+other
+0 true true false true true
+false false
+A
+1 false false true false false
+false false
+other
+2 false true false true false
+true true
+other
+3 false true false true false
+true true
+other
+undefined,97,128512,98,55296,undefined,undefined, 128512 56832 55296 undefined undefined
+NaN true false true 97
+-0.5 true false true 97
+-1 false false true undefined
+0.9 true false true 97
+1.5 false true true 98
+2.99 false false false 99
+3 false false true undefined
+1000000000000 false false true undefined
+-1000000000000 false false true undefined
+Infinity false false true undefined
+-Infinity false false true undefined
+true true 2 99 1
+24 true 0 4 2 62
+[ 5, true, true, false, false, false, false, true, { v: true } ]

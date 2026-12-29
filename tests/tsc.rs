@@ -148,6 +148,18 @@ fn imports_match_node() {
     run("imports");
 }
 
+/// `import * as ns` as a value, `typeof ns` and `import("./a.ts").T`.
+#[test]
+fn namespace_values_match_node() {
+    run("namespace-values");
+}
+
+/// Literals with so many elements that a text holds them.
+#[test]
+fn long_lists_match_node() {
+    run("long-lists");
+}
+
 /// `super.m()`, in methods, closures and constructors.
 #[test]
 fn super_methods_match_node() {
@@ -535,6 +547,12 @@ fn js_computed_methods_match_node() {
 #[test]
 fn js_frozen_matches_node() {
     run_file("js-frozen", "js");
+}
+
+/// The error class and the function for inheritance that Peggy generates.
+#[test]
+fn js_peggy() {
+    run_file("js-peggy", "js");
 }
 
 /// `Object.freeze` keeps the type of the object.
@@ -1084,6 +1102,12 @@ fn js_cycles_matches_node() {
 #[test]
 fn js_with_ts_matches_node() {
     run_file("js-with-ts", "js");
+}
+
+/// Enums that TypeScript has compiled to JavaScript, used from TypeScript.
+#[test]
+fn js_enums_match_node() {
+    run("js-enums");
 }
 
 /// JavaScript: `console.log` as a value, and patterns that ask for more than there is.
@@ -2075,7 +2099,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=93 {
+    for i in 1..=102 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2093,7 +2117,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=346 {
+    for i in 1..=366 {
         run(&format!("ts-flow-{i}"));
     }
 }

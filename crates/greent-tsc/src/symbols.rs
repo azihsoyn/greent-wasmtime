@@ -3,11 +3,11 @@
 //! symbol has its name here, so `x[k]` is as fast as `x.k`. The names start
 //! with `@`, and `Object.keys` and the like leave them out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::{records::{arg, ident, text}, strip, Compiler, Ty};
 
@@ -89,6 +89,37 @@ struct Symbols {
     /// The key of the symbol that is made next, if it is one of those.
     next: Option<String>,
     error: Option<(Span, String)>,
+    /// Whether the methods with which `s.match(x)` and the like ask `x` can be
+    /// declared.
+    asks: bool,
+}
+
+/// The symbols of what the methods of strings ask of a pattern.
+const ASKS: [&str; 5] = ["match", "matchAll", "search", "replace", "split"];
+
+/// The name of the method that `s.method(x)` calls on `x`.
+pub(super) fn asked(method: &str) -> Option<String> {
+    ASKS.contains(&method).then(|| format!("{KEY}Symbol.{method}"))
+}
+
+/// Whether `keys` has one of these.
+pub(super) fn asks(keys: &std::collections::HashSet<String>) -> bool {
+    ASKS.iter().any(|m| keys.contains(&format!("{KEY}Symbol.{m}")))
+}
+
+/// Takes `static get [Symbol.species]()` out of the classes that extend
+/// `RegExp`: what makes others of them here makes a `RegExp`.
+struct Species;
+
+impl VisitMut for Species {
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        if !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "RegExp") {
+            return;
+        }
+        let species = |k: &ast::PropName| matches!(k, ast::PropName::Computed(c) if known(&c.expr).is_some_and(|k| k.1 == "Symbol.species"));
+        c.body.retain(|m| !matches!(m, ast::ClassMember::Method(m) if m.is_static && m.kind == ast::MethodKind::Getter && species(&m.key)));
+    }
 }
 
 impl Symbols {
@@ -104,7 +135,7 @@ impl VisitMut for Symbols {
     fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
         if let ast::PropName::Computed(c) = p {
             // What the language does with the others is missing.
-            if let Some((_, name)) = known(&c.expr).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
+            if let Some((_, name)) = known(&c.expr).filter(|k| !(self.asks && ASKS.iter().any(|m| k.0 == format!("{KEY}Symbol.{m}")))).filter(|k| k.0.starts_with(KEY) && !k.0.starts_with(FOR) && ![super::primitives::TO_PRIMITIVE, super::primitives::TAG, DISPOSE, ASYNC_DISPOSE].contains(&&*k.0)) {
                 self.error.get_or_insert((c.span, format!("`{name}` is not supported yet")));
             }
             if let Some(k) = self.key(&c.expr) {
@@ -238,7 +269,7 @@ pub(super) fn interfaces(m: &mut ast::Module) {
             t.visit_mut_with(&mut Symbols::default());
         }
         if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
-            if c.ident.sym.ends_with("DisposableStack") {
+            if c.ident.sym.ends_with("DisposableStack") || matches!(&*c.ident.sym, "RegExp" | "__Timer") {
                 c.visit_mut_with(&mut Symbols::default());
             }
         }
@@ -246,11 +277,14 @@ pub(super) fn interfaces(m: &mut ast::Module) {
 }
 
 /// Replaces the symbols of a file.
-pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
+pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span, String)> {
     if declares(m) {
         return Ok(());
     }
-    let mut symbols = Symbols::default();
+    if !javascript {
+        m.visit_mut_with(&mut Species);
+    }
+    let mut symbols = Symbols { asks: !javascript, ..Symbols::default() };
     let mut consts = Vec::new();
     for i in &m.body {
         let d = match i {
@@ -286,4 +320,169 @@ pub(super) fn rewrite(m: &mut ast::Module) -> Result<(), (Span, String)> {
         m.visit_mut_with(&mut super::nested::Rename(&format!("{name}%symbol"), name));
     }
     symbols.error.map_or(Ok(()), Err)
+}
+
+/// Replaces the constants that are keys in the types and classes of the whole
+/// program, where `rewrite` has seen only those of the file itself: symbols,
+/// and names as in `{ [KING]: boolean }`.
+pub(super) fn joined(body: &mut Vec<ast::ModuleItem>) {
+    #[derive(Default)]
+    struct Keys(HashSet<String>);
+    impl Keys {
+        fn add(&mut self, e: &ast::Expr) {
+            self.0.extend(strip(e).as_ident().map(|i| i.sym.to_string()));
+        }
+    }
+    impl Visit for Keys {
+        fn visit_computed_prop_name(&mut self, c: &ast::ComputedPropName) {
+            self.add(&c.expr);
+            c.visit_children_with(self);
+        }
+        fn visit_ts_property_signature(&mut self, p: &ast::TsPropertySignature) {
+            if p.computed {
+                self.add(&p.key);
+            }
+            p.visit_children_with(self);
+        }
+        fn visit_ts_method_signature(&mut self, m: &ast::TsMethodSignature) {
+            if m.computed {
+                self.add(&m.key);
+            }
+            m.visit_children_with(self);
+        }
+    }
+    let mut keys = Keys::default();
+    body.iter().for_each(|i| i.visit_with(&mut keys));
+    if keys.0.is_empty() {
+        return;
+    }
+    let mut symbols = Symbols::default();
+    let mut names = Names::default();
+    let mut hidden = Vec::new();
+    for i in body.iter() {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
+        for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) else { continue };
+            if !keys.0.contains(&*i.id.sym) {
+                continue;
+            }
+            let own = format!("{}%key", i.id.sym);
+            let text = |a: Option<&ast::ExprOrSpread>| match a.map(|a| &*a.expr) {
+                Some(ast::Expr::Lit(ast::Lit::Str(s))) => s.value.as_str().map(String::from),
+                _ => None,
+            };
+            let init = match strip(init) {
+                ast::Expr::TsConstAssertion(a) => strip(&a.expr),
+                e => e,
+            };
+            match init {
+                ast::Expr::Lit(ast::Lit::Str(s)) => {
+                    let Some(s) = s.value.as_str() else { continue };
+                    names.0.insert(own.clone(), s.into());
+                }
+                ast::Expr::Call(c) => {
+                    let of = |n: &str| matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == n));
+                    let key = if of("__symbolAt") { text(c.args.first()) } else if of("__symbol") { text(c.args.get(1)) } else { None };
+                    let Some(key) = key else { continue };
+                    symbols.keys.insert(own.clone(), key);
+                }
+                _ => continue,
+            }
+            hidden.push((i.id.sym.to_string(), own));
+        }
+    }
+    if hidden.is_empty() {
+        return;
+    }
+    let mut m = ast::Module { span: swc_common::DUMMY_SP, body: std::mem::take(body), shebang: None };
+    for (name, own) in &hidden {
+        m.visit_mut_with(&mut super::nested::Global(name, own));
+    }
+    m.visit_mut_with(&mut Keyed(&symbols));
+    m.visit_mut_with(&mut names);
+    for (name, own) in &hidden {
+        m.visit_mut_with(&mut super::nested::Rename(own, name));
+    }
+    *body = m.body;
+}
+
+/// Only the keys, as the rest is done.
+struct Keyed<'s>(&'s Symbols);
+
+impl VisitMut for Keyed<'_> {
+    fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
+        p.visit_mut_children_with(self);
+        if let ast::PropName::Computed(c) = p {
+            if let Some(k) = self.0.key(&c.expr) {
+                *p = ast::PropName::Ident(ast::IdentName::new(k.into(), c.span));
+            }
+        }
+    }
+    fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
+        p.visit_mut_children_with(self);
+        if let ast::MemberProp::Computed(c) = p {
+            if let Some(k) = self.0.key(&c.expr) {
+                *p = ast::MemberProp::Ident(ast::IdentName::new(k.into(), c.span));
+            }
+        }
+    }
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if let Some(k) = self.0.key(&p.key).filter(|_| p.computed) {
+            (*p.key, p.computed) = (ident(&k, p.span), false);
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        if let Some(k) = self.0.key(&m.key).filter(|_| m.computed) {
+            (*m.key, m.computed) = (ident(&k, m.span), false);
+        }
+        m.visit_mut_children_with(self);
+    }
+    fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+        if let Some(k) = self.0.key(&b.left).filter(|_| b.op == ast::BinaryOp::In) {
+            *b.left = text(&k, b.left.span());
+        }
+        b.visit_mut_children_with(self);
+    }
+}
+
+/// Constants that are strings, as names in types and classes. Elsewhere
+/// `o[K]` is `o.k` without this.
+#[derive(Default)]
+struct Names(HashMap<String, String>);
+
+impl Names {
+    fn of(&self, e: &ast::Expr) -> Option<&String> {
+        strip(e).as_ident().and_then(|i| self.0.get(&*i.sym))
+    }
+    fn member(&self, p: &mut ast::PropName) {
+        if let ast::PropName::Computed(c) = p {
+            if let Some(k) = self.of(&c.expr) {
+                *p = ast::PropName::Ident(ast::IdentName::new(k.as_str().into(), c.span));
+            }
+        }
+    }
+}
+
+impl VisitMut for Names {
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        if let Some(k) = self.of(&p.key).filter(|_| p.computed) {
+            (*p.key, p.computed) = (ident(k, p.span), false);
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        if let Some(k) = self.of(&m.key).filter(|_| m.computed) {
+            (*m.key, m.computed) = (ident(k, m.span), false);
+        }
+        m.visit_mut_children_with(self);
+    }
+    fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
+        self.member(&mut p.key);
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
+        self.member(&mut m.key);
+        m.visit_mut_children_with(self);
+    }
 }

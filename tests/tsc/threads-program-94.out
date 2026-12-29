@@ -1,0 +1,51 @@
+[
+  {
+    names: 1600,
+    numbers: 1200,
+    marks: 2400,
+    strings: 400,
+    depth: 3,
+    hash: -610167545
+  },
+  {
+    names: 1640,
+    numbers: 1230,
+    marks: 2460,
+    strings: 410,
+    depth: 3,
+    hash: -953412825
+  },
+  {
+    names: 1680,
+    numbers: 1260,
+    marks: 2520,
+    strings: 420,
+    depth: 3,
+    hash: -564840121
+  },
+  {
+    names: 1720,
+    numbers: 1290,
+    marks: 2580,
+    strings: 430,
+    depth: 3,
+    hash: 1353647975
+  },
+  {
+    names: 1760,
+    numbers: 1320,
+    marks: 2640,
+    strings: 440,
+    depth: 3,
+    hash: 1414233479
+  },
+  {
+    names: 1800,
+    numbers: 1350,
+    marks: 2700,
+    strings: 450,
+    depth: 3,
+    hash: 1169988519
+  }
+]
+35700 { names: 0, numbers: 0, marks: 0, strings: 0, depth: 0, hash: 7 } { names: 0, numbers: 0, marks: 0, strings: 1, depth: 0, hash: 7 }

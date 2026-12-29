@@ -75,6 +75,10 @@ impl Members {
     fn place(&self, m: &ast::MemberExpr) -> Option<(ast::MemberExpr, Box<ast::TsType>)> {
         let ast::MemberProp::Ident(p) = &m.prop else { return None };
         let of = match super::strip(&m.obj) {
+            // Node has none, but the program may store one.
+            e if is_global(e) && matches!(&*p.sym, "document" | "window") => {
+                Some(Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword })))
+            }
             ast::Expr::Ident(i) => self.0.iter().rev().find_map(|b| b.get(&*i.sym)).cloned(),
             e => cast(e).map(|t| Box::new(t.clone())),
         }?;

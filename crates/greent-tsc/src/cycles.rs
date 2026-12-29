@@ -185,6 +185,67 @@ impl VisitMut for Fields<'_> {
     }
 }
 
+/// The type of the default `this.f`, `1`, `"a"` or `true` of a parameter.
+fn default_type(c: &ast::Class, e: &ast::Expr) -> Option<Box<ast::TsTypeAnn>> {
+    use ast::TsKeywordTypeKind as K;
+    let kind = match super::strip(e) {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(f), .. }) if obj.is_this() => {
+            return c.body.iter().find_map(|m| match m {
+                ast::ClassMember::ClassProp(p) if !p.is_static && super::objects::prop_name(&p.key).as_deref() == Some(&*f.sym) => p.type_ann.clone(),
+                _ => None,
+            });
+        }
+        ast::Expr::Lit(ast::Lit::Num(_)) => K::TsNumberKeyword,
+        ast::Expr::Lit(ast::Lit::Str(_)) => K::TsStringKeyword,
+        ast::Expr::Lit(ast::Lit::Bool(_)) => K::TsBooleanKeyword,
+        _ => return None,
+    };
+    let span = swc_common::Spanned::span(e);
+    Some(Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind })) }))
+}
+
+/// The types of the methods of a class that say all of theirs, by name.
+fn method_types(c: &ast::Class) -> HashMap<String, ast::TsType> {
+    let param = |(i, p): (usize, &ast::Param)| {
+        let named = |t: &Option<Box<ast::TsTypeAnn>>, optional: bool| {
+            let mut id = ast::Ident::new_no_ctxt(format!("a{i}").into(), p.span);
+            id.optional = optional;
+            t.is_some().then(|| ast::TsFnParam::Ident(ast::BindingIdent { id, type_ann: t.clone() }))
+        };
+        match &p.pat {
+            ast::Pat::Ident(i) => named(&i.type_ann, i.id.optional),
+            ast::Pat::Object(o) => named(&o.type_ann, o.optional),
+            ast::Pat::Array(a) => named(&a.type_ann, a.optional),
+            ast::Pat::Assign(a) => match &*a.left {
+                ast::Pat::Ident(i) if i.type_ann.is_none() => named(&default_type(c, &a.right), true),
+                ast::Pat::Ident(i) => named(&i.type_ann, true),
+                ast::Pat::Object(o) => named(&o.type_ann, true),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut all = HashMap::new();
+    let mut twice = HashSet::new();
+    for m in &c.body {
+        let ast::ClassMember::Method(m) = m else { continue };
+        let Some(name) = super::objects::prop_name(&m.key).filter(|_| m.kind == ast::MethodKind::Method && !m.is_static) else { continue };
+        // `applied.rs` gives a method that the constructor binds this name.
+        let name = name.strip_prefix('%').map(String::from).unwrap_or(name);
+        let f = &m.function;
+        let of = |t: &Box<ast::TsTypeAnn>| {
+            let params = f.params.iter().enumerate().map(param).collect::<Option<Vec<_>>>()?;
+            let t = ast::TsFnType { span: f.span, params, type_params: None, type_ann: t.clone() };
+            Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(t)))
+        };
+        let t = f.return_type.as_ref().filter(|t| f.type_params.is_none() && f.this_param.is_none() && !matches!(&*t.type_ann, ast::TsType::TsThisType(_) | ast::TsType::TsTypePredicate(_))).and_then(of);
+        if all.insert(name.clone(), t).is_some() {
+            twice.insert(name);
+        }
+    }
+    all.into_iter().filter(|m| !twice.contains(&m.0)).filter_map(|(name, t)| Some((name, t?))).collect()
+}
+
 /// Makes an alias of the type of each field that the types in its own class
 /// or interface name, as they can be part of themselves.
 fn fields(m: &mut ast::Module) {
@@ -221,10 +282,16 @@ fn fields(m: &mut ast::Module) {
             ast::Decl::TsInterface(t) => (t.id.clone(), t.type_params.clone()),
             _ => continue,
         };
-        let names = typed(d).into_iter().map(|f| f.0).collect();
+        let methods = if let ast::Decl::Class(c) = &*d { method_types(&c.class) } else { HashMap::new() };
+        let names = typed(d).into_iter().map(|f| f.0).chain(methods.keys().cloned()).collect();
         let mut all = Fields { of: &of.sym, typed: names, used: HashSet::new() };
         d.visit_mut_with(&mut all);
         let used = all.used;
+        // `run: C["run"]`, a field with the type of a method.
+        for (name, type_ann) in methods.into_iter().filter(|m| used.contains(&m.0)) {
+            let id = ast::Ident::new_no_ctxt(format!("{}%{name}", of.sym).into(), of.span);
+            made.push(ast::TsTypeAliasDecl { span: of.span, declare: false, id, type_params: params.clone(), type_ann: Box::new(type_ann) });
+        }
         for (name, ann) in typed(d).into_iter().filter(|f| used.contains(&f.0)) {
             let span = ann.span;
             let id = ast::Ident::new_no_ctxt(format!("{}%{name}", of.sym).into(), span);

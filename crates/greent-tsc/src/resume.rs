@@ -1026,7 +1026,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn stmts(&mut self, func: &mut Func, stmts: &[ast::Stmt]) -> R<()> {
         let last = if func.resume.is_some() { stmts.iter().rposition(|s| suspends(s) > 0) } else { None };
         let Some(last) = last else {
-            for s in stmts {
+            for (i, s) in stmts.iter().enumerate() {
+                self.note_units(func, &stmts[i..]);
                 self.stmt(func, s)?;
                 if func.dead {
                     break;

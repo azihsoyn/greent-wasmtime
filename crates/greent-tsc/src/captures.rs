@@ -91,7 +91,7 @@ fn held(name: &str, span: Span) -> ast::MemberExpr {
     ast::MemberExpr { span, obj: Box::new(read(&object(name), span)), prop: ast::MemberProp::Ident(ast::IdentName::new("v".into(), span)) }
 }
 
-fn constant(name: &str, value: ast::Expr, span: Span) -> ast::Stmt {
+pub(super) fn constant(name: &str, value: ast::Expr, span: Span) -> ast::Stmt {
     let decl = ast::VarDeclarator { span, name: ast::Pat::Ident(ident(name, span).into()), init: Some(Box::new(value)), definite: false };
     ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
 }

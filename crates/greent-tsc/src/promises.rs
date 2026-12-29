@@ -380,7 +380,10 @@ impl<'a> Compiler<'a> {
                 let mut bound = vec![args[0].clone()];
                 bound.extend(args.drain(plain..));
                 if bound.len() > 4 || bound.iter().any(|a| a.spread.is_some()) {
-                    return self.err(span, format!("`{name}` with so many arguments is not supported yet"));
+                    let elems = bound.drain(1..).map(Some).collect();
+                    bound.push(arg(ast::Expr::Array(ast::ArrayLit { span, elems })));
+                    args[0] = arg(call(ident("__boundAll", span), bound, span));
+                    return self.call(func, &ast::CallExpr { args, ..c.clone() }).map(Some);
                 }
                 args[0] = arg(call(ident(&format!("__bound{}", bound.len() - 1), span), bound, span));
                 self.call(func, &ast::CallExpr { args, ..c.clone() }).map(Some)

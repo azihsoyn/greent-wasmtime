@@ -33,6 +33,24 @@ fn number(value: f64, span: Span) -> ast::Expr {
     ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None }))
 }
 
+/// The variables of `{ a, b: c } = x as { a: A; b: B }`, one by one.
+fn cast_fields(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
+    let (ast::Pat::Object(o), Some(ast::Expr::TsAs(a))) = (&d.name, d.init.as_deref()) else { return None };
+    if o.type_ann.is_some() || o.props.is_empty() || !a.expr.is_ident() || !a.type_ann.is_ts_type_lit() {
+        return None;
+    }
+    let one = |p: &ast::ObjectPatProp| {
+        let (name, key) = match p {
+            ast::ObjectPatProp::Assign(p) if p.value.is_none() => (ast::Pat::Ident(p.key.clone()), ast::IdentName::from(p.key.id.clone())),
+            ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key: ast::PropName::Ident(k), value }) if value.is_ident() => ((**value).clone(), k.clone()),
+            _ => return None,
+        };
+        let read = ast::MemberExpr { span: key.span, obj: d.init.clone().expect("just matched"), prop: ast::MemberProp::Ident(key) };
+        Some(ast::VarDeclarator { span: name.span(), name, init: Some(Box::new(ast::Expr::Member(read))), definite: false })
+    };
+    o.props.iter().map(one).collect()
+}
+
 fn member(obj: ast::Expr, prop: &str, span: Span) -> ast::Expr {
     ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(prop.into(), span)) })
 }
@@ -416,6 +434,12 @@ pub(super) fn fn_type<'p>(params: impl Iterator<Item = &'p ast::Pat>, ret: &ast:
     })))
 }
 
+/// `interface D { [k: string]: V }` is a record, as with `type`.
+fn indexed(i: &ast::TsInterfaceDecl) -> Option<ast::Decl> {
+    super::records::index_and_others(&i.body.body)?;
+    super::heirs::as_type(i).map(|t| ast::Decl::TsTypeAlias(Box::new(t)))
+}
+
 /// Whether some `return` of the function itself has a value.
 pub(super) fn returns_value(stmts: &[ast::Stmt]) -> bool {
     #[derive(Default)]
@@ -446,6 +470,67 @@ impl Visit for Uses {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.1 |= *i.sym == *self.0;
     }
+}
+
+/// The same, without the blocks, loops and functions that declare another
+/// variable of that name.
+fn uses_outer(s: &ast::Stmt, name: &str) -> bool {
+    struct Outer<'n>(&'n str, bool);
+    impl Outer<'_> {
+        fn is(&self, p: &ast::Pat) -> bool {
+            matches!(p, ast::Pat::Ident(b) if *b.id.sym == *self.0)
+        }
+        fn declares(&self, d: &ast::Decl) -> bool {
+            match d {
+                ast::Decl::Var(v) => v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)),
+                ast::Decl::Class(c) => *c.ident.sym == *self.0,
+                ast::Decl::Fn(f) => *f.ident.sym == *self.0,
+                _ => false,
+            }
+        }
+        fn head(&self, h: &ast::ForHead) -> bool {
+            matches!(h, ast::ForHead::VarDecl(v) if v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)))
+        }
+    }
+    impl Visit for Outer<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= *i.sym == *self.0;
+        }
+        fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+            if !b.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(d) if self.declares(d))) {
+                b.visit_children_with(self);
+            }
+        }
+        fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
+            if !self.head(&f.left) {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
+            if !self.head(&f.left) {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+            let own = matches!(&f.init, Some(ast::VarDeclOrExpr::VarDecl(v)) if v.kind != ast::VarDeclKind::Var && v.decls.iter().any(|d| self.is(&d.name)));
+            if !own {
+                f.visit_children_with(self);
+            }
+        }
+        fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+            if !a.params.iter().any(|p| self.is(p)) {
+                a.visit_children_with(self);
+            }
+        }
+        fn visit_function(&mut self, f: &ast::Function) {
+            if !f.params.iter().any(|p| self.is(&p.pat)) {
+                f.visit_children_with(self);
+            }
+        }
+    }
+    let mut u = Outer(name, false);
+    s.visit_with(&mut u);
+    u.1
 }
 
 /// Rewrites one file.
@@ -624,7 +709,9 @@ impl File {
             ast::Expr::Ident(i) => matches!(&*i.sym, "String" | "Number" | "Boolean"),
             _ => false,
         };
-        if let (true, ast::Pat::Ident(b)) = (default.as_ref().is_some_and(function), &mut pat) {
+        // `f: (x: A) => B = same`, where `same` can be a generic function.
+        let named = self.typed && matches!(default, Some(ast::Expr::Ident(_))) && matches!(t.as_ref().map(|t| super::strip_ts(&t.type_ann)), Some(ast::TsType::TsFnOrConstructorType(_)));
+        if let (true, ast::Pat::Ident(b)) = (named || default.as_ref().is_some_and(function), &mut pat) {
             b.type_ann = t.clone();
         }
         let temp = self.temp();
@@ -715,13 +802,19 @@ impl File {
 
     /// `const f = (x: A): R => ... f(x) ...` names itself: the variable is
     /// declared first.
-    fn recursive(stmts: &mut Vec<ast::Stmt>) {
+    fn recursive(&self, stmts: &mut Vec<ast::Stmt>) {
         let names_itself = |s: &ast::Stmt| {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
             let kind = match &**init {
                 ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_) => true,
+                // `const sub = new Sub<T>({ next: () => sub.stop() })`
+                ast::Expr::New(n) if b.type_ann.is_none() => {
+                    let class = n.callee.as_ident().map(|c| &*c.sym);
+                    let any = |c: &str| matches!(c, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(c);
+                    self.typed && class.is_some_and(|c| n.type_args.is_some() || !any(c))
+                }
                 // `const sub: Sub = { run() { ... sub ... } }`
                 ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Cond(_) => b.type_ann.is_some(),
                 _ => false,
@@ -754,13 +847,13 @@ impl File {
             let found = match &stmts[i] {
                 ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var => match v.decls.as_slice() {
                     [ast::VarDeclarator { name: ast::Pat::Ident(b), init, .. }] => {
-                        let first = stmts[..i].iter().position(|s| uses(s, &b.id.sym));
+                        let first = stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym));
                         // `new Map([["a", 1]])` does not show its type.
                         let made = matches!(init.as_deref().map(super::strip), Some(ast::Expr::New(n)) if n.type_args.is_none() && n.args.as_ref().is_some_and(|a| !a.is_empty())
                             && matches!(&*n.callee, ast::Expr::Ident(c) if matches!(&*c.sym, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(&*c.sym)));
                         let t = b.type_ann.clone().or_else(|| shown_type(init.as_deref()?).filter(|_| !made).map(ann));
                         let empty = init.as_deref().is_none_or(|e| matches!(super::strip(e), ast::Expr::Array(a) if a.elems.is_empty()));
-                        let found = || stmts[..i].iter().position(|s| super::own_name::used_inside(s, &b.id.sym));
+                        let found = || stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym) && super::own_name::used_inside(s, &b.id.sym));
                         match t {
                             None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
                             t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),
@@ -1021,7 +1114,34 @@ impl VisitMut for File {
                 ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDefaultDecl(ast::ExportDefaultDecl { decl: ast::DefaultDecl::Fn(f), .. })) => {
                     self.top_function(&mut f.function)
                 }
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => {
+                    if let ast::Decl::TsInterface(i) = &mut e.decl {
+                        if let Some(t) = indexed(i) {
+                            e.decl = t;
+                        }
+                    }
+                    e.visit_mut_with(self);
+                }
                 item => item.visit_mut_with(self),
+            }
+        }
+    }
+
+    // `(x: T | undefined = d)` as `(x: T = d)`: the default stands for the
+    // `undefined`.
+    fn visit_mut_assign_pat(&mut self, a: &mut ast::AssignPat) {
+        a.visit_mut_children_with(self);
+        let undefined = |t: &ast::TsType| matches!(t, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUndefinedKeyword);
+        let given = !matches!(super::strip(&a.right), ast::Expr::Ident(i) if &*i.sym == "undefined");
+        if let (ast::Pat::Ident(ast::BindingIdent { type_ann: Some(t), .. }), true) = (&mut *a.left, given) {
+            if let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = &mut *t.type_ann {
+                if u.types.iter().any(|t| !undefined(t)) {
+                    u.types.retain(|t| !undefined(t));
+                }
+                if let [_] = u.types[..] {
+                    let one = u.types.pop().expect("there is one");
+                    t.type_ann = one;
+                }
             }
         }
     }
@@ -1060,7 +1180,7 @@ impl VisitMut for File {
 
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         self.functions(stmts);
-        Self::recursive(stmts);
+        self.recursive(stmts);
         self.early(stmts);
         stmts.visit_mut_children_with(self);
     }
@@ -1102,12 +1222,12 @@ impl VisitMut for File {
             }
         }
         if let ast::Stmt::Decl(ast::Decl::TsInterface(i)) = s {
-            // `interface D { [k: string]: V }` is a record, as with `type`.
-            if super::records::index_and_others(&i.body.body).is_some() {
-                if let Some(t) = super::heirs::as_type(i) {
-                    *s = ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(t)));
-                }
+            if let Some(t) = indexed(i) {
+                *s = ast::Stmt::Decl(t);
             }
+        }
+        if let Some(b) = all_null(s) {
+            *s = b;
         }
         if let ast::Stmt::Expr(e) = s {
             // `[a, b] = [b, a];`
@@ -1161,6 +1281,13 @@ impl VisitMut for File {
     }
 
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        // `let x = undefined;` as `let x;`.
+        for d in &mut v.decls {
+            let bare = v.kind == ast::VarDeclKind::Let && matches!(&d.name, ast::Pat::Ident(b) if b.type_ann.is_none());
+            if bare && matches!(d.init.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "undefined") {
+                d.init = None;
+            }
+        }
         // The type of the value is not what `never` says, so it is anything.
         for d in &mut v.decls {
             if let (ast::Pat::Ident(b), Some(init)) = (&d.name, &mut d.init) {
@@ -1171,6 +1298,11 @@ impl VisitMut for File {
                     **init = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann: any });
                 }
             }
+        }
+        // `const { a } = x as { a?: string }`: only the `a` of `x` is taken as
+        // something else.
+        if v.decls.iter().any(|d| cast_fields(d).is_some()) {
+            v.decls = std::mem::take(&mut v.decls).into_iter().flat_map(|d| cast_fields(&d).unwrap_or_else(|| vec![d])).collect();
         }
         v.visit_mut_children_with(self);
         if v.decls.iter().all(|d| matches!(d.name, ast::Pat::Ident(_))) {
@@ -1861,6 +1993,15 @@ fn literal_type(e: &ast::Expr) -> ast::TsType {
     ast::TsType::TsLitType(ast::TsLitType { span, lit })
 }
 
+impl Program {
+    /// `E.A` as a type: the value of the member.
+    fn member_type(&self, t: &ast::TsType) -> Option<ast::TsType> {
+        let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::TsQualifiedName(q), type_params: None, .. }) = t else { return None };
+        let ast::TsEntityName::Ident(e) = &q.left else { return None };
+        self.enums.get(&*e.sym)?.iter().find(|(n, _)| *n == *q.right.sym).map(|(_, v)| literal_type(v))
+    }
+}
+
 /// The value of a constant in an enum, which may name members before it.
 fn constant(e: &ast::Expr, before: &[(String, ast::Expr)]) -> Option<f64> {
     use ast::BinaryOp as B;
@@ -1944,6 +2085,13 @@ impl Program {
 }
 
 impl VisitMut for Program {
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        match self.member_type(t) {
+            Some(value) => *t = value,
+            None => t.visit_mut_children_with(self),
+        }
+    }
+
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         let this = self.this.take();
         c.visit_mut_children_with(self);
@@ -2095,4 +2243,35 @@ fn uses_this(f: &ast::Function) -> bool {
     let mut found = This(false);
     f.visit_children_with(&mut found);
     found.0
+}
+
+/// `this.work = this.state = null!;` as `{ this.state = null!; this.work =
+/// null!; }`: the first is of any type for each of them.
+fn all_null(s: &ast::Stmt) -> Option<ast::Stmt> {
+    let ast::Stmt::Expr(ast::ExprStmt { span, expr }) = s else { return None };
+    let mut to = Vec::new();
+    let mut e = super::strip(expr);
+    while let ast::Expr::Assign(a) = e {
+        let ast::AssignTarget::Simple(t) = &a.left else { return None };
+        let plain = match t {
+            ast::SimpleAssignTarget::Ident(_) => true,
+            ast::SimpleAssignTarget::Member(m) => m.prop.is_ident() && matches!(&*m.obj, ast::Expr::This(_) | ast::Expr::Ident(_)),
+            _ => false,
+        };
+        if !plain || a.op != ast::AssignOp::Assign {
+            return None;
+        }
+        to.push(a);
+        e = super::strip(&a.right);
+    }
+    let ast::Expr::TsNonNull(n) = e else { return None };
+    let nothing = matches!(super::strip(&n.expr), ast::Expr::Lit(ast::Lit::Null(_))) || matches!(super::strip(&n.expr), ast::Expr::Ident(i) if &*i.sym == "undefined");
+    if to.len() < 2 || !nothing {
+        return None;
+    }
+    let set = |a: &&ast::AssignExpr| {
+        let a = ast::AssignExpr { right: Box::new(e.clone()), ..(*a).clone() };
+        ast::Stmt::Expr(ast::ExprStmt { span: a.span, expr: Box::new(ast::Expr::Assign(a)) })
+    };
+    Some(ast::Stmt::Block(ast::BlockStmt { span: *span, stmts: to.iter().rev().map(set).collect(), ..Default::default() }))
 }

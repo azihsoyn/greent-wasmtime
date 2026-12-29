@@ -108,6 +108,16 @@ impl Visit for Uses {
     fn visit_ident_name(&mut self, i: &ast::IdentName) {
         *self.names.entry(i.sym.to_string()).or_default() += 1;
     }
+    // `{ clear: () => void }` in a type.
+    fn visit_ts_property_signature(&mut self, p: &ast::TsPropertySignature) {
+        self.names.extend(p.key.as_ident().map(|i| (i.sym.to_string(), usize::MAX / 2)));
+        p.type_ann.visit_with(self);
+    }
+    fn visit_ts_method_signature(&mut self, p: &ast::TsMethodSignature) {
+        self.names.extend(p.key.as_ident().map(|i| (i.sym.to_string(), usize::MAX / 2)));
+        p.params.visit_with(self);
+        p.type_ann.visit_with(self);
+    }
     fn visit_str(&mut self, s: &ast::Str) {
         *self.names.entry(s.value.to_string_lossy().into_owned()).or_default() += 1;
     }
@@ -384,31 +394,185 @@ pub(super) fn typed(m: &mut ast::Module) {
 /// `const f = Object.assign(() => v, { set: (n) => { v = n; } })`.
 struct Local;
 
+/// A function that may be followed by `f.a = 1;`.
+struct Candidate {
+    name: String,
+    /// Where it is among the statements.
+    at: usize,
+    /// The declaration that has become a `const`, until it has a property.
+    from: Option<ast::FnDecl>,
+}
+
 impl VisitMut for Local {
     fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
         all.visit_mut_children_with(self);
+        assigned(all);
+        // A function that is called before its declaration can use one that is
+        // declared further up, which must stay where it is then.
+        let hoisted: Vec<ast::Stmt> = all.iter().filter(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))).cloned().collect();
         let mut out: Vec<ast::Stmt> = Vec::new();
-        // The last statement of `out` declares it.
-        let mut function: Option<String> = None;
+        let mut open: Vec<Candidate> = Vec::new();
         for s in all.drain(..) {
-            if let (Some(f), Some((name, value))) = (&function, store(&s, function.as_deref())) {
-                let ast::Stmt::Decl(ast::Decl::Var(v)) = out.last_mut().expect("it declares the function") else { unreachable!() };
-                let init = v.decls[0].init.as_mut().expect("the function");
-                if add(init, name, value, f) {
-                    continue;
+            let to = open.iter().position(|c| store(&s, Some(&c.name)).is_some());
+            if let Some(k) = to {
+                let at = open[k].at;
+                let next = at + 1 == out.len();
+                let moves = open[k].from.is_none() && !used(&out[at + 1..], &open[k].name) && !used(&hoisted, &open[k].name);
+                if next || moves {
+                    let (name, value) = store(&s, Some(&open[k].name)).expect("just checked");
+                    let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut out[at] else { unreachable!("it declares the function") };
+                    let init = v.decls[0].init.as_mut().expect("the function");
+                    if add(init, name, value, &open[k].name) {
+                        if let ast::Pat::Ident(b) = &mut v.decls[0].name {
+                            b.type_ann = None;
+                        }
+                        open[k].from = None;
+                        if !next {
+                            let s = out.remove(at);
+                            out.push(s);
+                            open.iter_mut().filter(|c| c.at > at).for_each(|c| c.at -= 1);
+                            open[k].at = out.len() - 1;
+                        }
+                        continue;
+                    }
                 }
             }
-            function = match &s {
-                ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Const => match &v.decls[..] {
-                    [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }] if b.type_ann.is_none() && matches!(super::strip(e), ast::Expr::Arrow(_)) => Some(b.id.sym.to_string()),
-                    _ => None,
-                },
-                _ => None,
+            // Those that it uses have no more, and those that were declared
+            // stand just before.
+            let one = [s];
+            open.retain(|c| {
+                let done = c.from.is_some() || used(&one, &c.name);
+                if let (true, Some(d)) = (done, &c.from) {
+                    out[c.at] = ast::Stmt::Decl(ast::Decl::Fn(d.clone()));
+                }
+                !done
+            });
+            let [s] = one;
+            // `function f() {}` just before `f.a = 1;` as a `const`.
+            let mut from = None;
+            let s = match s {
+                ast::Stmt::Decl(ast::Decl::Fn(d)) if !d.declare && !used(&out, &d.ident.sym) => {
+                    let init = Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function: d.function.clone() }));
+                    from = Some(d.clone());
+                    let decl = ast::VarDeclarator { span: d.ident.span, name: ast::Pat::Ident(d.ident.clone().into()), init: Some(init), definite: false };
+                    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.ident.span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() })))
+                }
+                s => s,
             };
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = &s {
+                if let (ast::VarDeclKind::Const, [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(e), .. }]) = (v.kind, &v.decls[..]) {
+                    let any = |t: &ast::TsTypeAnn| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+                    if b.type_ann.as_deref().is_none_or(any) && matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+                        open.push(Candidate { name: b.id.sym.to_string(), at: out.len(), from });
+                    }
+                }
+            }
             out.push(s);
         }
-        *all = out;
+        for c in open {
+            if let Some(d) = c.from {
+                out[c.at] = ast::Stmt::Decl(ast::Decl::Fn(d));
+            }
+        }
+        *all = out.into_iter().flat_map(own_used).collect();
     }
+}
+
+/// `const f = Object.assign(() => f.make(), { make: () => 1 })`, whose `f` is
+/// not there yet where its type is looked for, as `const f%make = () => 1;`
+/// and an `f` of that.
+fn own_used(mut s: ast::Stmt) -> Vec<ast::Stmt> {
+    /// `f.p` inside of functions, for these `p`; whether `f` has another use.
+    struct Own<'f>(&'f str, Vec<String>, bool);
+    impl VisitMut for Own<'_> {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = e {
+                if matches!(&**obj, ast::Expr::Ident(i) if &*i.sym == self.0) && self.1.iter().any(|n| **n == *p.sym) {
+                    *e = ast::Expr::Ident(ast::Ident::new_no_ctxt(variable(self.0, &p.sym).into(), *span));
+                    return;
+                }
+            }
+            e.visit_mut_children_with(self);
+        }
+        fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+            self.2 |= &*i.sym == self.0;
+        }
+    }
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut s else { return vec![s] };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(b), init: Some(init), .. }] = &mut v.decls[..] else { return vec![s] };
+    let f = b.id.sym.to_string();
+    let ast::Expr::Call(c) = &**init else { return vec![s] };
+    let [ast::ExprOrSpread { expr: own, .. }, ast::ExprOrSpread { expr: props, .. }] = &c.args[..] else { return vec![s] };
+    let ast::Expr::Object(o) = &**props else { return vec![s] };
+    let itself = ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: init.clone() });
+    if !super::is_member(&c.callee, "Object", "assign") || !used(&[itself], &f) {
+        return vec![s];
+    }
+    let made = |p: &ast::PropOrSpread| {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value }) = &**p else { return None };
+        matches!(super::strip(value), ast::Expr::Arrow(_)).then(|| (k.clone(), value.clone()))
+    };
+    let functions: Vec<_> = o.props.iter().filter_map(made).collect();
+    let (mut own, mut o) = (own.clone(), o.clone());
+    let mut uses = Own(&f, functions.iter().map(|p| p.0.sym.to_string()).collect(), false);
+    own.visit_mut_with(&mut uses);
+    o.visit_mut_with(&mut uses);
+    if uses.2 {
+        return vec![s];
+    }
+    let mut out = Vec::new();
+    for p in &mut o.props {
+        let Some((k, value)) = made(p) else { continue };
+        let ast::PropOrSpread::Prop(p) = p else { continue };
+        let ast::Prop::KeyValue(p) = &mut **p else { continue };
+        let id = ast::Ident::new_no_ctxt(variable(&f, &k.sym).into(), k.span);
+        p.value = Box::new(ast::Expr::Ident(id.clone()));
+        let decl = ast::VarDeclarator { span: k.span, name: ast::Pat::Ident(id.into()), init: Some(value), definite: false };
+        out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: k.span, kind: ast::VarDeclKind::Const, decls: vec![decl], ..Default::default() }))));
+    }
+    if let ast::Expr::Call(c) = &mut **init {
+        c.args[0].expr = own;
+        *c.args[1].expr = ast::Expr::Object(o);
+    }
+    out.push(s);
+    out
+}
+
+/// `Object.assign(f, p); return f as T;` of a function `f` that `all` declare
+/// as `return Object.assign(f, p) as T;`.
+fn assigned(all: &mut Vec<ast::Stmt>) {
+    let [.., ast::Stmt::Expr(e), ast::Stmt::Return(ast::ReturnStmt { arg: Some(r), .. })] = &all[..] else { return };
+    let ast::Expr::Call(c) = &*e.expr else { return };
+    let (true, Some(ast::ExprOrSpread { spread: None, expr })) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) else { return };
+    let ast::Expr::Ident(f) = &**expr else { return };
+    let given = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Ident(i) if i.sym == f.sym);
+    let fits = given(r) || matches!(super::strip(r), ast::Expr::TsAs(a) if given(&a.expr));
+    if !fits || !all.iter().any(|s| declares(s).is_some_and(|i| i.sym == f.sym)) {
+        return;
+    }
+    let call = e.expr.clone();
+    all.remove(all.len() - 2);
+    let Some(ast::Stmt::Return(ast::ReturnStmt { arg: Some(r), .. })) = all.last_mut() else { unreachable!("just checked") };
+    let mut plain = super::strip(r).clone();
+    match &mut plain {
+        ast::Expr::TsAs(a) => a.expr = call,
+        e => *e = *call,
+    }
+    **r = plain;
+}
+
+/// Whether `stmts` name `f`.
+fn used(stmts: &[ast::Stmt], f: &str) -> bool {
+    struct Named<'f>(&'f str, bool);
+    impl Visit for Named<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 |= &*i.sym == self.0;
+        }
+    }
+    let mut named = Named(f, false);
+    stmts.visit_with(&mut named);
+    named.1
 }
 
 /// The name and the value in `f.name = value;`.
@@ -483,4 +647,43 @@ fn apart(uses: &Uses, declared: &Declared) -> HashMap<String, BTreeSet<String>> 
             && (!uses.values.contains(f) || props.iter().all(only))
     };
     uses.stored.iter().filter(|(f, p)| fits(f, p)).map(|(f, p)| (f.clone(), p.clone())).collect()
+}
+
+/// Whether a TypeScript program may give a function properties as an `any`:
+/// `function f(h: any) { h.size = 1; }`.
+pub(super) fn given_as_any(body: &[ast::ModuleItem]) -> bool {
+    #[derive(Default)]
+    struct Given {
+        any: HashSet<String>,
+        stored: HashSet<String>,
+    }
+    impl Given {
+        fn stores(&mut self, e: &ast::Expr) {
+            self.stored.extend(super::strip(e).as_ident().map(|i| i.sym.to_string()));
+        }
+    }
+    impl Visit for Given {
+        fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+            let any = |t: &ast::TsTypeAnn| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+            if b.type_ann.as_deref().is_some_and(any) {
+                self.any.insert(b.id.sym.to_string());
+            }
+            b.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                self.stores(&m.obj);
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
+                self.stores(&to.expr);
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut given = Given::default();
+    body.iter().for_each(|i| i.visit_with(&mut given));
+    given.any.iter().any(|n| given.stored.contains(n))
 }

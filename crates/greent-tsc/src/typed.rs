@@ -186,7 +186,7 @@ const MARK: &str = "(;typed ";
 
 impl<'a> Compiler<'a> {
     /// Which of `KINDS` the class `ty` is.
-    fn typed_kind(&self, ty: Ty) -> Option<(usize, usize)> {
+    pub(super) fn typed_kind(&self, ty: Ty) -> Option<(usize, usize)> {
         let Ty::Obj(c) = ty else { return None };
         let mut parent = self.classes[c].parent?;
         // A class that extends one, such as `Buffer`, has the same elements.
@@ -467,6 +467,16 @@ impl<'a> Compiler<'a> {
             number = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args: vec![super::records::arg(right.clone())], ..Default::default() });
             right = &number;
         }
+        // An `any`, as for a variable that is a number.
+        let cast;
+        if op.is_none() && !self.loose_arrays(func) {
+            let ty = self.aside(func, right)?.0;
+            if self.is_unknown(ty) {
+                let number = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsNumberKeyword });
+                cast = ast::Expr::TsAs(ast::TsAsExpr { span: right.span(), expr: Box::new(right.clone()), type_ann: Box::new(number) });
+                right = &cast;
+            }
+        }
         let int = !matches!(KINDS[e.kind].name, "Uint8ClampedArray" | "Float32Array" | "Float64Array");
         let got = match op {
             None if int && !keep => {
@@ -574,4 +584,9 @@ impl<'a> Compiler<'a> {
         func.emit(&if name == "__copy" { format!("array.copy {0} {0}", array_name(store)) } else { format!("array.fill {}", array_name(store)) });
         Ok(Some(Ty::Void))
     }
+}
+
+/// Whether TypeScript's `name` takes the type of its buffer.
+pub(super) fn over_buffer(name: &str) -> bool {
+    KINDS.iter().any(|k| k.name == name) || matches!(name, "Buffer" | "DataView")
 }

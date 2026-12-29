@@ -1,0 +1,42 @@
+true false
+true false
+true true 2
+12 ,3,4 ,5
+2 -2 -3
+[ 1, 2 ] [
+  1, 2, 1, 2,
+  1, 2, 2
+] [ 2, -Infinity ]
+[ 7 ]
+array 1 other 1 other 3 other 3
+- a b,end
+true [ 'q' ]
+12 ,3,4 ,5
+2 -2 3 -2
+32 41
+true
+[ 'q' ]
+a undefined
+a undefined
+a undefined
+a
+a
+a
+a
+a
+a
+[ 0, 2, 4 ] [ 0, 2, 4 ]
+a0
+a2
+[ 0, 2, 4 ]
+1 a
+2 b
+[ [ 5, 'z' ] ]
+[ 'a', [ 1, 2 ], 'b\ud800' ] 3 string
+[ [ 1, 'a' ], [ 2, 'b' ] ] 2
+[ [ 1, 2 ], [ 2, 3 ] ] 2
+[ 'a', null, true, 3 ] 4
+[ 'q' ]
+[ 'q' ]
+0 1
+[ 'q' ] [ 'b' ]

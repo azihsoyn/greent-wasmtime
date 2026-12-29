@@ -1,0 +1,7 @@
+{ n: 1 }
+two [ 'z' ]
+one [ 'x', 'y' ]
+[ 'one', 'two' ] [ [ 'x', 'one' ], [ 'y', 'one' ], [ 'z', 'two' ] ] one true
+{ x: 'one', y: 'one', z: 'two' }
+4 [ 'C', 'f', 'one', 'two' ]
+{ n: 'one' } none two { a: 'b' }

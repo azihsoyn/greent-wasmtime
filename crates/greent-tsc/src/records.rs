@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use swc_common::{Span, Spanned};
+use swc_common::{EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -117,11 +117,36 @@ pub(super) struct Tested {
     truthy: HashSet<String>,
     /// Those that are returned.
     returned: HashSet<String>,
+    /// Those that hold `xs[i]` when the code goes on to compare `i` with
+    /// `xs.length`: they may be past the end, and are then not used.
+    early: HashSet<String>,
+}
+
+/// The variable of `const x = xs[i]` in `s`, if the next statement tests the
+/// length of `xs`.
+fn read_early<'s>(s: &'s ast::Stmt, next: &ast::Stmt) -> Option<&'s ast::Ident> {
+    struct Length<'e>(&'e ast::Expr, bool);
+    impl Visit for Length<'_> {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.1 |= matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "length") && strip(&m.obj).eq_ignore_span(self.0);
+            m.visit_children_with(self);
+        }
+    }
+    let (ast::Stmt::Decl(ast::Decl::Var(v)), ast::Stmt::If(i)) = (s, next) else { return None };
+    let [ast::VarDeclarator { name: ast::Pat::Ident(name), init: Some(init), .. }] = &v.decls[..] else { return None };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) = strip(init) else { return None };
+    let mut length = Length(strip(obj), false);
+    i.test.visit_with(&mut length);
+    length.1.then_some(&name.id)
 }
 
 impl Tested {
     pub(super) fn returned(&self, name: &str) -> bool {
         self.returned.contains(name)
+    }
+
+    pub(super) fn early(&self, name: &str) -> bool {
+        self.early.contains(name)
     }
 
     pub(super) fn missing(&self, name: &str) -> Missing {
@@ -148,6 +173,11 @@ impl Tested {
 }
 
 impl Visit for Tested {
+    fn visit_stmts(&mut self, all: &[ast::Stmt]) {
+        self.early.extend(all.windows(2).filter_map(|w| read_early(&w[0], &w[1])).map(|i| i.sym.to_string()));
+        all.visit_children_with(self);
+    }
+
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         if !f.ident.sym.starts_with("__") {
             f.visit_children_with(self);
@@ -472,7 +502,7 @@ impl<'a> Compiler<'a> {
             func.missing = missing;
         }
         // `const [, a, b] = match; console.log(b)`
-        if missing == Missing::Undefined && matches!(strip(e), ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym)) {
+        if missing == Missing::Undefined && matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) {
             return Ok(self.expr_raw(func, e)?.0);
         }
         let r = self.expr(func, e);
@@ -651,7 +681,7 @@ impl<'a> Compiler<'a> {
         // One that a store further away left out is `undefined`, too.
         if holes && matches!(elem, Ty::Num) {
             func.code.insert_str(at, "call $opt_box\n");
-        } else if holes && matches!(elem, Ty::Str | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.spec.nullable.contains(&self.tn(elem)) {
+        } else if (holes && elem == Ty::Str || (holes || self.spec.blanks) && matches!(elem, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))) && !self.spec.nullable.contains(&self.tn(elem)) {
             let t = func.temp(elem);
             let code = format!("local.tee {t}\nref.is_null\nif (result eqref)\nglobal.get $undef\nelse\nlocal.get {t}\nend\n");
             func.code.insert_str(at, &code);
@@ -1400,6 +1430,23 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
+        // What a class has a getter or method for, which is on its prototype.
+        if let (ast::Expr::Lit(ast::Lit::Str(s)), false, false) = (strip(&b.left), self.in_javascript, func.name.starts_with("__")) {
+            let name = s.value.to_string_lossy();
+            let on = |c: usize| self.classes[c].object.is_none() && !self.classes[c].name.starts_with("__") && self.classes[c].methods.contains_key(&*name) || self.has_accessor(c, &format!("get.{name}"));
+            let ids: Vec<Ty> = (0..self.classes.len()).filter(|c| self.record_value(Ty::Obj(*c)).is_none() && self.field(*c, &name).is_none() && on(*c)).map(Ty::Obj).collect();
+            if !ids.is_empty() && (self.is_unknown(ty) || ty == Ty::Any) {
+                let unknown = self.unknown();
+                self.coerce(func, b.span, unknown, ty)?;
+                let x = func.temp(unknown);
+                func.emit(&format!("local.tee {x}"));
+                self.test_any(func, &ids);
+                func.emit(&format!("if (result i32)\ni32.const 1\nelse\nlocal.get {x}"));
+                self.library_call(func, b.span, "__hasKey", unknown, vec![arg(text(&name, b.span))], None)?;
+                func.emit("end");
+                return Ok(Ty::Bool);
+            }
+        }
         let has = if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
     }
@@ -1553,6 +1600,13 @@ impl<'a> Compiler<'a> {
                     self.assign(func, &ast::AssignExpr { span: u.span, op: ast::AssignOp::Assign, left, right }, false)?;
                     func.emit("i32.const 1");
                     return Ok(Ty::Bool);
+                }
+            }
+            // `delete xs[i]`: nothing is there then.
+            if let (Ty::Arr(k), false, ast::MemberProp::Computed(i)) = (ty, self.in_javascript, &m.prop) {
+                if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Union(_)) {
+                    self.spec.blanks = true;
+                    return self.library_call(func, u.span, "__emptied", ty, vec![arg((*i.expr).clone())], None);
                 }
             }
             if let (true, Some(key)) = (self.is_unknown(ty) || self.loose_arrays(func), key_of(&m.prop, m.span)) {
@@ -1779,7 +1833,23 @@ impl<'a> Compiler<'a> {
             for f in from {
                 types.push(self.aside(func, &f.expr)?.0);
             }
-            if types.is_empty() || types.iter().any(|t| self.record_value(*t).is_some() || !matches!(t, Ty::Obj(_))) {
+            // One that is missing is passed over.
+            let fits = |t: Ty| match t {
+                Ty::Union(u) if !self.is_unknown(t) => self.members(u).into_iter().all(|t| matches!(t, Ty::Undef | Ty::Null) || matches!(t, Ty::Obj(_)) && self.record_value(t).is_none()),
+                t => matches!(t, Ty::Obj(_)) && self.record_value(t).is_none(),
+            };
+            if types.is_empty() || !types.iter().all(|t| fits(*t)) {
+                // Records of anything next to other objects: a record of all.
+                let all = types.iter().copied().find(|t| self.record_value(*t).is_some_and(|v| self.is_unknown(v)));
+                if let (Some(all), false) = (all.filter(|all| types.iter().any(|t| t != all && !self.is_unknown(*t))), func.name.starts_with("__")) {
+                    let unknown = self.unknown();
+                    let got = self.expr_hint(func, &to.expr, Some(all))?;
+                    self.coerce(func, c.span, unknown, got)?;
+                    let list = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: from.iter().cloned().map(Some).collect() });
+                    self.library_call(func, c.span, "__assignAny", unknown, vec![arg(list)], None)?;
+                    self.take(func, all);
+                    return Ok(Some(all));
+                }
                 return Ok(None);
             }
             let mut o = o.clone();
@@ -2251,11 +2321,13 @@ impl<'a> Compiler<'a> {
         let fields = self.members_of(c, t.span)?;
         let mut picked: Vec<Ty> = fields.iter().filter(|m| names.is_empty() || names.iter().any(|n| n[1..] == *m.name)).map(|m| m.ty).collect();
         // What a getter gives.
-        let gives = |n: &String| self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret);
+        let gives = |n: &String| match self.in_javascript {
+            true => self.classes[c].methods.get(&format!("get.{}", &n[1..])).map(|m| m.0.ret),
+            false => self.type_of_method(c, &format!("get.{}", &n[1..])),
+        };
         picked.extend(names.iter().filter_map(gives));
         // A method of a class.
-        let method = |n: &String| self.classes[c].methods.get(&n[1..]).filter(|m| !m.0.infer && !self.in_javascript).map(|m| self.fn_type(m.0.clone()));
-        picked.extend(names.iter().filter_map(method));
+        picked.extend(names.iter().filter_map(|n| self.type_of_method(c, &n[1..])));
         if picked.is_empty() {
             return self.err(t.span, format!("`{}` has no such field", self.classes[c].shown));
         }

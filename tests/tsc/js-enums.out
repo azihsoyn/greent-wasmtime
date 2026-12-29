@@ -1,0 +1,5 @@
+true tag 1 C4Xwhy root
+[ 'Root', 'Tag' ] [ 'A', 'B', 'C', 0, 1, 2 ] { Root: 'root', Tag: 'tag' } { '0': 'A', '1': 'B', '2': 'C', A: 0, B: 1, C: 2 }
+Root
+Tag
+root 2 tag a

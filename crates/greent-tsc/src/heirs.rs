@@ -300,3 +300,137 @@ impl Visit for Stored {
         t.visit_children_with(self);
     }
 }
+
+/// `Sub` for `Sub<any>`.
+fn of_any(t: &ast::TsType) -> Option<&str> {
+    let ast::TsType::TsTypeRef(r) = super::strip_ts(t) else { return None };
+    let any = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsAnyKeyword);
+    r.type_params.as_ref().filter(|p| p.params.iter().all(|t| any(t)))?;
+    super::generics::generic_name(t)
+}
+
+/// The type annotation of a plain parameter, which can have a default.
+fn param_type(p: &mut ast::Pat) -> Option<&mut Box<ast::TsType>> {
+    let i = match p {
+        ast::Pat::Ident(i) => i,
+        ast::Pat::Assign(a) => a.left.as_mut_ident()?,
+        _ => return None,
+    };
+    Some(&mut i.type_ann.as_mut()?.type_ann)
+}
+
+/// `m(delay: number)` that overrides an `m(delay: number | null)` can be given
+/// `null` through the parent: the parameter gets the parent's type. The same
+/// for `m(to: Sub<T>)` that overrides an `m(to: Sub<any>)`.
+pub(super) fn wider_params(body: &mut [ast::ModuleItem]) {
+    type Methods = std::collections::HashMap<String, Vec<Option<Box<ast::TsType>>>>;
+    fn class(i: &mut ast::ModuleItem) -> Option<&mut ast::ClassDecl> {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => Some(c),
+            _ => None,
+        }
+    }
+    let nullable = |t: &ast::TsType| match super::strip_ts(t) {
+        ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => {
+            let null = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNullKeyword);
+            matches!(&u.types[..], [a, b] if null(b) && !null(a) && super::strip_ts(a).is_ts_keyword_type())
+        }
+        t => of_any(t).is_some(),
+    };
+    let mut all: std::collections::HashMap<String, (Option<String>, Methods)> = Default::default();
+    for c in body.iter_mut().filter_map(class) {
+        let mut methods = Methods::new();
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = prop_name(&m.key).filter(|_| !m.is_static && m.kind == ast::MethodKind::Method) else { continue };
+            let types: Vec<_> = m.function.params.iter_mut().map(|p| param_type(&mut p.pat).map(|t| t.clone()).filter(|t| nullable(t))).collect();
+            if types.iter().any(|t| t.is_some()) {
+                methods.insert(name, types);
+            }
+        }
+        let parent = c.class.super_class.as_deref().and_then(|e| super::strip(e).as_ident()).map(|i| i.sym.to_string());
+        all.insert(c.ident.sym.to_string(), (parent, methods));
+    }
+    if all.values().all(|(_, m)| m.is_empty()) {
+        return;
+    }
+    for c in body.iter_mut().filter_map(class) {
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = prop_name(&m.key).filter(|_| !m.is_static && m.kind == ast::MethodKind::Method) else { continue };
+            let mut at = all[&*c.ident.sym].0.as_ref();
+            // As long a line of parents as there are classes.
+            for _ in 0..all.len() {
+                let Some((parent, methods)) = at.and_then(|p| all.get(p)) else { break };
+                for (p, wide) in m.function.params.iter_mut().zip(methods.get(&name).into_iter().flatten()) {
+                    let (Some(own), Some(wide)) = (param_type(&mut p.pat), wide) else { continue };
+                    let ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) = super::strip_ts(wide) else {
+                        if of_any(wide).is_some_and(|name| super::generics::generic_name(own) == Some(name)) {
+                            *own = wide.clone();
+                        }
+                        continue;
+                    };
+                    if matches!((super::strip_ts(own), super::strip_ts(&u.types[0])), (ast::TsType::TsKeywordType(a), ast::TsType::TsKeywordType(b)) if a.kind == b.kind) {
+                        *own = wide.clone();
+                    }
+                }
+                at = parent.as_ref();
+            }
+        }
+    }
+}
+
+/// `m(x: T)` that overrides an `m(x?: T)` can be called without `x` through
+/// the parent: it is `m(x%?: T) { let x = x% as T; ... }`, which traps then.
+pub(super) fn optional_params(body: &mut [ast::ModuleItem]) {
+    type Methods = std::collections::HashMap<String, Vec<bool>>;
+    fn class(i: &mut ast::ModuleItem) -> Option<&mut ast::ClassDecl> {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) => Some(c),
+            _ => None,
+        }
+    }
+    let mut all: std::collections::HashMap<String, (Option<String>, Methods)> = Default::default();
+    for c in body.iter_mut().filter_map(class) {
+        let mut methods = Methods::new();
+        for m in &c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = prop_name(&m.key).filter(|_| !m.is_static && m.kind == ast::MethodKind::Method && (m.function.body.is_some() || m.is_abstract)) else { continue };
+            methods.insert(name, m.function.params.iter().map(|p| matches!(&p.pat, ast::Pat::Ident(b) if b.id.optional)).collect());
+        }
+        let parent = c.class.super_class.as_deref().and_then(|e| super::strip(e).as_ident()).map(|i| i.sym.to_string());
+        all.insert(c.ident.sym.to_string(), (parent, methods));
+    }
+    if !all.values().any(|(p, _)| p.as_ref().and_then(|p| all.get(p)).is_some()) {
+        return;
+    }
+    for c in body.iter_mut().filter_map(class) {
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = prop_name(&m.key).filter(|_| !m.is_static && m.kind == ast::MethodKind::Method) else { continue };
+            let mut wide = vec![false; m.function.params.len()];
+            let mut at = all[&*c.ident.sym].0.as_ref();
+            for _ in 0..all.len() {
+                let Some((parent, methods)) = at.and_then(|p| all.get(p)) else { break };
+                wide.iter_mut().zip(methods.get(&name).into_iter().flatten()).for_each(|(w, o)| *w |= o);
+                at = parent.as_ref();
+            }
+            // TypeScript wants those after it to be optional too.
+            let ast::Function { params, body: Some(b), .. } = &mut *m.function else { continue };
+            let mut first = Vec::new();
+            for (p, _) in params.iter_mut().zip(wide).filter(|(_, w)| *w) {
+                let ast::Pat::Ident(own) = &mut p.pat else { continue };
+                let (false, Some(t)) = (own.id.optional, own.type_ann.clone()) else { continue };
+                let span = own.id.span;
+                let id = ast::BindingIdent { id: own.id.clone(), type_ann: Some(t.clone()) };
+                let given = format!("{}%", own.id.sym);
+                own.id.sym = given.as_str().into();
+                own.id.optional = true;
+                let value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(super::records::ident(&given, span)), type_ann: t.type_ann });
+                let d = ast::VarDeclarator { span, name: ast::Pat::Ident(id), init: Some(Box::new(value)), definite: false };
+                first.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() }))));
+            }
+            b.stmts.splice(0..0, first);
+        }
+    }
+}

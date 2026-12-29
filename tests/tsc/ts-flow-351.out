@@ -1,0 +1,90 @@
+true 1 2
+5 6
+A B
+false true true
+2 { n: 2 }
+1 undefined undefined
+3 undefined
+abab ab ab! q
+A2q1 B2z2 B2z2
+true false
+true true false false false false false false
+true false false
+2 1
+false true true
+true true true true true false false true null true null
+true false false false true false
+true false false false
+true [object Array] false
+Cannot convert undefined or null to object
+true 4
+1 2 undefined
+undefined 2
+2q 5q true
+1 2
+5 true V { x: 3, y: 0 }
+Uint8Array(2) [ 6, 4 ]
+18
+[ 'tag_name=a', 'idtrue', 'href=q' ] []
+{ tag_type: 't', id: '7' } undefined t
+Int32Array(3) [ 0, 5, 0 ]
+Uint32Array(2) [ 0, 0 ]
+E_TWICE twice
+true
+a112 b13 22
+a112
+4 2 8
+4 true false
+true true true
+true true
+a1290
+a90 afalse b3
+a90 afalse b3
+a1
+5
+K
+K K
+q q true
+q
+q
+q
+q
+q
+a1127 4
+{ p: 'a1b', w: [ 90 ] } { p: 'x', w: [ 90 ] } undefined
+ks13 3 4
+x3 2 { n: 1 }
+x3 2 { n: 1 }
+5 5 Int32Array(4) [ -6, 2, 3, 5 ] Uint32Array(4) [ 4294967290, 2, 3, 5 ]
+true null true
+3. *
+1
+x 1 [ 'a', 'z' ]
+x
+[ 'string', 'function' ]
+1 {}
+1a [ { m: 2 }, { m: 1 } ] [ 's2', 's1' ] [ { a: 1 }, { a: 2 } ]
+2
+a{2
+a{ a{2
+[ 'a', 3, false ] [ undefined, undefined, true ]
+1 3
+short 3
+<ab> <abc>
+32 10 4 undefined
+12 Uint8Array(2) [ 3, 4 ]
+12 Uint8Array(2) [ 3, 4 ]
+{ x: 1, y: '2' }
+{ dk: 1, t: 'a' }
+1
+1 x { dk: 1, t: 2, N: 'x' }
+xx2 { v: 1 } null
+[
+  [ null, { s: 'a1', n: 1 }, { s: 'a2', n: 2 }, null ],
+  [ { s: 'a4', n: 4 }, { s: 'a5', n: 5 }, null, { s: 'a7', n: 7 } ]
+]
+[
+  [ null, { s: 'a1', n: 1 }, { s: 'a2', n: 2 }, null ],
+  [ { s: 'a4', n: 4 }, { s: 'a5', n: 5 }, null, { s: 'a7', n: 7 } ]
+]
+[ [ null, { s: 'a', type: 'q' }, null, null ], [ null ] ]

@@ -1001,7 +1001,17 @@ impl Types {
         // The others are declared once, by a statement that always runs. Only
         // functions made before it can use them, which `desugar.rs` handles
         // for `let`.
-        let mut inside = HashSet::new();
+        let mut inside: HashSet<String> = HashSet::new();
+        // What each function uses: one that is used before its declaration is
+        // made there (`desugar.rs`).
+        let mut functions: HashMap<String, HashSet<String>> = HashMap::new();
+        for s in stmts.iter() {
+            if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
+                let mut names = Names::default();
+                f.function.visit_with(&mut All(&mut names));
+                functions.insert(f.ident.sym.to_string(), names.0.into_iter().map(|i| i.sym.to_string()).collect());
+            }
+        }
         let mut at = 0;
         while at < stmts.len() {
             let mut names = Names::default();
@@ -1018,7 +1028,12 @@ impl Types {
                     at += n - 1;
                 }
             }
-            inside.extend(names.0.into_iter().map(|i| i.sym.to_string()));
+            let mut found: Vec<String> = names.0.into_iter().map(|i| i.sym.to_string()).collect();
+            while let Some(n) = found.pop() {
+                if inside.insert(n.clone()) {
+                    found.extend(functions.get(&n).into_iter().flatten().cloned());
+                }
+            }
             at += 1;
         }
         let mut later = HashSet::new();
@@ -1492,7 +1507,7 @@ impl Visit for Own {
 }
 
 /// The name in `x.name`, or nothing.
-fn member_prop(m: &ast::MemberExpr) -> &str {
+pub(super) fn member_prop(m: &ast::MemberExpr) -> &str {
     match &m.prop {
         ast::MemberProp::Ident(p) => &p.sym,
         _ => "",

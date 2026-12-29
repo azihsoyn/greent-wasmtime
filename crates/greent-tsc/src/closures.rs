@@ -176,6 +176,32 @@ impl Visit for OwnVars {
 /// The type of the rest parameter that `in_tuple` makes a tuple.
 const GIVEN: &str = "%Given";
 
+/// `function (...a: T) { }` without a `this` or `arguments` of its own as an
+/// arrow function.
+fn as_arrow(e: &ast::Expr) -> Option<ast::Expr> {
+    struct Own(bool);
+    impl Visit for Own {
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.0 = true;
+        }
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.0 |= &*i.sym == "arguments";
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let ast::Expr::Fn(ast::FnExpr { ident: None, function: f }) = e else { return None };
+    let body = f.body.clone().filter(|_| !f.is_generator && f.this_param.is_none() && matches!(f.params.last(), Some(p) if p.pat.is_rest()))?;
+    let mut own = Own(false);
+    body.visit_with(&mut own);
+    if own.0 {
+        return None;
+    }
+    let params = f.params.iter().map(|p| p.pat.clone()).collect();
+    let body = Box::new(ast::ArrowFunctionBody::FunctionBody(body));
+    Some(ast::Expr::Arrow(ast::ArrowExpr { span: f.span, params, body, is_async: f.is_async, type_params: f.type_params.clone(), return_type: f.return_type.clone(), ..Default::default() }))
+}
+
 impl<'a> Compiler<'a> {
     /// The type of functions with this signature.
     pub(super) fn fn_type(&self, sig: Sig) -> Ty {
@@ -228,6 +254,11 @@ impl<'a> Compiler<'a> {
                     if matches!(elem, Some(ast::TsType::TsKeywordType(k)) if k.kind == ast::TsKeywordTypeKind::TsNeverKeyword) {
                         ty = self.array(self.unknown());
                     }
+                    // `...args: [...A]` of a program that takes `A` as any type
+                    // or of one that was given no parameters.
+                    if self.erases() && (self.is_unknown(ty) || ty == Ty::Void) {
+                        ty = self.array(self.unknown());
+                    }
                     // `...args: [A, B]` are two parameters.
                     if let Ty::Obj(c) = ty {
                         if self.is_tuple(c) {
@@ -237,7 +268,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if !matches!(ty, Ty::Arr(_)) {
-                        return self.err(r.span, "a rest parameter must be an array");
+                        return self.err(r.span, format!("a rest parameter must be an array, not {}", self.tn(ty)));
                     }
                     params.push(ty);
                     continue;
@@ -289,7 +320,10 @@ impl<'a> Compiler<'a> {
             Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t) || matches!(t, Ty::Obj(_)) && self.other_rest(*w, *t),
             None => self.takes_undefined(*t),
         });
-        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.fits_by_strings(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret)))
+        params && (want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.fits_by_strings(want.ret, got.ret) || (got.ret == Ty::Void && self.takes_undefined(want.ret))
+            // `(x: any) => any` as an `(x: A) => B`: what it gives traps if it
+            // is no `B`.
+            || !self.in_javascript && self.is_unknown(got.ret))
     }
 
     /// Whether a `got` is a `want` as it is, when it can be assigned to one.
@@ -341,7 +375,7 @@ impl<'a> Compiler<'a> {
             return !self.in_javascript && self.is_tuple(c) && self.is_unknown(self.elem(w));
         }
         let (Ty::Arr(w), Ty::Arr(g)) = (want, got) else { return false };
-        !self.in_javascript && w != g && self.is_unknown(self.elem(w)) && !self.is_unknown(self.elem(g))
+        !self.in_javascript && w != g && self.is_unknown(self.elem(w)) != self.is_unknown(self.elem(g))
     }
 
     /// `convert` in an adapter, where an `unknown` can hold something of
@@ -427,7 +461,9 @@ impl<'a> Compiler<'a> {
                         }
                         let _ = write!(out, "local.get $a{}\n{}", i + own, self.given(*p, *t));
                     }
-                    None => out.push_str("global.get $undef\n"),
+                    None if self.takes_undefined(*t) || self.wt(*t) == "eqref" => _ = writeln!(out, "{}", self.undefined_of(*t)),
+                    // `(v as () => T)()` of a function that needs a number.
+                    None => out.push_str("unreachable\n"),
                 }
             }
             let _ = writeln!(out, "local.get $f\nstruct.get $CL 0\ncall_indirect $fns (type $FT{g})");
@@ -476,6 +512,11 @@ impl<'a> Compiler<'a> {
         }
         out.push_str(")\nlocal.get $f)\n");
         out
+    }
+
+    /// Whether functions made of an `any` are around others (`give`).
+    pub(super) fn wraps_given(&self) -> bool {
+        !self.given.is_empty()
     }
 
     /// Lets `$u_eq` see that two functions are the same behind adapters.
@@ -618,6 +659,54 @@ impl<'a> Compiler<'a> {
         ty
     }
 
+    /// Method `name` of the `c` on the stack as a value in TypeScript. One
+    /// that uses `this` is a function that takes it, `(this, a) =>
+    /// this.name(a)`, as the call says what it is: `f.call(x, a)`.
+    pub(super) fn method_as_value(&mut self, func: &mut Func, span: Span, c: usize, name: &str) -> R<Ty> {
+        let mut used = Used::default();
+        let mut whole = true;
+        for d in 0..self.classes.len() {
+            if !self.subclass(d, c) && !self.subclass(c, d) {
+                continue;
+            }
+            for m in &self.classes[d].decl.body {
+                if let ast::ClassMember::Method(m) = m {
+                    if super::objects::prop_name(&m.key).as_deref() == Some(name) && !m.is_static {
+                        whole &= m.function.body.is_some();
+                        m.function.body.visit_with(&mut used);
+                    }
+                }
+            }
+        }
+        if whole && !used.this && self.classes[c].object.is_none() {
+            return self.method_value(func, span, c, name);
+        }
+        func.emit("drop");
+        let mut sig = self.classes[c].methods[name].0.clone();
+        let id = |n: String| ast::Ident::new_no_ctxt(n.into(), span);
+        let last = sig.params.len().saturating_sub(1);
+        let this = id(super::applied::THIS.into());
+        let (mut params, mut args) = (vec![ast::Pat::Ident(this.clone().into())], Vec::new());
+        for i in 0..sig.params.len() {
+            let p = id(format!("%p{i}"));
+            let rest = (sig.rest && i == last).then_some(span);
+            args.push(ast::ExprOrSpread { spread: rest, expr: Box::new(ast::Expr::Ident(p.clone())) });
+            params.push(match rest {
+                Some(_) => ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(p.into())), type_ann: None }),
+                None => ast::Pat::Ident(p.into()),
+            });
+        }
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
+        let callee = Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(this)), prop }));
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(callee), args, ..Default::default() });
+        let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(call)));
+        self.functions.insert(span.lo.0, (name.to_string(), sig.params.len()));
+        sig.params.insert(0, Ty::Obj(c));
+        sig.this = true;
+        let hint = self.fn_type(sig);
+        self.closure(func, &ast::Expr::Arrow(ast::ArrowExpr { span, params, body, ..Default::default() }), Some(hint))
+    }
+
     /// Stores the value on the stack in the cell in local `cell`.
     pub(super) fn set_boxed(&self, func: &mut Func, cell: &str, b: usize, keep: bool) {
         let ty = self.boxes.borrow()[b];
@@ -664,6 +753,43 @@ impl<'a> Compiler<'a> {
         (!spread.others).then_some(ast::Expr::Arrow(a))
     }
 
+    /// `(...a) => x`, where a `(f: () => void, ...more: any[]) => T` is
+    /// expected, as `(f, ...more) => { const a: any[] = [f, ...more]; return x; }`.
+    fn with_first(&self, e: &ast::Expr, f: usize) -> Option<ast::Expr> {
+        let arrow = as_arrow(e);
+        let ast::Expr::Arrow(a) = arrow.as_ref().unwrap_or(e) else { return None };
+        let sig = self.sig_of(f);
+        let ast::Pat::Rest(r) = a.params.last().filter(|_| a.type_params.is_none() && sig.rest && !self.in_javascript)? else { return None };
+        let first = a.params.len() - 1;
+        let name = r.arg.as_ident().filter(|_| a.params.len() < sig.params.len())?.id.clone();
+        let span = r.span;
+        let any = || Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+        let list = Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: any() })) });
+        let type_ann = Some(r.type_ann.clone().unwrap_or(list));
+        let own = |i: usize| ast::Ident::new_no_ctxt(format!("%r{i}_{}", span.lo.0).into(), span);
+        let last = sig.params.len() - 1;
+        let mut a = a.clone();
+        a.params.pop();
+        a.params.extend((first..last).map(|i| ast::Pat::Ident(own(i).into())));
+        a.params.push(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(own(last).into())), type_ann: None }));
+        let elems = (first..=last).map(|i| Some(ast::ExprOrSpread { spread: (i == last).then_some(span), expr: Box::new(ast::Expr::Ident(own(i))) })).collect();
+        let init = Some(Box::new(ast::Expr::Array(ast::ArrayLit { span, elems })));
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::BindingIdent { id: name, type_ann }), init, definite: false };
+        // The body can store in it.
+        let all = ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() })));
+        *a.body = match *a.body {
+            ast::ArrowFunctionBody::FunctionBody(mut b) => {
+                b.stmts.insert(0, all);
+                ast::ArrowFunctionBody::FunctionBody(b)
+            }
+            ast::ArrowFunctionBody::Expr(e) => {
+                let stmts = vec![all, ast::Stmt::Return(ast::ReturnStmt { span: e.span(), arg: Some(e) })];
+                ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() })
+            }
+        };
+        Some(ast::Expr::Arrow(a))
+    }
+
     /// `(...a) => { log(a); f(...a); }`, where a function with two parameters
     /// is expected: `a` is a tuple of what they take.
     fn in_tuple(&self, e: &ast::Expr, f: usize) -> R<Option<(ast::Expr, Ty)>> {
@@ -682,7 +808,8 @@ impl<'a> Compiler<'a> {
 
     /// `(...a: [A, B]) => x` as `(a0: A, a1: B) => { const a: [A, B] = [a0, a1]; return x; }`.
     fn without_tuple(&self, e: &ast::Expr) -> R<Option<ast::Expr>> {
-        let ast::Expr::Arrow(f) = e else { return Ok(None) };
+        let arrow = as_arrow(e);
+        let ast::Expr::Arrow(f) = arrow.as_ref().unwrap_or(e) else { return Ok(None) };
         let Some(ast::Pat::Rest(ast::RestPat { span, arg, type_ann: Some(t), .. })) = f.params.last() else { return Ok(None) };
         let Ty::Obj(c) = self.ty(&t.type_ann)? else { return Ok(None) };
         if !self.is_tuple(c) {
@@ -746,7 +873,7 @@ impl<'a> Compiler<'a> {
             if !self.hint_params_only && self.gives_named(e) {
                 self.found_result(func, e, f)?;
             }
-            if let Some(fixed) = self.passed_on(e, f) {
+            if let Some(fixed) = self.passed_on(e, f).or_else(|| self.with_first(e, f)) {
                 return self.closure(func, &fixed, hint);
             }
             if let Some((fixed, tuple)) = self.in_tuple(e, f)? {
@@ -1086,7 +1213,8 @@ impl<'a> Compiler<'a> {
             self.note_changes(f, &own);
         }
         // A parameter with a default can be left out.
-        let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).map_or(Vec::new(), |f| {
+        let base = name.rsplit_once("__g").and_then(|(base, _)| self.generics.get(base));
+        let defaults: Vec<Option<&'a ast::Expr>> = self.decls.get(name).or(base).map_or(Vec::new(), |f| {
             let default = |p: &'a ast::Param| if let ast::Pat::Assign(a) = &p.pat { Some(&*a.right) } else { None };
             f.params.iter().map(default).collect()
         });
@@ -1101,6 +1229,9 @@ impl<'a> Compiler<'a> {
             if *ty == Ty::Num && self.plain_param(name, i, *ty) == Ty::Int {
                 self.spec.num_params.insert((name.to_string(), i));
             }
+        }
+        if name.starts_with("__") && self.decls.contains_key(name) {
+            self.library.insert(name.to_string());
         }
         let wrapper = format!("$fv_{name}");
         if !self.fn_table.contains(&wrapper) {
@@ -1163,17 +1294,25 @@ impl<'a> Compiler<'a> {
     pub(super) fn call_closure(&mut self, func: &mut Func, span: Span, f: usize, callee: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         let sig = self.sig_of(f);
         // `(...a: any[]) => f(...a)` for an `f` with parameters of its own.
-        if let (false, false, Some((last, before))) = (self.in_javascript, sig.rest, args.split_last()) {
+        if let (false, Some((last, before))) = (self.in_javascript, args.split_last()) {
+            // Those before a rest parameter, which takes what is left.
+            let plain = sig.params.len() - usize::from(sig.rest);
             let ident = matches!(super::strip(&last.expr), ast::Expr::Ident(_));
-            if last.spread.is_some() && ident && before.len() <= sig.params.len() && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(k) if self.is_unknown(self.elem(k))) {
+            if last.spread.is_some() && ident && (if sig.rest { before.len() < plain } else { before.len() <= plain }) && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(_)) {
                 let mut env = self.env();
                 let mut all = before.to_vec();
-                for (i, ty) in sig.params.iter().enumerate().skip(before.len()) {
+                for (i, ty) in sig.params.iter().enumerate().take(plain).skip(before.len()) {
                     let name = format!("%any{i}");
                     env.insert(name.clone(), *ty);
                     let at = ast::MemberExpr { span, obj: last.expr.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new("at".into(), span)) };
                     let at = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(at))), args: vec![super::records::arg(super::library::number(i as f64 - before.len() as f64, span))], ..Default::default() };
                     all.push(super::records::arg(ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Call(at)), type_ann: Box::new(super::library::type_named(&name, span)) })));
+                }
+                if sig.rest {
+                    let slice = ast::MemberExpr { span, obj: last.expr.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span)) };
+                    let from = super::records::arg(super::library::number((plain - before.len()) as f64, span));
+                    let slice = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(slice))), args: vec![from], ..Default::default() };
+                    all.push(ast::ExprOrSpread { spread: last.spread, expr: Box::new(ast::Expr::Call(slice)) });
                 }
                 self.type_env.borrow_mut().push(env);
                 let got = self.call_closure(func, span, f, callee, &all);
@@ -1183,9 +1322,32 @@ impl<'a> Compiler<'a> {
         }
         let this = func.this_given.take();
         let name = func.callee.take();
+        // `make(opts as O)` of an `opts?: O`, where `make` takes an `O` or nothing.
+        let mut without = Vec::new();
+        if !self.in_javascript && !self.env().is_empty() && args.iter().all(|a| a.spread.is_none()) {
+            for (a, want) in args.iter().zip(&sig.params) {
+                let plain = match super::strip(&a.expr) {
+                    ast::Expr::TsAs(c) if c.expr.is_ident() && self.takes_undefined(*want) && self.type_aside(func, &c.expr)? == *want => c.expr.clone(),
+                    _ => a.expr.clone(),
+                };
+                without.push(ast::ExprOrSpread { spread: None, expr: plain });
+            }
+            without.extend(args.iter().skip(sig.params.len()).cloned());
+        }
+        let args = if without.is_empty() { args } else { &without[..] };
         let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
+        // `make(opts as O)`, where `O` is `undefined` and `make` takes nothing.
+        let quiet = |a: &ast::ExprOrSpread| {
+            let mut e = super::strip(&a.expr);
+            while let ast::Expr::TsAs(a) = e {
+                e = super::strip(&a.expr);
+            }
+            a.spread.is_none() && matches!(e, ast::Expr::Ident(_) | ast::Expr::Lit(_))
+        };
+        let more = !self.in_javascript && args.len() > sig.params.len() && !self.env().is_empty() && args[sig.params.len()..].iter().all(quiet);
+        let args = if more { &args[..sig.params.len()] } else { args };
         if args.len() < least || args.len() > sig.params.len() {
             return self.err(span, format!("the function takes {} arguments", sig.params.len()));
         }

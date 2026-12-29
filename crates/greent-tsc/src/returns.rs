@@ -201,6 +201,112 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// `results.sort(byScore)` with `({ score: a }: Scored, ...) => ...`, where
+    /// the results are records: the function only reads fields, so it can have
+    /// objects with copies of these.
+    pub(super) fn reads_fields(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Option<Ty>> {
+        let (Some(Ty::Fn(w)), ast::Expr::Ident(i), false) = (hint.map(|t| self.non_nullish(t)), super::strip(e), self.in_javascript) else { return Ok(None) };
+        let want = self.sig_of(w);
+        if want.rest || want.this || !want.params.iter().any(|t| self.record_value(*t).is_some()) || func.local(&i.sym).is_some() {
+            return Ok(None);
+        }
+        let pats: Vec<&ast::Pat> = match (self.decls.get(&*i.sym), self.top_vars.get(&*i.sym).and_then(|d| d.init.as_deref())) {
+            (Some(f), _) => f.params.iter().map(|p| &p.pat).collect(),
+            (None, Some(ast::Expr::Arrow(a))) if a.type_params.is_none() => a.params.iter().collect(),
+            _ => return Ok(None),
+        };
+        if pats.len() > want.params.len() {
+            return Ok(None);
+        }
+        let (mut env, mut casts, mut any) = (self.env(), Vec::new(), false);
+        for (k, (p, w)) in pats.iter().zip(&want.params).enumerate() {
+            // Only text, numbers and booleans: an object in a field would
+            // be a copy too.
+            // A pattern is a parameter with such a name now (`desugar.rs`).
+            let made = match p {
+                ast::Pat::Object(o) => o.type_ann.as_ref(),
+                ast::Pat::Ident(b) if b.id.sym.starts_with('%') => b.type_ann.as_ref(),
+                _ => None,
+            };
+            let Some(t) = made else {
+                casts.push(false);
+                continue;
+            };
+            let ty = self.ty(&t.type_ann)?;
+            let plain = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(ty).is_none() && self.classes[c].fields.iter().all(|f| matches!(f.1, Ty::Num | Ty::Int | Ty::Opt | Ty::Str | Ty::Bool)));
+            let cast = plain && self.record_value(*w).is_some();
+            any |= cast;
+            env.insert(format!("%read{k}"), ty);
+            casts.push(cast);
+        }
+        if !any {
+            return Ok(None);
+        }
+        let span = i.span;
+        let names: Vec<ast::Ident> = (0..pats.len()).map(|k| ast::Ident::new_no_ctxt(format!("%r{k}").into(), span)).collect();
+        let args = names.iter().zip(&casts).enumerate().map(|(k, (n, cast))| {
+            let x = ast::Expr::Ident(n.clone());
+            let type_ann = Box::new(super::library::type_named(&format!("%read{k}"), span));
+            super::records::arg(if *cast { ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(x), type_ann }) } else { x })
+        });
+        let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Ident(i.clone()))), args: args.collect(), ..Default::default() });
+        let params = names.iter().map(|n| ast::Pat::Ident(n.clone().into())).collect();
+        let arrow = ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() };
+        self.type_env.borrow_mut().push(env);
+        let ty = self.expr_hint(func, &ast::Expr::Arrow(arrow), hint);
+        self.type_env.borrow_mut().pop();
+        ty.map(Some)
+    }
+
+    /// Whether a declaration lacked a type that the next compile can have.
+    pub(super) fn asks_early(&self) -> bool {
+        !self.used_early.borrow().is_empty() || !self.asked_methods.borrow().is_empty()
+    }
+
+    /// The type of what class `c` has as `name` in its methods. `None` if it
+    /// is not known yet: the next compile has it.
+    pub(super) fn type_of_method(&self, c: usize, name: &str) -> Option<Ty> {
+        if self.in_javascript {
+            return None;
+        }
+        if self.classes[c].methods.get(name).is_some_and(|(sig, _)| !sig.infer) {
+            return Some(self.shown_method(c, name));
+        }
+        // Its class may come later.
+        let declared = |m: &ast::ClassMember| matches!(m, ast::ClassMember::Method(m) if !m.is_static && matches!(&m.key, ast::PropName::Ident(k) if *k.sym == *name));
+        if self.classes[c].object.is_some() || !self.classes[c].methods.contains_key(name) && !self.classes[c].decl.body.iter().any(declared) {
+            return None;
+        }
+        let known = self.spec.guesses.get(&format!("%method {}.{name}", self.classes[c].name)).cloned();
+        if known.is_none() {
+            self.asked_methods.borrow_mut().insert((c, name.to_string()));
+        }
+        known.map(|key| self.key_ty(&key))
+    }
+
+    /// What `C["name"]` is, where the methods of `C` have types.
+    fn shown_method(&self, c: usize, name: &str) -> Ty {
+        // Whether a number is an int32 is not for others to know.
+        let shown = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
+        let mut sig = self.classes[c].methods[name].0.clone();
+        sig.ret = shown(sig.ret);
+        if name.starts_with("get.") {
+            return sig.ret;
+        }
+        sig.params.iter_mut().for_each(|t| *t = shown(*t));
+        self.fn_type(sig)
+    }
+
+    /// Notes the types that `type_of_method` lacked.
+    pub(super) fn answer_methods(&mut self) {
+        for (c, name) in self.asked_methods.borrow().iter() {
+            if self.classes[*c].methods.get(name).is_some_and(|(s, _)| !s.infer) {
+                let key = self.ty_key(self.shown_method(*c, name));
+                self.spec.guesses.insert(format!("%method {}.{name}", self.classes[*c].name), key);
+            }
+        }
+    }
+
     /// Finds what return types can be found before the variables of the
     /// program have types; the others are when they are called.
     pub(super) fn infer_early(&mut self) {

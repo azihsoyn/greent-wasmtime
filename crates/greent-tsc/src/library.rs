@@ -201,6 +201,42 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// `(xs as Array<Sub>).sort(f)` of a `Base[]`: the array stays what it is,
+    /// and `f` gets each element as a `Sub`.
+    pub(super) fn method_of_cast(&mut self, func: &mut Func, c: &ast::CallExpr, m: &ast::MemberExpr) -> R<Option<Ty>> {
+        let (ast::Expr::TsAs(a), ast::MemberProp::Ident(p), [f], false) = (strip(&m.obj), &m.prop, &c.args[..], self.in_javascript) else { return Ok(None) };
+        let takes = match &*p.sym {
+            "sort" => 2,
+            "forEach" | "some" | "every" | "findIndex" => 1,
+            _ => return Ok(None),
+        };
+        if f.spread.is_some() {
+            return Ok(None);
+        }
+        let (Ok(Ty::Arr(want)), Ok(Ty::Arr(got))) = (self.ty(&a.type_ann), self.type_aside(func, &a.expr)) else { return Ok(None) };
+        let (want, got) = (self.elem(want), self.elem(got));
+        let (Ty::Obj(w), Ty::Obj(g)) = (want, got) else { return Ok(None) };
+        if w == g || self.classes[w].object.is_some() || self.classes[g].object.is_some() || !self.subclass(w, g) {
+            return Ok(None);
+        }
+        let span = c.span;
+        let ident = |n: &str| ast::Ident::new_no_ctxt(n.into(), span);
+        let of = |t: &str| Box::new(type_named(t, span));
+        let names: Vec<String> = (0..takes).map(|i| format!("%of{i}")).collect();
+        let params = names.iter().map(|n| ast::Pat::Ident(ast::BindingIdent { id: ident(n), type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: of("%base") })) })).collect();
+        let args = names.iter().map(|n| super::records::arg(ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Ident(ident(n))), type_ann: of("%sub") }))).collect();
+        let body = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(f.expr.clone()), args, ..Default::default() });
+        let each = ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() });
+        let m = ast::MemberExpr { obj: a.expr.clone(), ..m.clone() };
+        let c = ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(m.clone()))), args: vec![super::records::arg(each)], ..c.clone() };
+        let mut env = self.env();
+        env.extend([("%base".to_string(), got), ("%sub".to_string(), want)]);
+        self.type_env.borrow_mut().push(env);
+        let made = self.method_call(func, &c, &m);
+        self.type_env.borrow_mut().pop();
+        made.map(Some)
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
@@ -364,7 +400,9 @@ impl<'a> Compiler<'a> {
         }
         // `sort(f)` for an `f` that may be `undefined`.
         if let ("sort" | "toSorted", [f]) = (method, &args[..]) {
-            let ty_f = if spread || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+            // A generic function takes its types from the array.
+            let generic = matches!(strip(&f.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym));
+            let ty_f = if spread || generic || matches!(strip(&f.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
                 Ty::Num
             } else {
                 match self.type_aside(func, &f.expr) {
@@ -686,6 +724,9 @@ impl<'a> Compiler<'a> {
             return self.expr_hint(func, &array_lit(args, n.span), Some(ty));
         }
         self.impure(func);
+        if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.in_javascript && !func.name.starts_with("__") {
+            self.spec.blanks = true;
+        }
         self.index(func, &args[0].expr)?;
         let len = func.temp(Ty::Int);
         // Strings are never null.
@@ -780,6 +821,11 @@ impl<'a> Compiler<'a> {
     /// The value of type `ty` on the stack as one that is neither `null` nor
     /// `undefined`; traps if it is.
     pub(super) fn non_null(&self, func: &mut Func, ty: Ty) -> Ty {
+        if ty == Ty::Opt {
+            let x = func.temp(Ty::Num);
+            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\n{}\ni64.reinterpret_f64\ni64.eq\nif\nunreachable\nend\nlocal.get {x}", super::opt::UNDEFINED));
+            return Ty::Num;
+        }
         let rest = self.non_nullish(ty);
         if rest != ty {
             self.from_union(func, rest);
@@ -834,9 +880,14 @@ const HASHES: &str = r#"
   ;; The low bits, which the index takes, need the high ones of the product.
   (i32.and (i32.wrap_i64 (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 29)))) (i32.const 0x3FFFFFFF)))
 (func $hash_str (param $s (ref null $S)) (result i32)
+  (local $k eqref)
+  (local.set $k (struct.get $S 2 (local.get $s)))
+  (if (result i32) (ref.test (ref i31) (local.get $k))
+    (then (i31.get_u (ref.cast (ref i31) (local.get $k))))
+    (else (call_indirect $rare_hash (param (ref null $S)) (result i32) (local.get $s) (i32.const 0)))))
+(table $rare_hash funcref (elem $hash_new))
+(func $hash_new (param $s (ref null $S)) (result i32)
   (local $u (ref null $U)) (local $i i32) (local $n i32) (local $h i32)
-  (if (ref.test (ref i31) (struct.get $S 2 (local.get $s)))
-    (then (return (i31.get_u (ref.cast (ref i31) (struct.get $S 2 (local.get $s)))))))
   (local.set $n (struct.get $S 0 (local.get $s)))
   (local.set $u (call $str_flat (local.get $s)))
   (block (loop

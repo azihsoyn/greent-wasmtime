@@ -35,7 +35,7 @@ fn on_parser(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
 
 impl<'a> Compiler<'a> {
     /// Whether a text of `ty` is read by a function of its own.
-    fn reads(&self, ty: Ty) -> bool {
+    pub(super) fn reads(&self, ty: Ty) -> bool {
         match ty {
             Ty::Arr(k) => k >= super::typed::STORES.len() && !self.is_unknown(self.elem(k)),
             Ty::Obj(c) => {
@@ -56,7 +56,12 @@ impl<'a> Compiler<'a> {
         if self.type_aside(func, &a.expr)? != Ty::Str {
             return Ok(None);
         }
-        self.with_part(func, "__jsonAs", want, vec![(*a.expr).clone()]).map(Some)
+        self.read_as(func, want, (*a.expr).clone()).map(Some)
+    }
+
+    /// `JSON.parse(json) as T`
+    pub(super) fn read_as(&mut self, func: &mut Func, ty: Ty, json: ast::Expr) -> R<Ty> {
+        self.with_part(func, "__jsonAs", ty, vec![json])
     }
 
     /// `f<T>(args)`.

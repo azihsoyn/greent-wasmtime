@@ -84,9 +84,54 @@ impl VisitMut for Uses {
     }
 }
 
+/// The names of the methods of the classes.
+fn methods(m: &ast::Module) -> HashSet<String> {
+    struct Methods(HashSet<String>);
+    impl swc_ecma_visit::Visit for Methods {
+        fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+            if m.kind == ast::MethodKind::Method {
+                self.0.extend(super::objects::prop_name(&m.key));
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(m, self);
+        }
+    }
+    let mut all = Methods(HashSet::new());
+    swc_ecma_visit::VisitWith::visit_with(m, &mut all);
+    all.0
+}
+
+/// `board["_moves"]()`, which calls a private method from outside, as
+/// `board._moves()`.
+struct Hidden(HashSet<String>);
+
+impl VisitMut for Hidden {
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = c else { return };
+        let ast::Expr::Member(m) = &mut **f else { return };
+        let ast::MemberProp::Computed(k) = &m.prop else { return };
+        if let Some(name) = text(&k.expr).and_then(|k| super::objects::prop_name(&k)).filter(|n| self.0.contains(n)) {
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), k.span));
+        }
+    }
+}
+
+/// The fields of the classes in a file of JavaScript: `"x-name";`.
+pub(super) fn fields(m: &mut ast::Module) {
+    struct Fields;
+    impl VisitMut for Fields {
+        fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
+            member(&mut p.key, p.span);
+            p.visit_mut_children_with(self);
+        }
+    }
+    m.visit_mut_with(&mut Fields);
+}
+
 pub(super) fn plain(m: &mut ast::Module) {
     let mut names = Names::default();
     m.visit_mut_with(&mut names);
+    m.visit_mut_with(&mut Hidden(methods(m)));
     if !names.methods.is_empty() {
         m.visit_mut_with(&mut Uses(names.methods));
     }

@@ -94,6 +94,10 @@ impl Visit for Uses<'_> {
         if let ast::Callee::Expr(f) = &c.callee {
             // `sum(xs)`: what that function does with it is looked at too.
             if let ast::Expr::Ident(f) = &**f {
+                // `Object.prototype.toString.call(x)`
+                if &*f.sym == "__tag" && matches!(&c.args[..], [a] if self.is(&a.expr)) {
+                    return;
+                }
                 if *f.sym != *self.name && c.args.iter().all(|a| a.spread.is_none()) {
                     for (i, a) in c.args.iter().enumerate() {
                         // `([a, b]) => ...`: its elements are taken out.
@@ -109,6 +113,12 @@ impl Visit for Uses<'_> {
             }
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f {
                 let of = |name: &str| matches!(&**obj, ast::Expr::Ident(o) if *o.sym == *name);
+                // What it is, which asks for nothing in it.
+                let asks = of("Array") && &*p.sym == "isArray" || of("ArrayBuffer") && &*p.sym == "isView"
+                    || &*p.sym == "call" && matches!(&**obj, ast::Expr::Member(t) if matches!(&t.prop, ast::MemberProp::Ident(p) if &*p.sym == "toString"));
+                if asks && c.args.len() == 1 && self.is(&c.args[0].expr) {
+                    return;
+                }
                 let looks = match self.kind {
                     Kind::Array => false,
                     Kind::Record => {
@@ -184,6 +194,9 @@ impl Visit for Uses<'_> {
         u.visit_children_with(self);
     }
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        if u.op == ast::UnaryOp::TypeOf && self.is(&u.arg) {
+            return;
+        }
         self.others |= u.op == ast::UnaryOp::Delete && matches!(super::strip(&u.arg), ast::Expr::Member(m) if self.is(&m.obj));
         u.visit_children_with(self);
     }
@@ -375,12 +388,31 @@ impl Compiler<'_> {
     /// if a `want` needs that, and `e` has just made it: nothing else has it.
     /// With `cast`, those of `Object.entries` can be any others.
     pub(super) fn fresh_as(&mut self, func: &mut Func, e: &ast::Expr, cast: bool, want: Ty, got: Ty) -> R<Ty> {
-        const MAKES: [&str; 9] = ["concat", "filter", "flat", "flatMap", "map", "slice", "toReversed", "toSorted", "toSpliced"];
+        use super::fresh_lists::MAKES;
         let ast::Expr::Call(c) = super::strip(e) else { return Ok(got) };
         let ast::Callee::Expr(f) = &c.callee else { return Ok(got) };
+        // `find(test, nodes)`, which gives an `any[]` of its own.
+        if let (ast::Expr::Ident(i), Ty::Arr(g), Ty::Arr(k), false) = (super::strip(f), got, self.non_nullish(want), self.in_javascript || func.name.starts_with("__")) {
+            let known = self.is_unknown(self.elem(g)) && !self.is_unknown(self.elem(k)) && func.binding(&i.sym).is_none();
+            if known && super::fresh_lists::call_gives_new([&self.generics, &self.decls], &i.sym) {
+                let to = self.non_nullish(want);
+                let unknown = self.unknown();
+                self.coerce(func, c.span, unknown, got)?;
+                self.take(func, to);
+                return Ok(to);
+            }
+        }
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return Ok(got) };
+        // `Object.fromEntries(m)` as a `Record<string, any>`
+        if matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && &*p.sym == "fromEntries" && !func.name.starts_with("__") {
+            let to = self.non_nullish(want);
+            if self.record_value(to).is_some() && self.record_value(got).is_some() && !self.assignable(want, got) && self.copies_items((to, got)) {
+                self.copy_as(func, c.span, (to, got))?;
+                return Ok(to);
+            }
+        }
         // `Object.entries(o)`
-        let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values");
+        let listed = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Object") && matches!(&*p.sym, "entries" | "values" | "keys");
         // `Array.from({ length: 3 }, (_, i) => ({ i }))` as an `unknown[]`
         let from = matches!(super::strip(obj), ast::Expr::Ident(i) if &*i.sym == "Array") && matches!(&*p.sym, "from" | "of");
         if self.in_javascript || func.name.starts_with("__") || !MAKES.contains(&&*p.sym) && !listed && !from {
@@ -461,7 +493,8 @@ impl Compiler<'_> {
         if let Some(to) = self.record_value(want) {
             let of = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
             return match (self.record_value(got), got) {
-                (Some(from), _) => self.assignable(to, from),
+                // Each value of a `Record<string, any>` is checked.
+                (Some(from), _) => self.assignable(to, from) || self.is_unknown(from),
                 (None, Ty::Obj(c)) => {
                     self.classes[c].object.is_some()
                         && !self.is_tuple(c)
@@ -472,6 +505,10 @@ impl Compiler<'_> {
         }
         if let Some((_, to, from)) = self.collections(want, got) {
             return to.iter().zip(&from).all(|(t, f)| self.assignable(*t, *f));
+        }
+        // `f(bytes)`, where `f` takes an `ArrayLike<number>`.
+        if matches!(want, Ty::Arr(to) if self.elem(to) == Ty::Num) && self.is_typed(got) {
+            return true;
         }
         // `f(pair)`, where `f` takes a `readonly string[]`.
         if let (Ty::Arr(to), Ty::Obj(c)) = (want, got) {
@@ -709,6 +746,15 @@ impl Compiler<'_> {
             })?;
             return Ok(());
         };
+        if self.is_typed(got) {
+            self.with_value(func, span, got, |this, func, x| {
+                let all = ast::ExprOrSpread { spread: Some(span), expr: Box::new(x) };
+                let made = this.expr_hint(func, &ast::Expr::Array(ast::ArrayLit { span, elems: vec![Some(all)] }), Some(want))?;
+                this.coerce(func, span, want, made)?;
+                Ok(want)
+            })?;
+            return Ok(());
+        }
         if let Ty::Obj(c) = got {
             func.scopes.push(Default::default());
             self.bind_local(func, "%tuple", got);

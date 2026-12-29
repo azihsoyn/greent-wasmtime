@@ -240,7 +240,10 @@ impl<'a> Compiler<'a> {
         if self.has_closures() {
             let f = "(ref.cast (ref $CL) (local.get $v))";
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then\n");
-            if let Some(first) = self.first_adapter() {
+            if self.wraps_given() {
+                // Also behind the functions that make an `any` one of a type.
+                out.push_str("(local.set $v (call $fn_own (local.get $v)))\n");
+            } else if let Some(first) = self.first_adapter() {
                 let _ = writeln!(out, "(if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (return (call $v_fn (struct.get $CL 2 {f})))))");
             }
             let _ = writeln!(out, "(return (struct.get $CL 0 {f}))))");
