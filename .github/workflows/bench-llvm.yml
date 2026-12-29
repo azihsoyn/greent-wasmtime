@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        n: [1, 2, 3, 4, 5]
+        os: [ubuntu-24.04]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -54,11 +54,10 @@ jobs:
           git submodule update --init --depth 1 vendor/wasmtime-src
           T="$RUNNER_TEMP"
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          git apply ../exp/serve-lens.patch
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
-          cp "$T/lto/release/greent" "$T/b-new"
+          cp "$T/lto/release/greent" "$T/b-main"
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
-          ls -l "$T/b-new"
+          ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
           cp "$T/spin/wasm32-wasip2/release/http-spin.wasm" "$T/spin.wasm"
           # Wasmtime's own release profile, from the commit greent is based on.
@@ -67,10 +66,10 @@ jobs:
           git fetch -q --depth 1 https://github.com/bytecodealliance/wasmtime 2984ebe33cde25d67ea118063785fd101690c13b
           git checkout -q FETCH_HEAD
           git submodule update --init --depth 1
-          cargo build --profile fastest-runtime --locked
+          CARGO_PROFILE_FASTEST_RUNTIME_STRIP=none cargo build --profile fastest-runtime --locked
           cp target/fastest-runtime/wasmtime "$T/b-wasmtime"
           cd "$GITHUB_WORKSPACE/greent"
-          sudo apt-get install -y -q wrk > /dev/null
+          sudo apt-get install -y -q wrk "linux-tools-$(uname -r)" linux-tools-common > /dev/null
           rustc -O --target wasm32-wasip1-threads ../exp/mem/threads.rs -o "$RUNNER_TEMP/threads.wasm"
           rustc -O --target wasm32-wasip2 ../exp/mem/mem.rs -o "$RUNNER_TEMP/mem.wasm"
           rustc -O --target wasm32-wasip1 ../exp/mem/mem.rs -o "$RUNNER_TEMP/module.wasm"
@@ -81,7 +80,7 @@ jobs:
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
           N="env GREENT_X_SPIN"
-          LOADS="one four busy mixed mixed1 crowd sparse after500" ROUNDS=7 python3 exp/mem/serve.py "$T/spin.wasm" "main=$T/b-new serve" "again=$T/b-new serve" "short3=env GREENT_X_FAIR_US=3000 $T/b-new serve" "short1=env GREENT_X_FAIR_US=1000 $T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/four.py "$T/spin.wasm" "main=$T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
 
   probe:
     if: inputs.mode == 'profile'
