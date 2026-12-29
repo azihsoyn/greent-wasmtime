@@ -335,8 +335,51 @@ impl<'a> Compiler<'a> {
         self.class_ids.get(name).map(|&c| vec![Ty::Obj(c)])
     }
 
+    /// The field of class `c` for the object that holds the function that `c` is
+    /// as a value.
+    fn maker_of(&self, c: usize) -> Option<(usize, Ty)> {
+        let start = super::captures::maker_field(self.classes[c].decl.span.lo.0);
+        let name = self.classes[c].fields.iter().map(|f| &f.0).find(|n| n.starts_with(&start))?.clone();
+        self.field(c, &name)
+    }
+
     /// `x instanceof C`, for an object or a union `x`.
     pub(super) fn instance_of(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
+        // A class made in a function, of which each call makes another one
+        // (`captures.rs`).
+        let maker = match &*b.right {
+            ast::Expr::Ident(c) if self.in_javascript || self.classes_named(&c.sym).is_some() && func.binding(&c.sym).is_none() => None,
+            e if self.in_javascript || !matches!(e, ast::Expr::Ident(_) | ast::Expr::Member(_)) => None,
+            e => match self.type_aside(func, e) {
+                Ok(Ty::Fn(f)) => Some(self.sig_of(f).ret),
+                // With static members.
+                Ok(Ty::Obj(c)) => match self.field(c, super::objects::CALL) {
+                    Some((_, Ty::Fn(f))) => Some(self.sig_of(f).ret),
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        if let Some((Ty::Obj(c), Some((idx, Ty::Obj(of))))) = maker.map(|t| (t, if let Ty::Obj(c) = t { self.maker_of(c) } else { None })) {
+            let unknown = self.unknown();
+            let ty = self.expr(func, &b.left)?;
+            self.coerce(func, b.left.span(), unknown, ty)?;
+            let x = func.temp(unknown);
+            func.emit(&format!("local.tee {x}"));
+            self.test(func, Ty::Obj(c));
+            func.emit(&format!("if (result i32)\nlocal.get {x}\nref.cast (ref ${})", self.cname(c)));
+            func.emit(&self.get_field(c, idx));
+            let f = self.field(of, "f").expect("it is `declared_maker`").0;
+            func.emit(&self.get_field(of, f));
+            func.scopes.push(Default::default());
+            self.bind_local(func, "%made", unknown);
+            let same = ast::BinExpr { span: b.span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::records::ident("%made", b.span)), right: b.right.clone() };
+            let r = self.expr(func, &ast::Expr::Bin(same));
+            func.scopes.pop();
+            r?;
+            func.emit("else\ni32.const 0\nend");
+            return Ok(Ty::Bool);
+        }
         let ast::Expr::Ident(c) = &*b.right else {
             // `x instanceof types.Item`
             if !self.in_javascript && matches!(self.type_aside(func, &b.right), Ok(Ty::Fn(_))) {
@@ -355,6 +398,12 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
         }
         let Some(classes) = self.classes_named(&c.sym) else {
+            if !self.in_javascript && matches!(self.type_aside(func, &b.right), Ok(Ty::Fn(_))) {
+                let unknown = self.unknown();
+                let ty = self.expr(func, &b.left)?;
+                self.coerce(func, b.left.span(), unknown, ty)?;
+                return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+            }
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };
         match self.expr_raw(func, &b.left)?.0 {

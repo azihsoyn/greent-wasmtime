@@ -453,7 +453,16 @@ impl<'a> Compiler<'a> {
                 r => r?,
             }
         }
-        (0..self.classes.len()).try_for_each(|id| self.check_implements(id))
+        for id in 0..self.classes.len() {
+            if let Err(e) = self.check_implements(id) {
+                if !self.unlearned.get() {
+                    return Err(e);
+                }
+                // What its fields have is learned where the class is made.
+                self.postponed.get_or_insert(e);
+            }
+        }
+        Ok(())
     }
 
     /// Whether field `name` of the parent of class `id` is one that it only
@@ -975,7 +984,15 @@ impl<'a> Compiler<'a> {
                 unreachable!()
             };
             for (method, env) in self.method_versions(id, &key.sym) {
-                self.infer_method(id, &method)?;
+                if let Err(e) = self.infer_method(id, &method) {
+                    if self.in_javascript || !self.unlearned.get() {
+                        return Err(e);
+                    }
+                    // What its fields have is learned where the class is made.
+                    self.postponed.get_or_insert(e);
+                    self.skipped += 1;
+                    continue;
+                }
                 self.type_env.borrow_mut().push(env);
                 let sig = self.classes[id].methods[&method].0.clone();
                 let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);

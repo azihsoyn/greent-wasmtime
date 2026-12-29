@@ -395,7 +395,8 @@ impl<'a> Compiler<'a> {
                 if let (true, Ty::Fn(f)) = (name.starts_with("get."), *ty) {
                     // What the getter of an object literal gives.
                     let get = format!("(struct.get ${n} {} (ref.cast (ref ${n}) (local.get $v)))", i + 1);
-                    let to = unions::to_union_code(self.sig_of(f).ret).replace('\n', " ");
+                    let ret = self.sig_of(f).ret;
+                    let to = if ret == Ty::Void { "(global.get $undef)".to_string() } else { unions::to_union_code(ret).replace('\n', " ") };
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
                     continue;
                 }

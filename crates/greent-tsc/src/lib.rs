@@ -104,6 +104,7 @@ mod again;
 mod given_back;
 mod natives;
 mod peg;
+mod made_statics;
 mod nested;
 mod narrow;
 mod numstr;
