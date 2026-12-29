@@ -584,12 +584,15 @@ impl Joiner<'_> {
             super::quoted::fields(&mut module);
         }
         if !javascript {
+            // `declare global { ... }` only says what is there.
+            module.body.retain(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::TsModule(m))) if m.global));
             let (spaces, names) = super::namespaces::flatten(&mut module).or_else(|(span, why)| self.err(span, why))?;
             self.spaces.borrow_mut().extend(spaces);
             self.lifted.borrow_mut().extend(names);
             if name != "library.ts" && !name.starts_with("node:") {
                 module.visit_mut_with(&mut super::usings::Usings);
                 super::known::ambient(&mut module);
+                super::browser::rewrite(&mut module);
                 super::named_literals::rewrite(&mut module.body, &mut []);
                 super::uncurried::rewrite(&mut module);
                 super::known::typeofs(&mut module);
@@ -604,9 +607,11 @@ impl Joiner<'_> {
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
                 if !javascript {
-                    module.visit_mut_with(&mut super::objects::LabeledRests);
+                    module.visit_mut_with(&mut super::objects::LabeledRests::default());
                     module.visit_mut_with(&mut super::own_name::Satisfied);
                     module.visit_mut_with(&mut super::type_maps::NoInfer);
+                    module.visit_mut_with(&mut super::guards::Truths::default());
+                    module.visit_mut_with(&mut super::guards::OnlyTrue::default());
                     super::generic_members::name_results(&mut module.body);
                     module.visit_mut_with(&mut super::untyped_params::Untyped::default());
                     module.visit_mut_with(&mut super::begun::Casts);
@@ -1626,6 +1631,14 @@ impl Joiner<'_> {
                 }
             }
         }
+        if places.is_empty() {
+            super::globals::generic_functions(&mut body);
+            super::globals::argument_counts(&mut body);
+        }
+        super::error_classes::rewrite(&mut body);
+        super::heirs::wider_params(&mut body);
+        super::heirs::optional_params(&mut body);
+        super::method_slots::rewrite(&mut body);
         super::symbols::joined(&mut body);
         if places.is_empty() {
             super::named_literals::rewrite(&mut body, &mut []);
@@ -1645,6 +1658,7 @@ impl Joiner<'_> {
             library_text = library_text.replacen(none, &format!("{none}{above}"), 1);
         }
         super::ctors::types(&mut body);
+        let mut promises = false;
         // A program without JavaScript: `typed` has done this for the others.
         if with_setters.is_empty() && !self.files.iter().any(|f| f.javascript) {
             let made = super::ctors::rewrite(&mut body, &|n| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone()));
@@ -1652,6 +1666,7 @@ impl Joiner<'_> {
                 self.functions.borrow_mut().1.insert(name.clone(), needed + super::class_values::FIRST * (n + 1));
                 renamed.push((name, shown));
             }
+            promises = made.promises;
             if !made.classes.is_empty() {
                 for (none, some) in [("__classIs(n: number, x: any): boolean {", &made.is), ("__classMember(n: number, key: string): any {", &made.member)] {
                     library_text = library_text.replacen(none, &format!("{none}{some}"), 1);
@@ -1693,6 +1708,9 @@ impl Joiner<'_> {
         }
         // An array's method `sort` may call the library's `__array_sort` and
         // `__array_sortNumbers`, but a field `s` calls neither.
+        if promises {
+            wanted.insert("__promiseMade".into());
+        }
         if !long_lists.is_empty() {
             wanted.extend(["__jsonAs".into(), "__JSON_parse".into()]);
         }
@@ -1861,6 +1879,9 @@ impl Joiner<'_> {
             }
         }
         let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, long_lists, ..Needs::default() };
+        if promises {
+            needs.start.insert("__promiseMade".into());
+        }
         if !needs.long_lists.is_empty() {
             needs.start.extend(["__jsonAs".into(), "__JSON_parse".into()]);
         }

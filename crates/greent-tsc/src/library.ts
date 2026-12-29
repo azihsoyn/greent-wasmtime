@@ -420,6 +420,8 @@ class __Iterator<T> extends __Iterable<T> {
   __value(): T { throw new Error("no value"); }
   [Symbol.iterator](): __Iterator<T> { return this; }
   __close(): void {}
+  // `it.return`, which only some have.
+  __ends(): ((v?: any) => any) | undefined { return undefined; }
   next(): IteratorResult<T> {
     if (this.__more()) return { value: this.__value(), done: false };
     return { value: undefined, done: true };
@@ -599,6 +601,7 @@ class Generator<T, R = any, N = any> extends __Iterator<T> {
     this.how = 0;
     return r;
   }
+  __ends(): ((v?: any) => any) | undefined { return (v?: any): any => this.return(v as R | undefined); }
   throw(e: unknown): IteratorResult<T, R> {
     if (this.done || !this.started) { this.done = true; throw e; }
     this.error = e;
@@ -610,22 +613,38 @@ class Generator<T, R = any, N = any> extends __Iterator<T> {
 // An object with the methods of an iterator, and one that gives such objects.
 interface __IteratorLike<T> {
   next(): IteratorResult<T>;
+  return?(v?: any): any;
 }
 class __Protocol<T, R> extends __Iterator<T> {
   step: () => R;
+  // Its `return`, for a loop that is left early.
+  closer: ((v?: any) => any) | null;
+  open: boolean = false;
   item!: T;
-  constructor(step: () => R) { super(); this.step = step; }
+  constructor(step: () => R, closer: ((v?: any) => any) | null) { super(); this.step = step; this.closer = closer; }
   __more(): boolean {
     const step = this.step;
+    // One that throws or has ended is not closed.
+    this.open = false;
     const r = step();
     if (r.done) return false;
+    this.open = true;
     this.item = r.value as T;
     return true;
   }
   __value(): T { return this.item; }
+  __close(): void {
+    const f = this.closer;
+    if (!this.open || f === null) return;
+    this.open = false;
+    f();
+  }
+  __ends(): ((v?: any) => any) | undefined { return this.closer ?? undefined; }
 }
-function __protocol<T, R>(step: () => R): __Iterator<T> { return new __Protocol<T, R>(step); }
-function __protocol_like<T>(from: __IteratorLike<T>): __Iterator<T> { return new __Protocol<T, IteratorResult<T>>(() => from.next()); }
+function __protocol<T, R>(step: () => R, closer: ((v?: any) => any) | null): __Iterator<T> { return new __Protocol<T, R>(step, closer); }
+function __protocol_like<T>(from: __IteratorLike<T>): __Iterator<T> {
+  return new __Protocol<T, IteratorResult<T>>(() => from.next(), from.return ? (v?: any): any => from.return!(v) : null);
+}
 class __Iterates<T> extends __Iterable<T> {
   make: () => __Iterator<T>;
   //%N of: unknown = undefined;
@@ -5078,6 +5097,11 @@ function __clearImmediate(t?: unknown): void { if (t instanceof __Timer) __loop.
 function __queueMicrotask(job: () => void): void { __loop.add(job); }
 function __bound1<A>(f: (a: A) => void, a: A): () => void { return () => f(a); }
 function __bound2<A, B>(f: (a: A, b: B) => void, a: A, b: B): () => void { return () => f(a, b); }
+// `setTimeout` and the others as values (`browser.rs`).
+function __setTimeoutOf(f: (...args: any[]) => void, ms: number = 1, ...args: any[]): __Timer { return __setTimeout(() => { f(...args); }, ms); }
+function __setIntervalOf(f: (...args: any[]) => void, ms: number = 1, ...args: any[]): __Timer { return __setInterval(() => { f(...args); }, ms); }
+function __setImmediateOf(f: (...args: any[]) => void, ...args: any[]): __Timer { return __setImmediate(() => { f(...args); }); }
+function __boundAll(f: any, args: any[]): () => void { return () => { f(...args); }; }
 function __bound3<A, B, C>(f: (a: A, b: B, c: C) => void, a: A, b: B, c: C): () => void { return () => f(a, b, c); }
 
 // A promise whatever its type is. The inspector knows the order of the fields.
@@ -5280,6 +5304,14 @@ class Promise<T> extends __Awaited {
   }
 }
 type PromiseLike<T> = Promise<T>;
+type DOMHighResTimeStamp = number;
+type FrameRequestCallback = (time: number) => void;
+type __RequestFrame = (callback: FrameRequestCallback) => number;
+type __CancelFrame = (handle: number) => void;
+function __requestFrame(): __RequestFrame { throw new ReferenceError("requestAnimationFrame is not defined"); }
+function __cancelFrame(): __CancelFrame { throw new ReferenceError("cancelAnimationFrame is not defined"); }
+type PromiseConstructorLike = (executor: (resolve: (value?: any) => void, reject: (reason?: any) => void) => void) => Promise<any>;
+function __promiseMade(executor: (resolve: (value?: any) => void, reject: (reason?: any) => void) => void): Promise<any> { return new Promise<any>(executor); }
 type PromiseWithResolvers<T> = { promise: Promise<T>; resolve: (value?: T | Promise<T>) => void; reject: (reason?: unknown) => void };
 
 function __async_new<T>(): Promise<T> { return new Promise<T>(); }
@@ -8333,4 +8365,9 @@ function __looseTexts(x: any): any {
   const out: unknown[] = [], n = __size(x);
   for (let i = 0; i < n; i++) out.push(__valueAt(x, i));
   return out;
+}
+
+// `Object.create(x)` of an object in TypeScript.
+function __createOf(x: unknown): any {
+  throw new TypeError("Object.create with this prototype is not supported yet");
 }

@@ -648,7 +648,9 @@ impl File {
             ast::Expr::Ident(i) => matches!(&*i.sym, "String" | "Number" | "Boolean"),
             _ => false,
         };
-        if let (true, ast::Pat::Ident(b)) = (default.as_ref().is_some_and(function), &mut pat) {
+        // `f: (x: A) => B = same`, where `same` can be a generic function.
+        let named = self.typed && matches!(default, Some(ast::Expr::Ident(_))) && matches!(t.as_ref().map(|t| super::strip_ts(&t.type_ann)), Some(ast::TsType::TsFnOrConstructorType(_)));
+        if let (true, ast::Pat::Ident(b)) = (named || default.as_ref().is_some_and(function), &mut pat) {
             b.type_ann = t.clone();
         }
         let temp = self.temp();
@@ -739,13 +741,19 @@ impl File {
 
     /// `const f = (x: A): R => ... f(x) ...` names itself: the variable is
     /// declared first.
-    fn recursive(stmts: &mut Vec<ast::Stmt>) {
+    fn recursive(&self, stmts: &mut Vec<ast::Stmt>) {
         let names_itself = |s: &ast::Stmt| {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return false };
             let [d] = v.decls.as_slice() else { return false };
             let (ast::Pat::Ident(b), Some(init)) = (&d.name, &d.init) else { return false };
             let kind = match &**init {
                 ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_) | ast::Expr::TsAs(_) => true,
+                // `const sub = new Sub<T>({ next: () => sub.stop() })`
+                ast::Expr::New(n) if b.type_ann.is_none() => {
+                    let class = n.callee.as_ident().map(|c| &*c.sym);
+                    let any = |c: &str| matches!(c, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Promise") || self.generic.contains(c);
+                    self.typed && class.is_some_and(|c| n.type_args.is_some() || !any(c))
+                }
                 // `const sub: Sub = { run() { ... sub ... } }`
                 ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Cond(_) => b.type_ann.is_some(),
                 _ => false,
@@ -1111,7 +1119,7 @@ impl VisitMut for File {
 
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         self.functions(stmts);
-        Self::recursive(stmts);
+        self.recursive(stmts);
         self.early(stmts);
         stmts.visit_mut_children_with(self);
     }
@@ -1156,6 +1164,9 @@ impl VisitMut for File {
             if let Some(t) = indexed(i) {
                 *s = ast::Stmt::Decl(t);
             }
+        }
+        if let Some(b) = all_null(s) {
+            *s = b;
         }
         if let ast::Stmt::Expr(e) = s {
             // `[a, b] = [b, a];`
@@ -2171,4 +2182,35 @@ fn uses_this(f: &ast::Function) -> bool {
     let mut found = This(false);
     f.visit_children_with(&mut found);
     found.0
+}
+
+/// `this.work = this.state = null!;` as `{ this.state = null!; this.work =
+/// null!; }`: the first is of any type for each of them.
+fn all_null(s: &ast::Stmt) -> Option<ast::Stmt> {
+    let ast::Stmt::Expr(ast::ExprStmt { span, expr }) = s else { return None };
+    let mut to = Vec::new();
+    let mut e = super::strip(expr);
+    while let ast::Expr::Assign(a) = e {
+        let ast::AssignTarget::Simple(t) = &a.left else { return None };
+        let plain = match t {
+            ast::SimpleAssignTarget::Ident(_) => true,
+            ast::SimpleAssignTarget::Member(m) => m.prop.is_ident() && matches!(&*m.obj, ast::Expr::This(_) | ast::Expr::Ident(_)),
+            _ => false,
+        };
+        if !plain || a.op != ast::AssignOp::Assign {
+            return None;
+        }
+        to.push(a);
+        e = super::strip(&a.right);
+    }
+    let ast::Expr::TsNonNull(n) = e else { return None };
+    let nothing = matches!(super::strip(&n.expr), ast::Expr::Lit(ast::Lit::Null(_))) || matches!(super::strip(&n.expr), ast::Expr::Ident(i) if &*i.sym == "undefined");
+    if to.len() < 2 || !nothing {
+        return None;
+    }
+    let set = |a: &&ast::AssignExpr| {
+        let a = ast::AssignExpr { right: Box::new(e.clone()), ..(*a).clone() };
+        ast::Stmt::Expr(ast::ExprStmt { span: a.span, expr: Box::new(ast::Expr::Assign(a)) })
+    };
+    Some(ast::Stmt::Block(ast::BlockStmt { span: *span, stmts: to.iter().rev().map(set).collect(), ..Default::default() }))
 }

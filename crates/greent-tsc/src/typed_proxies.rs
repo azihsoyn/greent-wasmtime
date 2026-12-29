@@ -46,6 +46,19 @@ impl VisitMut for Typed {
         let ast::Expr::Call(c) = e else { return };
         let ast::Callee::Expr(f) = &c.callee else { return };
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = &**f else { return };
+        // `Object.create(x)` of an object, which only throws yet: packages have
+        // it where they seldom come. The one of `null` or a prototype works.
+        if let (ast::Expr::Ident(o), "create", [ast::ExprOrSpread { spread: None, expr }]) = (&**obj, &*p.sym, &c.args[..]) {
+            let known = match super::strip(expr) {
+                ast::Expr::Lit(_) | ast::Expr::Call(_) => true,
+                ast::Expr::Member(m) => matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype"),
+                _ => false,
+            };
+            if &*o.sym == "Object" && !known {
+                *e = call("__createOf", vec![(**expr).clone()], c.span);
+                return;
+            }
+        }
         if !matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Reflect") || c.args.iter().any(|a| a.spread.is_some()) {
             return;
         }

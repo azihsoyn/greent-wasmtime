@@ -303,7 +303,13 @@ fn hands_on(f: &mut ast::Function, with: &HashMap<String, ast::Function>) {
     impl VisitMut for Handed<'_> {
         fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
             c.visit_mut_children_with(self);
-            if !matches!(applied(c), Some((ast::Expr::Ident(i), _)) if !self.0.contains_key(&*i.sym)) {
+            let value = applied(c).is_some_and(|(f, _)| match super::strip(f) {
+                ast::Expr::Ident(i) => !self.0.contains_key(&*i.sym),
+                // `(wrap(f) as any).apply(this, a)`
+                ast::Expr::TsAs(a) => matches!(super::strip(&a.expr), ast::Expr::Call(_)),
+                f => f.is_call(),
+            });
+            if !value {
                 return;
             }
             if let Some(a) = c.args.first_mut().filter(|a| a.spread.is_none() && a.expr.is_this()) {

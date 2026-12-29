@@ -1,0 +1,191 @@
+un
+un
+un
+1
+un
+a! 3 b!
+2 1 2 1 3 { kind: 'C', value: undefined, error: undefined } { kind: 'N', value: undefined, error: undefined }
+3 [
+  { kind: 'N', value: 0 },
+  { kind: 'N', value: 1 },
+  { kind: 'N', value: 2 }
+]
+{ kind: 'N', value: 7 }
+n1 ex C ns
+1 undefined
+1
+1 x
+bad c
+undefined 1
+undefined 2
+2 1
+2 1
+[ 'y', 'x' ]
+[ 'y', 'x' ]
+[ 'y', 'x' ]
+[ 'y', 'x' ]
+2
+1
+2
+undefined
+1 2
+2
+2 2 2
+1 1 1
+true true true
+1
+x
+5
+undefined
+0 1 1
+x
+5
+0 1
+[ 2, 4 ]
+[ 1, 2 ] [ 3, undefined ] 2
+[ 4 ] 5
+[ 1 ] 1
+1
+[ 1 ]
+[ 1 ]
+[ 1 ] 1
+[ 1 ]
+[ 1 ]
+[ 1 ] 1
+1 [ 'a' ] 3 3 3 3
+false true true
+1
+[ [ 'a' ], [] ]
+[ [ 'a' ], [] ]
+[ [ 'a' ], [] ]
+[ [ 'a' ], [] ]
+[ [ 'a' ], [] ]
+[ [], [ { a: 1 } ] ]
+base 2
+base done
+base done
+base a
+end
+base 5
+1
+1
+3
+3
+n 3
+3
+n 3
+1
+undefined undefined
+s
+1
+undefined
+3
+3
+2
+2
+3 a
+[ 'a', 'b' ] [ 1, 2 ] []
+1 -1
+1 -1
+1 -1
+1 -1
+got 4
+s3 put p,q
+1 3 9
+ab r z
+1 7
+[ 1, 2 ]
+n3 4 s
+[ 1, 11 ]
+[ 's4', 's4' ] null
+[ '1q', '1q!', 'c1q!' ] 2-
+10 2 -1 7
+L x
+L c1
+1
+fin
+r
+5
+1
+fin
+r
+5
+3
+4
+mine
+r
+closed
+closed
+0 1
+closed
+0
+1
+closed 2
+body
+0
+1
+bad
+closed 4
+3
+[ 0, 1, 2 ] 2
+0 [ 1, 2 ]
+closed 2
+closed 1
+closed 2
+fin
+1 { value: 7, done: true } { value: undefined, done: true }
+1 undefined undefined function
+3 2 2 1 2 3 3
+1
+1
+1
+1
+2
+1
+12 3 10
+13
+function function undefined
+function
+4
+function
+function
+1 function 3
+1
+1
+1
+undefined 3
+no cb
+n s
+[ 1, 2 ]
+2 [ 1, 2 ]
+2 [ 1, 2 ] [ 1, 2 ]
+3 0
+1 2 2
+one twox twoundefined
+6 s12
+1
+2
+1
+1 -1
+a > a
+A
+A k
+A A k
+foo foo
+[ 'x', 'y' ]
+2
+[ 'a', 'a' ]
+2 [ null, null ]
+2 [ { n: 0 }, { n: 1 } ]
+4 Uint8Array(2) [ 7, 0 ]
+0 1
+1 1
+2
+undefined
+2
+undefined
+1 1
+3
+f 1
+f 1
+f 2

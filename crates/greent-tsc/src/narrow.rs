@@ -210,6 +210,9 @@ impl Func {
     }
 }
 
+/// After a key in `Func::never_true`: all numbers that it can be are 0.
+const ZERO: &str = " zero";
+
 /// Before a key in `Spec::widened`: only what is after the loop does not know it.
 const AFTER: &str = "%after ";
 
@@ -666,10 +669,12 @@ impl<'a> Compiler<'a> {
             // A value as a condition: `null` and `undefined` are false, objects true.
             x => {
                 let never_true = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&key));
+                let zero = !negate && self.path_after(func, so_far, x).is_some_and(|(key, _)| func.never_true.contains(&format!("{key}{ZERO}")));
                 let only_false = !negate && self.known_path(func, so_far, x).is_some_and(|(_, t)| self.only_false(t));
                 let keep = move |m: Ty| match m {
                     Ty::Null | Ty::Undef => negate,
                     Ty::Bool if never_true || only_false => false,
+                    Ty::Num if zero => false,
                     Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Any => !negate,
                     _ => true,
                 };
@@ -740,10 +745,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Notes the constant `key` as one that is never `true`, if `init` is an
+    /// Notes the constant `key` as one that is never `true` (or, with `ZERO`,
+    /// no number but 0), if `init` is an
     /// `a && b` where `b` is no boolean: a boolean is then a false `a`.
     pub(super) fn note_never_true(&mut self, func: &mut Func, key: String, ty: Ty, init: &ast::Expr) {
         func.never_true.remove(&key);
+        func.never_true.remove(&format!("{key}{ZERO}"));
+        if let (ast::Expr::Cond(_), Ty::Union(u), false) = (super::strip(init), ty, self.in_javascript || self.is_unknown(ty)) {
+            // `const r = ok ? make() : 0;`: a number is that 0.
+            fn arms<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
+                match super::strip(e) {
+                    ast::Expr::Cond(c) => [&c.cons, &c.alt].into_iter().for_each(|e| arms(e, out)),
+                    e => out.push(e),
+                }
+            }
+            let mut all = Vec::new();
+            arms(init, &mut all);
+            let (zero, others): (Vec<&ast::Expr>, Vec<&ast::Expr>) = all.into_iter().partition(|e| matches!(e, ast::Expr::Lit(ast::Lit::Num(n)) if n.value == 0.0));
+            if !zero.is_empty() && self.members(u).contains(&Ty::Num) {
+                // What an arm without a type of its own is does not matter here.
+                let types: Vec<R<Ty>> = others.iter().map(|e| self.type_aside(func, e)).collect();
+                let number = |t: Ty| t.numeric() || self.is_unknown(t) || matches!(t, Ty::Union(u) if self.members(u).iter().any(|m| m.numeric()));
+                if types.into_iter().all(|t| t.is_ok_and(|t| !number(t))) {
+                    func.never_true.insert(format!("{key}{ZERO}"));
+                }
+            }
+            return;
+        }
         let ast::Expr::Bin(b) = super::strip(init) else { return };
         let boolean = |me: &Self, t: Ty| t == Ty::Bool || matches!(t, Ty::Union(u) if me.members(u).contains(&Ty::Bool));
         if b.op != ast::BinaryOp::LogicalAnd || !matches!(ty, Ty::Union(_)) || self.is_unknown(ty) || !boolean(self, ty) {

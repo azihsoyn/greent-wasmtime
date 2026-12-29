@@ -27,6 +27,20 @@ struct Names {
     values: HashMap<String, ast::Lit>,
     /// The members of the constant objects.
     members: HashMap<String, HashMap<String, ast::Lit>>,
+    /// The constants with the names of methods: `class C { [K]() { ... } }`.
+    keys: HashSet<String>,
+}
+
+/// Finds those.
+struct Keys<'n>(&'n mut HashSet<String>);
+
+impl Visit for Keys<'_> {
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if let ast::PropName::Computed(c) = &m.key {
+            self.0.extend(strip(&c.expr).as_ident().map(|i| i.sym.to_string()));
+        }
+        m.visit_children_with(self);
+    }
 }
 
 fn literal(e: &ast::Expr) -> Option<&ast::Lit> {
@@ -138,7 +152,33 @@ impl Visit for Declared {
     fn visit_ts_type(&mut self, _: &ast::TsType) {}
 }
 
+impl Names {
+    fn key(&self, e: &ast::Expr) -> Option<ast::IdentName> {
+        let ast::Expr::Ident(i) = strip(e) else { return None };
+        match self.values.get(&*i.sym).filter(|_| self.keys.contains(&*i.sym)) {
+            Some(ast::Lit::Str(s)) => Some(ast::IdentName::new(s.value.as_str()?.into(), i.span)),
+            _ => None,
+        }
+    }
+}
+
 impl VisitMut for Names {
+    fn visit_mut_prop_name(&mut self, p: &mut ast::PropName) {
+        p.visit_mut_children_with(self);
+        if let ast::PropName::Computed(c) = p {
+            if let Some(s) = self.key(&c.expr) {
+                *p = ast::PropName::Ident(s);
+            }
+        }
+    }
+    fn visit_mut_member_prop(&mut self, p: &mut ast::MemberProp) {
+        p.visit_mut_children_with(self);
+        if let ast::MemberProp::Computed(c) = p {
+            if let Some(s) = self.key(&c.expr) {
+                *p = ast::MemberProp::Ident(s);
+            }
+        }
+    }
     fn visit_mut_switch_case(&mut self, c: &mut ast::SwitchCase) {
         if let Some(t) = &mut c.test {
             self.put(t);
@@ -195,6 +235,9 @@ pub(super) fn rewrite(body: &mut [ast::ModuleItem], scripts: &mut [Vec<ast::Stmt
     scripts.iter().for_each(|f| f.visit_with(&mut declared));
     names.values.retain(|n, _| !declared.1.contains(n));
     names.members.retain(|n, _| !declared.1.contains(n));
+    let mut keys = HashSet::new();
+    body.iter().for_each(|i| i.visit_with(&mut Keys(&mut keys)));
+    names.keys = keys;
     body.iter_mut().for_each(|i| i.visit_mut_with(&mut names));
     scripts.iter_mut().for_each(|f| f.visit_mut_with(&mut names));
 }

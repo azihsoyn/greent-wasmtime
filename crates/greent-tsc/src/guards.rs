@@ -6,9 +6,68 @@ use std::rc::Rc;
 
 use swc_common::{BytePos, EqIgnoreSpan, Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::{strip, Compiler, Func, R, Ty};
+
+/// `return !!(v && v instanceof C)` for `return v && v instanceof C` in a
+/// function that tells a type: `v` can be an `any` that is `undefined`, and
+/// only whether the result is true counts.
+#[derive(Default)]
+pub(super) struct Truths(bool);
+
+impl Truths {
+    fn tells(t: &Option<Box<ast::TsTypeAnn>>) -> bool {
+        matches!(t.as_ref().map(|t| &*t.type_ann), Some(ast::TsType::TsTypePredicate(p)) if !p.asserts)
+    }
+
+    /// Whether `e` can only be a boolean, whatever is in it.
+    fn boolean(e: &ast::Expr) -> bool {
+        use ast::BinaryOp as B;
+        match strip(e) {
+            ast::Expr::Lit(ast::Lit::Bool(_)) => true,
+            ast::Expr::Unary(u) => u.op == ast::UnaryOp::Bang,
+            ast::Expr::Bin(b) => match b.op {
+                B::LogicalAnd | B::LogicalOr => Self::boolean(&b.left) && Self::boolean(&b.right),
+                op => matches!(op, B::EqEq | B::NotEq | B::EqEqEq | B::NotEqEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::In | B::InstanceOf),
+            },
+            _ => false,
+        }
+    }
+
+    fn value(e: &mut Box<ast::Expr>) {
+        if !matches!(strip(e), ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr)) || Self::boolean(e) {
+            return;
+        }
+        let span = e.span();
+        for _ in 0..2 {
+            let arg = std::mem::replace(e, Box::new(ast::Expr::Invalid(ast::Invalid { span })));
+            **e = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg });
+        }
+    }
+}
+
+impl VisitMut for Truths {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let before = std::mem::replace(&mut self.0, Self::tells(&f.return_type));
+        f.visit_mut_children_with(self);
+        self.0 = before;
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        let before = std::mem::replace(&mut self.0, Self::tells(&a.return_type));
+        a.visit_mut_children_with(self);
+        if let (true, ast::ArrowFunctionBody::Expr(e)) = (self.0, &mut *a.body) {
+            Self::value(e);
+        }
+        self.0 = before;
+    }
+    fn visit_mut_return_stmt(&mut self, r: &mut ast::ReturnStmt) {
+        r.visit_mut_children_with(self);
+        if let (true, Some(e)) = (self.0, &mut r.arg) {
+            Self::value(e);
+        }
+    }
+}
 
 /// A function that tells a type, as it is written.
 struct Written {
@@ -297,7 +356,7 @@ impl<'a> Compiler<'a> {
         let ast::Callee::Expr(callee) = &c.callee else { return None };
         let (guard, this) = match strip(callee) {
             ast::Expr::Ident(i) => {
-                let f = if func.binding(&i.sym).is_none() { self.decls.get(&*i.sym) } else { None };
+                let f = if func.binding(&i.sym).is_none() || i.sym.contains('%') { self.decls.get(&*i.sym) } else { None };
                 let of = match f {
                     Some(f) => Source::function(f)?,
                     None => self.guards.named(&i.sym, c.span)?.clone(),
@@ -382,7 +441,7 @@ impl<'a> Compiler<'a> {
         let guard = match strip(e) {
             ast::Expr::Arrow(_) | ast::Expr::Fn(_) => self.guard_from(&Source::value(e)?)?,
             ast::Expr::Ident(i) => {
-                let f = if func.binding(&i.sym).is_none() { self.decls.get(&*i.sym).copied() } else { None };
+                let f = if func.binding(&i.sym).is_none() || i.sym.contains('%') { self.decls.get(&*i.sym).copied() } else { None };
                 match f {
                     Some(f) => self.guard_from(&Source::function(f)?)?,
                     None => self.guard_from(&self.guards.named(&i.sym, i.span)?.clone())?,
@@ -472,7 +531,16 @@ impl<'a> Compiler<'a> {
     fn told(&self, now: Ty, want: Ty, negate: bool) -> Option<Ty> {
         let members = |t: Ty| if let Ty::Union(u) = t { self.members(u) } else { vec![t] };
         let (now, want) = (members(now), members(want));
-        let is = |m: Ty| want.iter().any(|w| *w == m || (m != Ty::Null && self.assignable(*w, m)));
+        // `x is Iterable<any>` for an `Iterable<string>`
+        let any_of = |w: Ty, m: Ty| match (w, m) {
+            (Ty::Arr(w), Ty::Arr(_)) => self.is_unknown(self.elem(w)),
+            (Ty::Obj(w), Ty::Obj(m)) => match (&self.classes[w].generic, &self.classes[m].generic) {
+                (Some((a, args)), Some((b, _))) => a == b && args.iter().all(|t| self.is_unknown(*t)),
+                _ => false,
+            },
+            _ => false,
+        };
+        let is = |m: Ty| want.iter().any(|w| *w == m || (m != Ty::Null && self.assignable(*w, m)) || !self.in_javascript && any_of(*w, m));
         let mut found: Vec<Ty> = now.iter().copied().filter(|m| is(*m) != negate).collect();
         if !negate {
             if now.contains(&Ty::Any) {
@@ -482,6 +550,30 @@ impl<'a> Compiler<'a> {
             }
         }
         (!found.is_empty()).then(|| self.union_of(found))
+    }
+
+    /// The members of `now` for which the generic guard `f`, which says `t`,
+    /// can be true, if `t` is an array or a generic object type.
+    fn of_kind(&self, f: &Guard, t: &ast::TsType, now: Ty) -> Option<Vec<Ty>> {
+        let (Ty::Union(u), false) = (now, self.in_javascript) else { return None };
+        let own: Vec<_> = f.of.type_params.iter().flat_map(|p| &p.params).collect();
+        let t = super::strip_ts(t);
+        let name = super::generics::generic_name(t);
+        if !t.is_ts_array_type() && name.is_none() {
+            return None;
+        }
+        let env = own.iter().map(|p| (p.name.sym.to_string(), self.unknown())).collect();
+        let want = self.with_types(env, HashMap::new(), || self.ty(t)).ok()?;
+        let of = |c: usize| self.classes[c].generic.as_ref().map(|g| g.0.clone());
+        let is = |m: &Ty| match (want, *m) {
+            (Ty::Arr(_), Ty::Arr(_)) => true,
+            // A string has a length and characters too.
+            (Ty::Arr(_), Ty::Str | Ty::Lit(_)) => name.as_deref() == Some("ArrayLike"),
+            (Ty::Obj(w), Ty::Obj(m)) => w == m || of(w).is_some() && of(w) == of(m),
+            _ => false,
+        };
+        let found: Vec<Ty> = self.members(u).into_iter().filter(is).collect();
+        (!found.is_empty()).then_some(found)
     }
 
     /// What the call `c` tells when it is true, or with `negate` when false.
@@ -503,6 +595,46 @@ impl<'a> Compiler<'a> {
                 let (env, literals) = self.by_literals(&f, c).expect("just seen");
                 let want = self.with_types(env, literals, || self.ty(&t.type_ann)).ok()?;
                 self.told(ty, want, negate)
+            }
+            // `x is Sub<T>` of a generic class: its instances, whatever `T` is.
+            Some(t) if f.of.type_params.is_some() && !self.in_javascript && super::generics::generic_name(super::strip_ts(&t.type_ann)).is_some_and(|n| self.generic_classes.contains_key(n)) => {
+                let t = super::strip_ts(&t.type_ann);
+                let name = super::generics::generic_name(t).expect("just seen");
+                let made = |c: usize| {
+                    let mut at = Some(c);
+                    while let Some(c) = at {
+                        if matches!(&self.classes[c].generic, Some((g, _)) if g == name) {
+                            return true;
+                        }
+                        at = self.classes[c].parent;
+                    }
+                    false
+                };
+                let is = |m: &Ty| matches!(m, Ty::Obj(c) if made(*c));
+                let now = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+                let found: Vec<Ty> = now.iter().copied().filter(|m| is(m) != negate).collect();
+                if !found.is_empty() {
+                    Some(self.union_of(found))
+                } else if negate {
+                    None
+                } else {
+                    // A `T` of this function is taken for the `T` of the guard.
+                    let known = self.env();
+                    let env = f.of.type_params.iter().flat_map(|p| &p.params).map(|p| (p.name.sym.to_string(), known.get(&*p.name.sym).copied().unwrap_or_else(|| self.unknown()))).collect();
+                    let want = self.with_types(env, HashMap::new(), || self.ty(t)).ok()?;
+                    // A class can be in what is said to be a function.
+                    let other = matches!(ty, Ty::Union(_)) && !now.iter().all(|m| m.nullish());
+                    let fits = other || self.is_unknown(want) || now.contains(&Ty::Any) || now.iter().any(|m| self.is_unknown(*m) || self.assignable(*m, want));
+                    fits.then_some(want)
+                }
+            }
+            // `x is ArrayLike<T>` and `x is AsyncIterable<T>`: the arrays, or
+            // the instances of that type, whatever `T` is.
+            Some(t) if f.of.type_params.is_some() && self.of_kind(&f, &t.type_ann, ty).is_some() => {
+                let now = if let Ty::Union(u) = ty { self.members(u) } else { vec![ty] };
+                let kind = self.of_kind(&f, &t.type_ann, ty)?;
+                let found: Vec<Ty> = now.into_iter().filter(|m| kind.contains(m) != negate).collect();
+                (!found.is_empty()).then(|| self.union_of(found))
             }
             // `x is T` for a `T | null`.
             _ if f.of.type_params.is_some() => {
@@ -572,5 +704,97 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         Ok(told.filter(|t| *t != elem))
+    }
+}
+
+/// `flag && (() => 1)`, where `flag` is a parameter whose type is only `true`
+/// and `undefined`, or only `true` and `null`: `flag ? () => 1 : undefined`.
+/// To the compiler `true` is a boolean, which would leave a `false`.
+#[derive(Default)]
+pub(super) struct OnlyTrue {
+    /// The parameters, and whether they can be `null`.
+    params: Vec<(String, Option<bool>)>,
+}
+
+impl OnlyTrue {
+    /// Whether such a value is `null` where it is not `true`.
+    fn kind(b: &ast::BindingIdent) -> Option<bool> {
+        let t = super::strip_ts(&b.type_ann.as_ref()?.type_ann);
+        let all: Vec<&ast::TsType> = match t {
+            ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u)) => u.types.iter().map(|t| super::strip_ts(t)).collect(),
+            t => vec![t],
+        };
+        let (mut yes, mut null, mut undefined) = (false, false, b.id.optional);
+        for t in all {
+            match t {
+                ast::TsType::TsLitType(ast::TsLitType { lit: ast::TsLit::Bool(b), .. }) if b.value => yes = true,
+                ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsNullKeyword => null = true,
+                ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsUndefinedKeyword => undefined = true,
+                _ => return None,
+            }
+        }
+        (yes && null != undefined).then_some(null)
+    }
+
+    fn within(&mut self, params: Vec<&ast::Pat>, body: impl FnOnce(&mut Self)) {
+        let before = self.params.len();
+        for p in params {
+            let mut names = Bound(Vec::new());
+            p.visit_with(&mut names);
+            let kind = if let ast::Pat::Ident(b) = p { Self::kind(b) } else { None };
+            self.params.extend(names.0.into_iter().map(|n| (n, kind)));
+        }
+        body(self);
+        self.params.truncate(before);
+    }
+}
+
+/// The names that patterns bind.
+struct Bound(Vec<String>);
+
+impl Visit for Bound {
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.0.push(b.id.sym.to_string());
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.0.push(p.key.id.sym.to_string());
+    }
+    fn visit_expr(&mut self, _: &ast::Expr) {}
+}
+
+impl VisitMut for OnlyTrue {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let params = f.params.clone();
+        self.within(params.iter().map(|p| &p.pat).collect(), |v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        let params = a.params.clone();
+        self.within(params.iter().collect(), |v| a.visit_mut_children_with(v));
+    }
+    // A variable of a block hides a parameter from there on.
+    fn visit_mut_block_stmt(&mut self, b: &mut ast::BlockStmt) {
+        let before = self.params.len();
+        for s in &b.stmts {
+            if let ast::Stmt::Decl(ast::Decl::Var(v)) = s {
+                let mut names = Bound(Vec::new());
+                v.decls.iter().for_each(|d| d.name.visit_with(&mut names));
+                self.params.extend(names.0.into_iter().map(|n| (n, None)));
+            }
+        }
+        b.visit_mut_children_with(self);
+        self.params.truncate(before);
+    }
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = e else { return };
+        let (ast::BinaryOp::LogicalAnd, ast::Expr::Ident(i)) = (b.op, strip(&b.left)) else { return };
+        // As a condition it would narrow both sides.
+        if !matches!(strip(&b.right), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Tpl(_) | ast::Expr::Lit(ast::Lit::Str(_))) {
+            return;
+        }
+        let Some((_, Some(null))) = self.params.iter().rev().find(|(n, _)| *n == *i.sym) else { return };
+        let span = b.span;
+        let nothing = if *null { ast::Expr::Lit(ast::Lit::Null(ast::Null { span })) } else { super::records::ident("undefined", span) };
+        *e = ast::Expr::Cond(ast::CondExpr { span, test: b.left.clone(), cons: b.right.clone(), alt: Box::new(nothing) });
     }
 }

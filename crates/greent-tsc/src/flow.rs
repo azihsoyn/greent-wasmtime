@@ -488,9 +488,42 @@ impl<'a> Compiler<'a> {
         let f = ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() });
         let mut args = vec![f];
         args.extend((name == "__iterable_of").then(|| ident(&it, span)));
+        if name == "__protocol" {
+            args.push(self.closer(ty, &it, span));
+        }
         let r = self.library_of(func, span, name, args, types);
         func.scopes.pop();
         r
+    }
+
+    /// `() => it.return()` for an iterator of type `ty` that has a `return`,
+    /// or `null`.
+    fn closer(&self, ty: Ty, it: &str, span: Span) -> ast::Expr {
+        let null = ast::Expr::Lit(ast::Lit::Null(ast::Null { span }));
+        let Ty::Obj(c) = ty else { return null };
+        let arrow = |body: ast::Expr| ast::Expr::Arrow(ast::ArrowExpr { span, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() });
+        if self.classes[c].methods.contains_key("return") || matches!(self.field(c, "return"), Some((_, Ty::Fn(_)))) {
+            return arrow(*method_of(it, "return", span));
+        }
+        if self.field(c, "return").is_none() {
+            return null;
+        }
+        // `return?(): R`
+        let ast::Expr::Call(call) = *method_of(it, "return", span) else { unreachable!("a call") };
+        let ast::Callee::Expr(read) = call.callee.clone() else { unreachable!("of a method") };
+        let there = ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::TsNonNull(ast::TsNonNullExpr { span, expr: read.clone() }))), ..call };
+        ast::Expr::Cond(ast::CondExpr { span, test: read, cons: Box::new(arrow(ast::Expr::Call(there))), alt: Box::new(null) })
+    }
+
+    /// `it.%ends()` for `it.return` of an iterator that may have none.
+    pub(super) fn iterator_end(&self, c: usize, m: &ast::MemberExpr) -> Option<ast::Expr> {
+        let methods = &self.classes[c].methods;
+        let ends = matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "return") && methods.contains_key("__ends") && !methods.contains_key("return") && !self.in_javascript;
+        ends.then(|| {
+            let prop = ast::MemberProp::Ident(ast::IdentName::new("__ends".into(), m.span));
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: m.obj.clone(), prop })));
+            ast::Expr::Call(ast::CallExpr { span: m.span, callee, ..Default::default() })
+        })
     }
 
     /// Calls library function `name<types>(e)`.

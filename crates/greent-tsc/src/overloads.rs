@@ -34,6 +34,10 @@ impl<'a> Compiler<'a> {
             // The type of a function or literal may come from the parameter it
             // is for.
             let open = matches!(strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_));
+            // `mergeMap(identity)` of a generic function
+            let open = open || !self.in_javascript && matches!(strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym));
+            // `take(2)`, which only what is expected tells of what.
+            let open = open || generic && self.told_by_hint(func, &a.expr);
             given.push(if open {
                 None
             } else {
@@ -45,7 +49,10 @@ impl<'a> Compiler<'a> {
             });
         }
         let mut first = None;
-        for f in all {
+        // An `any` is taken by each of them, if none is for `any`s.
+        let any = !self.in_javascript && given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
+        let rounds = all.iter().map(|f| (f, false)).chain(all.iter().map(|f| (f, true)).filter(|_| any));
+        for (f, any) in rounds {
             let mut env = this.map_or_else(Default::default, |c| {
                 let mut env = self.classes[c].env.clone();
                 env.insert("this".into(), Ty::Obj(c));
@@ -68,8 +75,25 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().push(env);
             let sig = self.signature(f);
             self.type_env.borrow_mut().pop();
-            let sig = sig?;
-            let least = f.params.iter().zip(&sig.params).rposition(|(p, t)| !matches!(p.pat, ast::Pat::Rest(_)) && !self.takes_undefined(*t)).map_or(0, |i| i + 1);
+            let sig = match sig {
+                // `...a: [...Inputs<A>]` without what `A` is
+                Err(e) if self.erases() && e.contains("a rest parameter must be an array") => {
+                    first.get_or_insert(e);
+                    continue;
+                }
+                sig => sig?,
+            };
+            // `...values: A` with a tuple for `A`
+            let tuple = match sig.params.last() {
+                Some(Ty::Obj(c)) if sig.rest && self.is_tuple(*c) => Some(self.classes[*c].fields.iter().map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect::<Vec<_>>()),
+                _ => None,
+            };
+            if tuple.as_ref().is_some_and(|t| args.len() + 1 != sig.params.len() + t.len()) {
+                continue;
+            }
+            // A `thisArg: A` has to be given, also one of any type.
+            let asked = |p: &ast::Pat, t: Ty| !self.in_javascript && self.is_unknown(t) && matches!(p, ast::Pat::Ident(b) if !b.id.optional);
+            let least = f.params.iter().zip(&sig.params).rposition(|(p, t)| !matches!(p.pat, ast::Pat::Rest(_)) && (!self.takes_undefined(*t) || asked(&p.pat, *t))).map_or(0, |i| i + 1);
             if args.len() < least || (args.len() > sig.params.len() && !sig.rest) {
                 continue;
             }
@@ -78,18 +102,27 @@ impl<'a> Compiler<'a> {
             for (i, got) in given.iter().enumerate() {
                 let last = sig.params.len() - 1;
                 let want = match sig.params[i.min(last)] {
+                    _ if tuple.is_some() && i >= last => tuple.as_ref().expect("just seen")[i - last],
                     Ty::Arr(k) if sig.rest && i >= last => self.elem(k),
                     t => t,
                 };
                 wants.push(want);
                 fits = fits
                     && match got {
+                        Some(got) if any && self.is_unknown(*got) => true,
                         Some(got) => (self.assignable(want, *got) || self.made_as(func, &args[i].expr, want)) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
                         None => self.literal_is(func, &args[i].expr, want),
                     };
             }
             if fits {
                 return Ok((sig.ret, if f.type_params.is_some() { wants } else { Vec::new() }));
+            }
+        }
+        // `(a, b) => x.m(a, b)`, which the compiler makes for `x.m` as a value,
+        // passes what the method itself takes; so does a call through an `any`.
+        if let (Some((own, _)), false) = (this.and_then(|c| self.classes[c].methods.get(name)), self.in_javascript) {
+            if !own.rest && own.params.len() >= given.len() && own.params[given.len()..].iter().all(|p| self.takes_undefined(*p)) && own.params.iter().zip(&given).all(|(p, g)| g.is_some_and(|g| self.assignable(*p, g))) {
+                return Ok((own.ret, Vec::new()));
             }
         }
         if let Some(e) = first {
@@ -110,6 +143,12 @@ impl<'a> Compiler<'a> {
     fn literal_is(&mut self, func: &mut Func, e: &ast::Expr, want: Ty) -> bool {
         if matches!(strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Call(_)) {
             return matches!(want, Ty::Fn(_) | Ty::Union(_) | Ty::Any);
+        }
+        if matches!(strip(e), ast::Expr::Ident(i) if self.is_generic(func, &i.sym)) {
+            return match want {
+                Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Fn(_) | Ty::Any)),
+                t => matches!(t, Ty::Fn(_) | Ty::Any) || self.is_generic_fn(t),
+            };
         }
         // Compiling it for another type would make a type for it.
         let members = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
@@ -158,6 +197,13 @@ impl<'a> Compiler<'a> {
             (_, Ty::Union(_) | Ty::Any) => self.take(func, want),
             // `this`, from a method of a base class.
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) => func.emit(&format!("ref.cast (ref null ${})", self.cname(w))),
+            // `(x: T[]) => R` of one that gives an `(x: T[]) => R | T[]`: what
+            // that gives traps if it is no `R`.
+            (Ty::Fn(w), Ty::Fn(g)) if !self.in_javascript && !self.fn_fits(w, g) && matches!((self.sig_of(w).ret, self.sig_of(g).ret), (w, Ty::Union(u)) if self.members(u).iter().any(|m| self.assignable(w, *m))) => {
+                let any = self.fn_type(super::Sig { ret: self.unknown(), ..self.sig_of(g) });
+                self.coerce(func, span, any, got)?;
+                self.coerce(func, span, want, any)?;
+            }
             _ => self.coerce(func, span, want, got)?,
         }
         Ok(want)

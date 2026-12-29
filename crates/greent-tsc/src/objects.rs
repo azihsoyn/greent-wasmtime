@@ -85,12 +85,48 @@ pub(super) fn literal_text(e: &ast::Expr) -> Option<String> {
     }
 }
 
-/// Whether the fields are those of a tuple: 0, 1 and so on.
 /// `[name: string, ...args: string[]]` as `[name: string, ...string[]]`: the
-/// parser keeps the dots with the label.
-pub(super) struct LabeledRests;
+/// parser keeps the dots with the label. Also `[...any[], Callback]` as
+/// `any[]`, and constructors without the signatures of their overloads.
+///
+/// The signatures of overloads keep `[...A, Callback]`, which then takes no
+/// call: the next one is for calls without a `Callback`.
+#[derive(Default)]
+pub(super) struct LabeledRests {
+    signature: bool,
+}
 
 impl swc_ecma_visit::VisitMut for LabeledRests {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let before = std::mem::replace(&mut self.signature, f.body.is_none());
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(f, self);
+        self.signature = before;
+    }
+    // `T extends [...any[], infer L]` looks at each element.
+    fn visit_mut_ts_conditional_type(&mut self, t: &mut ast::TsConditionalType) {
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut t.check_type, self);
+        let before = std::mem::replace(&mut self.signature, true);
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut t.extends_type, self);
+        self.signature = before;
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut t.true_type, self);
+        swc_ecma_visit::VisitMutWith::visit_mut_with(&mut t.false_type, self);
+    }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(c, self);
+        let with_body = |m: &ast::ClassMember| matches!(m, ast::ClassMember::Constructor(k) if k.body.is_some());
+        if c.body.iter().any(with_body) {
+            c.body.retain(|m| !m.is_constructor() || with_body(m));
+        }
+    }
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(t, self);
+        let ast::TsType::TsTupleType(all) = &*t else { return };
+        if !self.signature && all.elem_types.len() > 1 && all.elem_types[0].ty.is_ts_rest_type() {
+            let span = all.span;
+            let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+            *t = ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: Box::new(any) });
+        }
+    }
     fn visit_mut_ts_tuple_element(&mut self, e: &mut ast::TsTupleElement) {
         swc_ecma_visit::VisitMutWith::visit_mut_children_with(e, self);
         if matches!(e.label, Some(ast::Pat::Rest(_))) {
@@ -104,6 +140,7 @@ impl swc_ecma_visit::VisitMut for LabeledRests {
     }
 }
 
+/// Whether the fields are those of a tuple: 0, 1 and so on.
 fn tuple_members(members: &[Member]) -> bool {
     !members.is_empty() && members.iter().enumerate().all(|(i, m)| m.name == i.to_string())
 }
@@ -260,6 +297,8 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         all if t.elem_types.len() == 1 => return Ok(all),
+                        // `[...A, Last]`, where `A` is any list
+                        t if self.erases() && (self.is_unknown(t) || matches!(t, Ty::Arr(_))) => return Ok(self.array(self.unknown())),
                         // `...[]`
                         Ty::Arr(k) if self.is_unknown(self.elem(k)) => {}
                         _ => return self.err(r.span, "`...` of an array in a tuple type is not supported yet"),
@@ -816,6 +855,24 @@ impl<'a> Compiler<'a> {
                 return Ok(*list);
             }
         }
+        // `Box<T> & { kind: "a" }` of a class: the class, which an object
+        // literal is not. A field that it has not is an error where it is used.
+        let class = |t: &Ty| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_none() && self.record_value(*t).is_none());
+        if let Some(Ty::Obj(first)) = parts.iter().find(|p| class(p)).filter(|_| !self.in_javascript) {
+            let mut one = *first;
+            let mut related = true;
+            for p in parts.iter().filter(|p| class(p)) {
+                let Ty::Obj(c) = *p else { unreachable!("as checked") };
+                if self.subclass(c, one) {
+                    one = c;
+                } else {
+                    related &= self.subclass(one, c);
+                }
+            }
+            if related && parts.iter().all(|p| matches!(p, Ty::Obj(_))) {
+                return Ok(Ty::Obj(one));
+            }
+        }
         if parts.iter().any(|p| self.record_value(*p).is_some()) && parts.iter().all(|p| matches!(p, Ty::Obj(_))) {
             let mut members = Vec::new();
             for p in &parts {
@@ -1278,6 +1335,30 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether a value of object type `got` is a `want` but for a field that
+    /// can hold other strings than the literals of `want`, which a cast allows:
+    /// `{ kind, value } as Done` with a `kind: string`.
+    pub(super) fn all_but_literals(&self, want: usize, got: usize) -> bool {
+        self.classes[want].object.is_some()
+            && !self.classes[want].fields.is_empty()
+            && self.record_value(Ty::Obj(got)).is_none()
+            && self.classes[want].fields.iter().all(|(name, ty)| {
+                let other = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
+                    (Some(w), Some(g)) => !g.iter().any(|l| w.contains(l)),
+                    _ => false,
+                };
+                // `value?: T` of a class, taken as an object with a `value: T`
+                let class = self.classes[got].object.is_none();
+                let plain = !other && self.field(got, name).is_some_and(|(_, t)| {
+                    let same = |t: Ty| t == *ty || t.numeric() && ty.numeric();
+                    same(t) || class && same(self.non_nullish_undefined(t))
+                });
+                // An `any` is seen as what it is when it is read.
+                let plain = plain || self.field(got, name).is_some_and(|(_, t)| self.is_unknown(t));
+                plain || self.has_member(want, got, name, *ty)
+            })
+    }
+
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
         if let Some((_, t)) = self.field(got, name) {
             let literals = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
@@ -1581,6 +1662,10 @@ impl<'a> Compiler<'a> {
             // A `(b: boolean) => void` that is taken for a `(n: number) =>
             // void`: calling it with a number is an error of the program.
             (Ty::Num | Ty::Int | Ty::Opt | Ty::Bool, _) | (_, Ty::Num | Ty::Int | Ty::Opt | Ty::Bool) if from != Ty::Void && to != Ty::Void && self.wt(from) != self.wt(to) => "unreachable\n".into(),
+            // The same for a function that gives a string where one that gives
+            // an array is wanted, in an adapter that nothing calls.
+            (Ty::Arr(_), Ty::Arr(_)) if self.wt(from) != self.wt(to) => "unreachable\n".into(),
+            (Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_), Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Fn(_)) if std::mem::discriminant(&from) != std::mem::discriminant(&to) => "unreachable\n".into(),
             _ => String::new(),
         }
     }

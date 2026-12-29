@@ -60,6 +60,10 @@ impl<'a> Compiler<'a> {
         if flat.contains(&Ty::Any) {
             flat.retain(|t| !matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)));
         }
+        // `T[] | [O] | [T[]]`, where `T` is any type.
+        if self.erases() && flat.iter().any(|t| matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) {
+            flat.retain(|t| !matches!(t, Ty::Obj(c) if self.is_tuple(*c)));
+        }
         match flat.as_slice() {
             [Ty::Undef, Ty::Num] if opt => return Ty::Opt,
             [t] => return *t,
@@ -104,6 +108,7 @@ impl<'a> Compiler<'a> {
             Ty::Num => func.emit("ref.cast (ref $Num)\nstruct.get $Num 0"),
             Ty::Bool => func.emit("ref.cast (ref i31)\ni31.get_s"),
             Ty::Opt => func.emit("call $opt_take"),
+            Ty::Int => func.emit("call $opt_int"),
             Ty::Str if self.lost_strings() => func.emit("call $any_text"),
             Ty::Str => func.emit("ref.cast (ref $S)"),
             Ty::Union(_) | Ty::Any => {}

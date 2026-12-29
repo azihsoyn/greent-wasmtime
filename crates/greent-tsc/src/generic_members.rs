@@ -675,7 +675,12 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if let (ast::Expr::Ident(i), Some(Ty::Fn(f))) = (e, hint) {
+        // Also for an `f?: (x: A) => B`.
+        let one = match hint {
+            Some(Ty::Union(_)) if !self.in_javascript && e.is_ident() => hint.map(|h| self.non_nullish(h)),
+            h => h,
+        };
+        if let (ast::Expr::Ident(i), Some(Ty::Fn(f))) = (e, one) {
             if self.is_generic(func, &i.sym) {
                 return self.generic_instance(func, i, f).map(Some);
             }

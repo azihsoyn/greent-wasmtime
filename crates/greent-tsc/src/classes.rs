@@ -149,6 +149,8 @@ impl<'a> Compiler<'a> {
         // `Json[]` made of a `Json`, which has the member `unknown[]` for it.
         let elem = match elem {
             Ty::Union(u) if self.any_classes.0 > 1 && self.members(u).iter().any(|m| matches!(m, Ty::Arr(k) if self.is_unknown(self.elem(*k)))) => self.unknown(),
+            // An `any[]` goes where a `Box<any>[]` is, and the other way round.
+            Ty::Obj(c) if self.is_erased(c) => self.unknown(),
             // `R[]` of a function that gives nothing.
             Ty::Void => Ty::Undef,
             t => t,
@@ -344,6 +346,15 @@ impl<'a> Compiler<'a> {
                 }
                 self.used_early.borrow_mut().insert(x.sym.to_string());
                 self.err(*span, format!("the type of `{}` is not known here", x.sym))
+            }
+            // `typeof identity` of a generic function, in the last way to
+            // compile a program: one of values of any type.
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None }) if self.erases() && self.generics.contains_key(&*x.sym) => {
+                let f = self.generics[&*x.sym];
+                let written = f.return_type.as_ref().and_then(|ret| super::desugar::fn_type(f.params.iter().map(|p| &p.pat), &ret.type_ann, *span));
+                let Some(t) = written else { return self.err(*span, unsupported) };
+                let env = Self::type_param_names(&f.type_params).into_iter().map(|n| (n, self.unknown())).collect();
+                self.with_types(env, Default::default(), || self.ty(&t))
             }
             t => self.err(t.span(), unsupported),
         }
@@ -1249,6 +1260,47 @@ impl<'a> Compiler<'a> {
         if let (Some(_), ast::Expr::TsConstAssertion(a)) = (hint, super::strip(e)) {
             return self.expr_hint(func, &a.expr, hint);
         }
+        // `this.delay = null!;`, which says that nothing reads it again. There
+        // is no `null` among numbers: it is `NaN`, which compares as `null` does.
+        if let (Some(h), ast::Expr::TsNonNull(n), false) = (hint, super::strip(e), self.in_javascript) {
+            if matches!(super::strip(&n.expr), ast::Expr::Lit(ast::Lit::Null(_))) {
+                match h {
+                    Ty::Num | Ty::Int => {
+                        func.emit("f64.const nan");
+                        return Ok(Ty::Num);
+                    }
+                    Ty::Bool => {
+                        func.emit("i32.const 0");
+                        return Ok(h);
+                    }
+                    Ty::Str => {
+                        self.spec.null_strings = true;
+                        self.spec.null_casts = true;
+                        func.emit("ref.null none");
+                        return Ok(h);
+                    }
+                    // `T | undefined`, which has no `null` either
+                    Ty::Union(_) if !self.assignable(h, Ty::Null) && self.takes_undefined(h) => {
+                        func.emit("global.get $undef");
+                        return Ok(h);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `while ((x = xs.shift()!))` with an `any[]`: what is not there is
+        // `null`, as it is for an array of objects.
+        if let (Some(h @ (Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_))), ast::Expr::TsNonNull(n), false) = (hint, super::strip(e), self.in_javascript || func.name.starts_with("__")) {
+            if self.type_aside(func, &n.expr).is_ok_and(|t| self.is_unknown(t)) {
+                let got = self.expr(func, &n.expr)?;
+                let unknown = self.unknown();
+                self.coerce(func, e.span(), unknown, got)?;
+                let t = func.temp(unknown);
+                func.emit(&format!("local.tee {t}\nref.test (ref $Und)\nif (result eqref)\nref.null none\nelse\nlocal.get {t}\nend"));
+                self.take(func, h);
+                return Ok(h);
+            }
+        }
         // `(r.next(), { kind: "hr" })`
         if let (Some(_), ast::Expr::Seq(s), false) = (hint, super::strip(e), self.in_javascript) {
             let (last, rest) = s.exprs.split_last().expect("a sequence has expressions");
@@ -1438,6 +1490,23 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // `source.lift(function (this: S, x: T) { ... })` for a `lift(o: { call(s:
+        // S, x: T): R })`
+        if let (ast::Expr::Arrow(_) | ast::Expr::Fn(_), Some(h), false) = (super::strip(e), hint, self.in_javascript) {
+            let members = match h {
+                Ty::Union(u) if !self.is_unknown(h) => self.members(u),
+                h => vec![h],
+            };
+            let of = |t: &Ty| match t {
+                Ty::Obj(c) if self.classes[*c].object.is_some() => matches!(&self.classes[*c].fields[..], [(n, Ty::Fn(_))] if n == "call").then_some(*t),
+                _ => None,
+            };
+            if let (Some(want), false) = (members.iter().find_map(of), members.iter().any(|t| matches!(t, Ty::Fn(_)))) {
+                if let Some(made) = super::uncurried::as_call(e) {
+                    return self.expr_hint(func, &made, Some(want));
+                }
+            }
+        }
         match super::strip(e) {
             ast::Expr::Cond(c) => return self.conditional(func, c, hint),
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => {
@@ -1466,6 +1535,8 @@ impl<'a> Compiler<'a> {
                 let fits = |m: &Ty| match super::strip(e) {
                     ast::Expr::Arrow(_) | ast::Expr::Fn(_) => matches!(m, Ty::Fn(_)),
                     ast::Expr::Member(b) if super::desugar::names_built_in(b) => matches!(m, Ty::Fn(_)),
+                    // `identity` for an `((x: A) => B) | undefined`
+                    ast::Expr::Ident(i) if !self.in_javascript && self.is_generic(func, &i.sym) => matches!(m, Ty::Fn(_)),
                     ast::Expr::Array(a) => matches!(m, Ty::Arr(_)) || matches!(m, Ty::Obj(c) if self.is_tuple(*c) && self.fits_tuple(a, *c)),
                     ast::Expr::Object(o) => matches!(m, Ty::Obj(c) if self.literal_fits(o, *c)) || self.record_value(*m).is_some(),
                     ast::Expr::New(n) => matches!((m, &*n.callee), (Ty::Obj(c), ast::Expr::Ident(i))
@@ -2075,6 +2146,10 @@ impl<'a> Compiler<'a> {
 
     /// Whether a field of type `old` is read as a `new` in a class that says so.
     fn narrows(&self, old: Ty, new: Ty) -> bool {
+        // `scheduler: VirtualScheduler` for the parent's `scheduler: Scheduler`
+        if let (Ty::Obj(o), Ty::Obj(n)) = (old, new) {
+            return !self.in_javascript && o != n && self.classes[o].object.is_none() && self.classes[n].object.is_none() && self.wasm_class(o) != self.wasm_class(n) && self.subclass(n, o);
+        }
         let Ty::Union(u) = old else { return false };
         !self.in_javascript && !self.is_unknown(old) && self.members(u).contains(&new) && !matches!(new, Ty::Undef | Ty::Null)
     }
@@ -2083,7 +2158,7 @@ impl<'a> Compiler<'a> {
     /// which `got` is on the stack.
     fn narrower_field(&mut self, func: &mut Func, m: &ast::MemberExpr, got: Ty) -> Option<Ty> {
         let ast::MemberProp::Ident(p) = &m.prop else { return None };
-        if !matches!(got, Ty::Union(_)) || !self.classes.iter().any(|c| c.narrower.contains_key(&*p.sym)) {
+        if !matches!(got, Ty::Union(_) | Ty::Obj(_)) || !self.classes.iter().any(|c| c.narrower.contains_key(&*p.sym)) {
             return None;
         }
         let Ok(Ty::Obj(c)) = self.type_aside(func, &m.obj) else { return None };
@@ -2238,6 +2313,10 @@ impl<'a> Compiler<'a> {
             }
             if !self.in_javascript && self.classes[c].methods.contains_key(&name) {
                 return self.method_as_value(func, m.span, c, &name);
+            }
+            // `it.return`, with `it` on the stack
+            if self.iterator_end(c, m).is_some() {
+                return self.accessor(func, m.span, obj, "__ends", Vec::new());
             }
             // What a type parameter stands for may lack an optional field of
             // the type that the parameter extends.
@@ -2754,6 +2833,9 @@ local.set $x
             let Ty::Fn(f) = ty else { return self.err(m.span, format!("{} cannot be called", self.tn(ty))) };
             return self.call_closure(func, c.span, f, "", &c.args);
         };
+        if let Some(ty) = self.method_of_cast(func, c, m)? {
+            return Ok(ty);
+        }
         if let Some(ty) = self.loop_char_code(func, c, m, p)? {
             return Ok(ty);
         }
@@ -2792,6 +2874,11 @@ local.set $x
         let named;
         let mut p = p;
         if let Ty::Obj(cid) = obj {
+            if let Some(end) = self.iterator_end(cid, m) {
+                func.code.truncate(start);
+                let callee = ast::Expr::TsNonNull(ast::TsNonNullExpr { span: m.span, expr: Box::new(end) });
+                return self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(callee)), ..c.clone() });
+            }
             if let Some(name) = self.member_called(func, c, cid, &p.sym, p.span)? {
                 named = ast::IdentName::new(name.into(), p.span);
                 p = &named;
@@ -3128,6 +3215,15 @@ local.set $x
         out.push_str("\n(local $id i32)\nlocal.get $this\n");
         let _ = writeln!(out, "struct.get $C_{cn} 0{}\nlocal.set $id", self.class_number());
         let impls = self.impls(c, name);
+        // `next(v: number)` for a `next(v: any)`: `v` is any number.
+        for (d, _) in &impls {
+            let Some((own, _)) = self.classes[*d].methods.get(name).cloned() else { continue };
+            let loose: Vec<usize> = own.params.iter().zip(&sig.params).enumerate().filter(|(_, (t, got))| super::leaves_int(**t, **got) && self.is_unknown(**got)).map(|p| p.0).collect();
+            for i in loose {
+                let root = self.classes[self.method_root(*d, name)].name.clone();
+                self.spec.num_params.insert((format!("{root}.{name}"), i));
+            }
+        }
         let call = |d: usize| {
             let own = self.classes[d].methods.get(name).map_or(sig.clone(), |m| m.0.clone());
             let mut s = String::from("local.get $this\n");

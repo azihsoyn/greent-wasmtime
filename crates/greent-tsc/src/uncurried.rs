@@ -89,6 +89,40 @@ impl VisitMut for Itself {
     fn visit_mut_class(&mut self, _: &mut ast::Class) {}
 }
 
+/// `{ call: (self, x) => ... }` for the function `e`, which is written where
+/// an object with only a method `call` is expected. That of a function takes
+/// its `this` first.
+pub(super) fn as_call(e: &ast::Expr) -> Option<ast::Expr> {
+    let span = e.span();
+    let f = match strip(e) {
+        ast::Expr::Arrow(a) if a.type_params.is_none() => {
+            let mut a = a.clone();
+            a.params.insert(0, param("%unused", None, span));
+            ast::Expr::Arrow(a)
+        }
+        ast::Expr::Fn(f) if f.ident.is_none() && f.function.type_params.is_none() && !f.function.is_generator => {
+            let mut f = f.function.clone();
+            let own = |p: &ast::Param| matches!(&p.pat, ast::Pat::Ident(b) if matches!(&*b.id.sym, "this" | "%this"));
+            match f.params.first_mut().filter(|p| own(p)) {
+                Some(ast::Param { pat: ast::Pat::Ident(b), .. }) => b.id.sym = SELF.into(),
+                _ => match f.this_param.take() {
+                    Some(t) => f.params.insert(0, ast::Param { span, decorators: Vec::new(), pat: param(SELF, t.type_ann.clone(), span) }),
+                    None => f.params.insert(0, ast::Param { span, decorators: Vec::new(), pat: param(SELF, None, span) }),
+                },
+            }
+            f.body.visit_mut_with(&mut Itself);
+            // `this` can have this name already.
+            let own = super::captures::constant("%this", ident(SELF, span), span);
+            f.body.iter_mut().for_each(|b| b.stmts.insert(0, own.clone()));
+            ast::Expr::Fn(ast::FnExpr { ident: None, function: f })
+        }
+        _ => return None,
+    };
+    let key = ast::PropName::Ident(ast::IdentName::new("call".into(), span));
+    let prop = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(f) });
+    Some(ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(prop))] }))
+}
+
 struct Uncurried {
     classes: HashMap<String, ast::Class>,
     /// What the statement at the top that is being visited declares.
@@ -179,7 +213,81 @@ impl VisitMut for Uncurried {
     }
 }
 
+/// `f.bind(x)` for `bind.call(f, x)`, where `const bind =
+/// Function.prototype.bind` is used for nothing else.
+#[derive(Default)]
+struct Held {
+    of: HashMap<String, String>,
+    /// How often each is named, and how often as `bind.call(f, x)`.
+    all: HashMap<String, usize>,
+    calls: HashMap<String, usize>,
+}
+
+fn held(d: &ast::VarDeclarator) -> Option<(String, String)> {
+    let (proto, name) = member(d.init.as_deref()?, None)?;
+    let (function, _) = member(proto, Some("prototype"))?;
+    let known = named(function) == Some("Function") && matches!(name, "bind" | "call" | "apply");
+    known.then(|| Some((d.name.as_ident()?.id.sym.to_string(), name.to_string())))?
+}
+
+impl Held {
+    /// `bind` in `bind.call(f, ...)`.
+    fn called<'e>(&self, c: &'e ast::CallExpr) -> Option<&'e str> {
+        let ast::Callee::Expr(f) = &c.callee else { return None };
+        let (of, _) = member(f, Some("call"))?;
+        let ast::Expr::Ident(i) = strip(of) else { return None };
+        (self.of.contains_key(&*i.sym) && c.args.first().is_some_and(|a| a.spread.is_none())).then_some(&*i.sym)
+    }
+}
+
+impl Visit for Held {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        *self.all.entry(i.sym.to_string()).or_default() += 1;
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let Some(name) = self.called(c) {
+            *self.calls.entry(name.to_string()).or_default() += 1;
+        }
+        c.visit_children_with(self);
+    }
+}
+
+impl VisitMut for Held {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let Some(name) = self.called(c).map(|n| self.of[n].clone()) else { return };
+        let f = c.args.remove(0).expr;
+        let span = c.span;
+        c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: f, prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) })));
+    }
+}
+
+fn plain(m: &mut ast::Module) {
+    fn consts(i: &ast::ModuleItem) -> Option<&ast::VarDecl> {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.kind == ast::VarDeclKind::Const => Some(v),
+            _ => None,
+        }
+    }
+    let mut found = Held { of: m.body.iter().filter_map(consts).flat_map(|v| &v.decls).filter_map(held).collect(), ..Default::default() };
+    if found.of.is_empty() {
+        return;
+    }
+    m.visit_with(&mut found);
+    // Once where it is declared.
+    let (all, calls) = (std::mem::take(&mut found.all), std::mem::take(&mut found.calls));
+    found.of.retain(|n, _| all.get(n) == Some(&(calls.get(n).copied().unwrap_or(0) + 1)));
+    m.visit_mut_with(&mut found);
+    for i in &mut m.body {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i {
+            v.decls.retain(|d| !held(d).is_some_and(|(n, _)| found.of.contains_key(&n)));
+        }
+    }
+    m.body.retain(|i| !consts(i).is_some_and(|v| v.decls.is_empty()));
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    plain(m);
     /// Whether something is `x.bind`.
     struct Binds(bool);
     impl Visit for Binds {

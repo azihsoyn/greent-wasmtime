@@ -41,6 +41,7 @@ mod auto_or;
 mod bigint;
 mod bits;
 mod bundles;
+mod browser;
 mod by_name;
 mod around_types;
 mod captures;
@@ -56,6 +57,7 @@ mod counters;
 mod cycles;
 mod ctors;
 mod desugar;
+mod error_classes;
 mod exports;
 mod factories;
 mod accessors;
@@ -91,6 +93,7 @@ mod hoist;
 mod library;
 mod lists;
 mod merged;
+mod method_slots;
 mod mixins;
 mod long_lists;
 mod modules;
@@ -289,9 +292,7 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
         Ok(out) => return Ok(out),
         Err(e) => joined.own_names(e),
     };
-    if !any.get() && !recursive {
-        return Err(e);
-    }
+    let any_or_recursive = any.get() || recursive;
     // Types that TypeScript takes as one can differ here. The second time some
     // of them are `any` (`or_any`) and `unknown` (`cycles.rs`).
     cycles::everywhere(true);
@@ -299,8 +300,10 @@ pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<S
     cycles::everywhere(false);
     let Ok(joined) = joined else { return Err(e) };
     let again = |how: u8| compile_module(&cm, &joined.module, &joined.needs, (how, &any));
-    // The third time also the arrays that are made of a `Json` (`array`).
-    again(1).or_else(|_| if recursive { again(2) } else { Err(String::new()) }).map_err(|_| e)
+    // The third time also the arrays that are made of a `Json` (`array`), and
+    // the last time a generic class is one class, whatever it is of (`erased`).
+    let first = if any_or_recursive { again(1) } else { Err(String::new()) };
+    first.or_else(|_| if recursive { again(2) } else { Err(String::new()) }).or_else(|_| again(generics::ERASED)).map_err(|_| e)
 }
 
 fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, any_classes: (u8, &Cell<bool>)) -> R<String> {
@@ -1814,6 +1817,7 @@ impl<'a> Compiler<'a> {
                 (ast::Pat::Ident(b), Some(t)) => match self.ty(&t.type_ann)? {
                     t @ Ty::Arr(_) => Ok((b.id.sym.to_string(), Some(t))),
                     t @ Ty::Obj(c) if self.is_tuple(c) => Ok((b.id.sym.to_string(), Some(t))),
+                    t if self.erases() && self.is_unknown(t) => Ok((b.id.sym.to_string(), Some(self.array(t)))),
                     _ => self.err(r.span, "a rest parameter must be an array"),
                 },
                 (ast::Pat::Ident(b), None) => Ok((b.id.sym.to_string(), None)),
@@ -3740,6 +3744,11 @@ impl<'a> Compiler<'a> {
                     // `Object.entries(o) as [string, any][]`
                     if want != got && !self.assignable(want, got) && !self.same_fields(self.elem(w), self.elem(g)) {
                         got = self.fresh_as(func, &a.expr, true, want, got)?;
+                        // `args as T[]` of a rest parameter that is not used again.
+                        if want != got && matches!(self.elem(g), Ty::Union(_)) && self.last_casts.contains(&a.span.lo.0) && !self.in_javascript && !func.name.starts_with("__") {
+                            self.library_call_as(func, a.span, "__array_filterAs", got, Vec::new(), self.elem(w))?;
+                            return Ok(want);
+                        }
                     }
                 }
                 // `Object.fromEntries(all) as Record<string, number>`: nothing
@@ -3955,8 +3964,13 @@ impl<'a> Compiler<'a> {
         let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);
         // Two functions of different types, of which one can stand for the other.
         if let (Ty::Fn(_), Ty::Fn(_), true) = (cons_ty, alt_ty, cons_ty != alt_ty && !self.loose_arrays(func)) {
-            let fits = |want: Ty| self.assignable(want, cons_ty) && self.assignable(want, alt_ty);
-            if let Some(want) = hint.filter(|h| matches!(h, Ty::Fn(_))).into_iter().chain([alt_ty, cons_ty]).find(|t| fits(*t)) {
+            // One that gives anything can be taken for one that gives a number,
+            // but here that would say that it does.
+            let gives = |t: Ty| if let Ty::Fn(f) = t { self.sig_of(f).ret } else { Ty::Void };
+            let loose = |want: Ty, got: Ty| self.is_unknown(gives(got)) && !self.is_unknown(gives(want)) && gives(want) != Ty::Void;
+            let fits = |want: Ty| [cons_ty, alt_ty].into_iter().all(|got| self.assignable(want, got) && (hint == Some(want) || !loose(want, got)));
+            let wanted = hint.map(|h| if let Ty::Union(_) = h { self.non_nullish(h) } else { h });
+            if let Some(want) = wanted.filter(|h| matches!(h, Ty::Fn(_))).into_iter().chain([alt_ty, cons_ty]).find(|t| fits(*t)) {
                 cons.push_str(&self.convert(cons_ty, want));
                 alt.push_str(&self.convert(alt_ty, want));
                 (cons_ty, alt_ty) = (want, want);
@@ -4152,6 +4166,15 @@ impl<'a> Compiler<'a> {
                 let fit = self.union_of(fit);
                 self.from_union(func, fit);
                 self.coerce(func, span, want, fit)?;
+                Ok(want)
+            }
+            // `this as Next<T> | Failed` of a class with a `kind: "N" | "E"`
+            (Ty::Union(u), Ty::Obj(g)) if !self.in_javascript && !self.is_unknown(want) && self.members(u).iter().any(|m| matches!(m, Ty::Obj(_))) && self.members(u).iter().all(|m| m.nullish() || matches!(m, Ty::Obj(w) if self.all_but_literals(*w, g))) => {
+                self.members(u).into_iter().filter(|m| !m.nullish()).for_each(|m| self.flow(m, got));
+                Ok(want)
+            }
+            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && self.all_but_literals(w, g) => {
+                self.flow(want, got);
                 Ok(want)
             }
             // `out as User` of a `Partial<User>`.
@@ -5995,9 +6018,9 @@ mod tests {
         let class = "class Box<T> { v: T; constructor(v: T) { this.v = v; } }\n";
         fails(&format!("{class}let b: Box = new Box(1);"), "`Box` takes 1 type argument");
         fails(&format!("{class}let b = new Box<number, string>(1);"), "`Box` takes 1 type argument");
-        fails(&format!("{class}let b = new Box(null);"), "cannot infer `T` of `Box`");
-        fails(&format!("{class}let b: Box<string> = new Box(1);"), "expected string, found number");
-        fails(&format!("{class}let b: Box<string> = new Box<number>(1);"), "expected Box<string>, found Box<number>");
+        // These compile with one class for every `Box`.
+        ok(&format!("{class}let b = new Box(null);"));
+        ok(&format!("{class}let b: Box<string> = new Box<number>(1);"));
         fails(&format!("{class}let b = new Box(1); console.log(b.w);"), "`Box<number>` has no field `w`");
         fails("class A { x: number = 0; }\nlet a = new A<number>();", "`A` takes no type arguments");
         // As nothing can say what `T` is, it is `unknown`.

@@ -839,7 +839,10 @@ impl<'a> Compiler<'a> {
                 (None, Some(p)) if self.record_value(Ty::Obj(c)).is_some() => fields.push((c, p, None)),
                 (None, Some(p)) => match self.field(c, p) {
                     Some(f) => fields.push((c, p, Some(f))),
-                    None if name.starts_with("get.") && self.classes[c].methods.contains_key(p) => values.push((c, p)),
+                    // Also a generic one, for values of any type.
+                    None if name.starts_with("get.") && (self.classes[c].methods.contains_key(p) || self.classes[c].generic_methods.contains_key(p)) => {
+                        values.extend(self.method_of_any(c, p)?.map(|m| (c, m)));
+                    }
                     None if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => accessors.push((c, p)),
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
@@ -995,7 +998,7 @@ impl<'a> Compiler<'a> {
             }
             for (c, p) in values {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
-                let ty = self.method_value(&mut func, DUMMY_SP, c, p)?;
+                let ty = self.method_value(&mut func, DUMMY_SP, c, &p)?;
                 self.piece_return(&mut func, ty)?;
                 func.emit("end");
             }

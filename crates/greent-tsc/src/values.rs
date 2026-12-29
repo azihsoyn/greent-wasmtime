@@ -487,7 +487,7 @@ impl<'a> Compiler<'a> {
                         // `it.return?.()` of any iterator: a generator ends.
                         if let (Some(Ty::Obj(i)), ast::MemberProp::Ident(p), true) = (ty, &mut m.prop, c.args.is_empty()) {
                             let has = |n: &str| self.classes[i].methods.contains_key(n);
-                            if &*p.sym == "return" && !has("return") && has("__close") {
+                            if &*p.sym == "return" && !has("return") && has("__close") && self.in_javascript {
                                 p.sym = "__close".into();
                             }
                         }

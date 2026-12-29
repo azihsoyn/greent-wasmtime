@@ -28,6 +28,13 @@ const FUNCS: &str = r#"
 (func $opt_take (param $v eqref) (result f64)
   (if (ref.test (ref $Und) (local.get $v)) (then (return (f64.const nan:0x8000000000001))))
   (call $opt_of (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
+;; For a parameter that was only given int32s: others, and -0, trap.
+(func $opt_int (param $v eqref) (result i32)
+  (local $x f64) (local $i i32)
+  (local.set $x (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v))))
+  (local.set $i (i32.trunc_sat_f64_s (local.get $x)))
+  (if (i64.ne (i64.reinterpret_f64 (f64.convert_i32_s (local.get $i))) (i64.reinterpret_f64 (local.get $x))) (then (unreachable)))
+  (local.get $i))
 (func $opt_is (param $v eqref) (result i32)
   (i32.or (ref.test (ref $Num) (local.get $v)) (ref.test (ref $Und) (local.get $v))))
 (func $opt_same (param $a f64) (param $b f64) (result i32)
@@ -225,7 +232,12 @@ impl Compiler<'_> {
     /// end adds an element.
     pub(super) fn element_store(&mut self, func: &mut Func, k: usize, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let ast::MemberProp::Computed(c) = &m.prop else { return Ok(None) };
-        if !self.element_is_number(func, &c.expr)? {
+        // `xs[v.id]` with an `any`: the number that it has to be.
+        let any = !self.loose_arrays(func) && !self.is_int32(func, &c.expr) && {
+            let t = self.type_aside(func, &c.expr)?;
+            self.is_unknown(t)
+        };
+        if !any && !self.element_is_number(func, &c.expr)? {
             return Ok(None);
         }
         let (span, elem, array) = (m.span, self.elem(k), Ty::Arr(k));
@@ -244,7 +256,15 @@ impl Compiler<'_> {
         let a = func.temp(array);
         func.emit(&format!("local.tee {a}"));
         self.bind_local(func, &o, array);
-        let (at, key) = self.element_index(func, &c.expr)?.expect("it is a number");
+        let (at, key) = if any {
+            let got = self.expr(func, &c.expr)?;
+            self.to_number(func, c.expr.span(), got)?;
+            let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
+            func.emit(&format!("local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.ne\nif\nunreachable\nend"));
+            (i, String::new())
+        } else {
+            self.element_index(func, &c.expr)?.expect("it is a number")
+        };
         let value = match op {
             None => right.clone(),
             Some(op) => {
