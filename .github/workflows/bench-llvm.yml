@@ -58,11 +58,15 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd greent
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git apply ../exp/serve-aging.patch
           T="$RUNNER_TEMP"
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
+          git apply ../exp/serve-max-wait.patch
+          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
+          cp "$T/lto/release/greent" "$T/b-new"
+          git apply -R ../exp/serve-max-wait.patch
+          cmp "$T/b-main" "$T/b-new" && exit 1
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
@@ -86,9 +90,8 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          A="env GREENT_X_AGE_MS"
-          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "e8=env GREENT_X_EVEN_MS=8 $T/b-main serve" "a20=$A=20 $T/b-main serve" "a50=$A=50 $T/b-main serve" "a100=$A=100 $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
-          LOADS="four sixteen busy mixed crowd after500" ROUNDS=5 python3 exp/mem/serve.py "$T/spin.wasm" "again=$T/b-main serve" "main=$T/b-main serve" "e8=env GREENT_X_EVEN_MS=8 $T/b-main serve" "a20=$A=20 $T/b-main serve" "a50=$A=50 $T/b-main serve" "a100=$A=100 $T/b-main serve" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
+          LOADS="four sixteen busy mixed crowd after500" ROUNDS=9 python3 exp/mem/serve.py "$T/spin.wasm" "again=$T/b-main serve" "main=$T/b-main serve" "new=$T/b-new serve" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
