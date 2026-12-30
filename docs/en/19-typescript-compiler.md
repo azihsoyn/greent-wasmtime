@@ -128,6 +128,15 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - Functions and methods of the language that take numbers convert a value of unknown type by JavaScript's rules (`xs.slice("1", undefined)`). Before, the program stopped there
 - A script without `module.exports` that a function requires runs once, when the program first gets there
 - What picks the class to extend at run time (@babel/parser), and what changes `fs` itself (graceful-fs, and fs-extra and exceljs, which use it), does not suit compiling ahead of time and is left to QuickJS
+- What was wrong without an error is now looked for with test262, the conformance tests of JavaScript: a fixed sample of up to 20 tests from each area, without `eval`, sloppy mode and Temporal, and only those that Node passes. On 2026-12-30, before the points below, about 45% passed, 39% were refused with an error, and 15% gave a wrong result. Passing all of it is not a goal
+- `x; let x = 1` in JavaScript throws a `ReferenceError` where the use comes before the declaration in the same function (`early.rs`). A closure that runs too early still reads `undefined`
+- The parameters of a generator are filled in and taken apart by the call itself, and not by the first `next()`. `const {} = null` and `const { ...r } = null` throw, and `const [] = x` takes nothing from `x`
+- `x.a ||= v`, `&&=` and `??=` call a setter only if there is something to store. Private getters and setters work with all assignment operators in JavaScript; before, they gave `NaN` or `undefined`
+- `new F()` for a function that only has statements without `this` makes an instance of `F`; before, it gave `undefined`. `Object.create(null)` in JavaScript never has `constructor` or `toString`
+- The two functions given to `then` can give values of different types. Before, the program could stop there
+- Functions that fill the prototype they are given (`define(Rgb, rgb, extend(Color, { ... }))`) are put in the place of their calls (`proto_helpers.rs`), if they are in the same file
+- `Math.pow` has a second table for its last step, so it gives the same digits as Node for all but 13 of 7,016 usual pairs; before, 661 differed. It is also faster (130 to 94 ms for 5 million calls; Node 27 ms)
+- `createRequire(import.meta.url)` with known names becomes imports (`create_require.rs`). `fs.Stats` has its dates, and `node:fs` has `promises` as an import
 - Questions whether `globalThis` has a `Buffer`, a `URL` and the like (`"Buffer" in globalThis`, `const { Buffer: B } = globalThis`) are answered by the compiler (`given_globals.rs`). `idle.rs` removes branches that such answers rule out, and the fixed forms that esbuild and Babel write
 - `x.constructor` of a class that the program does not name is a function, the same one for all of that class. `name` and `===` work, and a call is a `TypeError` (`__nativeClass`)
 - `f.length`, and whether a function takes a `this`, are kept by the names after those of each file were made unique, so several files can have functions with the same name

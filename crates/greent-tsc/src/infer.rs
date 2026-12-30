@@ -180,9 +180,14 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 /// `grown` are classes with a table that `grown.rs` does not find itself.
-pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>, onto: &[(String, String)]) -> Infer {
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, bare: &HashSet<u32>, grown: &HashSet<String>, onto: &[(String, String)]) -> Infer {
     let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files, grown).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
+    // `Object.create(null)`: only a dictionary can tell that it has no
+    // prototype.
+    for c in bare.iter().filter_map(|at| i.shape_at.get(at).copied()).collect::<Vec<_>>() {
+        i.dictionary(c);
+    }
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
         let foreign = !i.class_named.contains_key(&p);
@@ -2470,6 +2475,15 @@ impl Visit for Collect<'_> {
                         (_, ast::MethodKind::Setter) => &mut k.setters,
                     };
                     to.insert(name, m.function.span.lo.0);
+                }
+                ast::ClassMember::PrivateMethod(m) if !m.is_static => {
+                    m.function.body.iter().for_each(|b| b.visit_with(&mut stored));
+                    let to = match m.kind {
+                        ast::MethodKind::Method => continue,
+                        ast::MethodKind::Getter => &mut k.getters,
+                        ast::MethodKind::Setter => &mut k.setters,
+                    };
+                    to.insert(format!("#{}", m.key.name), m.function.span.lo.0);
                 }
                 ast::ClassMember::ClassProp(p) if !p.is_static => {
                     let Some(name) = member_name(&p.key) else { continue };

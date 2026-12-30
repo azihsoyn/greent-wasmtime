@@ -1768,11 +1768,24 @@ fn js_forms_8_match_node() {
     run_file("js-forms-8", "js");
 }
 
+/// Names used before their declarations, parameters of generators, `||=` of
+/// accessors, prototypes filled by functions, and `constructor` in patterns.
+#[test]
+fn js_forms_9_match_node() {
+    run_file("js-forms-9", "js");
+}
+
+#[test]
+fn js_forms_10_match_node() {
+    run_file("js-forms-10", "js");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
     run_file("js-modules-2", "mjs");
     run_file("js-modules-3", "mjs");
+    run_file("js-modules-4", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2176,7 +2189,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=386 {
+    for i in 1..=387 {
         run(&format!("ts-flow-{i}"));
     }
 }

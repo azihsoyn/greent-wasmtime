@@ -630,6 +630,15 @@ fn call(f: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
 }
 
 impl VisitMut for Values {
+    /// `({ constructor }) => ...`
+    fn visit_mut_object_pat(&mut self, p: &mut ast::ObjectPat) {
+        self.constructor |= p.props.iter().any(|p| match p {
+            ast::ObjectPatProp::Assign(a) => &*a.key.id.sym == "constructor",
+            ast::ObjectPatProp::KeyValue(kv) => super::objects::prop_name(&kv.key).as_deref() == Some("constructor"),
+            ast::ObjectPatProp::Rest(_) => false,
+        });
+        p.visit_mut_children_with(self);
+    }
     /// Its key is an expression, but not a value.
     fn visit_mut_ts_property_signature(&mut self, _: &mut ast::TsPropertySignature) {}
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
@@ -980,7 +989,9 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     };
     let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Array", "Array.isArray(x)");
     let mut last: String = KNOWN[6..].iter().map(|k| known(k, &format!("x instanceof {k}"))).collect();
-    last += &known("Error", "x instanceof Error");
+    // One of the language that the program does not name is not `Error`.
+    let others = "[\"TypeError\", \"RangeError\", \"SyntaxError\", \"ReferenceError\", \"URIError\", \"EvalError\", \"AggregateError\", \"DOMException\"]";
+    last += &known("Error", &format!("x instanceof Error && !{others}.includes(__className(x))"));
     last += &(known("Function", "typeof x === \"function\"") + &known("Object", "__isPlain(x)"));
     let of = if values.constructor { first + &of + &last } else { String::new() };
     let _ = writeln!(text, "function __classOf(x: any): any {{ {of} return undefined; }}");

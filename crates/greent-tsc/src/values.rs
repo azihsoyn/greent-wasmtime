@@ -39,6 +39,10 @@ pub(super) fn nullish_test(b: &ast::BinExpr) -> Option<(&ast::Expr, bool, bool, 
     None
 }
 
+pub(super) fn is_logical(op: ast::BinaryOp) -> bool {
+    matches!(op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing)
+}
+
 impl<'a> Compiler<'a> {
     /// Whether leaving out a value of type `ty` makes it `undefined`.
     pub(super) fn takes_undefined(&self, ty: Ty) -> bool {
@@ -370,6 +374,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = self.any_assign(func, a.span, &m, Some(op), &a.right, keep)? {
                 return Ok(ty);
             }
+            if let Some(ty) = self.set_accessor(func, a.span, &m, Some(op), &a.right, keep)? {
+                return Ok(ty);
+            }
         }
         // `x ??= [] as any`: the type of `x` says what the array is.
         let right = match strip(&a.right) {
@@ -380,6 +387,20 @@ impl<'a> Compiler<'a> {
             _ => &a.right,
         };
         self.assign_op(func, a.span, &super::assign_target(a), op, right, keep)
+    }
+
+    /// `target ||= right` and the others, as `target || (target = right)`:
+    /// a setter is not called if there is nothing to store.
+    pub(super) fn logical_store(&mut self, func: &mut Func, span: Span, target: &ast::MemberExpr, op: ast::BinaryOp, right: &ast::Expr, keep: bool) -> R<Ty> {
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(target.clone()));
+        let store = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(right.clone()) });
+        let all = ast::BinExpr { span, op, left: Box::new(ast::Expr::Member(target.clone())), right: Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(store) })) };
+        let ty = self.expr(func, &ast::Expr::Bin(all))?;
+        if keep || ty == Ty::Void {
+            return Ok(ty);
+        }
+        func.emit("drop");
+        Ok(Ty::Void)
     }
 
     /// `target op= right`, as `target = target op right`.

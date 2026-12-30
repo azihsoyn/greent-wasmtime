@@ -1,0 +1,10 @@
+data [ 1, 2, 3 ] true function function
+string undefined
+true TypeError
+true true true true
+[ 6, 8 ] [ 15, 17 ]
+1
+2
+sync TypeError
+1
+then undefined

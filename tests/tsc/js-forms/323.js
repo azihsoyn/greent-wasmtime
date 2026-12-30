@@ -1,0 +1,1 @@
+const e = (x) => x.constructor; class My extends Error {} console.log(e(new TypeError("a")) === TypeError, e(new Error("a")) === Error, e(new My("x")) === My, e(new RangeError("a")) === Error, e([]) === Array, e({}) === Object, e(new Map()) === Map, e("") === String, e(1) === Number, e(/a/) === RegExp, e(() => 1) === Function);

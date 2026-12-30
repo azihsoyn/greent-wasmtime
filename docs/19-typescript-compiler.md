@@ -128,6 +128,15 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 数値を取る組み込みの関数やメソッドに、型の分からない値を渡すと、JavaScript と同じ規則で数値に変える（`xs.slice("1", undefined)`）。以前は実行時に止まっていた
 - `module.exports` のないスクリプトを関数の中で `require` すると、最初にそこを通ったときに 1 度だけ実行する
 - 実行時に継承元のクラスを選ぶもの（@babel/parser）と、`fs` そのものを書き換えるもの（graceful-fs と、それを使う fs-extra・exceljs）は、事前コンパイルに向かないので、QuickJS に任せる
+- エラーなしに結果が違う所は、JavaScript の適合テスト test262 で探すようにした。分野ごとに最大 20 個の決まったテストを使う。`eval`・非 strict モード・Temporal は除き、Node が通るものだけを数える。2026-12-30 の時点（下の項目より前）で、約 45% が合格、39% はエラーで断り、15% は結果が違った。全部を通すことは目標にしない
+- JavaScript の `x; let x = 1` は、同じ関数の中で宣言より前に使っていれば `ReferenceError` を投げる（`early.rs`）。早く動きすぎたクロージャは、まだ `undefined` を読む
+- ジェネレーターの引数は、最初の `next()` ではなく、呼び出しのときに既定値を入れて分解する。`const {} = null` と `const { ...r } = null` は投げ、`const [] = x` は `x` から何も取り出さない
+- `x.a ||= v`・`&&=`・`??=` は、入れるものがあるときだけ setter を呼ぶ。JavaScript の private な getter と setter は、どの代入演算子でも動く。前は `NaN` や `undefined` になった
+- `this` を使わず何も返さない関数の `new F()` は、`F` のインスタンスを作る。前は `undefined` になった。JavaScript の `Object.create(null)` は、`constructor` や `toString` を持たない
+- `then` に渡す 2 つの関数は、違う型の値を返してよい。前は、そこでプログラムが止まることがあった
+- 渡された prototype にメソッドを足す関数（`define(Rgb, rgb, extend(Color, { ... }))`）は、同じファイルにあれば、呼び出しの場所に展開する（`proto_helpers.rs`）
+- `Math.pow` の最後の段に 2 つ目の表を使う。よくある 7,016 組のうち、Node と桁が違うのは 661 組から 13 組に減った。速さも上がった（500 万回で 130 ms から 94 ms、Node は 27 ms）
+- 名前が決まっている `createRequire(import.meta.url)` は import になる（`create_require.rs`）。`fs.Stats` に日付が入り、`node:fs` から `promises` を import できる
 - `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
 - `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
 - `f.length` と、`this` を取るかどうかは、ファイルごとに名前を付け直したあとの名前で持つ。別のファイルに同じ名前の関数があってもよい

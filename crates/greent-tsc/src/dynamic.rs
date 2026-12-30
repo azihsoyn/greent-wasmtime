@@ -469,8 +469,12 @@ impl<'a> Compiler<'a> {
                 ast::MemberProp::Computed(_) => ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(key) }),
                 p => p.clone(),
             };
-            let target = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&o)), prop });
-            let ty = self.assign_op(func, span, &target, op, right, keep);
+            let target = ast::MemberExpr { span, obj: Box::new(ident(&o)), prop };
+            let ty = if super::values::is_logical(op) {
+                self.logical_store(func, span, &target, op, right, keep)
+            } else {
+                self.assign_op(func, span, &ast::Expr::Member(target), op, right, keep)
+            };
             func.scopes.pop();
             return ty.map(Some);
         }

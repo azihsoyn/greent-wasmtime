@@ -98,6 +98,9 @@ mod pairs;
 mod peeks;
 mod guards;
 mod heirs;
+mod early;
+mod inherited;
+mod create_require;
 mod held;
 mod hoist;
 mod library;
@@ -150,6 +153,7 @@ mod resume;
 mod primitives;
 mod promises;
 mod proto_values;
+mod proto_helpers;
 mod protos;
 mod prototypes;
 mod retyped;
@@ -3237,7 +3241,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `o.x = v`, or `o.x += v` with `op`, where `x` is a setter.
-    fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
+    pub(crate) fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
         let set = format!("set.{}", p.sym);
         if !(0..self.classes.len()).any(|c| self.has_accessor(c, &set)) {
@@ -3254,6 +3258,12 @@ impl<'a> Compiler<'a> {
         if let Some(op) = op {
             // `o` once, for the getter and the setter.
             self.bind_local(func, "%set", ty);
+            if values::is_logical(op) {
+                let target = ast::MemberExpr { obj: ident("%set"), ..m.clone() };
+                let ty = self.logical_store(func, span, &target, op, right, keep)?;
+                func.scopes.pop();
+                return Ok(Some(ty));
+            }
             self.expr(func, &ident("%set"))?;
             let left = Box::new(ast::Expr::Member(ast::MemberExpr { obj: ident("%set"), ..m.clone() }));
             value = ast::Expr::Bin(ast::BinExpr { span, op, left, right: Box::new(value) });

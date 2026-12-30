@@ -1,0 +1,1 @@
+function D() {} const t = (f) => { try { f(); console.log("none"); } catch (e) { console.log(e instanceof D, e instanceof TypeError); } }; t(() => { throw new D(); }); t(() => { const b = undefined; b[(() => { throw new D(); })()] *= 2; }); t(() => { const b = null; b.x = (() => { throw new D(); })(); });

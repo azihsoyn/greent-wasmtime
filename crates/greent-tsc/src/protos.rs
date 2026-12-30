@@ -210,6 +210,17 @@ impl Spread {
     fn members(&mut self, stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
         let own = nested::direct(stmts.iter());
         let functions: HashSet<String> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some(f.ident.sym.to_string()) } else { None }).collect();
+        // Those that take what their parameters say, and nothing else.
+        let fixed: HashMap<String, usize> = stmts
+            .iter()
+            .filter_map(|s| {
+                let ast::Stmt::Decl(ast::Decl::Fn(f)) = s else { return None };
+                let mut free = nested::Free::default();
+                f.function.visit_with(&mut free);
+                let plain = f.function.params.iter().all(|p| p.pat.is_ident()) && !free.names.contains("arguments");
+                plain.then(|| (f.ident.sym.to_string(), f.function.params.len()))
+            })
+            .collect();
         let mut reads = None;
         // The functions that are there already.
         let mut known: HashMap<(String, String), ast::Expr> = HashMap::new();
@@ -277,7 +288,8 @@ impl Spread {
                     out.extend(targets.iter().map(|t| getter(t, from.clone(), span)));
                     continue;
                 }
-                value = forward(from, span);
+                let count = from.as_ident().and_then(|i| fixed.get(&*i.sym)).copied();
+                value = count.map_or_else(|| forward(from.clone(), span), |n| forward_all(from.clone(), n, span));
             }
             for t in targets.iter().rev() {
                 if let (ast::Expr::Fn(_), Some((p, x))) = (&value, property(t)) {
@@ -653,6 +665,16 @@ fn forward(f: ast::Expr, span: Span) -> ast::Expr {
     let a = ast::Pat::Ident(ast::Ident::new_no_ctxt("a".into(), span).into());
     let rest = ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(a), type_ann: None });
     function(vec![ast::Param { span, decorators: Vec::new(), pat: rest }], ast::Expr::Call(call), span)
+}
+
+/// `function (a, b) { return f.call(this, a, b); }`
+fn forward_all(f: ast::Expr, count: usize, span: Span) -> ast::Expr {
+    let names: Vec<String> = (0..count).map(|i| format!("%a{i}")).collect();
+    let params = names.iter().map(|n| ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), span).into()) }).collect();
+    let args = std::iter::once(ast::Expr::This(ast::ThisExpr { span })).chain(names.iter().map(|n| ident(n, span)));
+    let args = args.map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
+    let call = ast::MemberExpr { span, obj: Box::new(f), prop: ast::MemberProp::Ident(ast::IdentName::new("call".into(), span)) };
+    function(params, ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(call))), args, ..Default::default() }), span)
 }
 
 fn function(params: Vec<ast::Param>, value: ast::Expr, span: Span) -> ast::Expr {

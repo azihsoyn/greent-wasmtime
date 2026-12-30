@@ -327,7 +327,11 @@ impl Rewrite {
     }
 
     /// The new body of a generator that gives a `ret`.
-    fn generator(&mut self, stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, waits: bool, span: Span) -> Vec<ast::Stmt> {
+    fn generator(&mut self, mut stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, waits: bool, span: Span) -> Vec<ast::Stmt> {
+        // The call itself fills in and takes apart what it was given.
+        let begins = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *BEGINS));
+        let mut before: Vec<_> = stmts.iter().position(begins).map(|at| stmts.drain(..=at).collect()).unwrap_or_default();
+        before.pop();
         let me = self.name("%g", span);
         let item = self.name(GUESS, span);
         let names: &[&str] = if waits {
@@ -345,9 +349,14 @@ impl Rewrite {
         let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits, direct: false };
         body.stmts(stmts, &mut out);
         out.push(body.done(span));
-        started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span)
+        before.extend(started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span));
+        before
     }
 }
+
+/// The statement before the body of a generator, after those that are about
+/// its parameters.
+pub(super) const BEGINS: &str = "%begins";
 
 /// `new class<types>()`, or a call of the function `class`.
 fn made(class: &str, types: Vec<Box<ast::TsType>>, span: Span) -> ast::Expr {

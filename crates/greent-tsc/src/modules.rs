@@ -640,6 +640,7 @@ impl Joiner<'_> {
         }
         let javascript = super::untyped::is_javascript(name);
         let has_bare = source.contains("Object.create(null)");
+        let source_requires = source.contains("createRequire") && !name.starts_with("node:");
         let text = (name != "library.ts" && !name.starts_with("node:") && source.contains("extends")).then(|| source.clone());
         let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
@@ -648,6 +649,10 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        if javascript {
+            // First, as it goes by the places of the names.
+            super::early::rewrite(&mut module);
+        }
         if let Some(text) = text {
             let mut again = || {
                 let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
@@ -668,6 +673,10 @@ impl Joiner<'_> {
             super::natives::rewrite(&mut module, &own);
             super::kinds::in_javascript(&mut module, &own);
             super::quoted::fields(&mut module);
+            super::inherited::rewrite(&mut module);
+        }
+        if source_requires {
+            super::create_require::rewrite(&mut module);
         }
         if !javascript {
             // `declare global { ... }` only says what is there.
@@ -767,6 +776,7 @@ impl Joiner<'_> {
                 super::globals::aliases_in(&mut module);
                 super::wrappers::rewrite(&mut module);
                 super::by_name::looked(&mut module);
+                super::proto_helpers::rewrite(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
                 module.visit_mut_with(&mut super::accessors::Accessors);
@@ -953,7 +963,11 @@ impl Joiner<'_> {
                         let from = match &s {
                             ast::ImportSpecifier::Named(n) => {
                                 let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
-                                if name == "strict" && matches!(&*d.src.value.to_string_lossy(), "assert" | "node:assert") {
+                                let spec = d.src.value.to_string_lossy();
+                                let all = spec.strip_prefix("node:").unwrap_or(&spec);
+                                if name == "promises" && self.files[from].built_in && all == "fs" {
+                                    From::Namespace(self.built_in(&format!("{all}/promises"))?.expect("in the list"))
+                                } else if name == "strict" && matches!(&*d.src.value.to_string_lossy(), "assert" | "node:assert") {
                                     From::Namespace(self.built_in("assert/strict")?.expect("in the list"))
                                 } else {
                                     From::Name(from, name)

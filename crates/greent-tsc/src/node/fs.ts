@@ -94,9 +94,19 @@ export class Stats {
     this.mtimeMs = __load64(BASE + 48) / 1000000;
     this.ctimeMs = __load64(BASE + 56) / 1000000;
   }
+  get atime(): Date { return new Date(this.atimeMs); }
+  get mtime(): Date { return new Date(this.mtimeMs); }
+  get ctime(): Date { return new Date(this.ctimeMs); }
+  // WASI does not tell when a file was made.
+  get birthtimeMs(): number { return this.ctimeMs; }
+  get birthtime(): Date { return new Date(this.ctimeMs); }
   isDirectory(): boolean { return this.kind === 3; }
   isFile(): boolean { return this.kind === 4; }
   isSymbolicLink(): boolean { return this.kind === 7; }
+  isBlockDevice(): boolean { return this.kind === 1; }
+  isCharacterDevice(): boolean { return this.kind === 2; }
+  isSocket(): boolean { return this.kind === 5 || this.kind === 6; }
+  isFIFO(): boolean { return false; }
 }
 function stat(path: string, follow: number, name: string): Stats {
   __enter();

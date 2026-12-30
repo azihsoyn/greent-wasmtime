@@ -853,6 +853,11 @@ fn nothing(s: &ast::Stmt) -> Option<String> {
     function(s).filter(|(_, f)| f.body.as_ref().is_some_and(|b| b.stmts.is_empty())).map(|(i, _)| i.sym.to_string())
 }
 
+/// Whether `new f()` is the object that `new` made.
+fn gives_nothing(f: &ast::Function) -> bool {
+    !f.is_async && !f.is_generator && f.body.as_ref().is_some_and(|b| !super::desugar::returns_value(&b.stmts))
+}
+
 pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
     classes_with(stmts, &Others::default(), &mut HashSet::new());
 }
@@ -912,7 +917,7 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
                 let p = i.sym.to_string();
                 let mut own = Uses::default();
                 f.body.visit_with(&mut own);
-                if !is_class.contains(&*p) && !(uses.made.contains(&p) && own.this) && !(constructs(&p, f) && !uses.called.contains(&p)) {
+                if !is_class.contains(&*p) && !(uses.made.contains(&p) && (own.this || !uses.called.contains(&p) && gives_nothing(f))) && !(constructs(&p, f) && !uses.called.contains(&p)) {
                     continue;
                 }
                 let extends = said.iter().flatten().find_map(|(q, what)| match what {

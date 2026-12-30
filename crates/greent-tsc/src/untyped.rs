@@ -313,12 +313,12 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let in_functions = super::function_props::any(files);
     let names = super::class_values::methods(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
-    let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
+    let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, bare: HashSet::new(), this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
     let mut unowned = std::collections::BTreeSet::new();
     let infer = loop {
-        let mut i = infer::infer(files, outside, &by_name, &new_fields);
+        let mut i = infer::infer(files, outside, &plainer.bare, &by_name, &new_fields);
         if i.stored_by_name.is_subset(&by_name) && i.onto.iter().all(|n| new_fields.contains(n)) {
             break i;
         }
@@ -1495,6 +1495,8 @@ struct Plainer {
     /// The names of the classes that others extend.
     extended: HashSet<String>,
     this: super::this::Taken,
+    /// Where `Object.create(null)` was.
+    bare: HashSet<u32>,
 }
 
 /// Finds the names that a program declares, also those of members.
@@ -2177,6 +2179,7 @@ impl VisitMut for Plainer {
         let ast::Callee::Expr(f) = &c.callee else { return };
         // `Object.create(null)` as `{}`.
         if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Null(_)))) {
+            self.bare.insert(c.span.lo.0);
             *e = ast::Expr::Object(ast::ObjectLit { span: c.span, props: Vec::new() });
             return;
         }

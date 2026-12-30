@@ -95,6 +95,21 @@ impl Names<'_> {
 impl VisitMut for Names<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
+        // `globalThis?.process`
+        if let ast::Expr::OptChain(ast::OptChainExpr { optional: true, base, .. }) = e {
+            if let ast::OptChainBase::Member(m) = &**base {
+                if self.is_global(&m.obj) {
+                    *e = ast::Expr::Member(m.clone());
+                }
+            }
+        }
+        // `globalThis.process`, which is imported where its name is used.
+        if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = &*e {
+            if &*p.sym == "process" && self.is_global(obj) && !self.1.contains_key("process") && !self.0.contains("process") {
+                *e = ast::Expr::Ident(ast::Ident::new_no_ctxt("process".into(), *span));
+                return;
+            }
+        }
         let ast::Expr::Bin(b) = &*e else { return };
         if b.op == ast::BinaryOp::In && self.is_global(&b.right) {
             if matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(x)) if x.value.as_str().is_some_and(super::undeclared::of_node)) {

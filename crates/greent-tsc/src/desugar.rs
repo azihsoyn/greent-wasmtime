@@ -60,6 +60,24 @@ fn call(callee: ast::Expr, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() })
 }
 
+/// Whether `e` has an `await` or `yield` of this function.
+fn suspends(e: &ast::Expr) -> bool {
+    struct Found(bool);
+    impl Visit for Found {
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    }
+    let mut found = Found(false);
+    e.visit_with(&mut found);
+    found.0
+}
+
 fn stmt(e: ast::Expr) -> ast::Stmt {
     ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
 }
@@ -625,13 +643,23 @@ impl File {
                 }
             }
             ast::Pat::Object(o) => {
+                let literal = matches!(from, ast::Expr::Object(_));
                 let from = self.simple(from, span, out);
+                // Nothing else would read a property of `null`.
+                if !literal && matches!(o.props.first(), None | Some(ast::ObjectPatProp::Rest(_))) {
+                    let t = self.temp();
+                    out.push((ident(&t, span), None, call(ident("__present", span), vec![from.clone()], span)));
+                }
                 let mut taken = Vec::new();
                 for p in o.props {
                     match p {
                         ast::ObjectPatProp::Assign(a) => {
                             taken.push(string(&a.key.id.sym, a.span));
-                            let value = member(from.clone(), &a.key.id.sym, a.span);
+                            let value = if !self.typed && &*a.key.id.sym == "constructor" {
+                                call(ident("__constructorOf", a.span), vec![from.clone()], a.span)
+                            } else {
+                                member(from.clone(), &a.key.id.sym, a.span)
+                            };
                             out.push((ast::Expr::Ident(a.key.id), None, or_default(value, a.value.map(|v| *v), a.span)));
                         }
                         ast::ObjectPatProp::KeyValue(kv) => {
@@ -647,6 +675,7 @@ impl File {
                             };
                             taken.push(key.clone());
                             let value = match &kv.key {
+                                ast::PropName::Ident(k) if !self.typed && &*k.sym == "constructor" => call(ident("__constructorOf", k.span), vec![from.clone()], k.span),
                                 ast::PropName::Ident(k) => member(from.clone(), &k.sym, k.span),
                                 _ => {
                                     let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(key) });
@@ -916,6 +945,10 @@ impl File {
         if let Some(b) = &mut f.body {
             if f.return_type.is_none() && !f.is_async && !f.is_generator && !returns_value(&b.stmts) {
                 f.return_type = Some(ann(keyword(ast::TsKeywordTypeKind::TsVoidKeyword, f.span)));
+            }
+            let mut first = first;
+            if f.is_generator && !first.is_empty() {
+                first.push(stmt(string(super::resume::BEGINS, f.span)));
             }
             b.stmts.splice(0..0, first);
         }
@@ -1248,6 +1281,16 @@ impl VisitMut for File {
             *s = b;
         }
         if let ast::Stmt::Expr(e) = s {
+            // `x = 1, [a, b] = [b, a];`
+            let is_pattern = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Assign(a) if matches!(a.left, ast::AssignTarget::Pat(_)));
+            if let ast::Expr::Seq(all) = super::strip(&e.expr) {
+                if all.exprs.iter().any(|e| is_pattern(e)) {
+                    let stmts = all.exprs.iter().map(|e| stmt((**e).clone())).collect();
+                    *s = ast::Stmt::Block(ast::BlockStmt { span: e.span, stmts, ..Default::default() });
+                    s.visit_mut_children_with(self);
+                    return;
+                }
+            }
             // `[a, b] = [b, a];`
             let e = match &*e.expr {
                 ast::Expr::Paren(p) => &p.expr,
@@ -1454,6 +1497,21 @@ impl VisitMut for File {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `c && ([a, b] = [b, a])`: a statement of a function of its own.
+        if let ast::Expr::Assign(a) = e {
+            if a.op == ast::AssignOp::Assign && matches!(a.left, ast::AssignTarget::Pat(_)) && !suspends(&a.right) {
+                let (span, t) = (a.span, self.temp());
+                let value = std::mem::replace(&mut a.right, Box::new(ident(&t, span)));
+                let stmts = vec![
+                    var(ast::VarDeclKind::Const, ast::Ident::new_no_ctxt(t.as_str().into(), span), None, Some(*value)),
+                    stmt(ast::Expr::Assign(a.clone())),
+                    ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident(&t, span))) }),
+                ];
+                let body = Box::new(ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() }));
+                let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() })) });
+                *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), ..Default::default() });
+            }
+        }
         // `console.table?.(rows)`
         if let ast::Expr::OptChain(o) = e {
             if let ast::OptChainBase::Call(c) = &*o.base {
