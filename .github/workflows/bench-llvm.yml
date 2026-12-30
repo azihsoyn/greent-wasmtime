@@ -195,9 +195,9 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           # The vendored code on greent main.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin f242590bb61e6d1b572ed3cffd0e4fc018daa9a7
-          git -C vendor/wasmtime-src checkout -q f242590bb61e6d1b572ed3cffd0e4fc018daa9a7
-          git -C vendor/wasmtime-src apply "$PWD/exp/add-loaded.patch"
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin bdbb3e7a8736e85e97b2f92689fa6fe1253f4b86
+          git -C vendor/wasmtime-src checkout -q bdbb3e7a8736e85e97b2f92689fa6fe1253f4b86
+          git -C vendor/wasmtime-src apply "$PWD/exp/add-computed.patch"
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
           (cd exp/sg && cargo build --release --locked)
 
@@ -217,7 +217,7 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          ROUNDS=20 COPIES=6 taskset -c 1 python3 exp/wasmer/switches.py off=GREENT_CRANELIFT_ADD_LOADED=0 again=GREENT_CRANELIFT_ADD_LOADED=0 all= | tee "$RUNNER_TEMP/prof/suite.log"
+          ROUNDS=20 COPIES=6 taskset -c 1 python3 exp/wasmer/switches.py off=GREENT_CRANELIFT_ADD_COMPUTED=0 again=GREENT_CRANELIFT_ADD_COMPUTED=0 all= | tee "$RUNNER_TEMP/prof/suite.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
