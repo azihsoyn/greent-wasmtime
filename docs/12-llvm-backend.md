@@ -1091,6 +1091,27 @@ Sightglass の 29 本、10 台の中央値。
 
 rust-json 以外は、同じ機械語どうしの差（同じ測定で、ほとんどが 0.5% 以内、V3 の hashset だけ −4.3〜+1.9%）と区別できない。rust-json の内訳は、ほかの 3 つがある状態で 1 つを足したとき、N2・V3 の順に、表の番地が −7.2%・−4.6%、定数が −2.7%・−1.6%、短い定数が −0.4%・−0.4%。x86_64 の機械語は変わらない。
 
+## 読み込んだ 32 ビットの値をコピーせずに 64 ビットとして使う（2026-12-30）
+
+`patches/cranelift-x64-zext-load.patch`、`GREENT_CRANELIFT_ZEXT_LOAD`（`=0` で切る）。x86_64。
+
+x86_64 では、32 ビットのレジスタに書く命令は上の 32 ビットを 0 にする。Cranelift は足し算などの結果ではこれを使っていたが、メモリから読んだ値や、8・16 ビットから広げた値を番地に使うときは、上の半分を 0 にするためだけの `mov` を入れていた。これを省く。
+
+Sightglass の 29 本の平均（括弧は台数）。
+
+| | |
+| --- | --- |
+| Intel 6975P (7) | −0.80% |
+| Intel 6973P (1) | −0.62% |
+| Intel 8573C (2) | −0.22% |
+| EPYC 9V74 (4) | −0.44% |
+| EPYC 9V45 (4) | −0.39% |
+| EPYC 7763 (2) | −0.30% |
+
+7763 は 2 台で、同じ機械語どうしの差も −0.31% だったので、差があるとは言えない。速くなるのは ocaml-raytrace（9V74 以外で 1.8〜3.4%）、kotlin-richards（Intel と 9V45 で 2.4〜3.5%）、dart-deltablue（Intel で 2.4〜3.5%）、rust-wasmprinter（Intel で 1.7〜2.7%）など。遅くなるものもある。Intel では wat-bytecode-interp が 2〜5%、9V74 以外では dotnet-raytracer がだいたい 0.4〜1.9%、9V74 の kotlin-richards と 7763 の dart-deltablue が約 1%。wat-bytecode-interp の主なループは命令が 1 つ減るだけで、遅くなる理由は調べていない。
+
+8・16 ビットの読み込みだけに限ると、平均はほとんど変わらなかった。
+
 ## 小数の比較 2 つをまとめる（2026-12-26）
 
 `patches/cranelift-x64-cmp-mask.patch`、`GREENT_CRANELIFT_CMP_MASK`（`=0` で切る）。x86_64 だけ。

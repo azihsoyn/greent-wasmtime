@@ -391,4 +391,7 @@ apply . cranelift-x64-known-forms.patch
 # (GREENT_CRANELIFT_LOOP_CONST, _TABLE_BASE, _SHORT_CONST and _ALL_BITS=0 turn
 # them off).
 apply . cranelift-aarch64-loop-const.patch
+# x86_64: a 32-bit value that was loaded or zero-extended is used as a 64-bit
+# one without a copy (GREENT_CRANELIFT_ZEXT_LOAD=0 turns it off).
+apply . cranelift-x64-zext-load.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
