@@ -573,6 +573,7 @@ fn bigint_matches_node() {
     run_file("bigint", "ts");
     run_file("bigint-types", "ts");
     run_file("bigint-random", "ts");
+    run_file("bigint-sizes", "ts");
 }
 
 #[test]
@@ -1112,6 +1113,12 @@ fn js_cycles_matches_node() {
 #[test]
 fn js_with_ts_matches_node() {
     run_file("js-with-ts", "js");
+}
+
+/// Enums as the keys of objects and types.
+#[test]
+fn enum_keys_match_node() {
+    run("enum-keys");
 }
 
 /// Enums that TypeScript has compiled to JavaScript, used from TypeScript.
@@ -2109,7 +2116,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=111 {
+    for i in 1..=112 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2127,7 +2134,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=383 {
+    for i in 1..=384 {
         run(&format!("ts-flow-{i}"));
     }
 }

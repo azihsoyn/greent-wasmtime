@@ -19,7 +19,10 @@ use super::{Compiler, Func, R, Sig, Ty};
 
 /// More instances of generic classes than this are taken for a class that
 /// names ever larger instances of itself.
-pub(super) const MAX_CLASS_INSTANCES: usize = 500;
+pub(super) const MAX_CLASS_INSTANCES: usize = 2000;
+
+/// From this many on, types that are too deep are looked for.
+const MANY: usize = 500;
 
 /// How many levels type arguments have at most where those of a program would
 /// have more and more (`Compiler::not_too_deep`).
@@ -558,9 +561,15 @@ impl<'a> Compiler<'a> {
         if let Some(&c) = self.class_instances.get(&key) {
             return Ok(self.taken_as(c));
         }
-        if self.class_instances.len() >= MAX_CLASS_INSTANCES * if self.spec.shallow.is_empty() { 1 } else { 4 } {
-            // With types that are less deep there may be fewer.
+        let n = self.class_instances.len();
+        let mut more = n < MAX_CLASS_INSTANCES;
+        if n >= MANY && self.spec.shallow.is_empty() {
+            // With types that are less deep there may be fewer. And what is
+            // compiled again in another way does not go on for long.
             self.note_deep();
+            more &= self.too_deep.borrow().is_empty() && self.any_classes.0 == 0;
+        }
+        if !more {
             return self.err(span, format!("{what} needs more than {MAX_CLASS_INSTANCES} instances of generic classes"));
         }
         let mut new = self.new_instances.borrow_mut();

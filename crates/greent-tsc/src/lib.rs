@@ -39,6 +39,7 @@ mod arms;
 mod asked;
 mod assigns;
 mod auto_or;
+mod big_kernels;
 mod bigint;
 mod bits;
 mod bundles;
@@ -152,6 +153,7 @@ mod takes;
 mod threads;
 mod templates;
 mod this;
+mod this_args;
 mod begun;
 mod big_typed;
 mod typed;
@@ -359,6 +361,18 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let guards = std::rc::Rc::new(guards::Guards::of(module));
     let stored_names = aliases::stored(module, &|s| at(s).starts_with("library.ts:"));
     let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
+    // What the program says is the same each time.
+    let patterns = std::rc::Rc::new(patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")));
+    let steady = std::rc::Rc::new(read_only::steady(module, &|s| at(s).starts_with("library.ts:")));
+    let last_casts = std::rc::Rc::new(last_uses::last_casts(module));
+    let queried = std::rc::Rc::new(queries::queried(module));
+    let empties = std::rc::Rc::new(empties::types(module));
+    let stored_fields = std::rc::Rc::new(instances::stored(module, &|s| at(s).starts_with("library.ts:")));
+    let assigned_inside = {
+        let mut inside = narrow::AssignedInside::default();
+        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
+        std::rc::Rc::new(inside.vars)
+    };
     loop {
         any_classes.2.set(false);
         let mut c = Compiler {
@@ -372,12 +386,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             bare: BTreeSet::new(),
             bound: HashMap::new(),
             made_rows: false,
+            flow_sources: std::cell::OnceCell::new(),
+            known_unknown: RefCell::new(None),
             refusals: BTreeSet::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             texts: RefCell::default(),
             stores: Cell::new(false),
             overloads: HashMap::new(),
-            patterns: patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")),
+            patterns: patterns.clone(),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             lit_ids: HashMap::new(),
@@ -436,14 +452,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             consts: HashMap::new(),
             constants: HashSet::new(),
             guards: guards.clone(),
-            assigned_inside: HashSet::new(),
+            assigned_inside: assigned_inside.clone(),
             top_groups: Vec::new(),
-            steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
-            last_casts: last_uses::last_casts(module),
+            steady: steady.clone(),
+            last_casts: last_casts.clone(),
             inferred: None,
-            queried: queries::queried(module),
-            empties: empties::types(module),
-            stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
+            queried: queried.clone(),
+            empties: empties.clone(),
+            stored_fields: stored_fields.clone(),
             no_class: &no_class,
             generic_objects: HashMap::new(),
             members: &members,
@@ -870,6 +886,11 @@ struct Compiler<'a> {
     bound: HashMap<(usize, String), Ty>,
     /// Whether the array that is cast is one that a `map` has just made.
     made_rows: bool,
+    /// The classes of `Spec::flows` by where they go, which stay as they are
+    /// while a program is compiled once.
+    flow_sources: std::cell::OnceCell<std::collections::HashMap<String, Vec<String>>>,
+    /// What `in_unknown` has found, with how many types there were.
+    known_unknown: RefCell<Option<((usize, usize, usize), std::rc::Rc<BTreeSet<usize>>)>>,
     /// The functions of `refused`.
     refusals: BTreeSet<String>,
     bare: BTreeSet<usize>,
@@ -880,7 +901,7 @@ struct Compiler<'a> {
     /// The signatures of overloaded functions.
     overloads: HashMap<String, Vec<&'a ast::Function>>,
     /// The variables that hold a literal pattern.
-    patterns: patterns::Literals,
+    patterns: std::rc::Rc<patterns::Literals>,
     /// Whether the first of them, those of typed arrays, are used.
     stores: Cell<bool>,
     /// (class, method) calls that need `$d_<class>_<method>`, which picks
@@ -892,21 +913,21 @@ struct Compiler<'a> {
     /// The constants at the top that hold a group of a match (`patterns.rs`).
     top_groups: Vec<String>,
     /// Arguments that are arrays which never change (`read_only.rs`).
-    steady: HashSet<u32>,
+    steady: std::rc::Rc<HashSet<u32>>,
     /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
-    last_casts: HashSet<u32>,
+    last_casts: std::rc::Rc<HashSet<u32>>,
     /// The type parameters of the function whose type arguments are found.
     inferred: Option<Box<ast::TsTypeParamDecl>>,
     /// The variables that a `typeof x` in a type names.
-    queried: HashSet<String>,
+    queried: std::rc::Rc<HashSet<String>>,
     /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
-    empties: HashMap<u32, Box<ast::TsType>>,
+    empties: std::rc::Rc<HashMap<u32, Box<ast::TsType>>>,
     /// The fields that the program stores into (`instances.rs`).
-    stored_fields: HashSet<String>,
+    stored_fields: std::rc::Rc<HashSet<String>>,
     /// The constants at the top of the program that are declared so far.
     constants: HashSet<String>,
     guards: std::rc::Rc<guards::Guards>,
-    assigned_inside: HashSet<String>,
+    assigned_inside: std::rc::Rc<HashSet<String>>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
     strings: Vec<u8>,
@@ -1489,9 +1510,6 @@ impl<'a> Compiler<'a> {
             Err(e) if self.asks_early() => _ = self.late_error.get_or_insert(e),
             r => r?,
         }
-        let mut inside = narrow::AssignedInside::default();
-        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
-        self.assigned_inside = inside.vars;
         // Signatures first, so calls may come before the declaration.
         let mut later = self.late_error.take();
         for s in &stmts {

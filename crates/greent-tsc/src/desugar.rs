@@ -2095,6 +2095,32 @@ impl Program {
 }
 
 impl VisitMut for Program {
+    /// `{ [E.A]: 1 }`
+    fn visit_mut_prop_name(&mut self, k: &mut ast::PropName) {
+        k.visit_mut_children_with(self);
+        if let ast::PropName::Computed(c) = k {
+            match super::strip(&c.expr) {
+                ast::Expr::Lit(ast::Lit::Str(s)) if !s.value.is_empty() => *k = ast::PropName::Str(s.clone()),
+                ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value.fract() == 0.0 => *k = ast::PropName::Num(n.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// `[E.A]: number` in a type.
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        p.visit_mut_children_with(self);
+        if let (true, ast::Expr::Lit(l)) = (p.computed, &*p.key) {
+            let name = match l {
+                ast::Lit::Str(s) => s.value.to_string_lossy().into_owned(),
+                ast::Lit::Num(n) => n.value.to_string(),
+                _ => return,
+            };
+            *p.key = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), p.key.span()));
+            p.computed = false;
+        }
+    }
+
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         match self.member_type(t) {
             Some(value) => *t = value,

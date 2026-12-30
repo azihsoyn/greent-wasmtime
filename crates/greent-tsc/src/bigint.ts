@@ -1,12 +1,15 @@
 // BigInt, joined to the library of a program that has one (`bigint.rs`).
 //
 // Up to 2^53 - 1 a value is the number `__n`. Beyond that `__m` holds its
-// absolute value in parts of 24 bits, the lowest first, and `__n` is 1 or -1.
-// Each value has one form only.
+// absolute value, 32 bits in each element, the lowest first, and `__n` is how
+// many elements count, negative for a negative value. `__m` can have more of
+// them, which are 0. It never changes. Each value has one form only.
+//
+// The loops over the elements are in `big_kernels.rs`.
 class __BigInt {
   __n: number;
-  __m: number[] | null;
-  constructor(n: number, m: number[] | null) { this.__n = n; this.__m = m; }
+  __m: __I32 | null;
+  constructor(n: number, m: __I32 | null) { this.__n = n; this.__m = m; }
   toString(radix: number = 10): string { return __bigText(this, radix); }
   toLocaleString(): string {
     const s = __bigText(this, 10), from = s.startsWith("-") ? 1 : 0;
@@ -19,59 +22,27 @@ class __BigInt {
 
 function __bigSmall(n: number): __BigInt { return new __BigInt(n + 0, null); }
 
-// The parts of the absolute value.
-function __bigParts(x: __BigInt): number[] {
-  const m = x.__m;
-  if (m !== null) return m;
-  const out: number[] = [];
-  for (let n = Math.abs(x.__n); n > 0; n = Math.floor(n / 16777216)) out.push(n % 16777216);
-  return out;
+// The elements of the absolute value, and how many count.
+function __bigParts(x: __BigInt): __I32 { const m = x.__m; return m !== null ? m : __bigOf(Math.abs(x.__n)); }
+function __bigLen(x: __BigInt): number {
+  const n = Math.abs(x.__n);
+  return x.__m !== null ? n : n >= 4294967296 ? 2 : n > 0 ? 1 : 0;
 }
 
-// Takes `m` for its own.
-function __bigMake(m: number[], negative: boolean): __BigInt {
-  while (m.length > 0 && m[m.length - 1] === 0) m.pop();
-  const n = m.length;
-  if (n < 3 || (n === 3 && m[2] < 32)) {
-    let v = 0;
-    for (let i = n - 1; i >= 0; i--) v = v * 16777216 + m[i];
+// The value of the first `n` elements of `m`, which is not written to again.
+function __bigMake(m: __I32, n: number, negative: boolean): __BigInt {
+  while (n > 0 && m[n - 1] === 0) n--;
+  if (n < 2 || (n === 2 && m[1] >= 0 && m[1] < 2097152)) {
+    const v = n === 0 ? 0 : (n === 2 ? m[1] * 4294967296 : 0) + (m[0] >>> 0);
     return __bigSmall(negative ? -v : v);
   }
-  return new __BigInt(negative ? -1 : 1, m);
-}
-
-function __bigCompareParts(a: number[], b: number[]): number {
-  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
-  for (let i = a.length - 1; i >= 0; i--) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-  return 0;
-}
-function __bigAddParts(a: number[], b: number[]): number[] {
-  const out: number[] = [], n = Math.max(a.length, b.length);
-  let carry = 0;
-  for (let i = 0; i < n; i++) {
-    const v = (i < a.length ? a[i] : 0) + (i < b.length ? b[i] : 0) + carry;
-    carry = v >= 16777216 ? 1 : 0;
-    out.push(v - carry * 16777216);
-  }
-  if (carry > 0) out.push(carry);
-  return out;
-}
-// `a - b`, where `a` is not smaller.
-function __bigSubParts(a: number[], b: number[]): number[] {
-  const out: number[] = [];
-  let less = 0;
-  for (let i = 0; i < a.length; i++) {
-    const v = a[i] - (i < b.length ? b[i] : 0) - less;
-    less = v < 0 ? 1 : 0;
-    out.push(v + less * 16777216);
-  }
-  return out;
+  return new __BigInt(negative ? -n : n, m);
 }
 
 function __bigSum(a: __BigInt, b: __BigInt, minus: boolean): __BigInt {
-  const p = __bigParts(a), q = __bigParts(b), an = a.__n < 0, bn = b.__n < 0 !== minus;
-  if (an === bn) return __bigMake(__bigAddParts(p, q), an);
-  return __bigCompareParts(p, q) >= 0 ? __bigMake(__bigSubParts(p, q), an) : __bigMake(__bigSubParts(q, p), bn);
+  const p = __bigParts(a), q = __bigParts(b), n = __bigLen(a), k = __bigLen(b), an = a.__n < 0, bn = b.__n < 0 !== minus;
+  if (an === bn) return __bigMake(__bigAddM(p, n, q, k), Math.max(n, k) + 1, an);
+  return __bigCmpM(p, n, q, k) >= 0 ? __bigMake(__bigSubM(p, n, q, k), n, an) : __bigMake(__bigSubM(q, k, p, n), k, bn);
 }
 function __bigAdd(a: __BigInt, b: __BigInt): __BigInt {
   if (a.__m === null && b.__m === null) {
@@ -92,101 +63,28 @@ function __bigMul(a: __BigInt, b: __BigInt): __BigInt {
     const s = a.__n * b.__n;
     if (s <= 9007199254740991 && s >= -9007199254740991) return __bigSmall(s);
   }
-  const p = __bigParts(a), q = __bigParts(b), out: number[] = [];
-  for (let i = p.length + q.length; i > 0; i--) out.push(0);
-  for (let i = 0; i < p.length; i++) {
-    const x = p[i];
-    let carry = 0;
-    for (let k = 0; k < q.length; k++) {
-      const v = x * q[k] + out[i + k] + carry;
-      carry = Math.floor(v / 16777216);
-      out[i + k] = v - carry * 16777216;
-    }
-    out[i + q.length] = carry;
-  }
-  return __bigMake(out, a.__n < 0 !== b.__n < 0);
+  const n = __bigLen(a), k = __bigLen(b);
+  return __bigMake(__bigMulM(__bigParts(a), n, __bigParts(b), k), n + k, a.__n < 0 !== b.__n < 0);
 }
 
-// Divides `a` in place by a number below 2^24. Gives the remainder.
-function __bigDivSmall(a: number[], by: number): number {
-  let rest = 0;
-  for (let i = a.length - 1; i >= 0; i--) {
-    const v = rest * 16777216 + a[i], q = Math.floor(v / by);
-    a[i] = q;
-    rest = v - q * by;
-  }
-  while (a.length > 0 && a[a.length - 1] === 0) a.pop();
-  return rest;
-}
-
-// Knuth's algorithm D: `a` becomes the remainder, and the quotient is given.
-function __bigDivParts(a: number[], b: number[]): number[] {
-  const n = b.length, out: number[] = [];
-  if (__bigCompareParts(a, b) < 0) return out;
-  if (n === 1) {
-    const q = __array_slice(a), rest = __bigDivSmall(q, b[0]);
-    a.length = 0;
-    if (rest > 0) a.push(rest);
-    return q;
-  }
-  const by = Math.floor(16777216 / (b[n - 1] + 1)), d: number[] = [];
-  let carry = 0;
-  for (let i = 0; i < n; i++) { const v = b[i] * by + carry; carry = Math.floor(v / 16777216); d.push(v - carry * 16777216); }
-  carry = 0;
-  for (let i = 0; i < a.length; i++) { const v = a[i] * by + carry; carry = Math.floor(v / 16777216); a[i] = v - carry * 16777216; }
-  a.push(carry);
-  const top = d[n - 1], next = d[n - 2];
-  for (let i = a.length - 1 - n; i >= 0; i--) out.push(0);
-  for (let j = a.length - 1 - n; j >= 0; j--) {
-    const v = a[j + n] * 16777216 + a[j + n - 1];
-    let q = Math.floor(v / top), r = v - q * top;
-    while (q >= 16777216 || q * next > r * 16777216 + a[j + n - 2]) {
-      q--;
-      r += top;
-      if (r >= 16777216) break;
-    }
-    let less = 0;
-    for (let i = 0; i < n; i++) {
-      const w = a[i + j] - less - q * d[i];
-      const low = w - Math.floor(w / 16777216) * 16777216;
-      less = (low - w) / 16777216;
-      a[i + j] = low;
-    }
-    const w = a[j + n] - less;
-    a[j + n] = w;
-    if (w < 0) {
-      q--;
-      let more = 0;
-      for (let i = 0; i < n; i++) {
-        const s = a[i + j] + d[i] + more;
-        more = s >= 16777216 ? 1 : 0;
-        a[i + j] = s - more * 16777216;
-      }
-      a[j + n] = w + more;
-    }
-    out[j] = q;
-  }
-  while (a.length > 0 && a[a.length - 1] === 0) a.pop();
-  __bigDivSmall(a, by);
-  return out;
-}
 function __bigDiv(a: __BigInt, b: __BigInt): __BigInt {
   if (b.__n === 0) throw new RangeError("Division by zero");
   if (a.__m === null && b.__m === null) return __bigSmall(Math.trunc(a.__n / b.__n));
-  return __bigMake(__bigDivParts(__array_slice(__bigParts(a)), __bigParts(b)), a.__n < 0 !== b.__n < 0);
+  const n = __bigLen(a), k = __bigLen(b);
+  return n < k ? __bigSmall(0) : __bigMake(__bigDivM(__bigParts(a), n, __bigParts(b), k, 0), n - k + 1, a.__n < 0 !== b.__n < 0);
 }
 function __bigMod(a: __BigInt, b: __BigInt): __BigInt {
   if (b.__n === 0) throw new RangeError("Division by zero");
-  if (a.__m === null && b.__m === null) return __bigSmall(a.__n % b.__n);
-  const rest = __array_slice(__bigParts(a));
-  __bigDivParts(rest, __bigParts(b));
-  return __bigMake(rest, a.__n < 0);
+  if (a.__m === null) return b.__m === null ? __bigSmall(a.__n % b.__n) : a;
+  const p = __bigParts(a), q = __bigParts(b), n = __bigLen(a), k = __bigLen(b);
+  // The first is most often less already.
+  return __bigCmpM(p, n, q, k) < 0 ? a : __bigMake(__bigDivM(p, n, q, k, 1), k, a.__n < 0);
 }
 function __bigPow(a: __BigInt, b: __BigInt): __BigInt {
-  if (b.__n < 0) throw new RangeError("Exponent must be non-negative");
+  if (b.__n < 0) throw new RangeError("Exponent must be positive");
   let out = __bigSmall(1), by = a;
   if (b.__m !== null) {
-    if (a.__m === null && Math.abs(a.__n) < 2) return a.__n === -1 && b.__m[0] % 2 === 0 ? out : a;
+    if (a.__m === null && Math.abs(a.__n) < 2) return a.__n === -1 && (b.__m[0] & 1) === 0 ? out : a;
     throw new RangeError("Maximum BigInt size exceeded");
   }
   for (let n = b.__n; n > 0; n = Math.floor(n / 2)) {
@@ -200,62 +98,75 @@ function __bigNeg(a: __BigInt): __BigInt { return a.__m === null ? __bigSmall(-a
 function __bigNot(a: __BigInt): __BigInt { return __bigSub(__bigSmall(-1), a); }
 
 function __bigTwo(n: number): __BigInt {
-  const m: number[] = [];
-  for (; n >= 24; n -= 24) m.push(0);
-  m.push(2 ** n);
-  return __bigMake(m, false);
+  const at = Math.floor(n / 32), m = __I32(at + 1);
+  m[at] = 1 << (n % 32);
+  return __bigMake(m, at + 1, false);
 }
 function __bigShl(a: __BigInt, b: __BigInt): __BigInt {
-  if (b.__n < 0) return __bigShr(a, __bigNeg(b));
+  const by = b.__n;
+  if (by < 0) return __bigShr(a, __bigNeg(b));
   if (a.__n === 0) return a;
-  if (b.__m !== null || b.__n > 1073741824) throw new RangeError("Maximum BigInt size exceeded");
-  return __bigMul(a, __bigTwo(b.__n));
+  if (b.__m !== null || by > 1073741824) throw new RangeError("Maximum BigInt size exceeded");
+  if (by < 31 && a.__m === null) {
+    const s = a.__n * (1 << by);
+    if (s <= 9007199254740991 && s >= -9007199254740991) return __bigSmall(s);
+  }
+  const n = __bigLen(a);
+  return __bigMake(__bigShlM(__bigParts(a), n, by), n + Math.floor(by / 32) + 1, a.__n < 0);
 }
+// It rounds down.
 function __bigShr(a: __BigInt, b: __BigInt): __BigInt {
-  if (b.__n < 0) return __bigShl(a, __bigNeg(b));
-  if (b.__m !== null || b.__n > __bigParts(a).length * 24) return __bigSmall(a.__n < 0 ? -1 : 0);
-  const by = __bigTwo(b.__n);
-  // It rounds down.
-  return a.__n >= 0 ? __bigDiv(a, by) : __bigNot(__bigDiv(__bigNot(a), by));
+  const by = b.__n;
+  if (by < 0) return __bigShl(a, __bigNeg(b));
+  if (by < 31 && a.__m === null) return __bigSmall(Math.floor(a.__n / (1 << by)));
+  const n = __bigLen(a);
+  if (b.__m !== null || by >= n * 32) return __bigSmall(a.__n < 0 ? -1 : 0);
+  if (a.__n < 0) return __bigNot(__bigShr(__bigNot(a), b));
+  return __bigMake(__bigShrM(__bigParts(a), n, by), n - Math.floor(by / 32), false);
 }
 
-// The lowest `n` parts of `a` in two's complement.
-function __bigBits(a: __BigInt, n: number): number[] {
-  const p = __bigParts(a.__n < 0 ? __bigNot(a) : a), out: number[] = [];
-  for (let i = 0; i < n; i++) { const v = i < p.length ? p[i] : 0; out.push(a.__n < 0 ? 16777215 - v : v); }
+// The lowest `n` elements of `a` in two's complement.
+function __bigBits(a: __BigInt, n: number): __I32 {
+  const of = a.__n < 0 ? __bigNot(a) : a, p = __bigParts(of), k = Math.min(n, __bigLen(of)), out = __I32(n);
+  for (let i = 0; i < k; i++) out[i] = p[i];
+  if (a.__n < 0) for (let i = 0; i < n; i++) out[i] = ~out[i];
   return out;
+}
+// `a & b` where `b` is up to 2^53 - 1 and neither is negative.
+function __bigAndSmall(a: __BigInt, b: __BigInt): __BigInt {
+  const m = a.__m, y = b.__n;
+  if (y < 2147483648) return __bigSmall((m === null ? a.__n | 0 : m[0]) & y);
+  const p = __bigParts(a), high = __bigLen(a) > 1 ? p[1] & Math.floor(y / 4294967296) : 0;
+  return __bigSmall(high * 4294967296 + (((__bigLen(a) > 0 ? p[0] : 0) & (y | 0)) >>> 0));
 }
 // `op`: 0 `&`, 1 `|`, 2 `^`.
 function __bigLogic(a: __BigInt, b: __BigInt, op: number): __BigInt {
-  const n = Math.max(__bigParts(a).length, __bigParts(b).length) + 1;
-  const p = __bigBits(a, n), q = __bigBits(b, n), out: number[] = [];
-  for (let i = 0; i < n; i++) out.push(op === 0 ? p[i] & q[i] : op === 1 ? p[i] | q[i] : p[i] ^ q[i]);
-  if (out[n - 1] < 8388608) return __bigMake(out, false);
-  for (let i = 0; i < n; i++) out[i] = 16777215 - out[i];
-  return __bigNot(__bigMake(out, false));
+  if (op === 0 && a.__n >= 0 && b.__n >= 0) {
+    if (b.__m === null) return __bigAndSmall(a, b);
+    if (a.__m === null) return __bigAndSmall(b, a);
+    const p = __bigParts(a), q = __bigParts(b), n = Math.min(__bigLen(a), __bigLen(b)), out = __I32(n);
+    for (let i = 0; i < n; i++) out[i] = p[i] & q[i];
+    return __bigMake(out, n, false);
+  }
+  const n = Math.max(__bigLen(a), __bigLen(b)) + 1;
+  const p = __bigBits(a, n), q = __bigBits(b, n), out = __I32(n);
+  for (let i = 0; i < n; i++) out[i] = op === 0 ? p[i] & q[i] : op === 1 ? p[i] | q[i] : p[i] ^ q[i];
+  if (out[n - 1] >= 0) return __bigMake(out, n, false);
+  for (let i = 0; i < n; i++) out[i] = ~out[i];
+  return __bigNot(__bigMake(out, n, false));
 }
 // The words of `x` in two's complement, and the BigInt of two words. `high` has
 // the sign.
-function __bigLow(x: __BigInt): number {
-  if (x.__m === null) return x.__n | 0;
-  const p = __bigBits(x, 2);
-  return p[0] | (p[1] << 24);
-}
-function __bigHigh(x: __BigInt): number {
-  if (x.__m === null) return Math.floor(x.__n / 4294967296) | 0;
-  const p = __bigBits(x, 3);
-  return (p[1] >>> 8) | (p[2] << 16);
-}
+function __bigLow(x: __BigInt): number { return x.__m === null ? x.__n | 0 : __bigBits(x, 1)[0]; }
+function __bigHigh(x: __BigInt): number { return x.__m === null ? Math.floor(x.__n / 4294967296) | 0 : __bigBits(x, 2)[1]; }
 function __bigOfWords(low: number, high: number): __BigInt {
-  const l = low >>> 0;
-  if (high >= -2097152 && high < 2097152) return __bigSmall(high * 4294967296 + l);
+  // Not -(2^53), which is the first that is not a number.
+  if (high >= -2097152 && high < 2097152 && (high !== -2097152 || low !== 0)) return __bigSmall(high * 4294967296 + (low >>> 0));
   // The absolute value.
-  let a = high, b = l;
-  if (high < 0) {
-    a = l === 0 ? -high : -high - 1;
-    b = l === 0 ? 0 : 4294967296 - l;
-  }
-  return __bigMake([b % 16777216, Math.floor(b / 16777216) + (a % 65536) * 256, Math.floor(a / 65536)], high < 0);
+  const m = __I32(2), l = low | 0, h = high | 0;
+  m[0] = high < 0 ? -l | 0 : l;
+  m[1] = high >= 0 ? h : l === 0 ? -h | 0 : ~h;
+  return __bigMake(m, 2, high < 0);
 }
 
 function __bigAnd(a: __BigInt, b: __BigInt): __BigInt { return __bigLogic(a, b, 0); }
@@ -266,65 +177,81 @@ function __bigUShr(a: __BigInt, b: __BigInt): __BigInt { throw new TypeError("Bi
 function __bigOrder(a: __BigInt, b: __BigInt): number {
   if (a.__m === null && b.__m === null) return a.__n - b.__n;
   if (a.__n < 0 !== b.__n < 0) return a.__n < 0 ? -1 : 1;
-  const c = __bigCompareParts(__bigParts(a), __bigParts(b));
+  const c = __bigCmpM(__bigParts(a), __bigLen(a), __bigParts(b), __bigLen(b));
   return a.__n < 0 ? -c : c;
 }
-function __bigSame(a: __BigInt, b: __BigInt): boolean { return __bigOrder(a, b) === 0; }
+function __bigSame(a: __BigInt, b: __BigInt): boolean {
+  if (a.__n !== b.__n) return false;
+  const p = a.__m, q = b.__m;
+  return p === null || q === null ? p === null && q === null : __bigCmpM(p, __bigLen(a), q, __bigLen(b)) === 0;
+}
 function __bigHash(a: __BigInt): number {
   let h = a.__n < 0 ? 7 : 3;
-  for (const p of __bigParts(a)) h = (h * 31 + p) % 1073741824;
-  return h;
+  const p = __bigParts(a), n = __bigLen(a);
+  for (let i = 0; i < n; i++) h = (Math.imul(h, 31) + p[i]) | 0;
+  return h & 1073741823;
 }
 
 // The nearest number.
 function __bigNumber(a: __BigInt): number {
   const m = a.__m;
   if (m === null) return a.__n;
-  // 53 bits, the next one, and whether there is any after that.
-  let bits = 0, v = 0, half = 0, more = false;
-  for (let i = m.length - 1; i >= 0; i--) {
-    for (let by = 8388608; by >= 1; by /= 2) {
-      const on = Math.floor(m[i] / by) % 2;
-      if (bits === 0 && on === 0) continue;
-      bits++;
-      if (bits <= 53) v = v * 2 + on;
-      else if (bits === 54) half = on;
-      else if (on === 1) more = true;
-    }
-  }
-  if (half === 1 && (more || v % 2 === 1)) v++;
-  // 2^1023 is the largest power.
-  const up = bits - 53;
-  v = up > 971 ? Infinity : v * 2 ** up;
+  const n = __bigLen(a), v = __bigTop(m, n) * 2 ** (n * 32 - 64);
   return a.__n < 0 ? -v : v;
 }
 
 function __bigText(a: __BigInt, radix: number): string {
   if (radix < 2 || radix > 36) throw new RangeError("toString() radix must be between 2 and 36");
-  if (a.__m === null) return a.__n.toString(radix);
-  let by = radix, width = 1;
-  while (by * radix < 16777216) { by *= radix; width++; }
-  const m = __array_slice(a.__m), out: string[] = [];
-  while (m.length > 0) {
-    const s = __bigDivSmall(m, by).toString(radix);
-    out.push(m.length > 0 ? s.padStart(width, "0") : s);
+  const p = a.__m;
+  if (p === null) return a.__n.toString(radix);
+  // The digits from the last one on, those of a remainder at a time.
+  let n = __bigLen(a), by = radix, width = 1;
+  while (by * radix < 2147483648) { by *= radix; width++; }
+  let at = Math.floor((n * 32) / (radix < 4 ? 1 : radix < 8 ? 2 : radix < 16 ? 3 : radix < 32 ? 4 : 5)) + 2;
+  const all = __I16(at), end = at, m = __I32(n), one = 1 / radix;
+  __copy(m, 0, p, 0, n);
+  if (radix === 16) {
+    for (let i = 0; i < n; i++) at = __hexDigits(p[i], all, at, i < n - 1 ? 8 : 1);
+    n = 0;
   }
-  return (a.__n < 0 ? "-" : "") + out.reverse().join("");
+  while (n > 0) {
+    let rest = __bigDivBy(m, n, by);
+    while (n > 0 && m[n - 1] === 0) n--;
+    for (let i = 0; n > 0 ? i < width : rest > 0; i++) {
+      let next = (rest * one) | 0, d = rest - next * radix;
+      if (d >= radix) { next++; d -= radix; }
+      at--;
+      all[at] = d < 10 ? 48 + d : 87 + d;
+      rest = next;
+    }
+  }
+  if (a.__n < 0) { at--; all[at] = 45; }
+  const out = __I16(end - at);
+  __copy(out, 0, all, at, end - at);
+  return __ofUnits(out);
 }
 
 // The value of digits, or null if there is something else.
 function __bigDigits(s: string, radix: number): __BigInt | null {
   if (s === "") return null;
-  let out = __bigSmall(0), v = 0, by = 1;
+  // Enough for 5.2 bits a digit, or 4 up to radix 16.
+  const m = __I32(Math.floor((s.length * (radix > 16 ? 6 : 4)) / 32) + 1);
+  // How many elements are not 0 yet.
+  let n = 0, v = 0, by = 1;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
     const d = c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 122 ? c - 87 : c >= 65 && c <= 90 ? c - 55 : 99;
     if (d >= radix) return null;
     v = v * radix + d;
     by *= radix;
-    if (by > 4194304) { out = __bigAdd(__bigMul(out, __bigSmall(by)), __bigSmall(v)); v = 0; by = 1; }
+    if (by * radix >= 4294967296 || i === s.length - 1) {
+      if (n < m.length) n++;
+      __bigMulAdd(m, n, by | 0, v | 0);
+      v = 0;
+      by = 1;
+    }
   }
-  return by > 1 ? __bigAdd(__bigMul(out, __bigSmall(by)), __bigSmall(v)) : out;
+  return __bigMake(m, n, false);
 }
 function __bigParse(text: string): __BigInt | null {
   const s = text.trim();
@@ -342,9 +269,10 @@ function __bigLiteral(s: string): __BigInt { return __bigParse(s) ?? __bigSmall(
 // Of a whole number.
 function __bigWhole(x: number): __BigInt {
   if (Math.abs(x) <= 9007199254740991) return __bigSmall(x);
-  const m: number[] = [];
-  for (let n = Math.abs(x); n > 0; n = Math.floor(n / 16777216)) m.push(n % 16777216);
-  return __bigMake(m, x < 0);
+  const m = __I32(32);
+  let n = 0;
+  for (let v = Math.abs(x); v > 0; v = Math.floor(v / 4294967296)) { m[n] = (v % 4294967296) | 0; n++; }
+  return __bigMake(m, n, x < 0);
 }
 // `BigInt(x)`
 function __bigFrom(x: unknown): __BigInt {
@@ -359,9 +287,28 @@ function __bigFrom(x: unknown): __BigInt {
   if (v === null) throw new SyntaxError("Cannot convert " + s + " to a BigInt");
   return v;
 }
-function __BigInt_asUintN(n: number, x: __BigInt): __BigInt { return __bigAnd(x, __bigSub(__bigTwo(n), __bigSmall(1))); }
-function __BigInt_asIntN(n: number, x: __BigInt): __BigInt {
+// A number of bits: whole, and up to 2^53 - 1.
+function __bitCount(x: number): number {
+  const n = Math.trunc(x) || 0;
+  if (n < 0 || n > 9007199254740991) throw new RangeError("Invalid value: not (convertible to) a safe integer");
+  return n;
+}
+function __BigInt_asUintN(bits: number, x: __BigInt): __BigInt {
+  const n = __bitCount(bits), m = x.__m, at = Math.floor(n / 32);
+  if (x.__n >= 0 && (m === null ? n > 52 : at >= x.__n)) return x;
+  if (x.__n > 0 && m !== null) {
+    const out = __I32(at + 1);
+    __copy(out, 0, m, 0, at + 1);
+    out[at] = out[at] & ((1 << (n % 32)) - 1);
+    return __bigMake(out, at + 1, false);
+  }
+  return __bigAnd(x, __bigSub(__bigTwo(n), __bigSmall(1)));
+}
+function __BigInt_asIntN(bits: number, x: __BigInt): __BigInt {
+  const n = __bitCount(bits);
   if (n === 0) return __bigSmall(0);
+  // All of it fits.
+  if (n > (__bigLen(x) + 1) * 32) return x;
   const v = __BigInt_asUintN(n, x), half = __bigTwo(n - 1);
   return __bigOrder(v, half) >= 0 ? __bigSub(v, __bigTwo(n)) : v;
 }

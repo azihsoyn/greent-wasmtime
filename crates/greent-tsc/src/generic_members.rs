@@ -16,9 +16,12 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::generics::MAX_CLASS_INSTANCES;
 use super::objects::{prop_name, Object, ObjectDecl, CALL};
 use super::{Compiler, Func, Ty, R};
+
+/// More instances of generic methods than this are taken for one that calls
+/// itself with ever larger types.
+const MAX_METHOD_INSTANCES: usize = 500;
 
 /// The class that instances are kept under.
 pub(super) const ANY_CLASS: &str = "%";
@@ -633,8 +636,8 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Some(format!("{name}__g{i}")));
         }
-        if self.spec.method_instances.len() >= MAX_CLASS_INSTANCES {
-            return self.err(span, format!("`{name}` needs more than {MAX_CLASS_INSTANCES} instances of generic methods"));
+        if self.spec.method_instances.len() >= MAX_METHOD_INSTANCES {
+            return self.err(span, format!("`{name}` needs more than {MAX_METHOD_INSTANCES} instances of generic methods"));
         }
         let mut new = self.new_methods.borrow_mut();
         if !new.contains(&key) {

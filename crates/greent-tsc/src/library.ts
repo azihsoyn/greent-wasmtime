@@ -1208,11 +1208,42 @@ function __num_toPrecision(x: number, precision: number = -1): string {
   return sign + "0." + "0".repeat(-exp - 1) + digits;
 }
 
+// Writes the hexadecimal digits of the 32 bits `v` before `at`, at least
+// `least` of them. Gives where they start.
+function __hexDigits(v: number, all: __I16, at: number, least: number): number {
+  let rest = v | 0, i = at | 0;
+  const to = i - least;
+  while (rest !== 0 || i > to) {
+    const d = rest & 15;
+    i--;
+    all[i] = d < 10 ? 48 + d : 87 + d;
+    rest = (rest >>> 4) | 0;
+  }
+  return i;
+}
+
 function __num_toString(x: number, radix: number = 10): string {
   if (radix < 2 || radix > 36) throw new RangeError("toString() radix argument must be between 2 and 36");
   if (radix === 10 || x - x !== 0) return "" + x;
   const chars = "0123456789abcdefghijklmnopqrstuvwxyz", a = Math.abs(x);
   let whole = Math.floor(a), part = a - whole;
+  if (part === 0 && a <= 2147483647) {
+    // At most 31 digits and a sign.
+    const all = __I16(32), one = 1 / radix;
+    let at = 32, rest = a | 0;
+    if (radix === 16) { at = __hexDigits(rest, all, at, 1); rest = -1; }
+    while (rest >= 0) {
+      let next = (rest * one) | 0, d = rest - next * radix;
+      if (d >= radix) { next++; d -= radix; }
+      at--;
+      all[at] = d < 10 ? 48 + d : 87 + d;
+      rest = next > 0 ? next : -1;
+    }
+    if (x < 0) { at--; all[at] = 45; }
+    const out = __I16(32 - at);
+    __copy(out, 0, all, at, 32 - at);
+    return __ofUnits(out);
+  }
   if (part === 0 && a <= 9007199254740991) {
     let s = "";
     do {

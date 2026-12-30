@@ -17,12 +17,13 @@ use super::{strip, Compiler, Func, Kind, Sig, Slot, Ty, R};
 pub(super) struct Dynamic {
     members: BTreeSet<(String, usize)>,
     members_made: BTreeSet<(String, usize)>,
-    /// The methods of arrays, with the array's type.
-    arrays_made: BTreeSet<(String, usize, usize)>,
-    /// The numbers of arguments that functions are called with, and the
-    /// function types whose calls are there; `None` for one of no type.
+    /// For the methods of arrays, the first array type that has none yet.
+    arrays_made: std::collections::BTreeMap<(String, usize), usize>,
+    /// The numbers of arguments that functions are called with, and for each
+    /// how many of them are there: one for no function, and then the first
+    /// function types.
     calls: BTreeSet<usize>,
-    calls_made: BTreeSet<(usize, Option<usize>)>,
+    calls_made: std::collections::BTreeMap<usize, usize>,
     /// The number of arguments of the function that is being made.
     given: usize,
     puts: bool,
@@ -733,22 +734,22 @@ impl<'a> Compiler<'a> {
             return Ok(true);
         }
         let first = super::typed::STORES.len();
-        for (name, n) in self.dynamic.members.clone() {
-            if !CHANGE.contains(&&*name) {
-                continue;
-            }
-            let arrays = self.arrays.borrow().len();
-            for k in first..arrays {
-                if self.dynamic.arrays_made.insert((name.clone(), n, k)) {
-                    out.push_str(&self.array_member_func(&name, n, k)?);
-                    return Ok(true);
-                }
-            }
+        let arrays = self.arrays.borrow().len();
+        let next = self.dynamic.members.iter().filter(|(name, _)| CHANGE.contains(&&**name)).find_map(|of| {
+            let k = self.dynamic.arrays_made.get(of).copied().unwrap_or(first);
+            (k < arrays).then(|| (of.clone(), k))
+        });
+        if let Some(((name, n), k)) = next {
+            self.dynamic.arrays_made.insert((name.clone(), n), k + 1);
+            out.push_str(&self.array_member_func(&name, n, k)?);
+            return Ok(true);
         }
         let types = self.fn_types.borrow().len();
-        let all = self.dynamic.calls.iter().flat_map(|n| std::iter::once((*n, None)).chain((0..types).map(|f| (*n, Some(f)))));
-        if let Some((n, f)) = all.into_iter().find(|c| !self.dynamic.calls_made.contains(c)) {
-            self.dynamic.calls_made.insert((n, f));
+        // First the one for no function, then one for each type.
+        let next = self.dynamic.calls.iter().map(|n| (*n, self.dynamic.calls_made.get(n).copied().unwrap_or(0))).find(|(_, made)| *made <= types);
+        if let Some((n, made)) = next {
+            self.dynamic.calls_made.insert(n, made + 1);
+            let f = made.checked_sub(1);
             let name = f.map_or(format!("v_none_{n}"), |f| format!("v_call_{n}_{f}"));
             let (mut func, params) = self.piece(&name, n);
             match f.map(|f| (f, self.sig_of(f))) {
@@ -1252,8 +1253,8 @@ impl<'a> Compiler<'a> {
         };
         for (name, n) in d.members.iter().filter(|m| CHANGE.contains(&&*m.0)) {
             let _ = writeln!(out, "(func $da_{name}_{n} (param $x eqref){} (result eqref)", params(*n));
-            for (_, _, k) in d.arrays_made.iter().filter(|m| (&m.0, &m.1) == (name, n)) {
-                let _ = writeln!(out, "(if {} (then local.get $x{} call $da_{name}_{n}_{k} return))", test(*k), passed(*n).replace('\n', " "));
+            for k in super::typed::STORES.len()..d.arrays_made.get(&(name.clone(), *n)).copied().unwrap_or(0) {
+                let _ = writeln!(out, "(if {} (then local.get $x{} call $da_{name}_{n}_{k} return))", test(k), passed(*n).replace('\n', " "));
             }
             out.push_str("unreachable)\n");
         }
@@ -1264,7 +1265,7 @@ impl<'a> Compiler<'a> {
                 out.push_str("(if (ref.test (ref $CL) (local.get $x)) (then\n");
                 let of = "(struct.get $CL 1 (ref.cast (ref $CL) (local.get $x)))";
                 // Of a type that is met after them, there is no value.
-                let types = (0..self.fn_types.borrow().len()).take_while(|f| d.calls_made.contains(&(*n, Some(*f)))).count();
+                let types = d.calls_made.get(n).map_or(0, |made| made.saturating_sub(1));
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
             }

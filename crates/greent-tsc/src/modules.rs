@@ -313,6 +313,17 @@ impl Needs {
     }
 }
 
+/// Goes with `events.ts`.
+const CUSTOM_EVENT: &str = "
+class CustomEvent<T = any> extends Event {
+  readonly detail: T;
+  constructor(type: string, init?: { detail?: T; cancelable?: boolean; bubbles?: boolean; composed?: boolean }) {
+    super(type, init);
+    this.detail = (init !== undefined && init.detail !== undefined ? init.detail : null) as T;
+  }
+}
+";
+
 impl Joined {
     /// `text` with the program's own names.
     pub(super) fn own_names(&self, mut text: String) -> String {
@@ -676,6 +687,7 @@ impl Joiner<'_> {
                 super::nested_any::rewrite(&mut module);
                 super::array_likes::rewrite(&mut module);
                 super::uncurried::rewrite(&mut module);
+                super::this_args::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
                 let mut typed = super::typed_proxies::Typed::default();
@@ -1919,8 +1931,11 @@ impl Joiner<'_> {
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
         }
-        if ["EventTarget", "Event", "AbortController", "AbortSignal"].iter().any(|n| wanted.contains(*n)) {
+        if ["EventTarget", "Event", "CustomEvent", "AbortController", "AbortSignal"].iter().any(|n| wanted.contains(*n)) {
             library_text += include_str!("events.ts");
+        }
+        if wanted.contains("CustomEvent") {
+            library_text += CUSTOM_EVENT;
         }
         library_text = super::primitives::typed(library_text, &body);
         let mut with_fields = super::function_props::WithFields(false);

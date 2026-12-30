@@ -1637,7 +1637,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether values of other classes go where object type `c` is expected.
     pub(super) fn open(&self, c: usize) -> bool {
-        self.classes[c].object.is_some() && self.spec.flows.iter().any(|(_, to)| *to == self.classes[c].name)
+        self.classes[c].object.is_some() && self.flow_sources().contains_key(&self.classes[c].name)
     }
 
     pub(super) fn any_open(&self) -> bool {
@@ -1646,7 +1646,12 @@ impl<'a> Compiler<'a> {
 
     /// The classes whose objects a value of type `unknown` can be, as far as
     /// `flow` was told, and those of what such an object holds.
-    fn in_unknown(&self) -> BTreeSet<usize> {
+    fn in_unknown(&self) -> std::rc::Rc<BTreeSet<usize>> {
+        // It is asked for by each type that is taken.
+        let now = (self.classes.len(), self.arrays.borrow().len(), self.unions.borrow().len());
+        if let Some((_, known)) = self.known_unknown.borrow().as_ref().filter(|(of, _)| *of == now) {
+            return known.clone();
+        }
         let mut out = BTreeSet::new();
         let mut todo: Vec<Ty> = self.spec.flows.iter().filter(|(_, to)| to == ANY).filter_map(|(from, _)| self.class_ids.get(from)).map(|c| Ty::Obj(*c)).collect();
         let mut arrays = BTreeSet::new();
@@ -1661,6 +1666,8 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        let out = std::rc::Rc::new(out);
+        *self.known_unknown.borrow_mut() = Some((now, out.clone()));
         out
     }
 
@@ -1673,7 +1680,7 @@ impl<'a> Compiler<'a> {
         // `{ text?: string }` could be nearly any object, but a copy would lose
         // what a class has a getter or method for.
         let loose = self.classes[want].fields.iter().all(|f| self.takes_undefined(f.1));
-        for c in self.in_unknown() {
+        for &c in self.in_unknown().iter() {
             let method = |n: &str| self.field(c, n).is_none() && self.classes[c].methods.contains_key(n);
             let hides = self.classes[want].fields.iter().any(|(n, t)| method(n) && self.fn_member(*t).is_none());
             if loose && !self.classes[want].fields.iter().any(|(n, _)| method(n) || self.has_accessor(c, &format!("get.{n}"))) {
@@ -1752,6 +1759,15 @@ impl<'a> Compiler<'a> {
         Ok(sig.ret)
     }
 
+    /// The classes of `Spec::flows` by where they go.
+    fn flow_sources(&self) -> &std::collections::HashMap<String, Vec<String>> {
+        self.flow_sources.get_or_init(|| {
+            let mut all: std::collections::HashMap<String, Vec<String>> = Default::default();
+            self.spec.flows.iter().for_each(|(from, to)| all.entry(to.clone()).or_default().push(from.clone()));
+            all
+        })
+    }
+
     /// The classes whose instances can be where object type `c` is expected.
     pub(super) fn implementers(&self, c: usize) -> BTreeSet<usize> {
         let (mut seen, mut todo, mut out) = (BTreeSet::new(), vec![c], BTreeSet::new());
@@ -1767,7 +1783,7 @@ impl<'a> Compiler<'a> {
             if self.spec.made.contains(name) {
                 out.insert(c);
             }
-            todo.extend(self.spec.flows.iter().filter(|(_, to)| to == name).filter_map(|(from, _)| self.class_ids.get(from)));
+            todo.extend(self.flow_sources().get(name).into_iter().flatten().filter_map(|from| self.class_ids.get(from)));
         }
         out
     }

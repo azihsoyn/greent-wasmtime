@@ -13,7 +13,7 @@ use super::strip;
 
 const CLASSES: &str = "Function Object Array Number String Boolean Symbol Date Promise RegExp Error TypeError RangeError SyntaxError ReferenceError EvalError URIError Map Set WeakMap WeakSet \
     WeakRef FinalizationRegistry Proxy ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array BigInt \
-    TextEncoder TextDecoder URL URLSearchParams Buffer AbortController AbortSignal Event EventTarget";
+    TextEncoder TextDecoder URL URLSearchParams Buffer AbortController AbortSignal Event EventTarget CustomEvent";
 const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask structuredClone parseInt parseFloat isNaN isFinite \
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";

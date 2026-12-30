@@ -42,7 +42,7 @@ impl Changed {
                         self.0.insert(s.value.to_string_lossy().into_owned());
                     }
                 }
-                ast::MemberProp::PrivateName(_) => {}
+                ast::MemberProp::PrivateName(p) => _ = self.0.insert(format!("#{}", p.name)),
             }
         }
     }
@@ -189,6 +189,41 @@ fn accessors(key: &str, own: &str, ty: &ast::TsType, span: Span) -> [ast::PropOr
     [ast::Prop::Getter(getter), ast::Prop::Setter(setter)].map(|p| ast::PropOrSpread::Prop(Box::new(p)))
 }
 
+/// The private static members of a class as others, `#n` with the `#` in the
+/// name. The class has no accessors for them (`Statics::take`).
+fn unhidden(c: &mut ast::Class) {
+    struct Named<'n>(&'n HashSet<String>);
+    impl VisitMut for Named<'_> {
+        fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+            m.visit_mut_children_with(self);
+            if let ast::MemberProp::PrivateName(p) = &m.prop {
+                if self.0.contains(&*p.name) {
+                    m.prop = ast::MemberProp::Ident(ast::IdentName::new(format!("#{}", p.name).into(), p.span));
+                }
+            }
+        }
+    }
+    let key = |k: &ast::PrivateName| ast::PropName::Ident(ast::IdentName::new(format!("#{}", k.name).into(), k.span));
+    let mut names = HashSet::new();
+    for m in &mut c.body {
+        match m {
+            ast::ClassMember::PrivateProp(p) if p.is_static => {
+                names.insert(p.key.name.to_string());
+                let (span, value, type_ann) = (p.span, p.value.take(), p.type_ann.take());
+                *m = ast::ClassMember::ClassProp(ast::ClassProp { span, key: key(&p.key), value, type_ann, is_static: true, readonly: p.readonly, ..Default::default() });
+            }
+            ast::ClassMember::PrivateMethod(p) if p.is_static && p.kind == ast::MethodKind::Method => {
+                names.insert(p.key.name.to_string());
+                *m = ast::ClassMember::Method(ast::ClassMethod { span: p.span, key: key(&p.key), function: p.function.clone(), kind: p.kind, is_static: true, ..Default::default() });
+            }
+            _ => {}
+        }
+    }
+    if !names.is_empty() {
+        c.visit_mut_children_with(&mut Named(&names));
+    }
+}
+
 fn is_static(m: &ast::ClassMember) -> bool {
     match m {
         ast::ClassMember::Method(m) => m.is_static,
@@ -243,6 +278,12 @@ impl Statics {
         if !c.class.body.iter().any(is_static) || c.class.type_params.is_some() {
             return None;
         }
+        let mut stmts = stmts.to_vec();
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = &mut stmts[at] {
+            unhidden(&mut c.class);
+        }
+        let stmts = &stmts[..];
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = &stmts[at] else { return None };
         let name = c.ident.sym.to_string();
         let class = |s: &ast::Stmt, n: &str| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == *n);
         let uses = free(&*c.class);
@@ -339,10 +380,21 @@ impl Statics {
                     // One that does not use the class can come before it.
                     let of_value = free(&value);
                     let alone = !of_value.contains(&marked) && !all.iter().any(|n| of_value.contains(&moved(&marked, n)));
-                    let changes = self.changed.contains(&key);
+                    let (changes, hidden) = (self.changed.contains(&key), key.starts_with('#'));
+                    if changes && alone && type_of(p).is_none() {
+                        // It has the type of its value.
+                        let of_own = ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(ident(&own, span)));
+                        if !hidden {
+                            props.extend(accessors(&key, &own, &ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: of_own, type_args: None }), span));
+                        }
+                        before.push(var(ast::VarDeclKind::Let, ident(&own, p.span).into(), Some(value), p.span));
+                        continue;
+                    }
                     if changes {
                         let ty = type_of(p)?;
-                        props.extend(accessors(&key, &own, &ty, span));
+                        if !hidden {
+                            props.extend(accessors(&key, &own, &ty, span));
+                        }
                         if alone {
                             before.push(var(ast::VarDeclKind::Let, typed(ty), Some(value), p.span));
                             continue;
@@ -365,6 +417,9 @@ impl Statics {
             }
             if this.1 {
                 return None;
+            }
+            if key.starts_with('#') {
+                continue;
             }
             let key = ast::PropName::Ident(ast::IdentName::new(key.into(), span));
             props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(ast::Expr::Ident(ident(&own, span))) }))));
