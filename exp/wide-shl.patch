@@ -1,0 +1,56 @@
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 0ba59366..ff0bf2f5 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -475,6 +475,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+                 .is_some_and(|m| m + c <= u64::from(u32::MAX))
+     }
+ 
++    fn shl_fits_u32(&mut self, x: Value, k: u64) -> bool {
++        // An address can scale its index by 2, 4 or 8.
++        wide_shl()
++            && (1..=3).contains(&k)
++            && max_value(&self.ctx.func.dfg, x, 4)
++                .is_some_and(|m| m << k <= u64::from(u32::MAX))
++    }
++
+     fn or_is_sum(&mut self, x: Value, c: u64, k: u64) -> bool {
+         // The new constant is small enough to be part of an address.
+         or_sum()
+@@ -544,6 +552,17 @@ fn wide_sum() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn wide_shl() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_WIDE_SHL").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn wide_shl() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn or_sum() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/extends.isle b/cranelift/codegen/src/opts/extends.isle
+index e91e0f89..cb685b7a 100644
+--- a/cranelift/codegen/src/opts/extends.isle
++++ b/cranelift/codegen/src/opts/extends.isle
+@@ -13,6 +13,14 @@
+ (decl pure sum_fits_u32 (Value u64) bool)
+ (extern constructor sum_fits_u32 sum_fits_u32)
+ 
++;; greent patch: the same for `x << k` (on unless `GREENT_CRANELIFT_WIDE_SHL=0`).
++;; The shift can then be part of the address, as for `table[i & 63]`.
++(rule (simplify (uextend $I64 (ishl $I32 x (iconst_u ty k))))
++      (if-let true (shl_fits_u32 x k))
++      (subsume (ishl $I64 (uextend $I64 x) (iconst_u ty k))))
++(decl pure shl_fits_u32 (Value u64) bool)
++(extern constructor shl_fits_u32 shl_fits_u32)
++
+ ;; Once something has be `uextend`ed, further `sextend`ing is the same as `uextend`
+ (rule (simplify (sextend ty (uextend _intermediate_ty x)))
+       (uextend ty x))

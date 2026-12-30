@@ -148,14 +148,14 @@ jobs:
           - { os: ubuntu-24.04, shard: 10 }
           - { os: ubuntu-24.04, shard: 11 }
           - { os: ubuntu-24.04, shard: 12 }
-          - { os: ubuntu-24.04, shard: 13 }
-          - { os: ubuntu-24.04, shard: 14 }
-          - { os: ubuntu-24.04, shard: 15 }
-          - { os: ubuntu-24.04, shard: 16 }
-          - { os: ubuntu-24.04, shard: 17 }
-          - { os: ubuntu-24.04, shard: 18 }
-          - { os: ubuntu-24.04, shard: 19 }
-          - { os: ubuntu-24.04, shard: 20 }
+          - { os: ubuntu-24.04-arm, shard: 13 }
+          - { os: ubuntu-24.04-arm, shard: 14 }
+          - { os: ubuntu-24.04-arm, shard: 15 }
+          - { os: ubuntu-24.04-arm, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
+          - { os: ubuntu-24.04-arm, shard: 19 }
+          - { os: ubuntu-24.04-arm, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -195,9 +195,9 @@ jobs:
         if: steps.cpu.outputs.v3 == 'true'
         run: |
           # The vendored code on greent main.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin 4a9e1ee4a9c221e7a78473f3d7ccea1171bc2061
-          git -C vendor/wasmtime-src checkout -q 4a9e1ee4a9c221e7a78473f3d7ccea1171bc2061
-          git -C vendor/wasmtime-src apply "$PWD/exp/x64-loop.patch"
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin 7d5b3d114000db9f3cc7a74b34e7750a3334d5c1
+          git -C vendor/wasmtime-src checkout -q 7d5b3d114000db9f3cc7a74b34e7750a3334d5c1
+          git -C vendor/wasmtime-src apply "$PWD/exp/wide-shl.patch"
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
           (cd exp/sg && cargo build --release --locked)
 
@@ -216,7 +216,7 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          ROUNDS=20 COPIES=6 taskset -c 1 python3 exp/wasmer/switches.py off=GREENT_CRANELIFT_ZEXT_LOAD=0 again=GREENT_CRANELIFT_ZEXT_LOAD=0 zext= narrow=GREENT_CRANELIFT_ZEXT_LOAD=narrow | tee "$RUNNER_TEMP/prof/suite.log"
+          ROUNDS=20 COPIES=5 taskset -c 1 python3 exp/wasmer/switches.py off=GREENT_CRANELIFT_WIDE_SHL=0 again=GREENT_CRANELIFT_WIDE_SHL=0 shl= | tee "$RUNNER_TEMP/prof/suite.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
