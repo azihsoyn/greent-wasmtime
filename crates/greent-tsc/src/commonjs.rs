@@ -771,6 +771,139 @@ pub(super) struct Made {
     pub(super) quiet: bool,
 }
 
+/// What esbuild writes for the exports of a module,
+///
+/// ```js
+/// __export(all, { a: () => a });
+/// module.exports = __toCommonJS(all);
+/// 0 && (module.exports = { a });
+/// ```
+///
+/// as `Object.defineProperty(exports, "a", { get: function () { return a; } })`.
+fn getters(stmts: &mut Vec<ast::Stmt>) {
+    fn call<'e>(e: &'e ast::Expr, name: &str) -> Option<&'e [ast::ExprOrSpread]> {
+        match e {
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, name)) => Some(&c.args),
+            _ => None,
+        }
+    }
+    let of = |s: &ast::Stmt| {
+        let ast::Stmt::Expr(e) = s else { return None };
+        let ast::Expr::Assign(a) = &*e.expr else { return None };
+        let [all] = call(&a.right, "__toCommonJS").filter(|_| target(a).as_ref().is_some_and(all_exports))? else { return None };
+        all.expr.as_ident().map(|i| i.sym.clone())
+    };
+    let Some((at, all)) = stmts.iter().enumerate().find_map(|(i, s)| Some((i, of(s)?))) else { return };
+    /// How often a name is used.
+    struct Times<'n>(&'n str, usize);
+    impl Visit for Times<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.1 += usize::from(&*i.sym == self.0);
+        }
+    }
+    let mut times = Times(&all, 0);
+    stmts.visit_with(&mut times);
+    let given = |s: &ast::Stmt| {
+        let ast::Stmt::Expr(e) = s else { return None };
+        let [to, ast::ExprOrSpread { expr, .. }] = call(&e.expr, "__export")? else { return None };
+        let ast::Expr::Object(o) = &**expr else { return None };
+        let all: Option<Vec<_>> = o
+            .props
+            .iter()
+            .map(|p| {
+                let ast::PropOrSpread::Prop(p) = p else { return None };
+                let ast::Prop::KeyValue(kv) = &**p else { return None };
+                let ast::Expr::Arrow(f) = &*kv.value else { return None };
+                let ast::ArrowFunctionBody::Expr(value) = &*f.body else { return None };
+                Some((super::objects::prop_name(&kv.key)?, value.clone()))
+            })
+            .collect();
+        is_name(&to.expr, &all_name(stmts, at)?).then_some(all?)
+    };
+    let Some((from, exports)) = stmts.iter().enumerate().find_map(|(i, s)| Some((i, given(s)?))) else { return };
+    // Its declaration and the two above.
+    if times.1 != 3 {
+        return;
+    }
+    let span = stmts[at].span();
+    let word = |n: &str| ast::IdentName::new(n.into(), span);
+    let new = exports.into_iter().map(|(name, value)| {
+        let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(value) })], ..Default::default() };
+        let function = Box::new(ast::Function { span, body: Some(body), ..Default::default() });
+        let get = ast::KeyValueProp { key: ast::PropName::Ident(word("get")), value: Box::new(ast::Expr::Fn(ast::FnExpr { ident: None, function })) };
+        let about = ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(get)))] };
+        let define = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("Object", span))), prop: ast::MemberProp::Ident(word("defineProperty")) };
+        let args = [ast::Expr::Ident(ident("exports", span)), super::records::text(&name, span), ast::Expr::Object(about)];
+        let c = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(define))), args: args.into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect(), ..Default::default() };
+        ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(c)) })
+    });
+    let new: Vec<ast::Stmt> = new.collect();
+    let never = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd && matches!(&*b.left, ast::Expr::Lit(ast::Lit::Num(n)) if n.value == 0.0)));
+    let old = std::mem::take(stmts);
+    for (i, s) in old.into_iter().enumerate() {
+        if i == at {
+            stmts.extend(new.iter().cloned());
+        } else if i != from && !never(&s) {
+            stmts.push(s);
+        }
+    }
+}
+
+/// The `all` of `module.exports = __toCommonJS(all)`, statement `at`.
+fn all_name(stmts: &[ast::Stmt], at: usize) -> Option<String> {
+    let ast::Stmt::Expr(e) = &stmts[at] else { return None };
+    let ast::Expr::Assign(a) = &*e.expr else { return None };
+    let ast::Expr::Call(c) = &*a.right else { return None };
+    c.args.first()?.expr.as_ident().map(|i| i.sym.to_string())
+}
+
+/// `exports.default = undefined; exports.default = value; module.exports =
+/// exports.default;` as `module.exports = value;`, if `value` is no function
+/// or name (`one_export`) and nothing else is exported.
+fn only_default(stmts: &mut Vec<ast::Stmt>) {
+    fn stored(s: &ast::Stmt) -> Option<(ast::Expr, &ast::Expr)> {
+        let ast::Stmt::Expr(e) = s else { return None };
+        let ast::Expr::Assign(a) = &*e.expr else { return None };
+        Some((target(a)?, &a.right))
+    }
+    let is_default = |e: &ast::Expr| exported(e).is_some_and(|k| &*k.sym == "default");
+    let nothing = |e: &ast::Expr| is_undefined(e) || is_name(e, "undefined");
+    let marks = |s: &ast::Stmt| match s {
+        ast::Stmt::Expr(e) => about_exports(&e.expr) && matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.args.get(1).map(|a| &*a.expr), Some(ast::Expr::Lit(ast::Lit::Str(s))) if s.value == *"__esModule")),
+        _ => false,
+    };
+    let at = |f: &dyn Fn(&ast::Expr, &ast::Expr) -> bool| -> Vec<usize> { (0..stmts.len()).filter(|i| stored(&stmts[*i]).is_some_and(|(to, v)| f(&to, v))).collect() };
+    let whole = at(&|to, v| all_exports(to) && is_default(v));
+    let first = at(&|to, v| is_default(to) && nothing(v));
+    let sets = at(&|to, v| is_default(to) && !nothing(v) && !matches!(strip(v), ast::Expr::Fn(_) | ast::Expr::Arrow(_) | ast::Expr::Ident(_)));
+    let ([whole], [set]) = (&whole[..], &sets[..]) else { return };
+    /// How often `exports` is used.
+    struct Times(usize);
+    impl Visit for Times {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.0 += usize::from(matches!(&*i.sym, "exports" | "module"));
+        }
+        fn visit_ident_name(&mut self, _: &ast::IdentName) {}
+    }
+    let mut times = Times(0);
+    let gone: Vec<usize> = first.iter().copied().chain((0..stmts.len()).filter(|i| marks(&stmts[*i]))).chain([*whole]).collect();
+    (0..stmts.len()).filter(|i| !gone.contains(i)).for_each(|i| stmts[i].visit_with(&mut times));
+    if times.0 != 1 || set > whole {
+        return;
+    }
+    if let ast::Stmt::Expr(e) = &mut stmts[*set] {
+        if let ast::Expr::Assign(a) = &mut *e.expr {
+            let exports = ast::MemberExpr { span: a.span, obj: Box::new(ast::Expr::Ident(ident("module", a.span))), prop: ast::MemberProp::Ident(ast::IdentName::new("exports".into(), a.span)) };
+            a.left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(exports));
+        }
+    }
+    let mut n = 0;
+    stmts.retain(|_| {
+        n += 1;
+        !gone.contains(&(n - 1))
+    });
+}
+
 /// The variable for a function that is the default export.
 const ONE: &str = "%one";
 
@@ -844,6 +977,8 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         return Ok(None);
     }
     stmts.visit_mut_with(&mut Dotted);
+    getters(&mut stmts);
+    only_default(&mut stmts);
     one_export(&mut stmts);
     let mut same = HashMap::new();
     for s in &stmts {

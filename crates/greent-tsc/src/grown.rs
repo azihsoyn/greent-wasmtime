@@ -601,6 +601,11 @@ pub(super) fn has_any(body: &[ast::ModuleItem]) -> bool {
         fn visit_ts_keyword_type(&mut self, k: &ast::TsKeywordType) {
             self.0 |= matches!(k.kind, ast::TsKeywordTypeKind::TsAnyKeyword | ast::TsKeywordTypeKind::TsUnknownKeyword);
         }
+        // `JSON.parse` gives an `any`.
+        fn visit_callee(&mut self, c: &ast::Callee) {
+            self.0 |= super::is_member(c, "JSON", "parse");
+            c.visit_children_with(self);
+        }
     }
     let mut any = Any(false);
     body.iter().for_each(|i| i.visit_with(&mut any));

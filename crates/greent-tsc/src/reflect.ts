@@ -231,9 +231,12 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   if (x instanceof __Proxy) { __define(x.__t, key, about); return x; }
   //%q if (__kind(x) === 5) {
   //%q   if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); }
-  //%q   __define(__ownOf(x), key, about);
+  //%q   const own = __ownOf(x);
+  //%q   if ((key === "name" || key === "length") && own !== null && !own.__has(key)) own.__define(key, new __Defined(__property(x, key), undefined, undefined, false, false, true));
+  //%q   __define(own, key, about);
   //%q   return x;
   //%q }
+  if (__kind(x) === 5) throw new TypeError("Object.defineProperty of a function is not supported here");
   const old = __describe(x, key), get = about.get, set = about.set;
   if (old !== undefined && !__truthy(old.configurable) && (get !== undefined || set !== undefined || !__truthy(old.writable))) throw new TypeError("Cannot redefine property: " + key);
   const flag = (name: string): boolean => {
@@ -264,6 +267,12 @@ function __defineAll(x: unknown, all: unknown): unknown {
 function __describe(x: unknown, k: unknown): any {
   const key = __keyText(k);
   if (x instanceof __Proxy) return __describe(x.__t, key);
+  //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return __describe(own, key);
+  if (__kind(x) === 5 && (key === "name" || key === "length")) {
+    const of: any = { value: __property(x, key), writable: false, enumerable: false, configurable: true };
+    return of;
+  }
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};

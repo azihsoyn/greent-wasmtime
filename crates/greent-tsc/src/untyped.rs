@@ -145,7 +145,7 @@ pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
 }
 
 /// What errors have.
-const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
+pub(super) const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
 
 /// Whether the files make or catch errors that a variable holds.
 fn held_errors(files: &[Vec<ast::Stmt>]) -> bool {
@@ -298,6 +298,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
+    super::same_methods::rewrite(files);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
@@ -1020,7 +1021,17 @@ impl Types {
                 let mut heads = Names::default();
                 v.decls.iter().for_each(|d| d.name.visit_with(&mut heads));
                 let early = |i: &ast::Ident| inside.contains(&*i.sym) || v.decls.len() > 1 && names.0.iter().filter(|n| n.sym == i.sym).count() > 1;
-                if v.kind == ast::VarDeclKind::Var && heads.0.iter().any(early) {
+                // `const next = attempt(f)`, where `f` is declared further
+                // down and uses `next`.
+                let mut through = HashSet::new();
+                let mut todo: Vec<&String> = names.0.iter().filter_map(|n| functions.get(&*n.sym)).flatten().collect();
+                while let Some(n) = todo.pop() {
+                    if through.insert(n.clone()) {
+                        todo.extend(functions.get(n).into_iter().flatten());
+                    }
+                }
+                let own = heads.0.iter().any(|i| through.contains(&*i.sym));
+                if v.kind == ast::VarDeclKind::Var && heads.0.iter().any(early) || own {
                     let one = |d: &ast::VarDeclarator| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { kind: ast::VarDeclKind::Let, decls: vec![d.clone()], ..(**v).clone() })));
                     let split: Vec<ast::Stmt> = v.decls.iter().map(one).collect();
                     let n = split.len();
@@ -1757,7 +1768,12 @@ impl Plainer {
             },
             _ => false,
         };
-        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) && !known(&m.obj) {
+        // `xs.push.apply(xs, ys)`
+        let of_array = |f: &ast::Expr| match (f, c.args.first()) {
+            (ast::Expr::Member(f), Some(a)) => super::by_name::methods("Array", true).contains(&&*member_prop(f)) && plain(&f.obj) && same_name(&a.expr, &f.obj),
+            _ => false,
+        };
+        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) && !known(&m.obj) && !of_array(&m.obj) {
             return None;
         }
         if c.args.iter().any(|a| a.spread.is_some()) {

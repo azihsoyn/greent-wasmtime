@@ -1,0 +1,1 @@
+class E extends Error { constructor(m) { super(m); this.name = "E"; } } function f(m) { let r; r = new E(m); r.input = { a: 1 }; return r; } console.log(f("x").input, Object.keys(f("x")), new E("k").input);

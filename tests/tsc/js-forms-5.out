@@ -1,0 +1,116 @@
+3 3 true undefined
+D { a: 1 } C { b: 2 } undefined 2 [ 'a' ] true false C { b: 3 }
+true
+5
+6
+2 1
+2 1
+[ 2 ]
+null null 4 4 P { a: 1, g: 4, n: 7 } P { a: 2 } 6 7 5 [ 'a', 'g', 'n' ]
+true false
+true P { a: 1, g: 3 }
+null P { a: 1 }
+7 [ 1 ] [ undefined, undefined, 'err' ]
+null
+s Q { a: 1, g: 's' } null
+1 0 true
+1
+true false 2
+true false true
+true false 2
+true false false false
+3 P { a: 3, b: 4 } true [ 'a', 'b' ]
+x { line: 1, source: 's', url: 'u' } 1 { line: undefined, source: 's' }
+{ a: 1 } [ 'name', 'input' ] undefined
+5
+true 5
+{ value: '', writable: false, enumerable: false, configurable: true }
+{ value: 'x', writable: false, enumerable: false, configurable: true } x
+x
+x
+x
+x [ 1 ]
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+[ [ 'a', 'b' ], [ 'a\\n', 'b' ], [ 1 ] ] [ [ 'x', '\n' ], [ 'x', '\\n' ], [ 1 ] ]
+[ [ 'a', 'b' ], [ 1 ] ]
+function undefined
+function <Buffer 61>
+yes
+true false
+[ '[object Uint8Array]', false, true, true, '[object ArrayBuffer]' ] [ '[object ArrayBuffer]', true, true, false, '[object Undefined]' ] [ '[object DataView]', false, true, true, '[object ArrayBuffer]' ]
+[
+  'function',
+  'function',
+  'function',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'undefined',
+  'function',
+  'function',
+  'function',
+  'undefined'
+]
+[ 'function', true, false, false, 'Array' ] [ 'function', false, true, false, 'Object' ] [ 'function', false, false, true, 'Map' ] [ 'function', false, false, false, 'String' ] [ 'function', false, false, false, 'Number' ] [ 'function', false, false, false, 'Function' ] [ 'function', false, false, false, 'Date' ]
+Array Object Map String
+false false true false null
+[ true, false, false, false, false, false ] [ false, true, false, false, false, false ] [ false, false, true, false, false, false ] [ false, false, false, true, false, false ] [ false, false, false, false, true, false ] [ false, false, false, false, false, true ]
+s n o d ?
+s a f r ?
+[ true, 'undefined', undefined ] [ false, 'number', 1 ] [ false, 'function', 1 ] [ false, 'function', 1 ]
+true true false false true

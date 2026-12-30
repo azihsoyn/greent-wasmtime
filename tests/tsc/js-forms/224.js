@@ -1,0 +1,1 @@
+const f = (x) => [typeof x.toString, typeof x.map, typeof x.slice, typeof x.hasOwnProperty, typeof x.valueOf, typeof x.constructor, typeof x.nope]; console.log(f([1]), f("a"), f({ a: 1 }), f(5), f(new Date(0)), f(() => 1), f(new Map()));

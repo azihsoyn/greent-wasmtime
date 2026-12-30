@@ -1,0 +1,3 @@
+6 5 6 5 [ 'a', 'k' ] [ 'a' ]
+false P { a: 1 }
+true P { a: 1, b: true }

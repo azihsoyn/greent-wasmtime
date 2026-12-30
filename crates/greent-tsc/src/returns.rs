@@ -233,7 +233,7 @@ impl<'a> Compiler<'a> {
                 continue;
             };
             let ty = self.ty(&t.type_ann)?;
-            let plain = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(ty).is_none() && self.classes[c].fields.iter().all(|f| matches!(f.1, Ty::Num | Ty::Int | Ty::Opt | Ty::Str | Ty::Bool)));
+            let plain = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(ty).is_none() && self.named(c).all(|f| matches!(f.1, Ty::Num | Ty::Int | Ty::Opt | Ty::Str | Ty::Bool)));
             let cast = plain && self.record_value(*w).is_some();
             any |= cast;
             env.insert(format!("%read{k}"), ty);

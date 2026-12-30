@@ -1,0 +1,107 @@
+function
+function true
+{"a":1}
+[2]
+true
+{"a":1}
+[2]
+true false
+{"a":1}
+[2]
+O { q: true }
+true false
+{"a":1}
+[2]
+{"a":1}
+[2]
+x
+x
+O {}
+true false
+x
+a
+end
+a
+a
+a1
+a2
+a3
+a1
+a2
+a3
+a1
+a2
+a3
+a
+[ 'abc', 'a' ] true
+true false
+a
+Uint8Array(2) [ 1, 2 ] object [object Uint8Array]
+5 number [object Number]
+3
+function
+{ value: 1, done: false } { value: 7, done: true } { value: undefined, done: true }
+1
+5
+1
+2
+[object Map] [object Set] [object Promise] [object WeakMap] [object WeakSet] [object AsyncGenerator]
+<Buffer 61>
+true false true false true
+[
+  'function',
+  'function',
+  'function',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined'
+] [
+  'function',
+  'undefined',
+  'function',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined'
+] [
+  'undefined',
+  'undefined',
+  'undefined',
+  'function',
+  'undefined',
+  'undefined',
+  'undefined'
+] [
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'function',
+  'undefined',
+  'undefined'
+] [
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'function',
+  'undefined'
+] [
+  'undefined',
+  'undefined',
+  'function',
+  'undefined',
+  'undefined',
+  'undefined',
+  'function'
+] [
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined'
+]

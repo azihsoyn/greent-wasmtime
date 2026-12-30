@@ -2300,6 +2300,7 @@ impl<'a> Compiler<'a> {
             && self.list_of(ty).is_none()
             && !self.open(c)
             && self.leaf(c)
+            && (self.in_javascript || !self.may_have_extras(c))
             && !self.named(c).any(|f| self.takes_undefined(f.1) || index(&f.0) || self.begun(c, &f.0))
     }
 
@@ -2362,8 +2363,7 @@ impl<'a> Compiler<'a> {
         let rest = |me: &Self, id: usize, from: ast::Expr| {
             let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
             // What a getter gives is the value of a field of the rest.
-            let fields = &me.classes[id].fields;
-            let names = fields.iter().filter_map(|(n, _)| match (n.strip_prefix("get."), n.strip_prefix("set."), me.in_javascript) {
+            let names = me.named(id).filter_map(|(n, _)| match (n.strip_prefix("get."), n.strip_prefix("set."), me.in_javascript) {
                 (Some(of), _, false) => Some(of),
                 (_, Some(_), false) => None,
                 _ => Some(n.as_str()),
@@ -2398,13 +2398,29 @@ impl<'a> Compiler<'a> {
         // What the object may not have, the rest may not have either.
         let missing = |me: &Self, from: usize, to: Ty| {
             let Ty::Obj(to) = to else { return };
-            for (name, _) in me.classes[from].fields.iter().filter(|(n, t)| me.takes_undefined(*t) && !me.always_there(from, n)) {
+            for (name, _) in me.named(from).filter(|(n, t)| me.takes_undefined(*t) && !me.always_there(from, n)) {
                 if me.field(to, name).is_some() {
                     me.may_be_left_out(to, name);
                 }
             }
         };
         missing(self, id, to);
+        if let (Ty::Obj(new), false) = (to, self.in_javascript) {
+            if let Some((idx, table)) = self.keep_extras(id, new)? {
+                let before = std::mem::replace(&mut func.code, code);
+                let made = func.temp(to);
+                func.emit(&format!("local.set {made}\nlocal.get {made}"));
+                if self.open(new) {
+                    func.emit(&format!("ref.cast (ref ${})", self.cname(new)));
+                }
+                let from = func.binding(&of).expect("bound above").0;
+                let own = self.spread_extras(func, new, (id, &from), None)?;
+                func.emit(&format!("local.get {own}"));
+                self.coerce(func, c.span, self.field(new, super::grown::MORE).expect("kept").1, table)?;
+                func.emit(&format!("struct.set ${} {idx}\nlocal.get {made}", self.cname(new)));
+                code = std::mem::replace(&mut func.code, before);
+            }
+        }
         let x = func.binding(&of).expect("bound above").0;
         for k in wider.into_iter().rev() {
             let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();

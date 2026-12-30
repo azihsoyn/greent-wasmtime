@@ -1973,7 +1973,7 @@ impl<'a> Compiler<'a> {
     /// The arguments that a function with `n` parameters takes: JavaScript
     /// leaves out the others, once they are computed.
     pub(super) fn fitting<'e>(&mut self, func: &mut Func, args: &'e [ast::ExprOrSpread], n: usize) -> R<std::borrow::Cow<'e, [ast::ExprOrSpread]>> {
-        if !self.loose_arrays(func) || args.len() <= n || args.iter().any(|a| a.spread.is_some()) {
+        if !self.loose_arrays(func) || args.len() <= n || args[..n].iter().any(|a| a.spread.is_some()) {
             return Ok(args.into());
         }
         for a in &args[n..] {
@@ -2310,7 +2310,7 @@ impl<'a> Compiler<'a> {
             if matches!(&*p.sym, "name" | "length") && self.generics.contains_key(&*f.sym) && !self.globals.contains_key(&*f.sym) {
                 if &*p.sym == "length" {
                     let own = self.own.get(&*f.sym).map_or(&*f.sym, |n| n);
-                    let n = self.fn_lengths.get(own).or_else(|| self.fn_lengths.get(&*f.sym)).map_or(0, |n| n & 0xffff);
+                    let n = self.fn_lengths.get(&*f.sym).or_else(|| self.fn_lengths.get(own)).map_or(0, |n| n & 0xffff);
                     return Ok(Self::number(func, n as f64));
                 }
                 let name = self.own.get(&*f.sym).cloned().unwrap_or(f.sym.to_string());

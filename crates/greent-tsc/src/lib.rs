@@ -113,8 +113,13 @@ mod natives;
 mod peg;
 mod given;
 mod env_classes;
+mod extras;
+mod assigned_values;
+mod given_globals;
+mod idle;
 mod optional_binds;
 mod given_args;
+mod same_methods;
 mod same_types;
 mod js_statics;
 mod made_statics;
@@ -140,6 +145,7 @@ mod records;
 mod resume;
 mod primitives;
 mod promises;
+mod proto_values;
 mod protos;
 mod prototypes;
 mod retyped;
@@ -758,6 +764,9 @@ struct Spec {
     /// Fields that object types (by name) do not have, but that are stored in
     /// their objects through a type that has them.
     more_fields: BTreeMap<String, BTreeMap<String, generics::TyKey>>,
+    /// Object types (by name) of which an object may have been given more
+    /// properties than the type names (`extras.rs`).
+    extras: BTreeSet<String>,
     /// Loops of TypeScript, by the function and the place of the body, with
     /// the variables that do not have the type at the end of a pass that they
     /// were narrowed to before the loop.

@@ -518,6 +518,8 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
+        // `result = run()` of a `run` that gives nothing.
+        let got = if got == Ty::Void && ty != Ty::Void { Ty::Undef } else { got };
         let got = if got == Ty::Int { Ty::Num } else { got };
         // What an `any` is, only the declared type says. In the last way, many
         // things are `unknown` that TypeScript knows more of.

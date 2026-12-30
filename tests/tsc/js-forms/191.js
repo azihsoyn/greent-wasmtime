@@ -1,0 +1,1 @@
+function P(a) { this.a = a; } P.prototype.g = null; function Q(a) { P.call(this, a); } Q.prototype = Object.create(P.prototype); Q.prototype.constructor = Q; Q.prototype.set = function (v) { this.g = v; }; const q = new Q(1); console.log(q.g); q.set("s"); console.log(q.g, q, new P(3).g);

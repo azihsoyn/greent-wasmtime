@@ -22,6 +22,7 @@ const WASI: &[(&str, &str)] = &[
     ("path_create_directory", "iii"),
     ("path_filestat_get", "iiiii"),
     ("path_open", "iiiiiIIii"),
+    ("path_readlink", "iiiiii"),
     ("path_remove_directory", "iii"),
     ("path_rename", "iiiiii"),
     ("path_unlink_file", "iii"),

@@ -17,8 +17,8 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 38] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView",
-    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event"];
+const KNOWN: [&str; 39] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "Function"];
 
 /// The static members of each class of `files`, and what it extends.
 struct Statics {
@@ -874,6 +874,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         }
         let (make, test) = match &**name {
             "String" | "Number" | "Boolean" if line.is_empty() => (format!("{name}(a0)"), "false"),
+            "Function" if line.is_empty() => ("__noFunctionMade()".into(), "typeof x === \"function\""),
             "Object" if line.is_empty() => ("a0 === undefined || a0 === null ? {} : a0".into(), "typeof x === \"function\" || (typeof x === \"object\" && x !== null)"),
             "Array" if line.is_empty() => {
                 takes = vec!["...r: any[]".into()];
@@ -980,7 +981,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Array", "Array.isArray(x)");
     let mut last: String = KNOWN[6..].iter().map(|k| known(k, &format!("x instanceof {k}"))).collect();
     last += &known("Error", "x instanceof Error");
-    last += &known("Object", "typeof x === \"object\"");
+    last += &(known("Function", "typeof x === \"function\"") + &known("Object", "__isPlain(x)"));
     let of = if values.constructor { first + &of + &last } else { String::new() };
     let _ = writeln!(text, "function __classOf(x: any): any {{ {of} return undefined; }}");
     let bound = bound.0.into_iter().map(|(at, c)| {

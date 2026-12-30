@@ -1,0 +1,1 @@
+function C(a) { this.b = a; } C.prototype.k = 3; D.prototype = Object.create(C.prototype); D.prototype.consumer = C; function D(a) { this.a = a; } console.log(new C(2).k, new D(1).k, new D(1).consumer === C, new C(1).consumer);

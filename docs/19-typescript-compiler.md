@@ -56,7 +56,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型ガード（`x is T`、`asserts x`、`asserts x is T`）は、条件と文の後で型を絞る（`guards.rs`）。`xs.filter((x) => x !== null)` は、TypeScript と同じ条件で、残る要素の型の配列になる。`unknown` を絞った先がオブジェクト型や配列なら、読むたびに `as` と同じ変換を通る（`takes.rs`）
 - 型ガードは、宣言した所から探す（`guards.rs` の `Guards`）。関数の中、引数、クラス・interface・オブジェクトのメソッド、`this is T`、`type Guard<T> = (x: unknown) => x is T` のような名前つきの型でもよい。`X extends Guard<infer T>` のように条件型が `infer` で尋ねるプログラムでは、関数の型も何を見分けるかを覚える（`Sig::tells`）
 - `#x` は、名前が `#` で始まるフィールドかメソッドになる（`private.rs`）。親クラスにも `#x` があるときのために、子クラスの側には位置の番号が付く。表示・JSON・`Object.keys` には出ない。static な getter と setter は関数になり、`C.x += v` は両方を呼ぶ（`desugar.rs`）。`WeakMap` と `WeakSet` は、WebAssembly に弱い参照がないので、キーを持ち続ける。`structuredClone` は、struct と配列をそのまま写してから中の参照を写し直し、写したものを番号で覚える（`views.rs`）。クラスのインスタンスは同じクラスのまま写る（Node ではただのオブジェクトになる）
-- `JSON.parse(s) as T` と `const x: T = JSON.parse(s)` は、`T` が配列かオブジェクトの型なら、型ごとに作った関数で文字列から直接 `T` を作る（`reads.rs`）。フィールドは型の順に探し、型にない名前は読み飛ばす。文字列が型と合わないときは例外で抜け、汎用の値を作ってから変換する方法（`takes.rs`）で最初からやり直す。だからエラーは今までと同じものが出る。
+- `JSON.parse(s) as T` と `const x: T = JSON.parse(s)` は、`T` が配列かオブジェクトの型なら、型ごとに作った関数で文字列から直接 `T` を作る（`reads.rs`）。フィールドは型の順に探す。型にない名前は、そのオブジェクトが `any` として見られることがあれば隠れた表（`__more`）に入れ、なければ読み飛ばす。文字列が型と合わないときは例外で抜け、汎用の値を作ってから変換する方法（`takes.rs`）で最初からやり直す。だからエラーは今までと同じものが出る。
 - 型としての `typeof x` は、そのファイルの定数や関数の宣言から分かる型に置き換わる（`queries.rs`）。`as const` の中は、リテラルの型になる。`(typeof NAMES)[number]` や `(typeof Level)[keyof typeof Level]` も、同じところで union に書き換える。import した定数の `typeof` は、まだできない。`Parameters<typeof f>` と `ConstructorParameters<typeof C>` は宣言から読む。戻り値の型を書いていない関数の `ReturnType<typeof f>` は、前のコンパイルで見つけた型になる。`async` 関数の型は、すべての `return` を読み終えるまで広がるので、毎回のコンパイルで見つけ直す
 - enum のメンバーは定数になり、`Object.values(E)` や `for (const k in E)` のように enum そのものを値として使うと、メンバーを持つオブジェクトを 1 つ作る（`desugar.rs`）。値の数から名前への項目も入る
 - `(...a: A) => R` の `A` は、関数の引数を並べたタプルに推論する。`f(k: K, ...a: E[K])` のように、文字列の引数が残りの引数の型を決めるときは、`K` がその文字列そのものを表すインスタンスを作る（`Ty::Lit`）
@@ -78,7 +78,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型を書いていないオブジェクトリテラルで、`return this` だけを返すメソッドの戻り値は、そのオブジェクト自身の型になる（`c.inc().inc()`）。`const n = { v, next: null }` の `next` の型は、`n` が入る先の型から決める（`null_fits`。同じ形のリテラルは 1 つの型にしかならない）
 - `xs.sort(by((x) => x.v))` のように関数を返すジェネリック関数の型引数は、渡す先の引数の型からも決める。どの引数にも出てこない型引数は、制約の型か `unknown` にする。オーバーロードは型引数を持てる。引数は、選んだオーバーロードの型でコンパイルする（`overloads.rs`）
 - `const m = ok && re.exec(s)` の `m` は、真なら `ok` ではない（`never_true`）。`xs.flat(n)` の `n` は、数か `Infinity` のリテラルに限る
-- `{ ...o }` は、`o` の型にない欄も、値がその欄を持つ別の型なら写す。写すのは、できるオブジェクトの型にある欄だけ（`spread_more`）
+- `{ ...o }` は、`o` の型にない欄も、値がその欄を持つ別の型なら写す。写すのは、できるオブジェクトの型にある欄だけ（`spread_more`）。どの型にもないプロパティは、隠れた表から表へ写す（次の項）
 - タプルの省ける要素（`b?: number`）は、型の要素に印を付けて `number | undefined` と区別する（`LEFT_OUT`）。末尾の、値が `undefined` の省ける要素は、長さにも表示にも数えない。明示して入れた `undefined` も数えないところは Node と違う。`Array.isArray` はタプルでも真
 - `{ ...o, x: 1 }` と `const { a, ...rest } = o` は、`o` の型に無い欄も写す（`wide_spread`、`object_rest`）。`o` の値になりうる型（`implementers`）のうち欄が多いものごとに、`ref.test` で分けてリテラルを1つずつ作る。展開が2つ以上あると組み合わせの数だけ作り、512 個を超えたら、欄を落とさずエラーにする（`MOST_COPIES`）
 - `function f(this: T, …)` が `f.call`・`f.apply`・`f.bind` でだけ使われるなら、`this` を最初の引数にする（`applied.rs`）。`this` の無い関数と、`o.m.bind(o)` の形のメソッドにも使える。コンストラクターの `this.m = this.m.bind(this)` は、メソッドを別の名前にして、それを呼ぶ関数をフィールドに置く
@@ -118,7 +118,12 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `bigint` は、2^53 − 1 までは数 1 つで持ち、それより大きい値は 32 ビットずつの配列で持つ（`bigint.ts`）。足し算・掛け算・割り算などのループは、wasm の 64 ビット整数の命令で書いてある（`big_kernels.rs`）。256 ビットどうしの掛け算と、256 ビットの数で割った余りには、途中の値を全部ローカル変数に置く専用の関数がある。`@noble/curves` の ed25519 の署名は 0.40 ms、検証は 0.96 ms（Node は 0.2〜0.3 ms と 0.6 ms）
 - 関数の中で作るクラスの `static #n` は、名前に `#` を付けた普通の静的フィールドとして扱い、クラスの値には載せない（`made_statics.rs` の `unhidden`）。`{ [Color.Red]: 1 }` と型の `[Color.Red]: number` のキーは、enum の値になる（`desugar.rs`）。`xs.forEach(function (this: C, x) { … }, c)` は、`this` を `c` と書いたアロー関数にする。`c` が変数か `this` のときだけ（`this_args.rs`）
 - `any` の値として渡るジェネリック関数には、型引数を全部 `any` にした版を足す。制約のある型引数を持つ関数には足さない。足したせいでコンパイルできなくなったときは、足さずにもう一度コンパイルする（`generic_members.rs` の `want_any_versions`、`by_name.rs` の `goes_without`）
-- 型にないプロパティは、オブジェクトの隠れた表（`__more`）に入る。`Object.keys`、スプレッド、`JSON.stringify`、`any` からの変換は、この表も見る（`grown.rs`、`takes.rs`）
+- 型にないプロパティは、オブジェクトの隠れた表（`__more`）に入る。`Object.keys`、スプレッド、`JSON.stringify`、`any` からの変換は、この表も見る（`grown.rs`、`takes.rs`）。TypeScript では、`any` や JSON から作られうる型（`Spec::extras`）のうち、`JSON.stringify` などで `any` として見られるものと、そこへスプレッドされるものだけが表を持つ（`extras.rs`）。`const { token, ...rest } = s` や `{ ...rest, at: 1 }` でも残る。`{ limit: 1, ...options }` の `limit` は、`options` の型に無くても表にあればそちらになる。表のプロパティは、型の欄より後に並ぶ（JavaScript では書かれた順）
+- JavaScript の `P.prototype.x = null` のあとでインスタンスが `x` に代入するとき、プロトタイプの値は `%x` という名前で持ち、`o.x` は `"x" in o ? o.x : o.%x` として読む（`proto_values.rs`）。`P.prototype.constructor = Q` もここで扱う。同じ名前のメソッドやゲッターを持つクラスがあるプログラムでは使わず、コンパイルエラーになる
+- `x.m === P.prototype.m` は、`x` のクラスを調べる式になる（`same_methods.rs`）。メソッドは値としての同一性を持たないため。`["a", "b"].every((m) => this[m] === proto[m])` は、名前ごとの比較に開く
+- `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
+- `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
+- `f.length` と、`this` を取るかどうかは、ファイルごとに名前を付け直したあとの名前で持つ。別のファイルに同じ名前の関数があってもよい
 - JavaScript の `obj[name]` と `name in obj` は、クラスのメソッドも見つける。表に入れるのは、プログラムのどこかに文字列かキーとして書いてある名前のメソッドだけ（`by_name.rs`）
 - `const C = process.env.NODE_ENV !== "production" ? A : B` の `A` と `B` がクラスのときは、`NODE_ENV` がないものとしてコンパイル時に選ぶ。実行時の `NODE_ENV` で別のクラスになるときは、始めに例外を投げる（`env_classes.rs`）
 - クラス自身を返す `static get [Symbol.species]()` は、書いていないのと同じに扱う。同じファイルの中でそのクラスを継承していれば残す。別のファイルで継承しているかは見ない（`symbols.rs` の `Species`）

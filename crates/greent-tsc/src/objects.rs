@@ -1399,7 +1399,8 @@ impl<'a> Compiler<'a> {
         }
         // The keys of a record are no fields: `{ a?: number }` would not find
         // the `a` in it.
-        if !self.in_javascript && self.named(want).next().is_some() && self.record_value(Ty::Obj(got)).is_some() && self.record_value(Ty::Obj(want)).is_none() {
+        let written = !self.in_javascript || self.classes[want].object.is_some() && !self.classes[want].name.starts_with(super::infer::SHAPE);
+        if written && self.named(want).next().is_some() && self.record_value(Ty::Obj(got)).is_some() && self.record_value(Ty::Obj(want)).is_none() {
             return false;
         }
         // Types that name themselves: what is being shown is taken as true.
@@ -1426,7 +1427,7 @@ impl<'a> Compiler<'a> {
 
     /// The same for a literal in a field of that literal, where a `want` is
     /// expected: also one for a record, and an empty array.
-    fn fits_within(&self, want: Ty, got: Ty) -> bool {
+    pub(super) fn fits_within(&self, want: Ty, got: Ty) -> bool {
         let want = self.non_nullish(want);
         match (want, got) {
             (_, Ty::Obj(g)) if self.record_value(want).is_some() => {
@@ -1617,6 +1618,18 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Any, Ty::Obj(g)) => {
                 self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), ANY.into()));
+            }
+            // The elements can be seen as an `any` through the array.
+            (_, Ty::Arr(_)) if !self.in_javascript && (want == Ty::Any || self.is_unknown(want)) => {
+                let (mut todo, mut seen) = (vec![got], BTreeSet::new());
+                while let Some(t) = todo.pop() {
+                    match t {
+                        Ty::Arr(k) if seen.insert(k) => todo.push(self.elem(k)),
+                        Ty::Union(u) if !self.is_unknown(t) => todo.extend(self.members(u)),
+                        Ty::Obj(g) => _ = self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), ANY.into())),
+                        _ => {}
+                    }
+                }
             }
             (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
@@ -2903,6 +2916,9 @@ impl<'a> Compiler<'a> {
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (own, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            if own == super::grown::MORE && !self.in_javascript {
+                continue;
+            }
             // What a getter gives becomes a field.
             let accessor = accessor_of(&own).map(|(get, x)| (get, x.to_string()));
             let name = accessor.as_ref().map_or_else(|| own.clone(), |a| a.1.clone());
@@ -2921,13 +2937,6 @@ impl<'a> Compiler<'a> {
                     func.emit("drop");
                     func.emit(self.undefined_of(Ty::Undef));
                     Ty::Undef
-                }
-                // The object can be of another type, with a table or without.
-                None if own == super::grown::MORE && self.open(c) => {
-                    self.views = true;
-                    func.emit("call $v_table");
-                    self.from_union(func, t);
-                    t
                 }
                 None => {
                     func.emit(&self.get_field(c, k + 1));
@@ -3000,6 +3009,10 @@ impl<'a> Compiler<'a> {
         }
         if !self.in_javascript && !func.name.starts_with("__") {
             self.spread_more(func, id, (c, &obj), e.span(), values, over, from, methods);
+            if let Some((idx, _)) = self.keep_extras(c, id)? {
+                values[idx] = Some(self.spread_extras(func, id, (c, &obj), values[idx].take())?);
+                self.spread_hidden(func, id, (c, &obj), values, over, methods)?;
+            }
         }
         Ok(())
     }

@@ -194,12 +194,16 @@ impl<'a> Compiler<'a> {
                 return self.any_element(func, span, &c.expr, obj);
             }
             // `x["go"]` is `x.go`.
-            ast::MemberProp::Computed(c) if !self.in_javascript && !func.name.starts_with("__") => {
+            ast::MemberProp::Computed(c) if !func.name.starts_with("__") => {
                 if let ast::Expr::Lit(ast::Lit::Str(s)) = strip(&c.expr) {
                     let name = s.value.to_string_lossy();
-                    if name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with("__") {
                         let prop = ast::MemberProp::Ident(ast::IdentName::new((*name).into(), c.span));
                         return self.any_member(func, span, &prop, obj);
+                    }
+                    // As with a key that is only known when the program runs.
+                    if self.in_javascript && name != "__proto__" {
+                        return self.any_element(func, span, &c.expr, obj);
                     }
                 }
             }
@@ -878,7 +882,20 @@ impl<'a> Compiler<'a> {
         }
         if name == "get.length" || name == "get.name" {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
-            func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
+            if self.decls.contains_key("__ownOf") || self.decls.contains_key("__nativeClass") {
+                // The program can have given it another one.
+                let (unknown, scopes) = (self.unknown(), func.scopes.len());
+                func.emit("local.get $p_x\ncall $is_fn\nif");
+                func.scopes.push(Default::default());
+                func.emit("local.get $p_x");
+                let of = if name == "get.name" { "__functionName" } else { "__functionLength" };
+                let got = self.library_call(&mut func, DUMMY_SP, of, unknown, Vec::new(), None)?;
+                self.coerce(&mut func, DUMMY_SP, unknown, got)?;
+                func.emit("return\nend");
+                func.scopes.truncate(scopes);
+            } else {
+                func.emit(&format!("local.get $p_x\ncall $is_fn\nif\nlocal.get $p_x\n{get}\nreturn\nend"));
+            }
         }
         if let (Some(p), true) = (place.filter(|p| !matches!(*p, "length" | "name")), self.decls.contains_key("__ownOf")) {
             // A property that the program gave a function.
@@ -916,6 +933,10 @@ impl<'a> Compiler<'a> {
             }
             func.emit("local.get $p_x\ncall $o_id\nend\nlocal.tee $id\ni32.const 0\ni32.ge_s\nif");
             for (c, method) in has {
+                // `g.next(x)`: the `next` that takes a value, and gives what the
+                // generator returns, has another name.
+                let resumes = name == "next" && matches!(&self.classes[c].generic, Some((g, _)) if g == "Generator");
+                let method = if resumes { "__resume".into() } else { method };
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
                 if name == "__put" && self.has_elements(Ty::Obj(c)) {
                     let (scopes, unknown) = (func.scopes.len(), self.unknown());

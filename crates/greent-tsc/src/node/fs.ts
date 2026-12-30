@@ -5,6 +5,8 @@ const BASE = 65536;
 // fd_write.
 const READ = 2 + 4 + 32 + 16384 + 2097152, WRITE = 64;
 
+import { resolve as absolute } from "path";
+
 type Encoding = { encoding?: string | null; flag?: string };
 
 // For `greent:files`.
@@ -109,6 +111,42 @@ function stat(path: string, follow: number, name: string): Stats {
 }
 export function statSync(path: string): Stats { return stat(path, 1, "stat"); }
 export function lstatSync(path: string): Stats { return stat(path, 0, "lstat"); }
+export function readlinkSync(path: string): string {
+  __enter();
+  try {
+    const p = new Place(path, "readlink", PATH), at = p.at + p.size, most = 4096;
+    __room(at - BASE + most);
+    const e = __wasi_path_readlink(p.fd, p.at, p.size, at, most, BASE);
+    if (e !== 0) throw new SystemError(e, "readlink", path);
+    return textAt(at, __load32(BASE));
+  } finally {
+    __leave();
+  }
+}
+// The names of the directories to `path`, one after the other; each that is a
+// link is replaced.
+export function realpathSync(path: string): string {
+  const rest = absolute(path).split("/").reverse();
+  let at = "", links = 0;
+  while (rest.length > 0) {
+    const name = rest.pop()!;
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      at = at.slice(0, Math.max(0, at.lastIndexOf("/")));
+      continue;
+    }
+    const next = at + "/" + name;
+    if (!stat(next, 0, "lstat").isSymbolicLink()) {
+      at = next;
+      continue;
+    }
+    if (++links > 40) throw new SystemError(32, "realpath", path);
+    const to = readlinkSync(next);
+    if (to.startsWith("/")) at = "";
+    for (const n of to.split("/").reverse()) rest.push(n);
+  }
+  return at === "" ? "/" : at;
+}
 export function existsSync(path: string): boolean {
   __enter();
   try {

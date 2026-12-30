@@ -150,6 +150,14 @@ fn constant(prop: &str, value: &ast::Expr, span: Span) -> ast::ClassMember {
     method(key(prop, span), Box::new(function), ast::MethodKind::Getter, false, span)
 }
 
+/// `P` and `x` in `P.prototype.x = 1;`
+pub(super) fn values(s: &ast::Stmt) -> Option<(&str, &str)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = &*e.expr else { return None };
+    let ast::MemberProp::Ident(x) = &m.prop else { return None };
+    right.is_lit().then(|| prototype(&m.obj)).flatten().map(|p| (p, &*x.sym))
+}
+
 /// The names of the properties that are stored.
 #[derive(Default)]
 struct Stores(Vec<String>);
@@ -166,6 +174,26 @@ impl Visit for Stores {
             self.0.push(p.to_string());
         }
         u.visit_children_with(self);
+    }
+}
+
+/// The `P.x` that are read when a statement runs, not in functions, with the
+/// number of the first such statement.
+#[derive(Default)]
+struct ReadNow {
+    at: usize,
+    first: HashMap<(String, String), usize>,
+}
+
+impl Visit for ReadNow {
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_simple_assign_target(&mut self, _: &ast::SimpleAssignTarget) {}
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        if let Some((p, x)) = member(e).and_then(|(of, x)| Some((name(of)?, x))) {
+            self.first.entry((p.to_string(), x.to_string())).or_insert(self.at);
+        }
+        e.visit_children_with(self);
     }
 }
 
@@ -539,8 +567,9 @@ pub(super) fn is_error(name: &str) -> bool {
 }
 
 /// The class of function `f`, or nothing if it cannot be one.
-/// `empty`: whether the constructor that it extends does nothing.
-fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, span: Span) -> Option<ast::Class> {
+/// `empty`: whether the constructor that it extends does nothing. `bare`: the
+/// constructors that can be made to do nothing (`BARE`), and those that are.
+fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, bare: (&HashSet<String>, &mut HashSet<String>), span: Span) -> Option<ast::Class> {
     let mut body = f.body.clone()?;
     if let Some(at) = body.stmts.iter().position(|s| !gives_back(s, p)).filter(|&at| guard(&body.stmts[at], p)) {
         body.stmts.remove(at);
@@ -571,6 +600,14 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, span: S
             body.stmts.insert(0, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }));
             supers = 1;
         }
+        if supers == 0 && bare.0.contains(parent) {
+            bare.1.insert(parent.to_string());
+            let callee = ast::Callee::Super(ast::Super { span });
+            let call = ast::Expr::Call(ast::CallExpr { span, callee, ..Default::default() });
+            body.stmts.insert(0, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }));
+            body.stmts.insert(0, set_bare(true, span));
+            supers = 1;
+        }
         if supers != 1 {
             return None;
         }
@@ -581,17 +618,148 @@ fn class(p: &str, f: &ast::Function, extends: Option<&str>, empty: bool, span: S
     Some(ast::Class { span, body: vec![ast::ClassMember::Constructor(made)], super_class: parent, ..Default::default() })
 }
 
+/// `function D() {} D.prototype = Object.create(C.prototype);`, where `D`
+/// does not call `C`: a class has to call the constructor of its parent. This
+/// variable tells that one to do nothing.
+const BARE: &str = "%bare";
+
+fn set_bare(to: bool, span: Span) -> ast::Stmt {
+    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(BARE.into(), span).into()));
+    let right = Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: to })));
+    ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right })) })
+}
+
+/// The constructors of these classes are `if (%bare) { %bare = false; } else
+/// { ... }`.
+fn make_bare(files: &mut [Vec<ast::Stmt>], classes: &HashSet<String>) {
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        if !classes.contains(&*c.ident.sym) {
+            continue;
+        }
+        for m in &mut c.class.body {
+            let ast::ClassMember::Constructor(ast::Constructor { span, body: Some(body), .. }) = m else { continue };
+            let span = *span;
+            let block = |stmts| Box::new(ast::Stmt::Block(ast::BlockStmt { span, stmts, ..Default::default() }));
+            let (cons, alt) = (block(vec![set_bare(false, span)]), block(std::mem::take(&mut body.stmts)));
+            let test = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(BARE.into(), span)));
+            body.stmts.insert(0, ast::Stmt::If(ast::IfStmt { span, test, cons, alt: Some(alt) }));
+        }
+    }
+    if let Some(first) = files.first_mut() {
+        let span = Span::default();
+        let init = Some(Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: false }))));
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::Ident::new_no_ctxt(BARE.into(), span).into()), init, definite: false };
+        first.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() }))));
+    }
+}
+
 /// What one file has to know of the others.
 #[derive(Default)]
 struct Others {
+    /// Constructors that extend nothing.
+    first: HashSet<String>,
     /// The functions that something extends.
     extended: HashSet<String>,
     /// Those that do nothing.
     empty: HashSet<String>,
 }
 
+/// `function P(a) { return a ? new Q(a) : new R(a); }` of a `P` that has a
+/// prototype: `new P(a)` makes one of another class. It becomes a function of
+/// its own, which `new P(a)` calls.
+fn makers(files: &mut [Vec<ast::Stmt>]) {
+    /// What a function returns, without the functions in it.
+    #[derive(Default)]
+    struct Returned(Vec<ast::Expr>);
+    impl Visit for Returned {
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+            self.0.extend(r.arg.as_deref().cloned());
+        }
+    }
+    fn makes(e: &ast::Expr, p: &str) -> bool {
+        match super::strip(e) {
+            ast::Expr::Cond(c) => makes(&c.cons, p) && makes(&c.alt, p),
+            ast::Expr::New(n) => name(&n.callee).is_some_and(|q| q != p),
+            _ => false,
+        }
+    }
+    let about: HashSet<String> = files.iter().flatten().filter_map(says).filter(|(_, s)| !matches!(s, Says::Static(..))).flat_map(|(p, s)| match s {
+        Says::Extends(q) => vec![p, q],
+        _ => vec![p],
+    }).collect();
+    let maker = |s: &ast::Stmt| {
+        let (i, f) = function(s).filter(|(i, _)| about.contains(&*i.sym))?;
+        let (mut uses, mut returned) = (Uses::default(), Returned::default());
+        let body = f.body.as_ref()?;
+        body.visit_with(&mut uses);
+        body.visit_with(&mut returned);
+        let last = matches!(body.stmts.last(), Some(ast::Stmt::Return(_)));
+        (last && !uses.this && !returned.0.is_empty() && returned.0.iter().all(|e| makes(e, &i.sym))).then(|| i.sym.to_string())
+    };
+    let mut found: HashSet<String> = files.iter().flatten().filter_map(maker).collect();
+    if found.is_empty() {
+        return;
+    }
+    let mut others = HashSet::new();
+    for s in files.iter().flatten() {
+        match function(s).filter(|(i, _)| found.contains(&*i.sym)) {
+            Some((_, f)) => f.visit_with(&mut Declared(&mut others)),
+            None => s.visit_with(&mut Declared(&mut others)),
+        }
+    }
+    found.retain(|p| !others.contains(p));
+    for f in files.iter_mut() {
+        f.visit_mut_with(&mut Makers(&found));
+        let mut at = 0;
+        while at < f.len() {
+            if let Some((i, function)) = function(&f[at]).filter(|(i, _)| found.contains(&*i.sym)) {
+                let (i, mut function) = (i.clone(), function.clone());
+                let span = function.span;
+                let ident = ast::Ident::new_no_ctxt(format!("{}$new", i.sym).into(), span);
+                let made = ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident, declare: false, function: Box::new(function.clone()) }));
+                let message = super::records::text("a constructor that returns another object is only supported where it is called by its name", span);
+                let error = ast::Expr::Ident(ast::Ident::new_no_ctxt("TypeError".into(), span));
+                let error = ast::Expr::New(ast::NewExpr { span, callee: Box::new(error), args: Some(vec![ast::ExprOrSpread { spread: None, expr: Box::new(message) }]), ..Default::default() });
+                let throw = ast::Stmt::Throw(ast::ThrowStmt { span, arg: Box::new(error) });
+                function.body.as_mut().expect("it returns").stmts = vec![throw];
+                f[at] = ast::Stmt::Decl(ast::Decl::Fn(ast::FnDecl { ident: i, declare: false, function: Box::new(function) }));
+                f.insert(at, made);
+                at += 1;
+            }
+            at += 1;
+        }
+    }
+}
+
+/// `new P(x)` and `P(x)` as `P$new(x)`.
+struct Makers<'n>(&'n HashSet<String>);
+
+impl VisitMut for Makers<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let (span, p, args) = match e {
+            ast::Expr::New(n) => (n.span, name(&n.callee), n.args.clone().unwrap_or_default()),
+            ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(f), args, .. }) => (*span, name(f), args.clone()),
+            _ => return,
+        };
+        let Some(p) = p.filter(|p| self.0.contains(*p)) else { return };
+        let callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(format!("{p}$new").into(), span))));
+        *e = ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() });
+    }
+}
+
 /// `classes` for all files, whose names differ.
 pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
+    let extended = files.iter().flatten().filter_map(says).filter_map(|(_, s)| match s {
+        Says::Extends(q) => Some(q),
+        _ => None,
+    }).collect();
+    super::proto_values::constructors(files, &extended);
+    makers(files);
+    super::proto_values::rewrite(files);
     let mut others = Others::default();
     let shared: HashMap<String, String> = files.iter().flatten().filter_map(shared).collect();
     if !shared.is_empty() {
@@ -606,8 +774,18 @@ pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
             others.extended.insert(q);
         }
         others.empty.extend(nothing(s));
+        others.first.extend(function(s).map(|(i, _)| i.sym.to_string()));
     }
-    files.iter_mut().for_each(|f| classes_with(f, &others));
+    for s in files.iter().flatten() {
+        if let Some((p, Says::Extends(_))) = says(s) {
+            others.first.remove(&p);
+        }
+    }
+    let mut bare = HashSet::new();
+    files.iter_mut().for_each(|f| classes_with(f, &others, &mut bare));
+    if !bare.is_empty() {
+        make_bare(files, &bare);
+    }
 }
 
 /// `P` and `Q` in `P.prototype = Q.prototype;`: what is an instance of one is
@@ -669,11 +847,11 @@ fn nothing(s: &ast::Stmt) -> Option<String> {
 }
 
 pub(super) fn classes(stmts: &mut Vec<ast::Stmt>) {
-    classes_with(stmts, &Others::default());
+    classes_with(stmts, &Others::default(), &mut HashSet::new());
 }
 
 /// Makes classes of the functions of `stmts` that are used as such.
-fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
+fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<String>) {
     for s in stmts.iter_mut() {
         if let Some(new) = unwrapped(s) {
             *s = new;
@@ -700,7 +878,9 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
             stmts.visit_with(&mut names);
             names.0
         });
-        if names.iter().filter(|n| *n == prop).count() > 1 {
+        // Those on other prototypes, too, are no stores in an instance.
+        let same = stmts.iter().filter_map(self::stored).filter(|(to, v)| v.is_lit() && member(to).is_some_and(|(of, x)| x == prop && prototype(of).is_some())).count();
+        if names.iter().filter(|n| *n == prop).count() > same {
             said[at] = None;
         }
     }
@@ -732,7 +912,7 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
                     Says::Extends(parent) if *q == p => Some(&**parent),
                     _ => None,
                 });
-                let Some(class) = class(&p, f, extends, extends.is_some_and(|q| empty.contains(q)), s.span()) else { continue };
+                let Some(class) = class(&p, f, extends, extends.is_some_and(|q| empty.contains(q)), (&others.first, &mut *bare), s.span()) else { continue };
                 if without_new(f, &p) {
                     called.insert(p.clone());
                 }
@@ -766,7 +946,10 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
         }
     }
     let mut said = said.into_iter();
-    stmts.retain(|_| {
+    let mut read = ReadNow::default();
+    stmts.retain(|s| {
+        read.at += 1;
+        s.visit_with(&mut read);
         let Some((p, what)) = said.next().flatten().filter(|(p, _)| made.contains(p)) else { return true };
         match what {
             Says::Members(all) => members.extend(all.into_iter().map(|m| (p.clone(), m))),
@@ -779,7 +962,9 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others) {
                 let name = name.unwrap_or_default();
                 let (mut at, mut far) = (&p, 0);
                 while let Some(q) = extends.get(at).filter(|_| far < 100) {
-                    if statics.contains(&(q.clone(), name.clone())) {
+                    // A function that nothing reads before is there from the start.
+                    let first = whole && matches!(m, ast::ClassMember::Method(_)) && read.first.get(&(p.clone(), name.clone())).is_none_or(|&at| at == read.at);
+                    if !first && statics.contains(&(q.clone(), name.clone())) {
                         return true;
                     }
                     (at, far) = (q, far + 1);

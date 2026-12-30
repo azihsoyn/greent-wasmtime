@@ -36,6 +36,11 @@ struct Uses {
     /// The names that are stored in properties of a variable, with `None` for
     /// those that are computed.
     stored: Stored,
+    /// The classes, the variables that each class is given, and those that
+    /// classes from elsewhere are given.
+    classes: HashSet<String>,
+    given_to: HashMap<String, HashSet<String>>,
+    given: HashSet<String>,
     /// Functions that are declared, with and without a `this`.
     with: HashSet<String>,
     without: HashSet<String>,
@@ -52,6 +57,17 @@ impl Uses {
 }
 
 impl Visit for Uses {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.classes.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        if let ast::Expr::Ident(c) = super::strip(&n.callee) {
+            let names = n.args.iter().flatten().filter_map(|a| super::strip(&a.expr).as_ident()).map(|i| i.sym.to_string());
+            self.given_to.entry(c.sym.to_string()).or_default().extend(names);
+        }
+        n.visit_children_with(self);
+    }
     fn visit_callee(&mut self, c: &ast::Callee) {
         match c {
             ast::Callee::Expr(f) => match &**f {
@@ -192,6 +208,13 @@ pub(super) fn takes(f: &ast::Function) -> bool {
     found.0
 }
 
+/// Whether `take` has rewritten the function `e`.
+pub(super) fn taken(e: &ast::Expr) -> bool {
+    let ast::Expr::Fn(f) = e else { return false };
+    let first = f.function.body.as_ref().and_then(|b| b.stmts.first());
+    matches!(first, Some(ast::Stmt::Decl(ast::Decl::Var(v))) if matches!(&v.decls[..], [d] if matches!(&d.name, ast::Pat::Ident(i) if &*i.id.sym == NAME)))
+}
+
 /// What a program stores in properties of its variables.
 pub(super) fn stored(files: &[Vec<ast::Stmt>]) -> Stored {
     let mut uses = Uses::default();
@@ -223,6 +246,9 @@ pub(super) fn call(name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
 
 pub(super) struct Taken {
     uses: Uses,
+    /// Whether the next literal goes to a class from elsewhere, which can
+    /// give its methods another `this`: `new Transform({ transform() {} })`.
+    given: bool,
     /// Where the functions that take a `this` start.
     pub(super) at: HashSet<u32>,
 }
@@ -263,7 +289,9 @@ impl Taken {
         let read = |k: &ast::PropName| super::objects::prop_name(k).is_none_or(|k| self.uses.values.contains(&k));
         // With such a key it is a table, not an object of a class.
         let computed = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Computed(k) if !matches!(&*k.expr, ast::Expr::Lit(_) | ast::Expr::Member(_)))));
+        let given = std::mem::take(&mut self.given) || name.is_some_and(|n| self.uses.given.contains(n));
         let loose = copied
+            || given
             || grows(o, name.and_then(|n| self.uses.stored.get(n)))
             || self.uses.keys
             || o.props.iter().any(computed)
@@ -320,6 +348,14 @@ impl VisitMut for Taken {
         }
         d.visit_mut_children_with(self);
     }
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.callee.visit_mut_with(self);
+        let elsewhere = matches!(super::strip(&n.callee), ast::Expr::Ident(c) if !self.uses.classes.contains(&*c.sym));
+        for a in n.args.iter_mut().flatten() {
+            self.given = elsewhere && a.expr.is_object();
+            a.visit_mut_with(self);
+        }
+    }
     fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
         self.literal(o, None);
     }
@@ -329,7 +365,9 @@ impl VisitMut for Taken {
 pub(super) fn take(files: &mut [Vec<ast::Stmt>]) -> Taken {
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
-    let mut taken = Taken { uses, at: HashSet::new() };
+    let given = uses.given_to.iter().filter(|(c, _)| !uses.classes.contains(*c)).flat_map(|(_, names)| names.iter().cloned()).collect();
+    uses.given = given;
+    let mut taken = Taken { uses, given: false, at: HashSet::new() };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut taken));
     taken
 }

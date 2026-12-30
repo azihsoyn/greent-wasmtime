@@ -77,7 +77,8 @@ impl<'a> Compiler<'a> {
         }
         let mut first = None;
         // An `any` is taken by each of them, if none is for `any`s.
-        let any = !self.in_javascript && given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
+        // In JavaScript, what can be `undefined` is taken as if it is not.
+        let any = self.in_javascript || given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
         let rounds = all.iter().map(|f| (f, false)).chain(all.iter().map(|f| (f, true)).filter(|_| any));
         for (f, any) in rounds {
             // `...a: [...A, Last]` does not say which one gets the last.
@@ -148,7 +149,7 @@ impl<'a> Compiler<'a> {
                 wants.push(want);
                 fits = fits
                     && match got {
-                        Some(got) if any && self.is_unknown(*got) => true,
+                        Some(got) if any && (self.is_unknown(*got) || self.in_javascript && self.assignable(*got, want)) => true,
                         Some(got) => (self.assignable(want, *got) || self.made_as(func, &args[i].expr, want)) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
                         None => self.literal_is(func, &args[i].expr, want),
                     };

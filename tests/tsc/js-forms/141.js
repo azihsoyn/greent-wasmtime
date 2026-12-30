@@ -1,0 +1,1 @@
+function Long(a) { this.a = a; } Long.prototype.__isLong__; Object.defineProperty(Long.prototype, "__isLong__", { value: true }); function isLong(o) { return (o && o["__isLong__"]) === true; } Long.isLong = isLong; console.log(isLong(new Long(1)), Long.isLong({}), new Long(3).a); export default Long;

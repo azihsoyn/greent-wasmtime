@@ -1739,6 +1739,28 @@ fn js_forms_3_match_node() {
     run_file("js-forms-3", "js");
 }
 
+/// Values on prototypes that instances store over, comparisons of methods,
+/// constructors that make other objects, and what compilers to JavaScript
+/// write.
+#[test]
+fn js_forms_4_match_node() {
+    run_file("js-forms-4", "js");
+}
+
+/// The same, with `constructor` as a value, properties of functions, and
+/// methods of iterators.
+#[test]
+fn js_forms_5_match_node() {
+    run_file("js-forms-5", "js");
+    run_file("js-forms-6", "js");
+}
+
+/// Small programs with `node:` modules, streams and async functions.
+#[test]
+fn js_modules_2_match_node() {
+    run_file("js-modules-2", "mjs");
+}
+
 /// Threads that use the same objects as keys for the first time at once, and
 /// `Symbol.for` on several threads.
 #[test]
@@ -2140,7 +2162,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=385 {
+    for i in 1..=386 {
         run(&format!("ts-flow-{i}"));
     }
 }

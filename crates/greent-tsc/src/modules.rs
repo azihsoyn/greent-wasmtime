@@ -753,11 +753,14 @@ impl Joiner<'_> {
                 super::env_classes::rewrite(&mut module);
                 module.visit_mut_with(&mut super::pairs::TypedFrom);
                 module.visit_mut_with(&mut super::optional_binds::Binds);
+                module.visit_mut_with(&mut super::assigned_values::Values);
                 super::frozen_classes::rewrite(&mut module);
                 super::prototypes::quoted_in(&mut module);
                 super::compiled::answered(&mut module);
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
+                super::idle::rewrite(&mut module);
+                super::given_globals::rewrite(&mut module);
                 super::globals::aliases_in(&mut module);
                 super::by_name::looked(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
@@ -769,6 +772,7 @@ impl Joiner<'_> {
             }
             module.visit_with(&mut *self.functions.borrow_mut());
             if !javascript {
+                module.visit_mut_with(&mut super::assigned_values::Values);
                 super::import_types::rewrite(&mut module);
                 super::global_this::rewrite(&mut module);
                 super::node_forms::rewrite(&mut module);
@@ -1375,7 +1379,7 @@ impl Joiner<'_> {
     }
 
     /// What file `id` exports, in the order of the names, if it can be an
-    /// object: a file of TypeScript with nothing that changes. `constants` are
+    /// object: a module with nothing that changes. `constants` are
     /// the names in each file that keep their values.
     fn whole_space(&self, id: usize, constants: &[HashSet<String>]) -> Option<Vec<(String, Entity)>> {
         let mut names = std::collections::BTreeSet::new();
@@ -1384,7 +1388,7 @@ impl Joiner<'_> {
             let file = &self.files[f];
             // The default export of a module of Node can be all of it.
             let whole = file.built_in && file.exports.contains_key(DEFAULT);
-            if file.commonjs || whole || file.javascript || file.space {
+            if file.commonjs || whole || file.space {
                 return None;
             }
             if seen.insert(f) {
@@ -1508,7 +1512,8 @@ impl Joiner<'_> {
                 }
             }
             for name in names {
-                *functions.1.entry(name).or_default() |= super::this::TAKES;
+                let own = renamed.iter().find(|(new, _)| *new == name).and_then(|(_, own)| functions.1.get(own)).copied();
+                *functions.1.entry(name).or_insert(own.unwrap_or_default()) |= super::this::TAKES;
             }
             for at in taken {
                 functions.0.entry(at).or_default().1 |= super::this::TAKES;
@@ -1539,7 +1544,7 @@ impl Joiner<'_> {
             scripts[0].append(&mut stmts);
         }
         let mut simpler = desugar::File::last();
-        let mut generators = resume::Rewrite::default();
+        let mut generators = resume::Rewrite::for_javascript();
         for s in scripts {
             let body = std::mem::take(s).into_iter().map(ast::ModuleItem::Stmt).collect();
             let mut module = ast::Module { body, ..Default::default() };
@@ -1600,6 +1605,27 @@ impl Joiner<'_> {
                 new_names.insert((id, name.clone()), new);
             }
         }
+        // Several files can have a function with the same name.
+        for (id, file) in self.files.iter().enumerate() {
+            let mut functions = self.functions.borrow_mut();
+            for s in &file.stmts {
+                let mut found: Vec<(&str, u32)> = Vec::new();
+                match s {
+                    ast::Stmt::Decl(ast::Decl::Fn(f)) => found.push((&f.ident.sym, f.function.span.lo.0)),
+                    ast::Stmt::Decl(ast::Decl::Var(v)) => found.extend(v.decls.iter().filter_map(|d| match (&d.name, d.init.as_deref()) {
+                        (ast::Pat::Ident(i), Some(ast::Expr::Arrow(a))) => Some((&*i.id.sym, a.span.lo.0)),
+                        (ast::Pat::Ident(i), Some(ast::Expr::Fn(f))) => Some((&*i.id.sym, f.function.span.lo.0)),
+                        _ => None,
+                    })),
+                    _ => {}
+                }
+                for (name, at) in found {
+                    let Some(length) = functions.0.get(&at).map(|f| f.1) else { continue };
+                    let now = new_names.get(&(id, name.to_string())).cloned().unwrap_or(name.to_string());
+                    functions.1.insert(now, length);
+                }
+            }
+        }
         let lifted = self.lifted.take();
         for (_, own) in &mut renamed {
             if let Some((_, old)) = lifted.iter().find(|(new, _)| new == own) {
@@ -1622,7 +1648,7 @@ impl Joiner<'_> {
                 body.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt { span: Span::default(), expr: Box::new(name) })));
             }
             // The objects for the namespaces that this file uses as values.
-            let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].javascript {
+            let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].commonjs {
                 true => HashMap::new(),
                 false => {
                     let mut all = HashMap::new();
@@ -2248,7 +2274,7 @@ impl MethodNames {
 }
 
 /// The methods that `x[name](...)` finds: those of arrays, strings and numbers.
-const OF_VALUES: [(&str, &[&str]); 4] = [
+const OF_VALUES: [(&str, &[&str]); 5] = [
     ("__kind(x) === 6", &[
         "at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "flat",
         "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map", "pop", "push", "reduce", "reduceRight", "reverse",
@@ -2260,6 +2286,7 @@ const OF_VALUES: [(&str, &[&str]); 4] = [
         "startsWith", "substr", "substring", "toLocaleLowerCase", "toLocaleUpperCase", "toLowerCase", "toString", "toUpperCase", "toWellFormed",
         "trim", "trimEnd", "trimLeft", "trimRight", "trimStart",
     ]),
+    ("x instanceof __Iterator", &["drop", "every", "filter", "find", "flatMap", "forEach", "map", "reduce", "some", "take", "toArray"]),
     ("typeof x === \"number\"", &["toExponential", "toFixed", "toPrecision", "toString"]),
     ("(__kind(x) === 6 || typeof x === \"string\" || typeof x === \"number\")", &["toLocaleString", "valueOf"]),
 ];

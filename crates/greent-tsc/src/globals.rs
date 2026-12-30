@@ -393,6 +393,9 @@ impl Counts {
 }
 
 impl Visit for Counts {
+    fn visit_import_specifier(&mut self, i: &ast::ImportSpecifier) {
+        self.add(i.local());
+    }
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
         self.add(&i.id);
     }
@@ -574,12 +577,15 @@ impl VisitMut for Direct {
 /// that no other variable has, `Counts` of whose names is not 1.
 struct Apart {
     again: HashMap<String, usize>,
+    /// Names that keep theirs, as others import them.
+    kept: HashSet<String>,
     made: usize,
     typed: bool,
 }
 
 impl Apart {
-    fn scope(&mut self, stmts: &mut Vec<ast::Stmt>) {
+    /// Gives the names in `stmts` that it changed, with their new ones.
+    fn scope(&mut self, stmts: &mut Vec<ast::Stmt>) -> Vec<(String, String)> {
         let mut names: Vec<String> = Vec::new();
         for d in stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&v.decls) } else { None }).flatten() {
             if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
@@ -588,11 +594,12 @@ impl Apart {
                     || self.typed && matches!(super::strip(init), ast::Expr::Member(m) if m.prop.is_ident() && matches!(&*m.obj, ast::Expr::Ident(i) if builtin(&i.sym)));
                 let of_language = of_language || matches!(super::strip(init), ast::Expr::Ident(i) if &*i.sym == "BigInt" && !self.again.contains_key("BigInt"));
                 let of_language = of_language && !(self.typed && i.type_ann.is_some());
-                if of_language && self.again.contains_key(&*i.id.sym) {
+                if of_language && self.again.contains_key(&*i.id.sym) && !self.kept.contains(&*i.id.sym) {
                     names.push(i.id.sym.to_string());
                 }
             }
         }
+        let mut changed = Vec::new();
         for n in names {
             let mut own = Counts::default();
             stmts.iter().filter(|s| matches!(s, ast::Stmt::Decl(_))).for_each(|s| match s {
@@ -604,8 +611,10 @@ impl Apart {
                 self.made += 1;
                 let new = format!("{n}%u{}", self.made);
                 stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut super::nested::Global(&n, &new)));
+                changed.push((n, new));
             }
         }
+        changed
     }
 }
 
@@ -695,7 +704,7 @@ pub(super) fn aliases_typed(module: &mut ast::Module) {
     // Two functions that each have a `const { floor } = Math`.
     let mut again = count(module);
     again.retain(|_, n| *n > 1);
-    module.visit_mut_with(&mut Apart { again, made: 0, typed: true });
+    module.visit_mut_with(&mut Apart { again, made: 0, typed: true, kept: HashSet::new() });
     found.counts = count(module);
     let mut classes = Classes::default();
     module.visit_with(&mut classes);
@@ -1114,11 +1123,25 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
     counts.0.retain(|_, n| *n > 1);
     let assigned = super::captures::assigned(module);
     module.visit_mut_with(&mut Constant(assigned));
-    if module.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
-        let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut module.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
-        let mut apart = Apart { again: counts.0, made: 0, typed: false };
-        stmts.visit_mut_with(&mut apart);
-        module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    // The statements between imports and exports.
+    let mut apart = Apart { again: counts.0, made: 0, typed: false, kept: exported.clone() };
+    let mut others = Vec::new();
+    let mut stmts = Vec::new();
+    for (n, i) in std::mem::take(&mut module.body).into_iter().enumerate() {
+        match i {
+            ast::ModuleItem::Stmt(s) => stmts.push(s),
+            i => others.push((n, i)),
+        }
+    }
+    let changed = apart.scope(&mut stmts);
+    stmts.visit_mut_children_with(&mut apart);
+    module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    for (n, mut i) in others {
+        i.visit_mut_children_with(&mut apart);
+        for (old, new) in &changed {
+            i.visit_mut_with(&mut super::nested::Global(old, new));
+        }
+        module.body.insert(n, i);
     }
     aliases(std::slice::from_mut(module), Some(&exported));
 }

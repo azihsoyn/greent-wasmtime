@@ -22,7 +22,7 @@ fn bin(op: ast::BinaryOp, left: ast::Expr, right: ast::Expr) -> ast::Expr {
     ast::Expr::Bin(ast::BinExpr { span: DUMMY_SP, op, left: Box::new(left), right: Box::new(right) })
 }
 
-fn call(name: &str, args: Vec<ast::Expr>) -> ast::CallExpr {
+pub(super) fn call(name: &str, args: Vec<ast::Expr>) -> ast::CallExpr {
     ast::CallExpr {
         callee: ast::Callee::Expr(Box::new(ident(name, DUMMY_SP))),
         args: args.into_iter().map(arg).collect(),
@@ -134,7 +134,7 @@ impl<'a> Compiler<'a> {
         let sig = self.sig_of(f);
         self.views = true;
         func.emit("local.get $p_v\ncall $is_fn\ni32.eqz\nif\nunreachable\nend");
-        // The function that is held is not given the `this`.
+        // The function that is held gets the `this` as JavaScript passes it.
         let own = sig.this as usize;
         let names: Vec<String> = (0..sig.params.len()).map(|i| if i < own { "%this".into() } else { format!("%f{i}") }).collect();
         let mut params: Vec<ast::Pat> = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
@@ -145,7 +145,11 @@ impl<'a> Compiler<'a> {
         } else {
             params = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
         }
-        let body = ast::Expr::Call(passed);
+        let mut body = ast::Expr::Call(passed);
+        if own == 1 && self.takes_this() {
+            let give = ast::Expr::Call(call("__giveThis", vec![ident(OTHER, DUMMY_SP), ident("%this", DUMMY_SP)]));
+            body = ast::Expr::Seq(ast::SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(give), Box::new(body)] });
+        }
         let arrow = ast::ArrowExpr { params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() };
         // The closure captures it.
         func.captured.insert(OTHER.into());
@@ -231,11 +235,9 @@ impl<'a> Compiler<'a> {
         // Those that the type does not name, for whoever reads the object as an
         // `any` again. The next compile has a place for them.
         let more = super::grown::MORE;
-        let shown = !self.is_tuple(c) && !called && !self.in_javascript && !self.of_library(&self.classes[c].name);
-        if shown && self.field(c, more).is_none() && self.decls.contains_key("__extras") && self.is_in_unknown(c) {
-            let table = self.record(DUMMY_SP, self.unknown())?;
-            let key = self.ty_key(self.optional(table));
-            self.spec.more_fields.entry(self.classes[c].name.clone()).or_default().insert(more.into(), key);
+        self.given_extras(c);
+        if self.is_in_unknown(c) {
+            self.want_extras(c)?;
         }
         func.emit(&format!("i32.const {c}"));
         for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {

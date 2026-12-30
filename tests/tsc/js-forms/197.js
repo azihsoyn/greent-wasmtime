@@ -1,0 +1,1 @@
+class P { a() { return 1; } b() { let proto = P.prototype; return ["a", "b"].every((m) => this[m] === proto[m]); } } class Q extends P { a() { return 2; } } console.log(new P().b(), new Q().b(), new Q().a());

@@ -1,0 +1,1 @@
+function init(at) { const start = at(after, para); let prev; return start; function after(c) { return c === 0 ? "end" : start; } function para(c) { prev = c; return after; } } const s = init((a, b) => (c) => c ? b(c) : a(c)); console.log(s(0), typeof s(1), s(1)(1) === s);

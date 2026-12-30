@@ -929,10 +929,24 @@ impl<'a> Compiler<'a> {
             }
         }
         let any = hint.filter(|t| self.is_unknown(*t));
-        let hint = match hint {
+        let wanted = hint;
+        let mut hint = match hint {
             Some(Ty::Fn(i)) => Some(self.sig_of(i)),
             _ => None,
         };
+        // One of JavaScript gets it as those do.
+        if let (Some(true), true, Some(want)) = (hint.as_ref().map(|h| h.this), super::this::taken(e), wanted) {
+            let unknown = self.unknown();
+            let got = self.closure(func, e, Some(unknown))?;
+            self.coerce(func, span, unknown, got)?;
+            self.take(func, want);
+            return Ok(want);
+        }
+        // One that does not take the `this` is not given it.
+        if let Some(h) = hint.as_mut().filter(|h| h.this && !pats.first().is_some_and(|p| super::applied::is_this(p))) {
+            h.params.remove(0);
+            h.this = false;
+        }
         let loose = std::mem::replace(&mut self.loose, false);
         let r = self.closure_with(func, e, hint, any, (span, pats, body, ret_ann));
         self.loose = loose;
@@ -1296,9 +1310,8 @@ impl<'a> Compiler<'a> {
             // An instance of a generic function has the name of that.
             let base = name.rsplit_once("__g").map(|(base, _)| base).filter(|base| self.generics.contains_key(*base)).unwrap_or(name);
             let own = self.own.get(base).cloned().unwrap_or(base.to_string());
-            // Its kind can be kept with the name it has here.
-            let kind = self.fn_lengths.get(name).filter(|_| *own != *name).map_or(0, |n| n & !0xFFFF);
-            let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len()) | kind;
+            // Both are kept with the name it has here, if that is another one.
+            let length = self.fn_lengths.get(name).or_else(|| self.fn_lengths.get(base)).or_else(|| self.fn_lengths.get(&own)).copied().unwrap_or(sig.params.len());
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);

@@ -903,6 +903,8 @@ impl<'a> Compiler<'a> {
                 self.unify(&ret.type_ann, h, &tps, &mut wide);
                 env.extend(wide.into_iter().filter(|(_, t)| match *t {
                     Ty::Obj(c) => self.is_tuple(c) || self.has_tuple(c),
+                    // `batch(() => keys.map((k) => [k, get(k)]))`
+                    Ty::Arr(k) => !name.starts_with("__") && matches!(self.elem(k), Ty::Obj(c) if self.is_tuple(c)) && c.args.iter().any(|a| matches!(super::strip(&a.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_))),
                     Ty::Union(u) => self.members(u).iter().any(|t| matches!(t, Ty::Obj(c) if self.classes[*c].object.is_some() && !self.classes[*c].literals.is_empty())),
                     _ => false,
                 }));
@@ -1013,6 +1015,9 @@ impl<'a> Compiler<'a> {
                         Some(Ty::Fn(_)) if !self.in_javascript && !matches!(w, Ty::Fn(_)) && f.type_params.iter().flat_map(|t| &t.params).any(|t| *t.name.sym == *p && t.constraint.as_ref().is_some_and(|c| self.takes_function(c))) => false,
                         // `xs.map(() => [])` where a `string[][]` is expected
                         Some(Ty::Arr(_)) if !self.in_javascript && matches!(w, Ty::Arr(_)) && c.args.iter().any(|a| gives_nothing_yet(&a.expr)) => true,
+                        // `run(() => xs.map((x) => ({ x })))`, where all objects
+                        // of the array can have more fields.
+                        Some(&got @ Ty::Arr(_)) if !self.in_javascript && !name.starts_with("__") && matches!(w, Ty::Arr(_)) && !self.assignable(w, got) && self.fits_within(w, got) => true,
                         // One of the objects that are expected, found from a
                         // literal without the types of its strings.
                         Some(Ty::Obj(g)) if !self.in_javascript && matches!(w, Ty::Union(u) if !self.is_unknown(w) && self.members(u).iter().any(|m| matches!(m, Ty::Obj(c) if self.fits_literal(*c, *g)))) => true,

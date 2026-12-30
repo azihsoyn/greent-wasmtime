@@ -1,0 +1,1 @@
+function m(fn, v) { const d = Object.getOwnPropertyDescriptor(fn, "name"); if (!d || d.configurable) Object.defineProperty(fn, "name", { configurable: true, value: v }); return fn; } const n = m(function (...a) { return a; }, "x"); console.log(n.name, n(1));

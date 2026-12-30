@@ -108,6 +108,8 @@ struct Class {
     parent: Option<String>,
     /// Whether it extends something that is not a class of the file.
     foreign: bool,
+    /// Whether it is so only because it extends an error of the language.
+    of_error: bool,
     methods: HashMap<String, u32>,
     getters: HashMap<String, u32>,
     setters: HashMap<String, u32>,
@@ -183,7 +185,9 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
-        i.classes[c].foreign |= !i.class_named.contains_key(&p);
+        let foreign = !i.class_named.contains_key(&p);
+        i.classes[c].of_error = foreign && !i.classes[c].foreign && super::error_fields::ERRORS.contains(&&*p);
+        i.classes[c].foreign |= foreign;
     }
     for (class, x) in onto {
         if let Some(&c) = i.class_named.get(class) {
@@ -1013,7 +1017,7 @@ impl Infer {
             let line = self.line(c);
             let known = |k: &usize| {
                 let k = &self.classes[*k];
-                k.foreign || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
+                k.foreign && !(k.of_error && !super::untyped::OF_ERRORS.contains(&x)) || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
             };
             let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
             if !self.is_shape(c) && !below && !line.iter().any(known) {

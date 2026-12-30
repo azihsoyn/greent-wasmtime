@@ -1,0 +1,1 @@
+var a = tl(["a", "b"], ["a\\n", "b"]); function tl(strings, raw) { return Object.freeze(Object.defineProperties(strings, { raw: { value: Object.freeze(raw) } })); } function tag(s, ...v) { return [s, v]; } console.log(tag(a, 1));

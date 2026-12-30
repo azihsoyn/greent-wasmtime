@@ -308,6 +308,8 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
                 let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
                 self.1 |= !of_all && self.function(&m.obj);
+                // `f.toString = function () { ... }` of any variable.
+                self.1 |= matches!((&m.prop, &*m.obj), (ast::MemberProp::Ident(p), ast::Expr::Ident(i)) if &*p.sym == "toString" && !self.2.contains(&*i.sym));
                 self.1 |= m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(i) if self.2.contains(&*i.sym));
             }
             a.visit_children_with(self);
@@ -317,11 +319,18 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
                 let to = super::strip(&to.expr);
                 self.1 |= matches!(to, ast::Expr::Arrow(_) | ast::Expr::Fn(_)) || self.function(to);
             }
-            if ["defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n)) {
-                let of_all = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if OF_ALL.contains(&&*s.value.to_string_lossy()));
+            if ["defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n) || super::is_member(&c.callee, "Reflect", n)) {
+                let of_all = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if OF_ALL.contains(&&*s.value.to_string_lossy()) && !matches!(&*s.value.to_string_lossy(), "name" | "length"));
                 // Those of classes are elsewhere.
                 let to = c.args.first().map(|a| super::strip(&a.expr)).filter(|to| !matches!(to, ast::Expr::Ident(i) if self.2.contains(&*i.sym)));
                 self.1 |= to.is_some_and(|to| self.function(to)) && !c.args.get(1).is_some_and(of_all);
+                // Of any variable, as for `toString`, also by a name that is
+                // only known later.
+                let word = |a: &ast::ExprOrSpread| match super::strip(&a.expr) {
+                    ast::Expr::Lit(ast::Lit::Str(s)) => matches!(&*s.value.to_string_lossy(), "name" | "length"),
+                    k => matches!(k, ast::Expr::Ident(_)),
+                };
+                self.1 |= matches!(to, Some(ast::Expr::Ident(_))) && c.args.get(1).is_some_and(word);
             }
             c.visit_children_with(self);
         }

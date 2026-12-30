@@ -1,0 +1,1 @@
+const f = (x) => { let n = 0; if (x && typeof x.forEach === "function") x.forEach((v) => { n += v; }); else if (typeof x.next === "function") { let r; while (!(r = x.next()).done) n += 10 * r.value; } return n; }; console.log(f([1, 2]), f([1, 2].values()), f(new Set([5])), f(new Set([5]).values()));

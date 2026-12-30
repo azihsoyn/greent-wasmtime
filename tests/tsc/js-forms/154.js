@@ -1,0 +1,1 @@
+function P(a) { this.a = a; } P.prototype.isP; Object.defineProperty(P.prototype, "isP", { value: true }); function isP(x) { return (x && x["isP"]) === true; } console.log(isP(new P(1)), isP({}), Object.keys(new P(2)), new P(3));

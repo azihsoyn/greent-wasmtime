@@ -1,0 +1,1 @@
+class P { constructor() { this.x = { toJSON: 1 }; } toJSON() { return 1; } f(o) { return o.toJSON === P.prototype.toJSON; } } console.log(new P().f(new P()), new P().f({ toJSON() { return 2; } }), new P().f({}), new P().f([1]));
