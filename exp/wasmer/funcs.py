@@ -9,7 +9,7 @@ run, funcs, sizes = {}, {}, {}
 # Without counters in the virtual machine: time, so "kcycles" are microseconds.
 EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
 print("event", EVENT)
-for v, on in {"off": {"GREENT_CRANELIFT_ONE_COPY_CHECK": "0"}, "one": {}, "olib": {"GREENT_CRANELIFT_INLINE_COPY": "0"}, "ollvm": {"SG_LLVM": "1"}}.items():
+for v, on in {"off": {}, "one": {"GREENT_CRANELIFT_FIT_LOOPS": "0", "GREENT_CRANELIFT_SHORT_JUMPS": "0"}, "ollvm": {"SG_LLVM": "1"}}.items():
     code = f"{T}/{v}.cwasm"
     env = {**on, "SG_DENSE": "1"}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)

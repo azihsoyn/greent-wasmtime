@@ -9,7 +9,7 @@ for a in sys.argv[1:]:
     V[n] = {"SG_DENSE": "1", **dict(x.split("=", 1) for x in v.split(",") if x)}
 ROUNDS, COPIES, rnd, tmp = int(E.get("ROUNDS", "24")), int(E.get("COPIES", "3")), random.Random(int(E.get("SHARD", "1"))), tempfile.mkdtemp()
 cpu, base = MODEL.split(":")[1].strip(), next(iter(V))
-for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#"]:
+for w in [l.strip() for l in open(SG + "default.suite") if l.strip() and l[0] != "#" and E.get("ONLY", "") in l]:
     runs, same = {}, {}
     for v in V:
         c = f"{tmp}/{v}"
