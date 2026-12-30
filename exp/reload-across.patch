@@ -1,0 +1,196 @@
+diff --git a/cranelift/codegen/src/machinst/rename_moves.rs b/cranelift/codegen/src/machinst/rename_moves.rs
+index 47af4361..9b93113b 100644
+--- a/cranelift/codegen/src/machinst/rename_moves.rs
++++ b/cranelift/codegen/src/machinst/rename_moves.rs
+@@ -3,7 +3,8 @@
+ //!
+ //! First, a reload of a slot whose value is still in a register becomes a move
+ //! from it, and a spilled value that is reloaded soon is also copied to a
+-//! register that is free until then.
++//! register that is free until then. What the registers hold is known from the
++//! start of the block, or, if one other block leads to it, from that one.
+ //!
+ //! Then (unless `GREENT_CRANELIFT_RENAME_MOVES=0`) moves between registers are
+ //! removed. When the allocator splits the range of a value, the parts can get
+@@ -13,7 +14,10 @@
+ //! once, or what uses it can read it from the first. Both are looked for within
+ //! a block.
+ 
+-use super::slot_copies::{SlotCopies, early_reload_enabled, reload_copy_enabled};
++use super::slot_copies::{
++    SlotCopies, early_reload_enabled, reload_across_enabled, reload_copy_enabled,
++};
++use crate::FxHashMap;
+ use alloc::vec::Vec;
+ use regalloc2::{
+     Allocation, Edit, Function, Inst, Operand, OperandConstraint, OperandKind,
+@@ -58,7 +62,8 @@ fn rename<F: Function>(func: &F, out: &mut Output, items: &mut Vec<Item>) -> boo
+     let mut changes = Changes::new();
+     let mut next = 0;
+     for block in 0..func.num_blocks() {
+-        if !block_items(func, out, block, &mut next, items, |edit| reg_move(edit).is_some()) {
++        let wanted = |edit: &Edit| reg_move(edit).is_some();
++        if !block_items(func, out, block, &mut next, items, wanted, false) {
+             continue;
+         }
+         for n in 0..items.len() {
+@@ -103,7 +108,8 @@ fn touches_slot(edit: &Edit) -> bool {
+ }
+ 
+ /// Fills `items` with what is in a block, whose edits start at `next`. Returns
+-/// whether any of the edits is one that is `wanted`; if not, it stops there.
++/// whether any of the edits is one that is `wanted`; if not, it stops there,
++/// unless `always` is set.
+ fn block_items<F: Function>(
+     func: &F,
+     out: &Output,
+@@ -111,6 +117,7 @@ fn block_items<F: Function>(
+     next: &mut usize,
+     items: &mut Vec<Item>,
+     wanted: impl Fn(&Edit) -> bool,
++    always: bool,
+ ) -> bool {
+     items.clear();
+     let insts = func.block_insns(regalloc2::Block::new(block));
+@@ -119,7 +126,7 @@ fn block_items<F: Function>(
+     while *next < out.edits.len() && out.edits[*next].0 <= end {
+         *next += 1;
+     }
+-    if !(first..*next).any(|e| wanted(&out.edits[e].1)) {
++    if !always && !(first..*next).any(|e| wanted(&out.edits[e].1)) {
+         return false;
+     }
+     let mut e = first;
+@@ -147,12 +154,22 @@ fn copy_reloads<F: Function>(
+     let mut removed = false;
+     let mut added: Vec<(usize, Edit)> = Vec::new();
+     let mut reserved: Vec<(usize, PReg)> = Vec::new();
++    let across = reload_across_enabled();
++    // What the registers hold at the end of blocks that alone lead to a later one.
++    let mut ends: FxHashMap<regalloc2::Block, SlotCopies> = FxHashMap::default();
+     let mut next = 0;
+     for block in 0..func.num_blocks() {
+-        if !block_items(func, out, block, &mut next, items, touches_slot) {
++        copies.clear();
++        if across
++            && let [pred] = func.block_preds(regalloc2::Block::new(block))
++            && let Some(at_end) = ends.get(pred)
++        {
++            copies.clone_from(at_end);
++        }
++        let always = !copies.is_empty();
++        if !block_items(func, out, block, &mut next, items, touches_slot, always) {
+             continue;
+         }
+-        copies.clear();
+         reserved.clear();
+         for k in 0..items.len() {
+             match items[k] {
+@@ -226,6 +243,16 @@ fn copy_reloads<F: Function>(
+                 }
+             }
+         }
++        let this = regalloc2::Block::new(block);
++        if across
++            && !copies.is_empty()
++            && func
++                .block_succs(this)
++                .iter()
++                .any(|&b| b > this && func.block_preds(b).len() == 1)
++        {
++            ends.insert(this, copies.clone());
++        }
+     }
+     if !added.is_empty() {
+         let mut edits = Vec::with_capacity(out.edits.len() + added.len());
+diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
+index 60731a27..ffff77f2 100644
+--- a/cranelift/codegen/src/machinst/slot_copies.rs
++++ b/cranelift/codegen/src/machinst/slot_copies.rs
+@@ -8,7 +8,7 @@ use regalloc2::{PReg, PRegSet, RegClass, SpillSlot};
+ use smallvec::SmallVec;
+ 
+ /// The integer registers known to hold the value of a spill slot.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ pub struct SlotCopies {
+     copies: SmallVec<[(PReg, SpillSlot); 16]>,
+ }
+@@ -89,6 +89,21 @@ pub fn reload_copy_enabled() -> bool {
+     true
+ }
+ 
++/// Whether what the registers hold is still known in a block that only one other
++/// block leads to.
++#[cfg(feature = "std")]
++pub fn reload_across_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_RELOAD_ACROSS").is_none_or(|v| v != "0"))
++}
++
++/// Whether what the registers hold is still known in a block that only one other
++/// block leads to.
++#[cfg(not(feature = "std"))]
++pub fn reload_across_enabled() -> bool {
++    true
++}
++
+ /// Whether a spill also copies the value to a register for a reload that
+ /// follows soon.
+ #[cfg(feature = "std")]
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 0ba59366..ff0bf2f5 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -475,6 +475,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+                 .is_some_and(|m| m + c <= u64::from(u32::MAX))
+     }
+ 
++    fn shl_fits_u32(&mut self, x: Value, k: u64) -> bool {
++        // An address can scale its index by 2, 4 or 8.
++        wide_shl()
++            && (1..=3).contains(&k)
++            && max_value(&self.ctx.func.dfg, x, 4)
++                .is_some_and(|m| m << k <= u64::from(u32::MAX))
++    }
++
+     fn or_is_sum(&mut self, x: Value, c: u64, k: u64) -> bool {
+         // The new constant is small enough to be part of an address.
+         or_sum()
+@@ -544,6 +552,17 @@ fn wide_sum() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn wide_shl() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_WIDE_SHL").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn wide_shl() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn or_sum() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/extends.isle b/cranelift/codegen/src/opts/extends.isle
+index e91e0f89..cb685b7a 100644
+--- a/cranelift/codegen/src/opts/extends.isle
++++ b/cranelift/codegen/src/opts/extends.isle
+@@ -13,6 +13,14 @@
+ (decl pure sum_fits_u32 (Value u64) bool)
+ (extern constructor sum_fits_u32 sum_fits_u32)
+ 
++;; greent patch: the same for `x << k` (on unless `GREENT_CRANELIFT_WIDE_SHL=0`).
++;; The shift can then be part of the address, as for `table[i & 63]`.
++(rule (simplify (uextend $I64 (ishl $I32 x (iconst_u ty k))))
++      (if-let true (shl_fits_u32 x k))
++      (subsume (ishl $I64 (uextend $I64 x) (iconst_u ty k))))
++(decl pure shl_fits_u32 (Value u64) bool)
++(extern constructor shl_fits_u32 shl_fits_u32)
++
+ ;; Once something has be `uextend`ed, further `sextend`ing is the same as `uextend`
+ (rule (simplify (sextend ty (uextend _intermediate_ty x)))
+       (uextend ty x))
