@@ -1,0 +1,1 @@
+const f = (a, k) => [(255).toString(k), (1.55).toFixed(k), parseInt("11", k), "a-b-c".split("-", k), "abc".codePointAt(k), "abc".substr(k), "abc".substring(k), "ab".repeat(k)]; console.log(f(0, "2"));

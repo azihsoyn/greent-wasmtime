@@ -22,6 +22,7 @@ const WASI: &[(&str, &str)] = &[
     ("path_create_directory", "iii"),
     ("path_filestat_get", "iiiii"),
     ("path_open", "iiiiiIIii"),
+    ("path_readlink", "iiiiii"),
     ("path_remove_directory", "iii"),
     ("path_rename", "iiiiii"),
     ("path_unlink_file", "iii"),
@@ -164,6 +165,10 @@ impl<'a> Compiler<'a> {
             "__loadAscii" => ("aiii", "call $rt_load_ascii", Ty::Int),
             "__storeAscii" => ("aiii", "call $rt_store_ascii", Ty::Int),
             "__store32" => ("ii", "i32.store", Ty::Void),
+            _ if super::big_kernels::CALLS.iter().any(|c| c.0 == name) => {
+                let (_, params, code, ret) = *super::big_kernels::CALLS.iter().find(|c| c.0 == name).expect("just found");
+                (params, code, ret)
+            }
             _ => {
                 let Some((f, params)) = name.strip_prefix("__wasi_").and_then(|n| WASI.iter().find(|w| w.0 == n)) else { return Ok(None) };
                 (*params, &*format!("call $wasi_{f}"), if *f == "proc_exit" { Ty::Void } else { Ty::Int })
@@ -202,6 +207,7 @@ pub(super) fn add(out: &mut String) {
             out.push_str(code);
         }
     }
+    super::big_kernels::add(out);
     if out.contains("global.set $rt_exit_code") {
         out.push_str(EXIT);
     }

@@ -1,0 +1,1 @@
+const mk = (name, message) => { const error = Object.create(SyntaxError.prototype); const st = new Error(); return Object.assign(error, { name, message, get stack() { return (st.stack || "").replace(/^(.+\n){1,3}/, name + ": " + message + "\n"); } }); }; const e = mk("My", "bad"); console.log(e.name, e.message, e instanceof SyntaxError, e instanceof Error, typeof e.stack);

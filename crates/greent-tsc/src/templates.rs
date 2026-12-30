@@ -104,9 +104,38 @@ impl VisitMut for Templates {
     }
 }
 
+/// `Object.defineProperties(strings, { raw: { value: raw } })`, which other
+/// compilers write for a template, as `__template(strings, raw)`.
+#[derive(Default)]
+struct Compiled(bool);
+
+impl VisitMut for Compiled {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = &*e else { return };
+        let ([of, about], true) = (&c.args[..], super::is_member(&c.callee, "Object", "defineProperties")) else { return };
+        let only = |e: &ast::Expr, name: &str| match super::strip(e) {
+            ast::Expr::Object(o) => match &o.props[..] {
+                [ast::PropOrSpread::Prop(p)] => match &**p {
+                    ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some(name) => Some((*kv.value).clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(raw) = only(&about.expr, "raw").and_then(|r| only(&r, "value")) {
+            self.0 = true;
+            *e = call(ident("__template", c.span), vec![(*of.expr).clone(), raw], c.span);
+        }
+    }
+}
+
 /// Keeps the raw strings of templates, if the program reads any.
 pub(super) fn keep_raw(files: &mut [Vec<ast::Stmt>]) {
-    let mut reads = Reads::default();
+    let mut compiled = Compiled::default();
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut compiled));
+    let mut reads = Reads { tags: compiled.0, ..Reads::default() };
     files.iter().for_each(|f| f.visit_with(&mut reads));
     if !reads.raw || !reads.tags {
         return;

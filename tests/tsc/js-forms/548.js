@@ -1,0 +1,1 @@
+class A { constructor() { this.v = 1; } m() {} } console.log(new A().m === new A().m, new A().m === A.prototype.m); var a = new A(), f = a.m; console.log(f === a.m, [a.m].indexOf(a.m), [a.m].includes(f));

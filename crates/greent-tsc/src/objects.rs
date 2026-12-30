@@ -95,17 +95,38 @@ pub(super) fn literal_text(e: &ast::Expr) -> Option<String> {
 /// `any[]`, and constructors without the signatures of their overloads.
 ///
 /// The signatures of overloads keep `[...A, Callback]`, which then takes no
-/// call: the next one is for calls without a `Callback`.
+/// call: the next one is for calls without a `Callback`. So does a function
+/// with an `A` of its own: the arguments tell it.
 #[derive(Default)]
 pub(super) struct LabeledRests {
     signature: bool,
+    own: Vec<String>,
+}
+
+impl LabeledRests {
+    /// Visits `n`, which has the type parameters `of`.
+    fn within<N: swc_ecma_visit::VisitMutWith<Self>>(&mut self, of: &Option<Box<ast::TsTypeParamDecl>>, n: &mut N) {
+        let before = self.own.len();
+        self.own.extend(of.iter().flat_map(|d| &d.params).filter(|p| p.constraint.is_some()).map(|p| p.name.sym.to_string()));
+        n.visit_mut_children_with(self);
+        self.own.truncate(before);
+    }
 }
 
 impl swc_ecma_visit::VisitMut for LabeledRests {
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         let before = std::mem::replace(&mut self.signature, f.body.is_none());
-        swc_ecma_visit::VisitMutWith::visit_mut_children_with(f, self);
+        self.within(&f.type_params.clone(), f);
         self.signature = before;
+    }
+    fn visit_mut_ts_call_signature_decl(&mut self, f: &mut ast::TsCallSignatureDecl) {
+        self.within(&f.type_params.clone(), f);
+    }
+    fn visit_mut_ts_method_signature(&mut self, f: &mut ast::TsMethodSignature) {
+        self.within(&f.type_params.clone(), f);
+    }
+    fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
+        self.within(&f.type_params.clone(), f);
     }
     // `T extends [...any[], infer L]` looks at each element.
     fn visit_mut_ts_conditional_type(&mut self, t: &mut ast::TsConditionalType) {
@@ -126,7 +147,8 @@ impl swc_ecma_visit::VisitMut for LabeledRests {
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         swc_ecma_visit::VisitMutWith::visit_mut_children_with(t, self);
         let ast::TsType::TsTupleType(all) = &*t else { return };
-        if !self.signature && all.elem_types.len() > 1 && all.elem_types[0].ty.is_ts_rest_type() {
+        let own = |t: &ast::TsType| matches!(t, ast::TsType::TsRestType(r) if matches!(super::strip_ts(&r.type_ann), ast::TsType::TsTypeRef(r) if r.type_params.is_none() && matches!(&r.type_name, ast::TsEntityName::Ident(i) if self.own.iter().any(|o| *o == *i.sym))));
+        if !self.signature && all.elem_types.len() > 1 && all.elem_types[0].ty.is_ts_rest_type() && !own(&all.elem_types[0].ty) {
             let span = all.span;
             let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
             *t = ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: Box::new(any) });
@@ -406,7 +428,7 @@ impl<'a> Compiler<'a> {
     /// Whether `c` is a type such as `{ at: [number, number] }`, which a
     /// literal only has if it is expected.
     pub(super) fn has_tuple(&self, c: usize) -> bool {
-        self.classes[c].object.is_some() && self.classes[c].fields.iter().any(|f| matches!(f.1, Ty::Obj(t) if self.is_tuple(t)))
+        self.classes[c].object.is_some() && self.named(c).any(|f| matches!(f.1, Ty::Obj(t) if self.is_tuple(t)))
     }
 
     pub(super) fn is_tuple(&self, c: usize) -> bool {
@@ -474,12 +496,19 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
+    /// The fields of `c` that its type names: not the table of an object type
+    /// for the properties that it does not name (`takes.rs`).
+    pub(super) fn named(&self, c: usize) -> impl DoubleEndedIterator<Item = &(String, Ty)> + Clone + '_ {
+        let all = self.classes[c].object.is_none();
+        self.classes[c].fields.iter().filter(move |f| all || f.0 != super::grown::MORE)
+    }
+
     /// Whether two object types have the same fields of the same types.
     pub(super) fn same_fields(&self, a: Ty, b: Ty) -> bool {
         let (Ty::Obj(a), Ty::Obj(b)) = (a, b) else { return false };
         let shape = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
-        let (x, y) = (&self.classes[a].fields, &self.classes[b].fields);
-        shape(a) && shape(b) && x.len() == y.len() && x.iter().all(|x| y.iter().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
+        let (x, y) = (self.named(a), self.named(b));
+        shape(a) && shape(b) && x.clone().count() == y.clone().count() && x.clone().all(|x| y.clone().any(|y| x.0 == y.0 && (x.1 == y.1 || (x.1.numeric() && y.1.numeric()))))
     }
 
     /// `{ name, age } as User`, where `name` and `age` are each a `string |
@@ -758,7 +787,7 @@ impl<'a> Compiler<'a> {
             ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => match self.ty(&o.type_ann) {
                 Ok(Ty::Obj(c)) if self.record_value(Ty::Obj(c)).is_none() => {
                     let members = self.members_of(c, o.span).unwrap_or_default();
-                    members.iter().map(|m| format!("s{}", m.name)).collect()
+                    members.iter().filter(|m| m.name != CALL).map(|m| format!("s{}", m.name)).collect()
                 }
                 _ => Vec::new(),
             },
@@ -787,7 +816,7 @@ impl<'a> Compiler<'a> {
                 for t in of {
                     let Ty::Obj(c) = t else { return Vec::new() };
                     // Its fields come later, while types are declared.
-                    if self.classes[c].object.is_some() && self.classes[c].fields.is_empty() {
+                    if self.classes[c].object.is_some() && self.named(c).next().is_none() {
                         for m in self.members_of(c, a.span).unwrap_or_default() {
                             if !names.iter().any(|n| n[1..] == *m.name) || m.ty == Ty::Void {
                                 continue;
@@ -863,9 +892,11 @@ impl<'a> Compiler<'a> {
             }
         }
         // `number[] & { length: N }`: the rest only says more of the array.
-        let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
+        let says = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.iter().all(|m| super::array_likes::of_array(m) || matches!(m, ast::TsTypeElement::TsPropertySignature(p) if matches!(&*p.key, ast::Expr::Ident(i) if &*i.sym == "length" || i.sym.starts_with("__")))));
         if let Some(list) = parts.iter().find(|p| matches!(p, Ty::Arr(_))) {
-            if t.types.iter().zip(&parts).all(|(t, p)| p == list || says(t)) {
+            // `ArrayLike<T> & ArrayBufferView`: a typed array is given as it is.
+            let view = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsTypeRef(r) if r.type_name.as_ident().is_some_and(|i| &*i.sym == "ArrayBufferView" || &*i.sym == "__Typed"));
+            if t.types.iter().zip(&parts).all(|(t, p)| p == list || says(t) || view(t)) {
                 return Ok(*list);
             }
         }
@@ -886,7 +917,7 @@ impl<'a> Compiler<'a> {
             // `Note<T> & ({ kind: "n"; value: T } | { kind: "c" })`
             let known = |p: &Ty| match p {
                 Ty::Obj(_) => true,
-                Ty::Union(u) => self.members(*u).iter().all(|m| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.record_value(*m).is_none() && self.classes[*c].fields.iter().all(|f| self.field(one, &f.0).is_some()))),
+                Ty::Union(u) => self.members(*u).iter().all(|m| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.record_value(*m).is_none() && self.named(*c).all(|f| self.field(one, &f.0).is_some()))),
                 _ => false,
             };
             if related && parts.iter().all(known) {
@@ -923,6 +954,8 @@ impl<'a> Compiler<'a> {
                 let own = match ty {
                     Ty::Obj(c) => self.object_members(c, t.span())?,
                     ty @ Ty::Fn(_) => vec![Member { name: CALL.into(), ty, literals: Vec::new(), strings: Vec::new(), given: false }],
+                    // `{ a: number } & any`
+                    ty if self.is_unknown(ty) => return Ok(ty),
                     _ => return self.err(t.span(), "only object types can be joined with `&` yet"),
                 };
                 for members in &all {
@@ -1148,7 +1181,7 @@ impl<'a> Compiler<'a> {
 
     /// What an interface that extends class `c` has from it: the fields, the
     /// getters, and the methods whose types are known.
-    fn class_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
+    pub(super) fn class_members(&self, c: usize, span: Span) -> R<Vec<Member>> {
         let mut out = self.members_of(c, span)?;
         out.iter_mut().for_each(|m| m.given = true);
         let mut at = Some(c);
@@ -1223,14 +1256,24 @@ impl<'a> Compiler<'a> {
 
     /// Adds what `elements` declare, over what is inherited.
     fn add_members(&self, elements: &[ast::TsTypeElement], out: &mut Vec<Member>) -> R<()> {
-        let inherited = out.len();
+        let mut inherited = out.len();
         for e in elements {
             if let ast::TsTypeElement::TsCallSignatureDecl(m) = e {
-                // `{ (x: number): number; label: string }`
-                let (None, Some(ret), None) = (&m.type_params, &m.type_ann, out.iter().find(|o| o.name == CALL)) else {
+                // `{ (x: number): number; label: string }`, in place of one
+                // that is inherited.
+                let above = out.iter().position(|o| o.name == CALL);
+                let once = elements.iter().filter(|e| matches!(e, ast::TsTypeElement::TsCallSignatureDecl(_))).count() == 1;
+                let (None, Some(ret), true) = (&m.type_params, &m.type_ann, once) else {
                     return self.err(m.span, "this member of an object type is not supported yet");
                 };
-                out.insert(0, Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new(), strings: Vec::new(), given: false });
+                let call = Member { name: CALL.into(), ty: self.ts_signature(&m.params, &ret.type_ann)?, literals: Vec::new(), strings: Vec::new(), given: false };
+                match above {
+                    Some(i) => out[i] = call,
+                    None => {
+                        out.insert(0, call);
+                        inherited += 1;
+                    }
+                }
                 continue;
             }
             let mut strings = Vec::new();
@@ -1356,7 +1399,8 @@ impl<'a> Compiler<'a> {
         }
         // The keys of a record are no fields: `{ a?: number }` would not find
         // the `a` in it.
-        if !self.in_javascript && !self.classes[want].fields.is_empty() && self.record_value(Ty::Obj(got)).is_some() && self.record_value(Ty::Obj(want)).is_none() {
+        let written = !self.in_javascript || self.classes[want].object.is_some() && !self.classes[want].name.starts_with(super::infer::SHAPE);
+        if written && self.named(want).next().is_some() && self.record_value(Ty::Obj(got)).is_some() && self.record_value(Ty::Obj(want)).is_none() {
             return false;
         }
         // Types that name themselves: what is being shown is taken as true.
@@ -1364,7 +1408,7 @@ impl<'a> Compiler<'a> {
             return true;
         }
         self.conforming.borrow_mut().push((want, got));
-        let ok = self.classes[want].fields.iter().all(|(name, ty)| self.has_member(want, got, name, *ty));
+        let ok = self.named(want).all(|(name, ty)| self.has_member(want, got, name, *ty));
         self.conforming.borrow_mut().pop();
         ok
     }
@@ -1374,8 +1418,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn fits_literal(&self, want: usize, got: usize) -> bool {
         self.classes[want].object.is_some()
             && self.classes[got].object.is_some()
-            && self.classes[got].fields.iter().all(|(n, _)| self.field(want, n).is_some())
-            && self.classes[want].fields.iter().all(|(n, t)| match self.field(got, n) {
+            && self.named(got).all(|(n, _)| self.field(want, n).is_some())
+            && self.named(want).all(|(n, t)| match self.field(got, n) {
                 Some((_, g)) => self.assignable(*t, g) || self.fits_within(*t, g),
                 None => self.takes_undefined(*t),
             })
@@ -1383,12 +1427,12 @@ impl<'a> Compiler<'a> {
 
     /// The same for a literal in a field of that literal, where a `want` is
     /// expected: also one for a record, and an empty array.
-    fn fits_within(&self, want: Ty, got: Ty) -> bool {
+    pub(super) fn fits_within(&self, want: Ty, got: Ty) -> bool {
         let want = self.non_nullish(want);
         match (want, got) {
             (_, Ty::Obj(g)) if self.record_value(want).is_some() => {
                 let value = self.record_value(want).expect("just seen");
-                matches!(self.classes[g].object, Some(Object::Shape(_))) && self.classes[g].fields.iter().all(|(_, t)| self.assignable(value, *t) || self.fits_within(value, *t))
+                matches!(self.classes[g].object, Some(Object::Shape(_))) && self.named(g).all(|(_, t)| self.assignable(value, *t) || self.fits_within(value, *t))
             }
             (Ty::Obj(w), Ty::Obj(g)) => matches!(self.classes[g].object, Some(Object::Shape(_))) && self.fits_literal(w, g),
             (Ty::Arr(w), Ty::Arr(g)) => self.is_unknown(self.elem(g)) || self.fits_within(self.elem(w), self.elem(g)),
@@ -1401,9 +1445,9 @@ impl<'a> Compiler<'a> {
     /// `{ kind, value } as Done` with a `kind: string`.
     pub(super) fn all_but_literals(&self, want: usize, got: usize) -> bool {
         self.classes[want].object.is_some()
-            && !self.classes[want].fields.is_empty()
+            && self.named(want).next().is_some()
             && self.record_value(Ty::Obj(got)).is_none()
-            && self.classes[want].fields.iter().all(|(name, ty)| {
+            && self.named(want).all(|(name, ty)| {
                 let other = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
                     (Some(w), Some(g)) => !g.iter().any(|l| w.contains(l)),
                     _ => false,
@@ -1434,10 +1478,10 @@ impl<'a> Compiler<'a> {
             let Ty::Obj(w) = *t else { return false };
             let of = &self.classes[w];
             of.object.is_some()
-                && !of.fields.is_empty()
+                && self.named(w).next().is_some()
                 && self.record_value(*t).is_none()
                 && !self.is_tuple(w)
-                && of.fields.iter().all(|(n, ty)| self.has_member(w, g, n, *ty) || self.field(g, n).is_some_and(|f| self.is_unknown(f.1) && !of.literals.contains_key(n)))
+                && self.named(w).all(|(n, ty)| self.has_member(w, g, n, *ty) || self.field(g, n).is_some_and(|f| self.is_unknown(f.1) && !of.literals.contains_key(n)))
         })
     }
 
@@ -1458,18 +1502,22 @@ impl<'a> Compiler<'a> {
             && plain(got)
             && !self.subclass(got, want)
             && !self.conforms(want, got)
-            && self.classes[want].fields.iter().any(|(n, _)| self.field(got, n).is_some())
-            && self.classes[want].fields.iter().all(|(n, t)| fits(n, *t))
+            && self.named(want).any(|(n, _)| self.field(got, n).is_some())
+            && self.named(want).all(|(n, t)| fits(n, *t))
     }
 
     fn has_member(&self, want: usize, got: usize, name: &str, ty: Ty) -> bool {
+        // What a type has no name for asks nothing of others.
+        if name == super::grown::MORE && !self.in_javascript {
+            return true;
+        }
         if let Some((_, t)) = self.field(got, name) {
             let literals = match (self.classes[want].literals.get(name), self.classes[got].literals.get(name)) {
                 (Some(w), Some(g)) => g.iter().all(|l| w.contains(l)),
                 (Some(_), None) => false,
                 (None, _) => true,
             };
-            return literals && self.assignable(ty, t);
+            return literals && (self.assignable(ty, t) || self.other_arrays(want, ty, t));
         }
         // A getter is read as a field is.
         let getter = format!("get.{name}");
@@ -1488,21 +1536,61 @@ impl<'a> Compiler<'a> {
         }
         match (self.classes[got].methods.get(name), self.fn_member(ty)) {
             (Some((sig, def)), Some(f)) => {
+                let want_of = want;
                 let want = self.sig_of(f);
                 let params = sig.params.iter().enumerate().all(|(i, t)| match want.params.get(i) {
-                    Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t),
+                    Some(w) => self.assignable(*t, *w) || self.assignable(*w, *t) || self.other_items(want_of, *w, *t),
                     None => self.takes_undefined(*t),
                 });
                 // What a method without a return type gives is found later.
                 // `update(): this` of a parent gives a `got` here.
                 let itself = || self.method_decl(*def, name).is_some_and(super::classes::gives_this) && self.assignable(want.ret, Ty::Obj(got));
-                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || itself())
+                params && (sig.infer || want.ret == Ty::Void || self.assignable(want.ret, sig.ret) || self.other_items(want_of, want.ret, sig.ret) || itself())
             }
             // It is bound when it is read.
             (Some(_), None) => !self.in_javascript && self.is_unknown(ty),
             // `{ make }` is no `{ value: unknown }`.
             (None, _) => self.takes_undefined(ty) && (self.in_javascript || !self.always_there(want, name)),
         }
+    }
+
+    /// The `any[]` of a `Field<any>`, for which a class has a `bigint[]`. It
+    /// is such a field, for all but this method (`access_arm`): one of these
+    /// arrays is never the other, and a copy would not get what is stored.
+    fn other_items(&self, of: usize, want: Ty, got: Ty) -> bool {
+        let (Ty::Arr(w), Ty::Arr(g)) = (want, got) else { return false };
+        let any = |c: usize| self.classes[c].generic.as_ref().is_some_and(|(_, args)| args.iter().any(|t| self.is_unknown(*t)));
+        !self.in_javascript && self.classes[of].object.is_some() && any(of) && self.is_unknown(self.elem(w)) && g >= super::typed::STORES.len()
+    }
+
+    /// Whether function type `got` is a `want` of object type `of` but for
+    /// such arrays.
+    fn other_arrays(&self, of: usize, want: Ty, got: Ty) -> bool {
+        let (Some(w), Ty::Fn(g)) = (self.fn_member(want), got) else { return false };
+        let (want, got) = (self.sig_of(w), self.sig_of(g));
+        let same = |w: Ty, g: Ty| w == g || self.assignable(w, g) || self.assignable(g, w) || self.other_items(of, w, g);
+        let ret = want.ret == Ty::Void || self.assignable(want.ret, got.ret) || self.other_items(of, want.ret, got.ret);
+        let other = want.params.iter().zip(&got.params).any(|(w, g)| self.other_items(of, *w, *g)) || self.other_items(of, want.ret, got.ret);
+        other && ret && !want.rest && !got.rest && want.this == got.this && got.params.len() <= want.params.len() && got.params.iter().zip(&want.params).all(|(g, w)| same(*w, *g))
+    }
+
+    /// Whether method `name` of class `id` takes or gives such an array where
+    /// function type `f` of object type `c` has an `any[]`, and a call of it
+    /// cannot do with copies.
+    fn needs_same_items(&self, c: usize, f: usize, id: usize, name: &str, call: bool) -> bool {
+        let Some((sig, def)) = self.classes[id].methods.get(name) else { return false };
+        let want = self.sig_of(f);
+        let other = |w: &Ty, g: &Ty| self.other_items(c, *w, *g) && !self.assignable(*w, *g);
+        let params: Vec<usize> = (0..want.params.len().min(sig.params.len())).filter(|&i| other(&want.params[i], &sig.params[i])).collect();
+        let ret = !sig.infer && other(&want.ret, &sig.ret);
+        (ret || !params.is_empty()) && !(call && self.method_decl(*def, name).is_some_and(|m| self.can_copy(m, &params, ret)))
+    }
+
+    /// The code that makes a new `to` of the array `from` on the stack.
+    fn copied(&self, of: usize, from: Ty, to: Ty) -> Option<String> {
+        let other = self.other_items(of, from, to) || self.other_items(of, to, from);
+        let n = self.take_number(to).filter(|_| other && !self.assignable(to, from))?;
+        Some(format!("call $take_{n}\n"))
     }
 
     /// The function type in `ty`, a function or a union with one.
@@ -1531,6 +1619,18 @@ impl<'a> Compiler<'a> {
             (Ty::Any, Ty::Obj(g)) => {
                 self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), ANY.into()));
             }
+            // The elements can be seen as an `any` through the array.
+            (_, Ty::Arr(_)) if !self.in_javascript && (want == Ty::Any || self.is_unknown(want)) => {
+                let (mut todo, mut seen) = (vec![got], BTreeSet::new());
+                while let Some(t) = todo.pop() {
+                    match t {
+                        Ty::Arr(k) if seen.insert(k) => todo.push(self.elem(k)),
+                        Ty::Union(u) if !self.is_unknown(t) => todo.extend(self.members(u)),
+                        Ty::Obj(g) => _ = self.new_flows.borrow_mut().insert((self.classes[g].name.clone(), ANY.into())),
+                        _ => {}
+                    }
+                }
+            }
             (Ty::Union(_) | Ty::Obj(_), Ty::Union(v)) => self.members(v).into_iter().for_each(|g| self.flow(want, g)),
             _ => {}
         }
@@ -1549,12 +1649,12 @@ impl<'a> Compiler<'a> {
             let Ty::Obj(w) = *m else { return false };
             let of = &self.classes[w];
             let told = of.literals.keys().any(|n| self.field(g, n).is_some() && !self.classes[g].literals.contains_key(n));
-            told && of.object.is_some() && of.fields.iter().all(|(n, t)| self.field(g, n).is_some_and(|(_, x)| self.assignable(*t, x) || self.assignable(x, *t)))
+            told && of.object.is_some() && self.named(w).all(|(n, t)| self.field(g, n).is_some_and(|(_, x)| self.assignable(*t, x) || self.assignable(x, *t)))
         };
         let fit: Vec<Ty> = self.members(u).into_iter().filter(fits).collect();
         // Each of its fields is one of them, or can be missing.
         let known = |n: &str| fit.iter().any(|m| matches!(m, Ty::Obj(w) if self.field(*w, n).is_some()));
-        if self.classes[g].fields.iter().all(|(n, _)| known(n)) { fit } else { Vec::new() }
+        if self.named(g).all(|(n, _)| known(n)) { fit } else { Vec::new() }
     }
 
     /// Whether each type that a `got` can be of is one of the union `want`, or
@@ -1585,7 +1685,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether values of other classes go where object type `c` is expected.
     pub(super) fn open(&self, c: usize) -> bool {
-        self.classes[c].object.is_some() && self.spec.flows.iter().any(|(_, to)| *to == self.classes[c].name)
+        self.classes[c].object.is_some() && self.flow_sources().contains_key(&self.classes[c].name)
     }
 
     pub(super) fn any_open(&self) -> bool {
@@ -1594,14 +1694,19 @@ impl<'a> Compiler<'a> {
 
     /// The classes whose objects a value of type `unknown` can be, as far as
     /// `flow` was told, and those of what such an object holds.
-    fn in_unknown(&self) -> BTreeSet<usize> {
+    fn in_unknown(&self) -> std::rc::Rc<BTreeSet<usize>> {
+        // It is asked for by each type that is taken.
+        let now = (self.classes.len(), self.arrays.borrow().len(), self.unions.borrow().len());
+        if let Some((_, known)) = self.known_unknown.borrow().as_ref().filter(|(of, _)| *of == now) {
+            return known.clone();
+        }
         let mut out = BTreeSet::new();
         let mut todo: Vec<Ty> = self.spec.flows.iter().filter(|(_, to)| to == ANY).filter_map(|(from, _)| self.class_ids.get(from)).map(|c| Ty::Obj(*c)).collect();
         let mut arrays = BTreeSet::new();
         while let Some(t) = todo.pop() {
             match t {
                 Ty::Obj(c) if out.insert(c) => {
-                    todo.extend(self.classes[c].fields.iter().map(|f| f.1));
+                    todo.extend(self.named(c).map(|f| f.1));
                     todo.extend(self.implementers(c).into_iter().map(Ty::Obj));
                 }
                 Ty::Arr(k) if arrays.insert(k) => todo.push(self.elem(k)),
@@ -1609,27 +1714,35 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        let out = std::rc::Rc::new(out);
+        *self.known_unknown.borrow_mut() = Some((now, out.clone()));
         out
+    }
+
+    /// Whether an object of type `c` can be an `unknown`.
+    pub(super) fn is_in_unknown(&self, c: usize) -> bool {
+        self.in_unknown().contains(&c)
     }
 
     /// `x as Point` of an `unknown`: the objects of other types that have what
     /// a `Point` has are taken as they are, not copied.
     pub(super) fn flow_unknown(&self, want: usize) {
-        if self.spec.copies || self.in_javascript || self.classes[want].object.is_none() || self.is_tuple(want) || self.record_value(Ty::Obj(want)).is_some() || self.classes[want].fields.is_empty() {
+        if self.spec.copies || self.in_javascript || self.classes[want].object.is_none() || self.is_tuple(want) || self.record_value(Ty::Obj(want)).is_some() || self.named(want).next().is_none() {
             return;
         }
         // `{ text?: string }` could be nearly any object, but a copy would lose
         // what a class has a getter or method for.
-        let loose = self.classes[want].fields.iter().all(|f| self.takes_undefined(f.1));
-        for c in self.in_unknown() {
+        let loose = self.named(want).all(|f| self.takes_undefined(f.1));
+        for &c in self.in_unknown().iter() {
             let method = |n: &str| self.field(c, n).is_none() && self.classes[c].methods.contains_key(n);
-            let hides = self.classes[want].fields.iter().any(|(n, t)| method(n) && self.fn_member(*t).is_none());
-            if loose && !self.classes[want].fields.iter().any(|(n, _)| method(n) || self.has_accessor(c, &format!("get.{n}"))) {
+            let hides = self.named(want).any(|(n, t)| method(n) && self.fn_member(*t).is_none());
+            if loose && !self.named(want).any(|(n, _)| method(n) || self.has_accessor(c, &format!("get.{n}"))) {
                 continue;
             }
             if c != want && !hides && !self.classes[c].name.starts_with("__") && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none() && self.conforms(want, c)
-                // What it cannot hold is stored in a copy.
-                && self.classes[want].fields.iter().all(|(n, _)| self.field(c, n).is_some() || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))
+                // What it cannot hold is stored in a copy. Whether that is done
+                // to a method shows later (`access_arm`), which then copies too.
+                && self.named(want).all(|(n, _)| self.field(c, n).is_some() || method(n) || self.has_accessor(c, &format!("set.{n}")) || !self.stored_names.contains(n))
             {
                 self.flow(Ty::Obj(want), Ty::Obj(c));
                 self.new_flows.borrow_mut().insert(shared());
@@ -1659,6 +1772,10 @@ impl<'a> Compiler<'a> {
 
     /// The code that reads, or stores in, field `idx` of the `c` on the stack.
     pub(super) fn get_field(&self, c: usize, idx: usize) -> String {
+        // Who reads the table knows that the object is of this very type.
+        if idx > 0 && self.open(c) && self.classes[c].fields.get(idx - 1).is_some_and(|f| f.0 == super::grown::MORE) {
+            return format!("ref.cast (ref ${})\nstruct.get ${} {idx}", self.cname(c), self.cname(c));
+        }
         if self.open(c) { self.call_access(Access::Get(c, idx)) } else { format!("struct.get ${} {idx}", self.cname(c)) }
     }
 
@@ -1699,6 +1816,15 @@ impl<'a> Compiler<'a> {
         Ok(sig.ret)
     }
 
+    /// The classes of `Spec::flows` by where they go.
+    fn flow_sources(&self) -> &std::collections::HashMap<String, Vec<String>> {
+        self.flow_sources.get_or_init(|| {
+            let mut all: std::collections::HashMap<String, Vec<String>> = Default::default();
+            self.spec.flows.iter().for_each(|(from, to)| all.entry(to.clone()).or_default().push(from.clone()));
+            all
+        })
+    }
+
     /// The classes whose instances can be where object type `c` is expected.
     pub(super) fn implementers(&self, c: usize) -> BTreeSet<usize> {
         let (mut seen, mut todo, mut out) = (BTreeSet::new(), vec![c], BTreeSet::new());
@@ -1714,7 +1840,7 @@ impl<'a> Compiler<'a> {
             if self.spec.made.contains(name) {
                 out.insert(c);
             }
-            todo.extend(self.spec.flows.iter().filter(|(_, to)| to == name).filter_map(|(from, _)| self.class_ids.get(from)));
+            todo.extend(self.flow_sources().get(name).into_iter().flatten().filter_map(|from| self.class_ids.get(from)));
         }
         out
     }
@@ -1920,7 +2046,7 @@ impl<'a> Compiler<'a> {
     /// `$bound_<C>_<m>`, which gives method `name` of an instance of class `c`
     /// as a function that calls it on this instance.
     fn bound_method(&mut self, c: usize, name: &str) -> R<Ty> {
-        if let Some(&ty) = self.bound.get(&(c, name.to_string())) {
+        if let Some(&(ty, _)) = self.bound.get(&(c, name.to_string())) {
             return Ok(ty);
         }
         self.infer_method(c, name)?;
@@ -1932,8 +2058,37 @@ impl<'a> Compiler<'a> {
         func.ret = ty;
         let code = self.render("", &own[1..], &[("$o".to_string(), Ty::Obj(c))], &func);
         self.lifted.push(code);
-        self.bound.insert((c, name.to_string()), ty);
+        self.bound.insert((c, name.to_string()), (ty, self.lifted.len()));
+        let decl = self.classes[c].methods.get(name).and_then(|(_, d)| self.method_decl(*d, name));
+        if let (Ty::Fn(f), Some(d)) = (ty, decl) {
+            self.note_value(d, f);
+        }
         Ok(ty)
+    }
+
+    /// The code for a function of type `f` that throws. It stands for `name` of
+    /// an object that is seen as an `open`, for which there is none: a copy of
+    /// all of its fields reads it too, though nothing calls it.
+    fn refused(&mut self, f: usize, name: &str, open: &str) -> R<String> {
+        let own = format!("$refused_{f}_{}", self.lit_index(name.encode_utf16().collect()));
+        if self.refusals.insert(own.clone()) {
+            let mut func = super::Func::new(&own, super::Kind::Plain, Ty::Fn(f));
+            func.scopes.push(HashMap::new());
+            let span = swc_common::DUMMY_SP;
+            let text = super::records::text(&format!("`{name}` has arrays of other elements than that of `{open}`, and cannot be called as that yet"), span);
+            let args = vec![super::records::arg(text)];
+            self.wanted.borrow_mut().insert("__refused".into());
+            self.library.insert("__refused".into());
+            self.spec.impure.insert("__refused".into());
+            let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(super::records::ident("__refused", span))), args, ..Default::default() });
+            let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(call) }), ast::Stmt::Throw(ast::ThrowStmt { span, arg: Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span }))) })], ..Default::default() };
+            let arrow = ast::ArrowExpr { body: Box::new(ast::ArrowFunctionBody::FunctionBody(body)), ..Default::default() };
+            let got = self.expr_hint(&mut func, &ast::Expr::Arrow(arrow), Some(Ty::Fn(f)))?;
+            func.emit(&self.convert(got, Ty::Fn(f)));
+            let code = self.render("", &own[1..], &[], &func);
+            self.lifted.push(code);
+        }
+        Ok(format!("call {own}\n"))
     }
 
     /// What `a` does with a value of class `id`.
@@ -1951,7 +2106,46 @@ impl<'a> Compiler<'a> {
         };
         let shown = self.classes[id].shown.clone();
         let open = self.classes[c].shown.clone();
+        if let (Access::Get(..) | Access::Call(..), None, Some(m)) = (a, own, self.fn_member(want)) {
+            if self.needs_same_items(c, m, id, &name, true) {
+                if let Access::Get(..) = a {
+                    return Ok(format!("{}{}", self.refused(m, &name, &open)?, self.convert(Ty::Fn(m), want)));
+                }
+                return Err(format!("`{name}` of `{shown}` has arrays of other elements than that of `{open}`, and cannot be used as that yet"));
+            }
+        }
         match a {
+            Access::Get(..) | Access::Call(..) if own.is_some_and(|(_, ty)| !self.assignable(want, ty) && self.other_arrays(c, want, ty)) => {
+                let Some((idx, ty)) = own else { unreachable!("just looked at") };
+                let f = self.fn_member(want).expect("just looked at");
+                if matches!(ty, Ty::Fn(g) if !self.plain_function(g)) {
+                    if let Access::Get(..) = a {
+                        return Ok(format!("{}{}", self.refused(f, &name, &open)?, self.convert(Ty::Fn(f), want)));
+                    }
+                    return Err(format!("`{name}` of `{shown}` has arrays of other elements than that of `{open}`, and cannot be used as that yet"));
+                }
+                let n = self.take_number(Ty::Fn(f)).expect("a function needs one");
+                let (obj, cn) = cast(self, idx);
+                let mut s = format!("{obj}struct.get ${cn} {idx}\ncall $take_{n}\n");
+                if let Access::Get(..) = a {
+                    s.push_str(&self.convert(Ty::Fn(f), want));
+                    return Ok(s);
+                }
+                let t = format!("$fn{f}");
+                if !locals.contains(&format!("(local {t} ")) {
+                    let _ = writeln!(locals, "(local {t} (ref null $CL))");
+                }
+                let _ = writeln!(s, "local.tee {t}");
+                for i in 0..params.len() {
+                    let _ = writeln!(s, "local.get $a{i}");
+                }
+                if self.takes_this() {
+                    self.wanted.borrow_mut().insert("__giveThis".into());
+                    let _ = writeln!(s, "local.get {t}\nlocal.get $o\ncall $f___giveThis");
+                }
+                let _ = writeln!(s, "local.get {t}\nstruct.get $CL 0\ncall_indirect $fns (type $FT{f})");
+                Ok(s)
+            }
             Access::Get(..) => match own {
                 Some((idx, ty)) => {
                     if super::leaves_int(want, ty) {
@@ -1978,11 +2172,19 @@ impl<'a> Compiler<'a> {
                         return Err(format!("`{name}` is a method of `{shown}`, and cannot be read as a value of `{open}` yet"));
                     };
                     let ty = self.bound_method(id, &name)?;
-                    self.flow(Ty::Fn(f), ty);
                     let (cn, own) = (self.cname(id), self.classes[id].name.clone());
+                    // One that copies the arrays, as an `unknown` that is
+                    // taken as such a function does.
+                    let copies = self.needs_same_items(c, f, id, &name, false);
+                    if let Some(n) = self.take_number(Ty::Fn(f)).filter(|_| copies) {
+                        return Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\ncall $take_{n}\n{}", self.convert(Ty::Fn(f), want)));
+                    }
+                    self.flow(Ty::Fn(f), ty);
                     Ok(format!("local.get $o\nref.cast (ref ${cn})\ncall $bound_{own}_{name}\n{}{}", self.convert(ty, Ty::Fn(f)), self.convert(Ty::Fn(f), want)))
                 }
                 None if self.has_accessor(id, &format!("get.{name}")) => self.accessor_arm(id, &format!("get.{name}"), None, want, locals),
+                // A cast said that it is there.
+                None if matches!(want, Ty::Arr(_) | Ty::Obj(_) | Ty::Fn(_)) => Ok("unreachable\n".into()),
                 None => Ok(format!("global.get $undef\n{}", self.convert(Ty::Undef, want))),
             },
             Access::Set(..) => match own {
@@ -2080,6 +2282,10 @@ impl<'a> Compiler<'a> {
                 let mut s = format!("local.get $o\nref.cast (ref ${})\n", self.cname(d));
                 for (i, t) in sig.params.iter().enumerate() {
                     let Some(got) = params.get(i) else {
+                        if !self.takes_undefined(*t) && self.wt(*t) != "eqref" {
+                            // A class that only looks like the interface.
+                            return Ok("unreachable\n".into());
+                        }
                         s.push_str(self.undefined_of(*t));
                         s.push('\n');
                         continue;
@@ -2090,7 +2296,8 @@ impl<'a> Compiler<'a> {
                     if self.assignable(*t, *got) {
                         self.flow(*t, *got);
                     }
-                    let _ = write!(s, "local.get $a{i}\n{}", self.convert(*got, *t));
+                    let copy = self.copied(c, *got, *t);
+                    let _ = write!(s, "local.get $a{i}\n{}", copy.unwrap_or_else(|| self.convert(*got, *t)));
                 }
                 let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
                 match (result, sig.ret) {
@@ -2099,7 +2306,7 @@ impl<'a> Compiler<'a> {
                     (_, Ty::Void) => s.push_str("global.get $undef\n"),
                     (r, t) => {
                         self.flow(r, t);
-                        s.push_str(&self.convert(t, r));
+                        s.push_str(&self.copied(c, t, r).unwrap_or_else(|| self.convert(t, r)));
                     }
                 }
                 Ok(s)
@@ -2314,7 +2521,7 @@ impl<'a> Compiler<'a> {
                 Some((_, t)) => self.assignable(*ty, t) || self.is_unknown(t) && self.assignable(*ty, Ty::Null),
                 None => self.takes_undefined(*ty),
             };
-            self.classes[w].object.is_some() && self.classes[w].fields.iter().all(all) && self.classes[g].fields.iter().all(|f| self.field(w, &f.0).is_some())
+            self.classes[w].object.is_some() && self.named(w).all(all) && self.named(g).all(|f| self.field(w, &f.0).is_some())
         };
         if let Some(to) = all.iter().find(|t| fits(t)) {
             self.null_goes.borrow_mut().push((null_guess(&self.classes[g].name), self.ty_key(*to)));
@@ -2498,14 +2705,14 @@ impl<'a> Compiler<'a> {
                     if let (Ty::Obj(c), false) = (self.type_aside(func, &s.expr)?, func.name.starts_with("__")) {
                         if self.record_value(Ty::Obj(c)).is_none() {
                             let there = |(n, t): &&(String, Ty)| accessor_of(n).is_none() && !self.hidden(c, n) && !self.takes_undefined(*t) && !self.begun(c, n);
-                            names.extend(self.classes[c].fields.iter().filter(there).map(|f| f.0.clone()));
+                            names.extend(self.named(c).filter(there).map(|f| f.0.clone()));
                         }
                     }
                 }
                 ast::PropOrSpread::Spread(s) => {
                     if let Ty::Obj(c) = self.type_aside(func, &s.expr)? {
                         if self.classes[c].name.starts_with(super::infer::SHAPE) {
-                            names.extend(self.classes[c].fields.iter().map(|f| f.0.clone()));
+                            names.extend(self.named(c).map(|f| f.0.clone()));
                         }
                     }
                 }
@@ -2705,11 +2912,17 @@ impl<'a> Compiler<'a> {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
         };
         if self.record_value(got).is_some() {
-            return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
+            if self.in_javascript || !methods.is_empty() {
+                return self.err(e.span(), "a record cannot be spread into an object with known fields yet");
+            }
+            return self.spread_record(func, id, (e.span(), got), values, over, names, from);
         }
         let obj = func.temp(got);
         func.emit(&format!("local.set {obj}"));
         for (k, (own, t)) in self.classes[c].fields.clone().into_iter().enumerate() {
+            if own == super::grown::MORE && !self.in_javascript {
+                continue;
+            }
             // What a getter gives becomes a field.
             let accessor = accessor_of(&own).map(|(get, x)| (get, x.to_string()));
             let name = accessor.as_ref().map_or_else(|| own.clone(), |a| a.1.clone());
@@ -2800,7 +3013,62 @@ impl<'a> Compiler<'a> {
         }
         if !self.in_javascript && !func.name.starts_with("__") {
             self.spread_more(func, id, (c, &obj), e.span(), values, over, from, methods);
+            if let Some((idx, _)) = self.keep_extras(c, id)? {
+                values[idx] = Some(self.spread_extras(func, id, (c, &obj), values[idx].take())?);
+                self.spread_hidden(func, id, (c, &obj), values, over, methods)?;
+            }
         }
+        Ok(())
+    }
+
+    /// `...r` of a record in a literal of type `id`, with `r` on the stack:
+    /// each field is what `r` has by its name, if it has that, or what it was.
+    /// Other names in `r` are none of the type, and are left out.
+    fn spread_record(&mut self, func: &mut Func, id: usize, (span, got): (Span, Ty), values: &mut [Option<String>], over: &HashSet<String>, names: &mut Vec<String>, from: &mut Copied) -> R<()> {
+        let (record, field) = (format!("%from{}", func.label_ids), format!("%field{}", func.label_ids));
+        func.label_ids += 1;
+        func.scopes.push(HashMap::new());
+        self.bind_local(func, &record, got);
+        let env = self.type_env.borrow().last().cloned().unwrap_or_default();
+        for (i, (name, ty)) in self.classes[id].fields.clone().into_iter().enumerate() {
+            if over.contains(&name) || accessor_of(&name).is_some() || name.starts_with("__") || name == CALL {
+                continue;
+            }
+            let idx = i + 1;
+            let ty = if ty == Ty::Int { Ty::Num } else { ty };
+            let key = || Box::new(super::records::text(&name, span));
+            let read = ast::MemberExpr { span, obj: Box::new(ident(&record, span)), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: key() }) };
+            let value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Member(read)), type_ann: Box::new(super::library::type_named(&field, span)) });
+            // What the type says is there, and nothing before it had, is in the
+            // record.
+            let there = values[idx].is_none() && !self.takes_undefined(ty);
+            let wt = self.wt(self.classes[id].fields[i].1);
+            if !there {
+                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: key(), right: Box::new(ident(&record, span)) });
+                self.expr(func, &test)?;
+                func.emit(&format!("if (result {wt})"));
+            }
+            self.type_env.borrow_mut().push(env.iter().map(|(n, t)| (n.clone(), *t)).chain([(field.clone(), ty)]).collect());
+            let done = self.field_value(func, id, idx, &value);
+            self.type_env.borrow_mut().pop();
+            done?;
+            if !there {
+                func.emit("else");
+                match &values[idx] {
+                    Some(t) => func.emit(&format!("local.get {t}")),
+                    None => self.missing_field(func, span, id, idx)?,
+                }
+                func.emit("end");
+            }
+            let x = func.temp(self.classes[id].fields[i].1);
+            func.emit(&format!("local.set {x}"));
+            values[idx] = Some(x);
+            from.remove(&idx);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        func.scopes.pop();
         Ok(())
     }
 
@@ -2823,7 +3091,7 @@ impl<'a> Compiler<'a> {
     /// The fields that a copy of a `k` has and that `c` does not name.
     fn extra_fields(&self, c: usize, k: usize) -> Vec<Member> {
         let visible = |n: &str| !(n.starts_with('#') || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
-        let fields = self.classes[k].fields.iter().filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
+        let fields = self.named(k).filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
         fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false }).collect()
     }
 
@@ -3224,7 +3492,7 @@ impl<'a> Compiler<'a> {
                 let fits = self.classes[c].object.is_some()
                     && self.record_value(Ty::Obj(c)).is_none()
                     && names.iter().all(|n| self.field(c, n).is_some())
-                    && self.classes[c].fields.iter().all(|(n, t)| names.contains(n) || self.takes_undefined(*t));
+                    && self.named(c).all(|(n, t)| names.contains(n) || self.takes_undefined(*t));
                 return Ok(fits.then_some(Ty::Obj(c)));
             }
         }
@@ -3247,13 +3515,13 @@ impl<'a> Compiler<'a> {
     /// other or both have the same ones, unless `same`: then a literal before
     /// these had other fields.
     pub(super) fn with_optional(&self, span: Span, x: usize, y: usize, same: bool) -> R<Option<Ty>> {
-        let (many, few) = if self.classes[x].fields.len() > self.classes[y].fields.len() { (x, y) } else { (y, x) };
+        let (many, few) = if self.named(x).count() > self.named(y).count() { (x, y) } else { (y, x) };
         let plain = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let own = |f: &(String, Ty)| f.0.starts_with("get.") || f.0.starts_with("set.");
-        if !plain(x) || !plain(y) || self.classes[many].fields.iter().chain(&self.classes[few].fields).any(own) {
+        if !plain(x) || !plain(y) || self.named(many).chain(self.named(few)).any(own) {
             return Ok(None);
         }
-        let more: Vec<&(String, Ty)> = self.classes[few].fields.iter().filter(|f| self.field(many, &f.0).is_none()).collect();
+        let more: Vec<&(String, Ty)> = self.named(few).filter(|f| self.field(many, &f.0).is_none()).collect();
         if !more.is_empty() && !same {
             return Ok(None);
         }
@@ -3268,7 +3536,7 @@ impl<'a> Compiler<'a> {
         let mut members = Vec::new();
         // Whether an object in them has more fields in one than in the other.
         let mut within = false;
-        for (name, ty) in self.classes[many].fields.iter().chain(more.iter().copied()) {
+        for (name, ty) in self.named(many).chain(more.iter().copied()) {
             let (a, b) = (self.field(many, name).map(|f| wide(f.1)), self.field(few, name).map(|f| wide(f.1)));
             let ty = match (a, b) {
                 (Some(a), Some(b)) => match self.values_joined(span, a, b)? {
@@ -3282,7 +3550,7 @@ impl<'a> Compiler<'a> {
             };
             members.push(Member { name: name.clone(), ty, literals: Vec::new(), strings: Vec::new(), given: false });
         }
-        if !same && !within && self.classes[many].fields.len() == self.classes[few].fields.len() {
+        if !same && !within && self.named(many).count() == self.named(few).count() {
             return Ok(None);
         }
         self.shape(span, members).map(Some)
@@ -3383,7 +3651,7 @@ impl<'a> Compiler<'a> {
                     let Ty::Obj(c) = got else {
                         return self.err(s.expr.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
                     };
-                    for (name, ty) in self.classes[c].fields.clone() {
+                    for (name, ty) in self.named(c).cloned().collect::<Vec<_>>() {
                         let given = self.always_there(c, &name);
                         // What a getter gives becomes a field. One with only a
                         // setter has `undefined`.

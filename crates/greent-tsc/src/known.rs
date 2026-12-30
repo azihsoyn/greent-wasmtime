@@ -13,13 +13,13 @@ use super::strip;
 
 const CLASSES: &str = "Function Object Array Number String Boolean Symbol Date Promise RegExp Error TypeError RangeError SyntaxError ReferenceError EvalError URIError Map Set WeakMap WeakSet \
     WeakRef FinalizationRegistry Proxy ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array BigInt \
-    TextEncoder TextDecoder URL URLSearchParams Buffer AbortController AbortSignal Event EventTarget";
+    TextEncoder TextDecoder URL URLSearchParams Buffer AbortController AbortSignal Event EventTarget CustomEvent";
 const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask structuredClone parseInt parseFloat isNaN isFinite \
     encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape atob btoa";
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
 const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator screen CSS localStorage sessionStorage XMLHttpRequest \
-    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto";
+    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto WebAssembly";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [
     ("Object", "keys values entries fromEntries freeze isFrozen seal isSealed preventExtensions isExtensible is assign hasOwn create setPrototypeOf defineProperty defineProperties getPrototypeOf \
@@ -32,7 +32,7 @@ const MEMBERS: [(&str, &str); 12] = [
     ("Symbol", "for keyFor iterator asyncIterator toPrimitive toStringTag hasInstance prototype"),
     ("Date", "now parse UTC prototype"),
     ("Promise", "resolve reject all allSettled race any withResolvers prototype"),
-    ("Buffer", "from alloc allocUnsafe concat isBuffer byteLength"),
+    ("Buffer", "from alloc allocUnsafe allocUnsafeSlow concat isBuffer isEncoding byteLength compare"),
     ("Math", "imul clz32 fround trunc sign cbrt log2 log10 hypot"),
     ("JSON", "parse stringify"),
 ];
@@ -276,6 +276,11 @@ impl VisitMut for Known<'_> {
             self.changed = true;
             return;
         }
+        // `globalThis.Buffer?.isBuffer(x)`: there is a `Buffer`.
+        if let Some(new) = self.global(e).or_else(|| self.there(e)) {
+            *e = new;
+            self.changed = true;
+        }
         // `{}.toString` and others by the name that they have here.
         if e.is_member() {
             if let Some(f) = member(e, self.declared).filter(|f| !swc_common::EqIgnoreSpan::eq_ignore_span(f, e)) {
@@ -347,6 +352,28 @@ impl VisitMut for Known<'_> {
 }
 
 impl Known<'_> {
+    /// `globalThis.X` as `X`, if every program has that.
+    fn global(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = e else { return None };
+        let fits = matches!(&**obj, ast::Expr::Ident(g) if &*g.sym == "globalThis") && !(self.declared)("globalThis") && (self.has(CLASSES, &p.sym) || self.has(FUNCTIONS, &p.sym));
+        fits.then(|| ident(&p.sym, *span))
+    }
+
+    /// `X?.m` as `X.m`.
+    fn there(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        let has = |m: &ast::MemberExpr| matches!(strip(&m.obj), ast::Expr::Ident(i) if self.has(CLASSES, &i.sym) || self.has(OBJECTS, &i.sym));
+        let ast::Expr::OptChain(o) = e else { return None };
+        match &*o.base {
+            ast::OptChainBase::Member(m) if o.optional && has(m) => Some(ast::Expr::Member(m.clone())),
+            // What is around it was part of the chain.
+            ast::OptChainBase::Member(m) if !o.optional && !m.obj.is_opt_chain() => Some(ast::Expr::Member(m.clone())),
+            ast::OptChainBase::Call(c) if !o.optional && !c.callee.is_opt_chain() => {
+                Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(c.callee.clone()), args: c.args.clone(), type_args: c.type_args.clone() }))
+            }
+            _ => None,
+        }
+    }
+
     /// The branch of an `if` whose test is known.
     fn choose(&mut self, s: &mut ast::Stmt) {
         let ast::Stmt::If(i) = s else { return };

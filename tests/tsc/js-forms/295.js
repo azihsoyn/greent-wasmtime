@@ -1,0 +1,1 @@
+class A { constructor() { this.a = 1; } m() { } } const o = Object.assign(new A(), { b: 2 }); for (const k in o) console.log(k); console.log("m" in o, "b" in o, Object.hasOwn(o, "m"), o.hasOwnProperty("m"), Object.keys(o));

@@ -86,15 +86,43 @@ function __proxy(t: unknown, h: unknown): unknown {
   if (__kind(t) < 5 || __kind(h) < 5) throw new TypeError("Cannot create proxy with a non-object as target or handler");
   if (__kind(t) !== 5) return new __Proxy(t, h, false);
   const p = new __Proxy(t, h, false);
-  for (const n of ["get", "set", "has", "construct"]) if (p.__trap(n) !== undefined) throw new TypeError("the trap '" + n + "' of a function is not supported yet");
-  return (...a: any[]): any => {
-    const f = p.__trap("apply");
-    return f === undefined ? __call(t, a) : __callThis(f, h, [t, undefined, a]);
+  const f = (...a: any[]): any => {
+    const self: unknown = __takeThis(), f = p.__trap("apply");
+    return f === undefined ? __callThis(p.__t, self, a) : __callThis(f, p.__h, [p.__t, self, a]);
   };
+  __ofFunctions = __ofFunctions ?? new WeakMap<any, __Proxy>();
+  __ofFunctions.set(f, p);
+  return f;
 }
-function __isProxy(x: unknown): boolean { return x instanceof __Proxy; }
+// The proxies of functions are functions; what is theirs is here.
+let __ofFunctions: WeakMap<any, __Proxy> | null = null;
+function __asProxy(x: unknown): unknown {
+  return __ofFunctions === null || __kind(x) !== 5 ? x : __ofFunctions.get(x) ?? x;
+}
+function __isFnProxy(x: unknown): boolean { return __ofFunctions !== null && __kind(x) === 5 && __ofFunctions.has(x); }
+function __behind(x: unknown): unknown {
+  for (let p = __asProxy(x); p instanceof __Proxy && !p.__made; p = __asProxy(x)) x = p.__t;
+  return x;
+}
+function __constructFor(p: __Proxy, a: unknown[], f: unknown): any {
+  const trap = p.__made ? undefined : p.__trap("construct");
+  if (trap === undefined) return __construct(p.__t, a);
+  const x = __callThis(trap, p.__h, [p.__t, a, f]);
+  if (__kind(x) < 5) throw new TypeError("proxy [[Construct]] must return an object");
+  return x;
+}
+// `x.name` for a function that is a proxy: whether it is one. The value is in
+// `__proxyResult`.
+function __proxyRead(x: unknown, name: string): boolean {
+  const p = __asProxy(x);
+  if (!(p instanceof __Proxy)) return false;
+  __proxyResult = p.__read(name, x);
+  return true;
+}
+function __isProxy(x: unknown): boolean { return x instanceof __Proxy || __isFnProxy(x); }
 // What a proxy stands for, for `instanceof`.
 function __unproxied(x: unknown): unknown {
+  x = __asProxy(x);
   while (x instanceof __Proxy) x = x.__made ? x.__h : x.__t;
   return x;
 }
@@ -112,6 +140,8 @@ let __proxyResult: unknown = undefined;
 // `x.name(...a)` for a proxy: whether it was called. If not, the call goes to
 // what is in `__proxyResult`.
 function __proxyCalled(x: unknown, name: string, a: unknown[]): boolean {
+  const given = x;
+  x = __asProxy(x);
   if (!(x instanceof __Proxy)) return false;
   if (__isList(x)) {
     const p = x;
@@ -130,14 +160,19 @@ function __proxyCalled(x: unknown, name: string, a: unknown[]): boolean {
   }
   if (name === "hasOwnProperty") { __proxyResult = __hasKey(x, __textAt(a, 0)); return true; }
   const f = x.__read(name, x);
+  if (given !== x && (f === undefined || x.__trap("get") === undefined) && (name === "call" || name === "apply" || name === "bind")) {
+    __proxyResult = given;
+    return false;
+  }
   if (__kind(f) === 5) { __proxyResult = __callThis(f, x, a); return true; }
-  if (f !== undefined || (x.__made && __kind(x.__h) === 0)) throw new TypeError(name + " is not a function");
+  if (f !== undefined || (x.__made && __kind(x.__h) === 0)) throw new TypeError(__siteOf(name) + " is not a function");
   __proxyResult = x.__made ? x.__h : x.__t;
   return __proxyCalled(__proxyResult, name, a);
 }
 
 // `x[key]`, where a getter has `of` as `this`.
 function __readFor(x: unknown, key: string, of: unknown): unknown {
+  x = __asProxy(x);
   if (__kind(x) === 0) return undefined;
   if (x instanceof __Proxy) return x.__read(key, of);
   if (__isRecord(x)) return (x as Record<string, unknown>).__read(key, of);
@@ -146,6 +181,7 @@ function __readFor(x: unknown, key: string, of: unknown): unknown {
   return v === undefined ? __methodNamed(x, key) : v;
 }
 function __hasIn(x: unknown, key: string): boolean {
+  x = __asProxy(x);
   if (x instanceof __Proxy) return x.__has(key);
   //%z const under = __underOf(x);
   //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
@@ -228,12 +264,16 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   const key = __keyText(k);
   if (__kind(x) < 5) throw new TypeError("Object.defineProperty called on non-object");
   if (__kind(about) < 5) throw new TypeError("Property description must be an object: " + __text(about));
-  if (x instanceof __Proxy) { __define(x.__t, key, about); return x; }
+  const p = __asProxy(x);
+  if (p instanceof __Proxy) { __define(p.__t, key, about); return x; }
   //%q if (__kind(x) === 5) {
   //%q   if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); }
-  //%q   __define(__ownOf(x), key, about);
+  //%q   const own = __ownOf(x);
+  //%q   if ((key === "name" || key === "length") && own !== null && !own.__has(key)) own.__define(key, new __Defined(__property(x, key), undefined, undefined, false, false, true));
+  //%q   __define(own, key, about);
   //%q   return x;
   //%q }
+  if (__kind(x) === 5) throw new TypeError("Object.defineProperty of a function is not supported here");
   const old = __describe(x, key), get = about.get, set = about.set;
   if (old !== undefined && !__truthy(old.configurable) && (get !== undefined || set !== undefined || !__truthy(old.writable))) throw new TypeError("Cannot redefine property: " + key);
   const flag = (name: string): boolean => {
@@ -262,8 +302,15 @@ function __defineAll(x: unknown, all: unknown): unknown {
   return x;
 }
 function __describe(x: unknown, k: unknown): any {
+  x = __asProxy(x);
   const key = __keyText(k);
   if (x instanceof __Proxy) return __describe(x.__t, key);
+  //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
+  //%q if (own !== null && own.__has(key)) return __describe(own, key);
+  if (__kind(x) === 5 && (key === "name" || key === "length")) {
+    const of: any = { value: __property(x, key), writable: false, enumerable: false, configurable: true };
+    return of;
+  }
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};
@@ -291,20 +338,73 @@ class __Prototype {
   __plain: boolean;
   constructor(c: unknown) { this.__of = c; this.__plain = __kind(c) === 5 && __functionName(c) === "Object"; }
 }
-const __prototypes = new Map<unknown, __Prototype>();
-function __prototype(c: unknown): unknown {
-  const old = __prototypes.get(c);
-  if (old !== undefined) return old;
-  const p = new __Prototype(c);
-  __prototypes.set(c, p);
+const __prototypes = new Map<unknown, unknown>();
+function __noNew(key: string): void { throw new TypeError("changing `" + key + "` of the prototype of a class as the program runs is not supported yet"); }
+// What stands for the prototype of `c` (`builtin_protos.rs`). `under` is that
+// of the class it extends, and `all` has the name, the value and the accessors
+// of each member.
+function __asPrototype(c: unknown, under: unknown, all: unknown[][]): any {
+  const own: Record<string, unknown> = {};
+  for (const m of [["constructor", c] as unknown[]].concat(all)) {
+    const get = m.length > 2 ? m[2] : undefined, set = m.length > 3 ? m[3] : undefined;
+    own.__define(m[0] as string, new __Defined(m[1], get, set, m.length > 4, get === undefined && set === undefined && m[0] !== "length", m[0] !== "length"));
+  }
+  own.__closed = true;
+  const p = under === undefined ? own : new __Proxy(own, under, true);
+  __prototypes.set(__isNative(c) ? "of " + __functionName(c) : c, p);
   return p;
 }
+// The prototype of a class of the language is kept by its name, as there may be
+// no value for the class.
+function __prototype(c: unknown): unknown {
+  const key = __isNative(c) ? "of " + __functionName(c) : c, old = __prototypes.get(key);
+  if (old !== undefined) {
+    if (key !== c && old instanceof __Prototype && (typeof old.__of === "string" || __classNumber(old.__of) < 0)) old.__of = c;
+    return old;
+  }
+  const p = new __Prototype(c);
+  if (c === "of Object") p.__plain = true;
+  __prototypes.set(key, p);
+  return p;
+}
+// That of the class of the language with this name.
+function __protoNamed(name: string): unknown { return __prototype("of " + name); }
+function __isNative(c: unknown): boolean {
+  if (__kind(c) !== 5) return false;
+  const n = __classNumber(c);
+  if (n >= 0) return __classMember(n, "%extends") === "%";
+  for (const k of __natives) if (k[1] === c) return true;
+  return false;
+}
+// The prototype of the prototype of `c`: a class, or "of" and the name of one
+// that the program does not name.
+function __protoAbove(c: unknown): unknown {
+  const n = typeof c === "string" ? -1 : __classNumber(c), up: unknown = n < 0 ? undefined : __classMember(n, "%parent");
+  if (up !== undefined) return __prototype(up);
+  const above: unknown = n < 0 ? undefined : __classMember(n, "%extends");
+  if (typeof above === "string" && above !== "%") return __prototype("above" + above);
+  const name = typeof c === "string" ? c.slice(3) : __functionName(c);
+  if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
+  if (name === "Buffer") return __protoNamed("Uint8Array");
+  if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
+  if (name.endsWith("Error") && name.length > 5 && __isNative(c)) return __protoNamed("Error");
+  return __protoNamed("Object");
+}
 function __protoOf(x: unknown, c: unknown): unknown {
+  x = __asProxy(x);
   if (x instanceof __Prototype && x.__plain) return null;
   if (__isRecord(x) && (x as Record<string, unknown>).__bare) return null;
   if (x instanceof __Proxy) return x.__made ? x.__h : __protoOf(x.__t, c);
+  // `Object.prototype`
+  if (__isRecord(x) && (x as Record<string, unknown>).__closed) return null;
   //%z if (__underOf(x) !== undefined) return __underOf(x);
-  if (x instanceof __Prototype || __kind(x) === 5) throw new TypeError("Object.getPrototypeOf of a class or a prototype is not supported yet");
+  if (x instanceof __Prototype) return __protoAbove(x.__of);
+  if (__kind(x) === 5) {
+    const n = __classNumber(x), up: unknown = n < 0 ? undefined : __classMember(n, "%parent"), above: unknown = n < 0 ? undefined : __classMember(n, "%extends");
+    if (up !== undefined) return up;
+    if (typeof above === "string" && above !== "%") throw new TypeError("Object.getPrototypeOf of a class that extends one that is not a value is not supported yet");
+    return __protoNamed("Function");
+  }
   // The program names `Object`, but not the class of `x`.
   const name = __typeName(x), plain = __kind(x) === 7 && (name === "" || name === "Object" || name === "__Record");
   const p = __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);

@@ -1,0 +1,1 @@
+const f = (v) => Object.getPrototypeOf(v) === ArrayBuffer.prototype; console.log(f(new ArrayBuffer(1)), f({}), Object.getPrototypeOf(Uint8Array.prototype) === Object.getPrototypeOf(Int8Array.prototype), Uint8Array.prototype.constructor === Uint8Array);

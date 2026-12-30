@@ -1,0 +1,58 @@
+[ 'x', 'é' ] v true false
+SyntaxError
+SyntaxError
+[ '👍' ] null
+[ 'B', 'é', '1' ] [ 'A', index: 0, input: 'ABC', groups: undefined ] [ 'z', '-' ]
+5 5
+5 5
+5 1
+5
+5
+5
+3 3 undefined
+4
+C { a: 2, big: false, b: 2, k: 1 } C { a: 8, b: 2, k: 1 } B { a: 5, big: false, b: 6 } A { a: 9 }
+false
+a!
+A { a: 9 } undefined undefined undefined false [ 'a' ]
+A { a: 9 } undefined undefined
+A { a: 9 } undefined
+A { k: 1 } undefined
+A { a: 9 } undefined
+{ a: 1, n: null } { n: null }
+{ n: 1 } { n: 1 }
+{ a: 1 } {}
+1 undefined
+TypeError Cannot convert a Symbol value to a number
+false true false true true false
+TypeError Cannot convert a Symbol value to a string
+TypeError Cannot convert a Symbol value to a string
+Symbol(q) Symbol(q) q
+Cannot convert a Symbol value to a number
+Cannot convert a Symbol value to a string
+true true
+true 0 true
+h
+0
+0 true true
+4 true 5 [ 4, 5 ]
+TypeError Cannot read properties of undefined (reading 'n')
+3 3 3 3
+1 1 true
+true
+11 0 10 10
+TypeError Cannot convert a Symbol value to a number
+TypeError Cannot convert a Symbol value to a number
+TypeError Cannot convert a Symbol value to a number
+TypeError Cannot convert a Symbol value to a string
+TypeError Cannot convert a Symbol value to a string
+TypeError Cannot convert a Symbol value to a number
+TypeError Cannot convert a Symbol value to a string
+TypeError Cannot convert a Symbol value to a string
+k1 k[object Object] k1,2
+TypeError Cannot convert a Symbol value to a string
+Cannot convert a Symbol value to a string
+[object String Iterator] [object String Iterator] Object [String Iterator] {}
+true true true
+true true
+none 3 none true true

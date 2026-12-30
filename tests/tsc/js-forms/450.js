@@ -1,0 +1,1 @@
+class E { constructor() { for (const k of ["off", "on"]) this[k] = this[k].bind(this); } on(ns, l) { ns = Array.isArray(ns) ? [...ns] : [ns]; return () => { this.off(ns, l); }; } off(ns, l) { ns = Array.isArray(ns) ? ns : [ns]; for (const n of ns) console.log("off", n, l); } } const e = new E(); e.on("a", 1)(); e.on(["a", "b"], 2)(); e.off("z", 3);

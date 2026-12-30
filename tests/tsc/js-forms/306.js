@@ -1,0 +1,1 @@
+const f = (n) => [n.toFixed("1"), (255).toString("16"), Math.round("2.5"), Math.pow("2", "3"), new Array(3).fill("a", "1").length, "a-b-c".split("-", "2"), "abc".codePointAt("1"), parseInt("11", "2"), "x".padStart("3").length]; console.log(f(1.25));

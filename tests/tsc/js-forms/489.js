@@ -1,0 +1,1 @@
+const has = (v, f) => { try { Reflect.apply(f, v, []); return true; } catch { return false; } }; for (const v of [{}, "a", 1, true, null, [], Symbol("a")]) console.log(has(v, String.prototype.valueOf), has(v, Boolean.prototype.valueOf), has(v, Number.prototype.valueOf), has(v, Symbol.prototype.valueOf), has(v, Number.prototype.toString));

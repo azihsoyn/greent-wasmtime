@@ -218,6 +218,10 @@ impl Visit for Find {
     }
 
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        // `get(o, k)`
+        if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) {
+            c.args.iter().filter(|a| strip(&a.expr).is_ident()).for_each(|a| self.key(&a.expr));
+        }
         // `(["a", "b"] as const).map((k) => x[k])`
         let list = match &c.callee {
             ast::Callee::Expr(f) => match strip(f) {
@@ -261,7 +265,11 @@ impl super::Compiler<'_> {
     pub(super) fn key_texts(&self, e: &ast::Expr) -> Vec<String> {
         match strip(e) {
             ast::Expr::Ident(i) if !self.in_javascript => match self.keys.get(&i.span.lo.0) {
-                Some(Key::Type(t)) => self.literals(t, 0),
+                Some(Key::Type(t)) => {
+                    let mut all = self.literals(t, 0);
+                    all.extend(self.class_keys(t));
+                    all
+                }
                 Some(Key::Texts(l)) => l.clone(),
                 _ => Vec::new(),
             },
@@ -311,7 +319,7 @@ impl super::Compiler<'_> {
         }
         let Some(from) = o.props.iter().position(|p| key(p).is_some()).filter(|_| !self.in_javascript) else { return Ok(None) };
         let (first, rest) = o.props.split_at(from);
-        let object = |this: &Self, t: Ty| matches!(t, Ty::Obj(c) if this.classes[c].object.is_some() && !this.classes[c].fields.is_empty()) && this.record_value(t).is_none();
+        let object = |this: &Self, t: Ty| matches!(t, Ty::Obj(c) if this.classes[c].object.is_some() && this.named(c).next().is_some()) && this.record_value(t).is_none();
         let ty = match (hint, first) {
             (Some(t), _) => t,
             (None, [ast::PropOrSpread::Spread(s), ..]) => {
@@ -361,9 +369,60 @@ impl super::Compiler<'_> {
         Ok(Some(ty))
     }
 
+    /// The names of the getters and methods that `keyof C` has.
+    fn class_keys(&self, t: &ast::TsType) -> Vec<String> {
+        let o = match super::strip_ts(t) {
+            ast::TsType::TsTypeOperator(o) if o.op == ast::TsTypeOperatorOp::KeyOf => o,
+            // `type K = keyof C`
+            ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), type_params: None, .. }) => {
+                return match self.aliases.get(&*i.sym) {
+                    Some(a) if a.type_params.is_none() && matches!(super::strip_ts(&a.type_ann), ast::TsType::TsTypeOperator(_)) => self.class_keys(&a.type_ann),
+                    _ => Vec::new(),
+                };
+            }
+            _ => return Vec::new(),
+        };
+        let Ok(Ty::Obj(c)) = self.ty(&o.type_ann) else { return Vec::new() };
+        let mut all = Vec::new();
+        for k in std::iter::successors(Some(c), |&k| self.classes[k].parent).filter(|&k| self.classes[k].object.is_none()) {
+            for m in &self.classes[k].decl.body {
+                let ast::ClassMember::Method(m) = m else { continue };
+                if m.is_static || matches!(m.accessibility, Some(ast::Accessibility::Private | ast::Accessibility::Protected)) {
+                    continue;
+                }
+                let Some(name) = super::objects::prop_name(&m.key).filter(|n| !n.starts_with(['#', '%'])) else { continue };
+                let name = name.strip_prefix("get.").unwrap_or(&name);
+                if !name.starts_with("set.") {
+                    all.push(format!("s{name}"));
+                }
+            }
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The getters and methods of class `c` that `x[prop]` can be, in
+    /// TypeScript. Methods only where the names are known that the key can be.
+    pub(super) fn keyed_members(&self, c: usize, prop: &ast::MemberProp) -> Vec<String> {
+        let ast::MemberProp::Computed(p) = prop else { return Vec::new() };
+        if self.in_javascript || self.classes[c].object.is_some() || self.is_tuple(c) {
+            return Vec::new();
+        }
+        let texts = self.key_texts(&p.expr);
+        let has = |n: &str| self.classes[c].methods.contains_key(n) && self.field(c, n).is_none();
+        if !texts.is_empty() {
+            return texts.iter().map(|t| t[1..].to_string()).filter(|n| has(n) || has(&format!("get.{n}"))).collect();
+        }
+        let shown = |n: &&str| !n.starts_with(['#', '%', '.']) && !n.starts_with("__") && !n.starts_with("Symbol.");
+        let mut all: Vec<String> = self.classes[c].methods.keys().filter_map(|n| n.strip_prefix("get.")).filter(shown).map(String::from).collect();
+        all.sort();
+        all
+    }
+
     /// The types of the fields of class `c` that `x[prop]` can be.
     pub(super) fn keyed_fields(&self, c: usize, prop: &ast::MemberProp) -> Vec<Ty> {
-        let fields = &self.classes[c].fields;
+        let fields: Vec<&(String, Ty)> = self.named(c).collect();
         let texts = match prop {
             ast::MemberProp::Computed(p) => self.key_texts(&p.expr),
             _ => Vec::new(),

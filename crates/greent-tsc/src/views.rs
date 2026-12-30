@@ -59,6 +59,11 @@ impl<'a> Compiler<'a> {
             func.emit("struct.set $CL 3");
             return Ok(Some(Ty::Void));
         }
+        if name == "__siteText" {
+            self.views = true;
+            func.emit("call $v_site");
+            return Ok(Some(Ty::Str));
+        }
         if name == "__fnTable" {
             let unknown = self.unknown();
             let ty = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
@@ -70,8 +75,13 @@ impl<'a> Compiler<'a> {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.
             "__kind" => ("$v_kind", Ty::Int),
+            // Whether it can be a key of some `Map`: false for an object that
+            // no hash was asked of.
+            "__numbered" => ("$v_numbered", Ty::Bool),
             // Of a function.
             "__fnName" => ("$v_fname", Ty::Str),
+            // Its text, or "" if that is not known (`sources.rs`).
+            "__fnSource" => ("$v_fsource", Ty::Str),
             "__fnLength" => ("$v_flength", Ty::Int),
             // 65,536 times its kind is added to its length; see `names.rs`.
             "__fnKind" => ("$v_fkind", Ty::Int),
@@ -207,6 +217,7 @@ impl<'a> Compiler<'a> {
         let Ty::Arr(any) = self.array(self.unknown()) else { unreachable!() };
         arrays.sort_by_key(|a| a.0 != any);
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
+        out.push_str(&self.site_text());
         // The class's number, of an object that is in `$v`; -1 for others.
         let id = "(local.set $id (call $o_id (local.get $v)))\n";
         let count = self.classes.len();
@@ -226,6 +237,10 @@ impl<'a> Compiler<'a> {
         for c in (0..count).filter(|&c| self.is_tuple(c)) {
             let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (i32.const 6))))");
         }
+        // A class with static members.
+        for c in (0..count).filter(|&c| self.classes[c].name.ends_with(super::static_values::WHOLE)) {
+            let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (i32.const 5))))");
+        }
         out.push_str("(return (i32.const 7))))\n");
         for &(a, grows) in &arrays {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
@@ -242,11 +257,18 @@ impl<'a> Compiler<'a> {
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then\n");
             if self.wraps_given() {
                 // Also behind the functions that make an `any` one of a type.
-                out.push_str("(local.set $v (call $fn_own (local.get $v)))\n");
+                out.push_str("(local.set $v (call $fn_own (local.get $v)))\n(if (i32.eqz (ref.test (ref $CL) (local.get $v))) (then (return (call $v_fn (local.get $v)))))\n");
             } else if let Some(first) = self.first_adapter() {
                 let _ = writeln!(out, "(if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (return (call $v_fn (struct.get $CL 2 {f})))))");
             }
             let _ = writeln!(out, "(return (struct.get $CL 0 {f}))))");
+            // The one in a function with properties.
+            for c in 0..self.classes.len() {
+                if let Some((i, Ty::Fn(_))) = self.field(c, super::objects::CALL) {
+                    let c = self.cname(c);
+                    let _ = writeln!(out, "(if (ref.test (ref ${c}) (local.get $v)) (then (return (call $v_fn (struct.get ${c} {i} (ref.cast (ref ${c}) (local.get $v)))))))");
+                }
+            }
         }
         out.push_str("(i32.const -1))\n");
         let own: Vec<(String, usize)> = self.fn_table.iter().map(|f| self.fn_names.get(f).map(|(n, k)| (super::globals::shown(n), *k)).unwrap_or_default()).collect();
@@ -254,6 +276,12 @@ impl<'a> Compiler<'a> {
         let empty = self.lit_index(Vec::new());
         out.push_str("(func $v_fname (param $v eqref) (result (ref null $S))\n");
         Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (call $lit{}))", shown[f]));
+        let _ = writeln!(out, "(call $lit{empty}))");
+        let texts: Vec<Option<usize>> = self.fn_table.iter().map(|f| self.fn_sources.get(f).map(|t| t.encode_utf16().collect())).collect::<Vec<_>>().into_iter().map(|t| t.map(|t| self.lit_index(t))).collect();
+        out.push_str("(func $v_fsource (param $v eqref) (result (ref null $S))\n");
+        if texts.iter().any(|t| t.is_some()) {
+            Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| texts[f].map_or(String::new(), |t| format!("(return (call $lit{t}))")));
+        }
         let _ = writeln!(out, "(call $lit{empty}))");
         out.push_str("(func $v_flength (param $v eqref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
         out.push_str("(func $v_fkind (param $v eqref) (result i32)\n");
@@ -296,7 +324,7 @@ impl<'a> Compiler<'a> {
         if tables.iter().any(|t| t.is_some()) {
             out.push_str(id);
             Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match tables[c] {
-                Some(i) => format!("(return ({} (ref.cast (ref ${}) (local.get $v))))", self.get_field(c, i), self.cname(c)),
+                Some(i) => format!("(return (struct.get ${} {i} (ref.cast (ref ${}) (local.get $v))))", self.cname(c), self.cname(c)),
                 None => String::new(),
             });
         }
@@ -310,7 +338,7 @@ impl<'a> Compiler<'a> {
             for i in 0..self.classes[c].fields.len() {
                 let name = &self.classes[c].fields[i].0;
                 let name = self.version(c, name).map_or(name.as_str(), |v| v.0);
-                let name = name.strip_prefix("get.").unwrap_or(name).encode_utf16().collect();
+                let name = name.strip_prefix("get.").or(name.strip_prefix("set.")).unwrap_or(name).encode_utf16().collect();
                 lits.push(self.lit_index(name));
             }
         }
@@ -320,7 +348,7 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') || name.starts_with("set.") {
+                if name.starts_with('#') || name.starts_with("set.") && !self.only_sets(c, name) {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
                 }
@@ -365,6 +393,9 @@ impl<'a> Compiler<'a> {
             let fields = &self.classes[c].fields;
             let mut inner = String::new();
             for (i, (name, _)) in fields.iter().enumerate() {
+                if self.only_sets(c, name) {
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 3))))");
+                }
                 let Some(name) = name.strip_prefix("get.") else { continue };
                 let how = if fields.iter().any(|f| f.0.strip_prefix("set.") == Some(name)) { 2 } else { 1 };
                 let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const {how}))))");
@@ -398,6 +429,10 @@ impl<'a> Compiler<'a> {
                     let ret = self.sig_of(f).ret;
                     let to = if ret == Ty::Void { "(global.get $undef)".to_string() } else { unions::to_union_code(ret).replace('\n', " ") };
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
+                    continue;
+                }
+                if self.only_sets(c, name) {
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (global.get $undef) return))");
                     continue;
                 }
                 let to = self.field_as_any(c, name, *ty).replace('\n', " ");

@@ -1,0 +1,1 @@
+class B { constructor() { this.h = this.h.bind(this); this.on = []; } add() { this.on.push(this.h); } off() { this.on = this.on.filter((f) => f !== this.h); return this.on.length; } h() { return this.on.length; } } class C extends B { h() { return super.h() + 10; } } var b = new C(); b.add(); var f = b.h; console.log(f(), b.off(), f(), b.h());

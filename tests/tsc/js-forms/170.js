@@ -1,0 +1,1 @@
+function tag(strings, raw) { return Object.freeze(Object.defineProperties(strings, { raw: { value: Object.freeze(raw) } })); } const t = tag(["a", "b"], ["a", "\\b"]); console.log(t.raw, t.length, t.map((x) => x + 1), t);

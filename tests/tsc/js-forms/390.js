@@ -1,0 +1,1 @@
+const spy = (f) => { const calls = []; return new Proxy(f, { get: (t, k) => k === "calls" ? calls : t[k], apply(t, s, a) { calls.push(a); return t(...a); } }); }; const g = spy((a, b) => a + b); g(1, 2); g(3, 4); console.log(g.calls, g.calls.length); const m = [1, 2].map(spy((x) => x + 1)); console.log(m);

@@ -1,0 +1,1 @@
+function f() { } const d = Object.getOwnPropertyDescriptor(f, "name"); console.log(d, Object.getOwnPropertyDescriptor(f, "length")); Object.defineProperty(f, "name", Object.assign(d || {}, { configurable: true, value: "zz" })); console.log(f.name);

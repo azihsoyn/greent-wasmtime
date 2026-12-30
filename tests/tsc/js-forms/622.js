@@ -1,0 +1,1 @@
+"use strict"; const o = Object.freeze({ list: [1], n: { a: 1 } }); const get = () => o; const f = () => get().list.push(2); console.log(f(), (get().n.a = 4)); try { console.log((get().n = 3)); } catch (e) { console.log(e.message); } console.log(o);

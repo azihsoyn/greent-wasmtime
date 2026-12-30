@@ -1,0 +1,1 @@
+function A(x) { this.a = x; if (x > 5) return; this.big = false; } function B(x, y) { A.call(this, x); this.b = y; } function C(x) { B.apply(this, [x, 2]); A.call(this, x + 1); var a = 1; this.k = a; } console.log(new C(1), new C(7), new B(5, 6), new A(9)); console.log(new C(1) instanceof A);

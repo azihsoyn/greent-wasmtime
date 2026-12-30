@@ -339,6 +339,8 @@ impl<'a> Compiler<'a> {
                     return Ok(Some(ty));
                 }
                 let array = matches!(self.non_nullish(ty), Ty::Arr(_)) && !matches!(strip(e), ast::Expr::Array(_));
+                // It can have a `[Symbol.iterator]`.
+                let array = array || self.record_value(ty).is_some();
                 let ty = if array && self.loose_arrays(func) {
                     // It can be null.
                     let unknown = self.unknown();

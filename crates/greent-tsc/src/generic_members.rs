@@ -16,9 +16,12 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::generics::MAX_CLASS_INSTANCES;
 use super::objects::{prop_name, Object, ObjectDecl, CALL};
 use super::{Compiler, Func, Ty, R};
+
+/// More instances of generic methods than this are taken for one that calls
+/// itself with ever larger types.
+const MAX_METHOD_INSTANCES: usize = 500;
 
 /// The class that instances are kept under.
 pub(super) const ANY_CLASS: &str = "%";
@@ -55,6 +58,12 @@ impl Visit for ByKey<'_> {
             self.found |= matches!(super::strip(&c.expr), ast::Expr::Ident(i) if self.values.contains(&&*i.sym));
         }
         p.visit_children_with(self);
+    }
+    // `get(o, k)` can give what is there by this key.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let key = |a: &ast::ExprOrSpread| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.values.contains(&&*i.sym));
+        self.found |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) && c.args.iter().any(key);
+        c.visit_children_with(self);
     }
 }
 
@@ -627,8 +636,8 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Some(format!("{name}__g{i}")));
         }
-        if self.spec.method_instances.len() >= MAX_CLASS_INSTANCES {
-            return self.err(span, format!("`{name}` needs more than {MAX_CLASS_INSTANCES} instances of generic methods"));
+        if self.spec.method_instances.len() >= MAX_METHOD_INSTANCES {
+            return self.err(span, format!("`{name}` needs more than {MAX_METHOD_INSTANCES} instances of generic methods"));
         }
         let mut new = self.new_methods.borrow_mut();
         if !new.contains(&key) {
@@ -637,8 +646,39 @@ impl<'a> Compiler<'a> {
         self.err(span, format!("a new instance of `{name}`"))
     }
 
+    /// A generic function that can be an `any`, which the program calls, needs
+    /// a version for values of any type. The next compile has it.
+    pub(super) fn want_any_versions(&mut self) {
+        if super::by_name::goes_without() {
+            return;
+        }
+        let any = self.ty_key(self.unknown());
+        for c in 0..self.classes.len() {
+            let Some((f, _)) = self.generic_member(c, CALL) else { continue };
+            let n = f.type_params.as_ref().map_or(0, |t| t.params.len());
+            // `<K extends keyof T>(k: K) => T[K]` has none for a `K` of any type.
+            let bound = f.type_params.iter().flat_map(|t| &t.params).any(|p| p.constraint.as_deref().is_some_and(|c| !matches!(super::strip_ts(c), ast::TsType::TsFnOrConstructorType(_))));
+            if n == 0 || bound || self.of_library(&self.classes[c].name) || !self.is_in_unknown(c) {
+                continue;
+            }
+            let key = (ANY_CLASS.to_string(), CALL.to_string(), vec![any.clone(); n]);
+            let mut new = self.new_methods.borrow_mut();
+            if !self.spec.method_instances.contains(&key) && !new.contains(&key) && self.spec.method_instances.len() < MAX_METHOD_INSTANCES {
+                new.push(key);
+                super::by_name::note_methods();
+            }
+        }
+    }
+
     /// `f(x)` of a generic function as a call of its method.
     pub(super) fn generic_call(&mut self, func: &mut Func, c: &ast::CallExpr, f: &ast::Expr) -> R<Ty> {
+        if let Ok(Ty::Obj(id)) = self.type_aside(func, f) {
+            if let Some((of, env)) = self.generic_member(id, CALL) {
+                if let Some(each) = self.by_each_key(func, c, of, &env) {
+                    return self.expr(func, &each);
+                }
+            }
+        }
         let prop = ast::MemberProp::Ident(ast::IdentName::new(CALL.into(), f.span()));
         let m = ast::MemberExpr { span: f.span(), obj: Box::new(f.clone()), prop };
         self.method_call(func, c, &m)
@@ -763,7 +803,11 @@ impl<'a> Compiler<'a> {
             let own = self.fns[&made].params.clone();
             self.note_changes(of, &own);
         }
-        self.fn_value(func, &made)
+        let ty = self.fn_value(func, &made)?;
+        if let (Ty::Fn(f), false) = (ty, name.sym.starts_with("__")) {
+            self.note_value(of, f);
+        }
+        Ok(ty)
     }
 
     /// The literal `o` of type `id` with a property for each version of its
@@ -911,6 +955,11 @@ impl<'a> Compiler<'a> {
         let wants: R<Vec<(Ty, Ty)>> = of.iter().zip(&args).filter_map(|(p, got)| Some(self.ty(p.constraint.as_ref()?).map(|want| (want, *got)))).collect();
         self.type_env.borrow_mut().pop();
         let wants = wants?;
+        // The one for an `any` (`want_any_versions`), if there can be none.
+        let any = name == CALL && args.iter().all(|t| self.is_unknown(*t));
+        if any && !self.in_javascript && self.aside_hint(func, value, Some(ty)).is_err() {
+            return Ok(true);
+        }
         // A string where an object is wanted. To compile that would make
         // instances of classes that make no sense.
         let object = |t: Ty| matches!(t, Ty::Obj(_));

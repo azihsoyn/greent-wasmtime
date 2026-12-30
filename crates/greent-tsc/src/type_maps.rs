@@ -133,7 +133,8 @@ impl Visit for Indexed<'_> {
 }
 
 /// How often there is an `x[k]`.
-struct ReadsBy<'k>(&'k str, usize);
+/// Those in the arguments of a call are the third number: `get(o, k)`.
+struct ReadsBy<'k>(&'k str, usize, usize);
 
 impl Visit for ReadsBy<'_> {
     fn visit_member_prop(&mut self, p: &ast::MemberProp) {
@@ -141,6 +142,12 @@ impl Visit for ReadsBy<'_> {
             self.1 += 1;
         }
         p.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) {
+            self.2 += c.args.iter().filter(|a| a.spread.is_none() && matches!(super::strip(&a.expr), ast::Expr::Ident(i) if &*i.sym == self.0)).count();
+        }
+        c.visit_children_with(self);
     }
 }
 
@@ -174,9 +181,9 @@ impl VisitMut for Keyed<'_> {
         }
         p.visit_mut_children_with(self);
     }
-    // `this.on(k, f)`: the method is for this key as well.
+    // `this.on(k, f)` and `get(o, k)`: what is called is for this key as well.
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
-        if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.obj.is_this())) || is_rest(c) {
+        if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(_)) || matches!(&**f, ast::Expr::Member(m) if m.obj.is_this())) {
             for a in c.args.iter_mut().filter(|a| a.spread.is_none()) {
                 if let ast::Expr::Ident(i) = super::strip(&a.expr) {
                     if let Some((_, _, text)) = self.0.iter().find(|k| *i.sym == *k.1) {
@@ -288,9 +295,9 @@ impl<'a> Compiler<'a> {
             let Some(i) = f.params.iter().position(is_k) else { continue };
             // `rules[k].check(model[k])`: what one gives fits the other.
             let several = |k: &str| {
-                let mut reads = ReadsBy(k, 0);
+                let mut reads = ReadsBy(k, 0, 0);
                 f.body.visit_with(&mut reads);
-                reads.1 > usize::from(!by_key)
+                reads.1 > usize::from(!by_key) || by_key && reads.2 > 0
             };
             let mut left = LeftOut("", false);
             if let ast::Pat::Ident(b) = &f.params[i].pat {
@@ -307,6 +314,53 @@ impl<'a> Compiler<'a> {
                 env.insert(p.name.sym.to_string(), self.literal(&s));
             }
         }
+    }
+
+    /// `get(o, k)` with a `k: "a" | "b"`, where `o` has more names than these,
+    /// as `k === "a" ? get(o, "a") : get(o, "b")`: what it gives depends on
+    /// the name.
+    pub(super) fn by_each_key(&mut self, func: &mut super::Func, c: &ast::CallExpr, f: &ast::Function, around: &Env) -> Option<ast::Expr> {
+        if self.in_javascript || c.type_args.is_some() || func.name.starts_with("__") || !c.args.iter().all(|a| a.spread.is_none() && super::decided::quiet(&a.expr)) {
+            return None;
+        }
+        let tps = f.type_params.as_ref()?;
+        let (i, texts) = c.args.iter().enumerate().find_map(|(i, a)| {
+            let known = if super::strip(&a.expr).is_ident() { self.key_texts(&a.expr) } else { Vec::new() };
+            let texts: Option<Vec<String>> = known.iter().map(|t| t.strip_prefix('s').map(str::to_string)).collect();
+            texts.filter(|t| (1..=8).contains(&t.len())).map(|t| (i, t))
+        })?;
+        let with = |text: &str| {
+            let mut c = c.clone();
+            c.args[i].expr = Box::new(super::records::text(text, c.span));
+            c
+        };
+        let ast::Pat::Ident(b) = &f.params.get(i)?.pat else { return None };
+        let p = tps.params.iter().find(|p| b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym)))?;
+        let mut env = around.clone();
+        // `o: T` says what the `T` of `keyof T` is.
+        for (q, a) in f.params.iter().zip(&c.args) {
+            let ast::Pat::Ident(b) = &q.pat else { continue };
+            let Some(t) = tps.params.iter().find(|p| b.type_ann.as_ref().is_some_and(|t| is_name(&t.type_ann, &p.name.sym))) else { continue };
+            if t.name.sym != p.name.sym {
+                env.insert(t.name.sym.to_string(), self.type_aside(func, &a.expr).ok()?);
+            }
+        }
+        self.bind_literals(f, &with(&texts[0]).args, &mut env);
+        if !matches!(env.get(&*p.name.sym), Some(Ty::Lit(_))) {
+            return None;
+        }
+        env.remove(&*p.name.sym);
+        let of = p.constraint.as_ref()?;
+        let all = self.with_types(env, HashMap::new(), || self.literals(of, 0));
+        if texts.len() > 1 && all.len() <= texts.len() {
+            return None;
+        }
+        let (last, first) = texts.split_last()?;
+        let of = |e: ast::CallExpr| Box::new(ast::Expr::Call(e));
+        Some(*first.iter().rev().fold(of(with(last)), |alt, text| {
+            let test = ast::BinExpr { span: c.span, op: ast::BinaryOp::EqEqEq, left: c.args[i].expr.clone(), right: Box::new(super::records::text(text, c.span)) };
+            Box::new(ast::Expr::Cond(ast::CondExpr { span: c.span, test: Box::new(ast::Expr::Bin(test)), cons: of(with(text)), alt }))
+        }))
     }
 
     /// `{ port: ... }` of `command({ name: "x", options: { port: ... } })` for
@@ -846,6 +900,11 @@ impl<'a> Compiler<'a> {
         }
         let param = named(&t.check_type).filter(|(n, args)| args.is_empty() && self.env().contains_key(*n)).map(|(n, _)| n);
         let ty = self.ty(&t.check_type)?;
+        // `P extends Point<infer F> ? F : never` of an `any` is an `unknown`.
+        // There are no values of the `never` that it would be for others.
+        if !self.in_javascript && self.is_unknown(ty) && infers(&t.extends_type) && is_never(&t.false_type) {
+            return Ok(self.unknown());
+        }
         let literals = self.literals(&t.check_type, 0);
         let mut parts: Vec<(Ty, Vec<String>)> = match ty {
             _ if !literals.is_empty() => literals.into_iter().map(|l| (ty, vec![l])).collect(),
@@ -900,6 +959,26 @@ impl<'a> Compiler<'a> {
         Ok(if out.is_empty() { Ty::Void } else { self.union_of(out) })
     }
 
+    /// The same for a part of a type. One of type `any` fits everything, and
+    /// so do the types in it.
+    fn part_extends(&self, ty: Ty, want: &ast::TsType, found: &mut Found) -> R<bool> {
+        if self.is_unknown(ty) && infers(want) {
+            struct Names(Vec<String>);
+            impl Visit for Names {
+                fn visit_ts_infer_type(&mut self, i: &ast::TsInferType) {
+                    self.0.push(i.type_param.name.sym.to_string());
+                }
+            }
+            let mut names = Names(Vec::new());
+            want.visit_with(&mut names);
+            for n in names.0 {
+                found.types.entry(n).or_insert(ty);
+            }
+            return Ok(true);
+        }
+        self.extends(ty, &[], want, found)
+    }
+
     /// Whether `ty`, or one of these literals, is a `want`, and what the
     /// `infer`s in this stand for.
     fn extends(&self, ty: Ty, literals: &[String], want: &ast::TsType, found: &mut Found) -> R<bool> {
@@ -912,7 +991,7 @@ impl<'a> Compiler<'a> {
         let elem = |e: &ast::TsType, found: &mut Found| match ty {
             Ty::Arr(k) => self.extends(self.elem(k), &[], e, found),
             Ty::Obj(c) if self.is_tuple(c) => {
-                let all = self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect());
+                let all = self.union_of(self.named(c).map(|f| f.1).collect());
                 self.extends(all, &[], e, found)
             }
             _ => Ok(false),
@@ -951,7 +1030,7 @@ impl<'a> Compiler<'a> {
                 let item = match ty {
                     Ty::Arr(k) => Some(self.elem(k)),
                     Ty::Str => Some(Ty::Str),
-                    Ty::Obj(c) if self.is_tuple(c) => Some(self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect())),
+                    Ty::Obj(c) if self.is_tuple(c) => Some(self.union_of(self.named(c).map(|f| f.1).collect())),
                     Ty::Obj(c) => match &self.classes[c].generic {
                         Some((g, args)) if g == "Set" => Some(args[0]),
                         Some((g, args)) if g == "Map" => Some(self.tuple_of(*span, args)?),
@@ -1035,7 +1114,16 @@ impl<'a> Compiler<'a> {
                     let Some(t) = t else { continue };
                     if rest {
                         if infers(&t.type_ann) {
-                            let all = self.tuple_of(f.span, &sig.params[i.min(sig.params.len())..])?;
+                            // `(f: F, ...options: any[]) => F` leaves an `any[]`.
+                            let left = &sig.params[i.min(sig.params.len())..];
+                            let all = match left.split_last() {
+                                Some((last, [])) if sig.rest => *last,
+                                Some((Ty::Arr(k), before)) if sig.rest && !self.in_javascript => {
+                                    let types = before.iter().copied().chain([self.elem(*k)]).collect();
+                                    self.array(self.union_of(types))
+                                }
+                                _ => self.tuple_of(f.span, left)?,
+                            };
                             if !self.extends(all, &[], &t.type_ann, found)? {
                                 return Ok(false);
                             }
@@ -1043,7 +1131,7 @@ impl<'a> Compiler<'a> {
                         break;
                     }
                     if let Some(p) = sig.params.get(i) {
-                        if infers(&t.type_ann) && !self.extends(*p, &[], &t.type_ann, found)? {
+                        if infers(&t.type_ann) && !self.part_extends(*p, &t.type_ann, found)? {
                             return Ok(false);
                         }
                     }
@@ -1054,7 +1142,7 @@ impl<'a> Compiler<'a> {
                         return sig.tells.map_or(Ok(false), |of| self.extends(of, &[], &t.type_ann, found));
                     }
                 }
-                return self.extends(sig.ret, &[], &f.type_ann.type_ann, found);
+                return self.part_extends(sig.ret, &f.type_ann.type_ann, found);
             }
             ast::TsType::TsTupleType(p) if infers(want) => {
                 let Ty::Obj(c) = ty else { return Ok(false) };
@@ -1106,6 +1194,13 @@ impl<'a> Compiler<'a> {
                     let ast::Expr::Ident(i) = &**key else { return self.err(l.span, "this type is not supported yet") };
                     match all.iter().find(|m| *m.name == *i.sym) {
                         Some(m) if self.extends(m.ty, &m.literals, &t, found)? => {}
+                        // `{ x: infer T }` of a class with a `get x(): T`.
+                        None if self.classes[c].methods.contains_key(&format!("get.{}", i.sym)) => {
+                            let got = self.classes[c].methods[&format!("get.{}", i.sym)].0.ret;
+                            if !self.extends(got, &[], &t, found)? {
+                                return Ok(false);
+                            }
+                        }
                         None if optional => {}
                         // `{ toJSON(): infer R }` of a class with that method.
                         None => {
@@ -1275,7 +1370,14 @@ impl<'a> Compiler<'a> {
     /// The function in a type such as `{ (x: number): number; label: string }`.
     pub(super) fn called(&self, ty: Ty) -> Ty {
         let Ty::Obj(c) = ty else { return ty };
-        let own = self.classes[c].object.is_some().then(|| self.object_members(c, swc_common::DUMMY_SP).ok()).flatten();
+        let class = &self.classes[c];
+        let own = if class.object.is_some() {
+            self.object_members(c, swc_common::DUMMY_SP).ok()
+        } else if class.name.ends_with(super::static_values::WHOLE) {
+            self.class_members(c, swc_common::DUMMY_SP).ok()
+        } else {
+            None
+        };
         own.and_then(|m| m.into_iter().find(|m| m.name == super::objects::CALL)).map_or(ty, |m| m.ty)
     }
 
@@ -1320,7 +1422,7 @@ impl<'a> Compiler<'a> {
                         None => return self.err(span, "`ConstructorParameters` needs types for the parameters"),
                     }
                 }
-                t => match self.ty(t)? {
+                t => match self.called(self.ty(t)?) {
                     Ty::Fn(f) if !self.sig_of(f).rest => self.tuple_of(span, &self.sig_of(f).params)?,
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },
@@ -1338,7 +1440,7 @@ impl<'a> Compiler<'a> {
             },
             ("InstanceType", [t]) => match strip_ts(t) {
                 ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(c)), .. }) => Ty::Obj(self.class_named(c, None)?),
-                t => match self.ty(t)? {
+                t => match self.called(self.ty(t)?) {
                     Ty::Fn(f) => self.sig_of(f).ret,
                     t => return self.err(span, format!("{} is not a class", self.tn(t))),
                 },

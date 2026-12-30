@@ -93,14 +93,14 @@ impl Compiler<'_> {
         let shape = |c: usize| matches!(self.classes[c].object, Some(Object::Shape(_)));
         let plain = |c: usize| {
             let odd = |n: &str| n.starts_with(['#', '%', '@']) || n.starts_with("get.") || n.starts_with("set.") || n.starts_with("__");
-            self.classes[c].object.is_some() && self.record_value(Ty::Obj(c)).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() && !self.classes[c].fields.iter().any(|f| odd(&f.0))
+            self.classes[c].object.is_some() && self.record_value(Ty::Obj(c)).is_none() && !self.is_tuple(c) && self.named(c).next().is_some() && !self.named(c).any(|f| odd(&f.0))
         };
         if !plain(w) || !plain(g) {
             return false;
         }
         // A literal has no more fields than the type says; those that the type
         // does not need can be missing.
-        let (all, given) = (&self.classes[w].fields, &self.classes[g].fields);
+        let (all, given): (Vec<_>, Vec<_>) = (self.named(w).collect(), self.named(g).collect());
         let known = given.iter().all(|f| all.iter().any(|a| a.0 == f.0));
         let fits = known
             && all.iter().all(|(name, want)| match self.field(g, name) {

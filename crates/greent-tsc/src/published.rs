@@ -159,6 +159,55 @@ fn named_here(s: &mut ast::Stmt) {
     *s.expr = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) });
 }
 
+/// `Object.defineProperty(this, "k", { value: v, enumerable: true })` in the
+/// constructor of a class that has a `k`, also as a method, as `this.k = v`.
+struct OwnMembers(HashSet<String>);
+
+impl OwnMembers {
+    fn members(c: &ast::Class) -> Self {
+        let name = |m: &ast::ClassMember| match m {
+            ast::ClassMember::ClassProp(p) if !p.is_static => p.key.as_ident().map(|k| k.sym.to_string()),
+            ast::ClassMember::Method(m) if !m.is_static && m.kind == ast::MethodKind::Method => m.key.as_ident().map(|k| k.sym.to_string()),
+            _ => None,
+        };
+        Self(c.body.iter().filter_map(name).collect())
+    }
+}
+
+impl VisitMut for OwnMembers {
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+    fn visit_mut_expr_stmt(&mut self, s: &mut ast::ExprStmt) {
+        let ast::Expr::Call(c) = &*s.expr else { return };
+        let [this, ast::ExprOrSpread { expr: key, .. }, ast::ExprOrSpread { expr: about, .. }] = &c.args[..] else { return };
+        if !super::is_member(&c.callee, "Object", "defineProperty") || !this.expr.is_this() {
+            return;
+        }
+        let (ast::Expr::Lit(ast::Lit::Str(key)), ast::Expr::Object(about)) = (strip(key), strip(about)) else { return };
+        let Some(name) = self.0.iter().find(|n| key.value == *n.as_str()) else { return };
+        let mut value = None;
+        let mut shown = false;
+        for p in &about.props {
+            let ast::PropOrSpread::Prop(p) = p else { return };
+            match &**p {
+                ast::Prop::Shorthand(i) if &*i.sym == "value" => value = Some(Box::new(ast::Expr::Ident(i.clone()))),
+                ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(k), value: v }) => match &*k.sym {
+                    "value" => value = Some(v.clone()),
+                    "enumerable" => shown = matches!(&**v, ast::Expr::Lit(ast::Lit::Bool(b)) if b.value),
+                    "writable" | "configurable" => {}
+                    _ => return,
+                },
+                _ => return,
+            }
+        }
+        let (Some(right), true) = (value, shown) else { return };
+        let span = c.span;
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(name.as_str().into(), span));
+        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { span, obj: this.expr.clone(), prop }));
+        *s.expr = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right });
+    }
+}
+
 impl VisitMut for Found {
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         t.visit_mut_children_with(self);
@@ -204,6 +253,12 @@ impl VisitMut for Found {
 
     fn visit_mut_class(&mut self, c: &mut ast::Class) {
         c.visit_mut_children_with(self);
+        let mut defined = OwnMembers::members(c);
+        for m in &mut c.body {
+            if let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m {
+                b.visit_mut_with(&mut defined);
+            }
+        }
         if c.super_class.is_none() {
             return;
         }

@@ -30,7 +30,7 @@ impl Visit for Own {
 struct Rewrite(HashSet<String>);
 
 /// The classes of `intl.ts`, with what their prototypes have.
-const CLASSES: [(&str, &[&str]); 7] = [
+const CLASSES: [(&str, &[&str]); 8] = [
     ("Collator", &["compare", "resolvedOptions"]),
     ("DateTimeFormat", &["format", "formatToParts", "resolvedOptions"]),
     ("ListFormat", &["format", "formatToParts", "resolvedOptions"]),
@@ -38,6 +38,7 @@ const CLASSES: [(&str, &[&str]); 7] = [
     ("NumberFormat", &["format", "formatToParts", "resolvedOptions"]),
     ("PluralRules", &["resolvedOptions", "select"]),
     ("RelativeTimeFormat", &["format", "formatToParts", "resolvedOptions"]),
+    ("Segmenter", &["resolvedOptions", "segment"]),
 ];
 
 impl Rewrite {

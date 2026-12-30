@@ -1,0 +1,1 @@
+function P(a) { this.a = a; } P.prototype.g = null; P.prototype.n = 5; P.prototype.set = function (v) { this.g = v; return this; }; P.prototype.get = function () { return this.g; }; P.prototype.bump = function () { this.n = this.n + 1; return this.n; }; const p = new P(1); console.log(p.get(), p.g, p.set(4).get(), p.g, p, new P(2), p.bump(), p.bump(), new P(1).n, Object.keys(p));

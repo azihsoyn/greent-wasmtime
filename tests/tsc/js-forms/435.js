@@ -1,0 +1,1 @@
+class C { it() { if (!this.ix) this.ix = {}; this.ix[1] = 5; } rm() { let n = 0; for (let id in this.ix) { let i = this.ix[id]; n += i; } return n; } } const c = new C(); console.log(c.rm()); c.it(); console.log(c.rm());

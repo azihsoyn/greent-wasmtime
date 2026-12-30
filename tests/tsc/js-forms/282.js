@@ -1,0 +1,1 @@
+class T { v = 1; } class C { value = []; walk(e) { this.value.forEach((n) => { if ("walk" in n) n.walk(e); else e(n); }); } } class F extends C { constructor(v) { super(); this.value = v; } } const f = new F([new T(), new F([new T(), new T()])]); let n = 0; f.walk(() => { n++; }); console.log(n);

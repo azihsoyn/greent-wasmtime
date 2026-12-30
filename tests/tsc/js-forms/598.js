@@ -1,0 +1,1 @@
+"use strict"; const xs = Object.freeze([3, 1, 2]); console.log([...xs].sort(), xs.slice().reverse(), xs.map((x) => x * 2)); const [a, ...r] = xs; r.push(1); console.log(a, r); try { xs.sort(); } catch (e) { console.log(e.message); } try { xs.length = 0; } catch (e) { console.log(e.message); }

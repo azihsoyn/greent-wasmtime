@@ -75,6 +75,20 @@ impl<'a> Compiler<'a> {
         let f = format!("__{of}_{}", name.sym);
         self.signed(c.span, &f)?;
         if !self.fns.contains_key(&f) && !self.generics.contains_key(&f) {
+            // Where no text gets in the program, a call of what a text does
+            // not have either: an error when it runs.
+            if self.in_javascript && !func.name.starts_with("__") && !super::by_name::of_primitive(&name.sym) {
+                func.emit("drop");
+                for a in &c.args {
+                    self.effect(func, &a.expr)?;
+                }
+                let shown = match &c.callee {
+                    ast::Callee::Expr(f) => super::by_name::shown(f),
+                    _ => None,
+                };
+                let text = super::records::text(&shown.unwrap_or_else(|| name.sym.to_string()), name.span);
+                return self.expr(func, &super::this::call("__notThere", vec![text], name.span));
+            }
             return self.err(name.span, format!("{} has no method `{}` yet", self.tn(ty), name.sym));
         }
         self.library_call(func, c.span, &f, ty, c.args.clone(), None)
@@ -237,6 +251,27 @@ impl<'a> Compiler<'a> {
         made.map(Some)
     }
 
+    /// In JavaScript, the call with those of its arguments that are to be
+    /// numbers turned into some, if they can be anything else. `absent` has
+    /// their places, and what each is as `undefined`.
+    pub(super) fn with_numbers(&mut self, func: &mut Func, c: &ast::CallExpr, absent: &[(usize, f64)]) -> R<Option<ast::CallExpr>> {
+        if !self.loose_arrays(func) || c.args.iter().any(|a| a.spread.is_some()) {
+            return Ok(None);
+        }
+        let mut args = c.args.clone();
+        let mut any = false;
+        for &(i, or) in absent {
+            let Some(a) = args.get_mut(i) else { continue };
+            if matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Num(_))) || matches!(self.type_aside(func, &a.expr)?, Ty::Num | Ty::Int | Ty::Opt) {
+                continue;
+            }
+            let span = a.expr.span();
+            a.expr = Box::new(super::this::call("__numberOr", vec![(*a.expr).clone(), number(or, span)], span));
+            any = true;
+        }
+        Ok(any.then(|| ast::CallExpr { args, ..c.clone() }))
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
@@ -247,6 +282,21 @@ impl<'a> Compiler<'a> {
             if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) && !(elem == Ty::Str && self.lost_strings()) {
                 return self.search_missing(func, ty, name, &a.expr);
             }
+        }
+        // Places and counts of any type become numbers; what `undefined` means
+        // is known here.
+        let absent: &[(usize, f64)] = match method {
+            "slice" => &[(0, 0.0), (1, f64::INFINITY)],
+            "fill" => &[(1, 0.0), (2, f64::INFINITY)],
+            "copyWithin" => &[(0, 0.0), (1, 0.0), (2, f64::INFINITY)],
+            "at" | "with" => &[(0, 0.0)],
+            "splice" | "toSpliced" => &[(0, 0.0), (1, 0.0)],
+            "includes" | "indexOf" | "lastIndexOf" => &[(1, 0.0)],
+            _ => &[],
+        };
+        if let Some(c) = self.with_numbers(func, c, absent)? {
+            func.non_null = non_null;
+            return self.array_method(func, &c, k, name);
         }
         // `xs.map(f, x)`: `f` with `x` as its `this`.
         let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");
@@ -680,6 +730,15 @@ impl<'a> Compiler<'a> {
                 objects += "(block $no (result eqref) (return (call $hash_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
             }
             out.push_str(&HASH_ANY.replace("OBJECT", &objects).replace("ARRAYS", &arrays));
+            if self.spec.library.iter().any(|n| n == "__levelOf") {
+                let mut has = "";
+                if self.spec.identity {
+                    let bits = self.class_bits();
+                    let _ = write!(out, "(func $numbered_obj (param $o (ref null $O)) (result i32)\n(if (ref.is_null (local.get $o)) (then (return (i32.const 1))))\n(i32.ne (i32.shr_u (struct.get $O 0 (local.get $o)) (i32.const {bits})) (i32.const 0)))\n");
+                    has = "(block $no (result eqref) (return (call $numbered_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
+                }
+                let _ = write!(out, "(func $v_numbered (param $v eqref) (result i32)\n{has}(i32.const 1))\n");
+            }
         }
         out
     }

@@ -1,0 +1,1 @@
+class E { constructor() { for (const k of all) Object.defineProperty(this, k, { value: this[k].bind(this) }); } off(ns, l) { ns = Array.isArray(ns) ? ns : [ns]; for (const n of ns) console.log(n); } } const all = Object.getOwnPropertyNames(E.prototype).filter((v) => v !== "constructor"); const e = new E(); e.off("a", 1);

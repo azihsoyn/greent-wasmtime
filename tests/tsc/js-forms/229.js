@@ -1,0 +1,1 @@
+const f = (x) => x.constructor === String ? "s" : x.constructor === Number ? "n" : x.constructor === Object ? "o" : x.constructor === Date ? "d" : "?"; console.log(f("a"), f(5), f({}), f(new Date()), f(/a/));

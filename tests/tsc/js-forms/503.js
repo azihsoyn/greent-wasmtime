@@ -1,0 +1,1 @@
+const { isDeepStrictEqual: q } = require("util"); const v = (n) => new DataView(new Uint8Array([1, n]).buffer); console.log(q(v(1), v(1)), q(v(1), v(2)), { a: v(1), b: [[v(2)]] }, [new Uint8Array([1]).buffer]);

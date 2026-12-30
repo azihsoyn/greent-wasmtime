@@ -1,0 +1,1 @@
+const f = (a, b) => "abcdef".slice(a, b); const g = (a, b) => "abcdef".substring(a, b); console.log(f("1", "3"), g("2"), f(undefined, "2"), g(null, true), "abc".at("1"), "ab".padStart("4", "-"), "ab".repeat("2"));

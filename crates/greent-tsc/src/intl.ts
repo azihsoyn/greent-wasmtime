@@ -698,3 +698,102 @@ function __toLocale(x: unknown, needs: number, locales?: unknown, options?: unkn
   return out;
 }
 function __localeCompare(a: unknown, b: unknown, locales?: unknown, options?: unknown): number { return new __Intl_Collator(locales, options).__compare(__text(a), __text(b)); }
+
+// The characters that people see as one: UAX #29, extended grapheme clusters.
+// The classes: 1 CR, 2 LF, 3 Control, 4 Extend, 5 ZWJ, 6 Regional_Indicator,
+// 7 Prepend, 8 SpacingMark, 9 L, 10 V, 11 T, 12 LVT, 13 a picture, 14 a
+// consonant that a linker can join, 15 a linker, 16 Extend that no conjunct
+// has, 17 LV.
+class __Clusters {
+  ends: number[] = [];
+  classes: number[] = [];
+  constructor() {
+    const table = __clusterTable();
+    let at = 0, n = 0, end = true;
+    for (let i = 0; i < table.length; i++) {
+      const c = table.charCodeAt(i);
+      if (c !== 44) { n = n * 36 + (c < 58 ? c - 48 : c - 87); continue; }
+      if (end) { at += n; this.ends.push(at); } else this.classes.push(n);
+      end = !end;
+      n = 0;
+    }
+  }
+  of(c: number): number {
+    if (c >= 0x20 && c < 0x7f) return 0;
+    if (c >= 0xac00 && c <= 0xd7a3) return (c - 0xac00) % 28 === 0 ? 17 : 12;
+    let low = 0, high = this.ends.length - 1;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (c < this.ends[mid]) high = mid; else low = mid + 1;
+    }
+    return this.classes[low];
+  }
+  // Where the cluster that starts at `from` ends.
+  end(s: string, from: number): number {
+    let c = s.codePointAt(from) as number, at = from + (c > 0xffff ? 2 : 1), was = this.of(c);
+    let flags = was === 6 ? 1 : 0, picture = was === 13, joined = false, consonant = was === 14, linked = false;
+    while (at < s.length) {
+      c = s.codePointAt(at) as number;
+      const now = this.of(c);
+      if (was === 1 ? now !== 2 : was === 2 || was === 3 || (now >= 1 && now <= 3)) return at;
+      let on = was === 1 || was === 7;
+      if (now === 4 || now === 5 || now === 8 || now === 15 || now === 16) on = true;
+      else if (was === 9) on ||= now === 9 || now === 10 || now === 17 || now === 12;
+      else if (was === 17 || was === 10) on ||= now === 10 || now === 11;
+      else if (was === 12 || was === 11) on ||= now === 11;
+      if (now === 6 && was === 6 && flags % 2 === 1) on = true;
+      if (now === 13 && joined) on = true;
+      if (now === 14 && linked) on = true;
+      if (!on) return at;
+      flags = now === 6 ? flags + 1 : 0;
+      joined = now === 5 && picture;
+      if (now === 13) picture = true;
+      else if (now !== 4 && now !== 15 && now !== 16) picture = false;
+      if (now === 14) { consonant = true; linked = false; }
+      else if (now === 15) linked = consonant;
+      else if (now !== 4 && now !== 5) { consonant = false; linked = false; }
+      was = now;
+      at += c > 0xffff ? 2 : 1;
+    }
+    return at;
+  }
+}
+let __clusters: __Clusters | null = null;
+type __Segment = { segment: string; index: number; input: string };
+class __SegmentIterator extends __Iterator<__Segment> {
+  s: string;
+  at: number = 0;
+  end: number = 0;
+  constructor(s: string) { super(); this.s = s; }
+  __more(): boolean {
+    this.at = this.end;
+    if (this.at >= this.s.length) return false;
+    this.end = (__clusters as __Clusters).end(this.s, this.at);
+    return true;
+  }
+  __value(): __Segment { return { segment: this.s.slice(this.at, this.end), index: this.at, input: this.s }; }
+}
+class __Segments extends __Iterable<__Segment> {
+  __s: string;
+  constructor(s: string) { super(); this.__s = s; }
+  containing(at?: unknown): __Segment | undefined {
+    const i = at === undefined ? 0 : Math.trunc(Number(at)) || 0;
+    if (i < 0 || i >= this.__s.length) return undefined;
+    for (const x of this) if (i < x.index + x.segment.length) return x;
+    return undefined;
+  }
+  [Symbol.iterator](): __Iterator<__Segment> { return new __SegmentIterator(this.__s); }
+}
+class __Intl_Segmenter {
+  __locale: string;
+  constructor(locales?: unknown, options?: unknown) {
+    const first = Array.isArray(locales) ? (locales as unknown[])[0] : locales;
+    this.__locale = first === undefined ? __localeOf(undefined) : __text(first);
+    const by = __choice(options, "granularity", "grapheme word sentence");
+    if (by === "word" || by === "sentence") throw new Error("Intl.Segmenter does not support the granularity " + by + " yet");
+    if (__clusters === null) __clusters = new __Clusters();
+  }
+  static supportedLocalesOf(of: unknown): string[] { return Array.isArray(of) ? (of as unknown[]).map((x) => __text(x)) : [__text(of)]; }
+  resolvedOptions(): { locale: string; granularity: string } { return { locale: this.__locale, granularity: "grapheme" }; }
+  segment(input?: unknown): __Segments { return new __Segments(__text(input)); }
+}

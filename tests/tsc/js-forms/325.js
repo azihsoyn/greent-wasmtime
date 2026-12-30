@@ -1,0 +1,1 @@
+class C { s = 0; get #f() { return true; } set #f(v) { this.s++; } m() { return [this.#f ||= (() => { throw new Error("called"); })(), this.s, this.#f &&= 3, this.s, this.#f ??= 4, this.s]; } } try { console.log(new C().m()); } catch (e) { console.log(e.message); }

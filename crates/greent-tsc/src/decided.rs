@@ -76,10 +76,19 @@ impl Compiler<'_> {
             }
             ast::Expr::Bin(b) => {
                 let (x, name, negate) = super::unions::typeof_test(b)?;
-                if !matches!(&*name, "string" | "number" | "boolean" | "object" | "function") {
+                if !matches!(&*name, "string" | "number" | "boolean" | "object" | "function" | "bigint" | "symbol") {
                     return None;
                 }
                 let is = match self.type_of_path(func, x)? {
+                    // A `bigint | null` has the same type here.
+                    t if self.is_bigint(t) || self.is_symbol(t) || matches!(t, Ty::Fn(_)) => {
+                        let is = name == self.type_name(t);
+                        let sure = || matches!(strip(x), ast::Expr::Ident(i) if self.var_key(func, &i.sym).is_some_and(|(k, _)| func.never_null.contains(&k)));
+                        if (is || name == "object") && !sure() {
+                            return None;
+                        }
+                        is
+                    }
                     // `number | null` is never a string.
                     Ty::Opt if !matches!(&*name, "number") => false,
                     Ty::Union(u) if name == "string" => {
@@ -92,7 +101,6 @@ impl Compiler<'_> {
                     Ty::Int | Ty::Num => name == "number",
                     Ty::Str => name == "string",
                     Ty::Bool => name == "boolean",
-                    Ty::Fn(_) => name == "function",
                     Ty::Arr(_) => name == "object",
                     // A symbol, a bigint or a function with properties is one too.
                     Ty::Obj(_) if matches!(&*name, "string" | "number" | "boolean") => false,
@@ -134,6 +142,21 @@ impl Compiler<'_> {
 
     /// The type of `x` or `x.a`, which nothing happens in reading. `None` if
     /// it can be missing, though its type does not say so.
+    /// Notes that variable `name` is a function and never `null`, if its type or
+    /// first value shows that.
+    pub(super) fn note_never_null(&self, func: &mut Func, name: &str, ann: Option<&ast::TsType>, init: Option<&ast::Expr>) {
+        let function = match (ann.map(super::strip_ts), init.map(strip)) {
+            (Some(ast::TsType::TsFnOrConstructorType(_)), _) | (None, Some(ast::Expr::Arrow(_) | ast::Expr::Fn(_))) => true,
+            (Some(ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. })), _) => {
+                self.aliases.get(&*i.sym).is_some_and(|a| matches!(super::strip_ts(&a.type_ann), ast::TsType::TsFnOrConstructorType(_)))
+            }
+            _ => false,
+        };
+        if let (true, Some((key, _))) = (function, self.var_key(func, name)) {
+            func.never_null.insert(key);
+        }
+    }
+
     fn type_of_path(&mut self, func: &mut Func, x: &ast::Expr) -> Option<Ty> {
         match strip(x) {
             ast::Expr::Ident(i) if func.perhaps.contains(&*i.sym) => None,
@@ -141,5 +164,22 @@ impl Compiler<'_> {
             ast::Expr::Member(m) if self.member_path(func, m).is_some() => self.type_aside(func, x).ok(),
             _ => None,
         }
+    }
+}
+
+/// Whether parameter `p` of `f` is a `T`, where `T extends number | bigint` or
+/// the like: names of types that have no `null`.
+pub(super) fn never_null(f: &ast::Function, p: &ast::Pat) -> bool {
+    use ast::TsKeywordTypeKind as K;
+    let ast::Pat::Ident(ast::BindingIdent { id, type_ann: Some(t) }) = p else { return false };
+    let ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(name), type_params: None, .. }) = &*t.type_ann else { return false };
+    let of = f.type_params.iter().flat_map(|t| &t.params).find(|t| t.name.sym == name.sym).and_then(|t| t.constraint.as_deref());
+    let plain = |t: &ast::TsType| matches!(super::strip_ts(t), ast::TsType::TsKeywordType(k) if matches!(k.kind, K::TsNumberKeyword | K::TsStringKeyword | K::TsBooleanKeyword | K::TsBigIntKeyword | K::TsSymbolKeyword))
+        // What `bigint` has become by now.
+        || matches!(super::strip_ts(t), ast::TsType::TsTypeRef(ast::TsTypeRef { type_name: ast::TsEntityName::Ident(i), .. }) if matches!(&*i.sym, "__BigInt" | "__Symbol"));
+    !id.optional && match of.map(super::strip_ts) {
+        Some(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(u))) => u.types.iter().all(|t| plain(t)),
+        Some(t) => plain(t),
+        None => false,
     }
 }

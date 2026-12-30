@@ -217,6 +217,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // `typeof xs.slice`
+        if let ast::Expr::Member(m) = super::strip(e) {
+            if self.is_list_method(func, m) {
+                self.expr(func, &m.obj)?;
+                func.emit("drop");
+                return Ok(self.string_units(func, "function".encode_utf16().collect()));
+            }
+        }
         // `typeof xs[i]` past the end, and of a field that is not there yet.
         if !self.in_javascript && !func.name.starts_with("__") && matches!(super::strip(e), ast::Expr::Member(_)) {
             func.missing = super::records::Missing::Undefined;
@@ -228,6 +236,13 @@ impl<'a> Compiler<'a> {
             if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
                 let [null, string] = [if self.lost_strings() { "undefined" } else { "object" }, "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
                 func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{string}\nend"));
+                return Ok(Ty::Str);
+            }
+            // `null` has the same type here in a `bigint | null`.
+            let nullable = matches!(ty, Ty::Fn(_)) || matches!(ty, Ty::Obj(_)) && self.type_name(ty) != "object";
+            if nullable && !func.name.starts_with("__") && !self.in_javascript {
+                let [null, other] = ["object", self.type_name(ty)].map(|t| self.lit_index(t.encode_utf16().collect()));
+                func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{other}\nend"));
                 return Ok(Ty::Str);
             }
             if ty != Ty::Void {
@@ -251,6 +266,14 @@ impl<'a> Compiler<'a> {
         names.dedup();
         // Test each name but the last; the last is what is left.
         let last = names.pop().unwrap();
+        let lost = self.spec.lost_unions && !func.name.starts_with("__") && last != "undefined" && !names.contains(&"undefined");
+        if lost {
+            func.emit(&format!("local.get {t}"));
+            self.test(func, Ty::Undef);
+            func.emit("if (result (ref null $S))");
+            self.string_units(func, "undefined".encode_utf16().collect());
+            func.emit("else");
+        }
         for name in &names {
             func.emit(&format!("local.get {t}"));
             self.test_typeof(func, u, name);
@@ -259,10 +282,15 @@ impl<'a> Compiler<'a> {
             func.emit("else");
         }
         self.string_units(func, last.encode_utf16().collect());
-        for _ in &names {
+        for _ in 0..names.len() + usize::from(lost) {
             func.emit("end");
         }
         Ok(Ty::Str)
+    }
+
+    /// `xs.slice`, a method of an array, in TypeScript.
+    fn is_list_method(&mut self, func: &mut Func, m: &ast::MemberExpr) -> bool {
+        !self.in_javascript && super::array_likes::method(&m.prop) && matches!(self.type_aside(func, &m.obj), Ok(Ty::Arr(_)))
     }
 
     /// `typeof x === "name"` (or `!==`) with `x` a union: a test, not a
@@ -276,6 +304,9 @@ impl<'a> Compiler<'a> {
         }
         // A method can come from the prototype.
         if matches!(&*name, "function" | "undefined") && self.may_inherit(func, arg).is_some() {
+            return Ok(None);
+        }
+        if matches!(super::strip(arg), ast::Expr::Member(m) if self.is_list_method(func, m)) {
             return Ok(None);
         }
         let before = std::mem::take(&mut func.code);
@@ -343,13 +374,67 @@ impl<'a> Compiler<'a> {
         self.field(c, &name)
     }
 
+    /// The function that `e` is, if it is one with properties.
+    fn function_in(&mut self, func: &mut Func, e: &ast::Expr) -> Option<ast::Expr> {
+        let ty = self.type_aside(func, e).ok()?;
+        self.call_type(ty)?;
+        let prop = ast::MemberProp::Ident(ast::IdentName::new(super::objects::CALL.into(), e.span()));
+        Some(ast::Expr::Member(ast::MemberExpr { span: e.span(), obj: Box::new(e.clone()), prop }))
+    }
+
+    /// `x instanceof C` where `C` is made: only by the same call of the
+    /// function around, which `maker` stands for.
+    fn instance_of_own(&mut self, func: &mut Func, b: &ast::BinExpr, class: &ast::Ident, maker: &ast::Ident) -> R<Ty> {
+        let of: Vec<(usize, usize, usize)> = self.classes_named(&class.sym).into_iter().flatten().filter_map(|t| match t {
+            Ty::Obj(c) => match self.maker_of(c)? {
+                (idx, Ty::Obj(of)) => Some((c, idx, of)),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        // Nothing compiled so far has made one, so the type of the maker is not
+        // known: `() => new C()` comes later.
+        let later = |t: &Ty| matches!(t, Ty::Obj(c) if self.maker_of(*c).is_some_and(|m| m.1 == Ty::Undef));
+        if of.is_empty() && self.classes_named(&class.sym).is_some_and(|all| all.iter().all(later)) {
+            return self.instance_of(func, &ast::BinExpr { right: Box::new(ast::Expr::Ident(class.clone())), ..b.clone() });
+        }
+        if of.is_empty() || func.binding(&maker.sym).is_none() && self.is_absent(func, &maker.sym) {
+            return self.err(b.span, format!("`instanceof` with `{}`, a class that a function makes, is not supported here yet", super::captures::plain_name(&class.sym)));
+        }
+        let unknown = self.unknown();
+        let ty = self.expr(func, &b.left)?;
+        self.coerce(func, b.left.span(), unknown, ty)?;
+        let x = func.temp(unknown);
+        func.emit(&format!("local.set {x}"));
+        for (c, idx, kind) in &of {
+            func.emit(&format!("local.get {x}"));
+            self.test(func, Ty::Obj(*c));
+            func.emit(&format!("if (result i32)\nlocal.get {x}\nref.cast (ref ${})", self.cname(*c)));
+            func.emit(&self.get_field(*c, *idx));
+            func.scopes.push(Default::default());
+            self.bind_local(func, "%made", Ty::Obj(*kind));
+            let same = ast::BinExpr { span: b.span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::records::ident("%made", b.span)), right: Box::new(ast::Expr::Ident(maker.clone())) };
+            let r = self.expr(func, &ast::Expr::Bin(same));
+            func.scopes.pop();
+            r?;
+            func.emit("else");
+        }
+        func.emit("i32.const 0");
+        func.emit(&"\nend".repeat(of.len())[1..]);
+        Ok(Ty::Bool)
+    }
+
     /// `x instanceof C`, for an object or a union `x`.
     pub(super) fn instance_of(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         // A class made in a function, of which each call makes another one
         // (`captures.rs`).
+        let mut several = false;
+        if let Some((class, maker)) = super::captures::asked(&b.right) {
+            return self.instance_of_own(func, b, class, maker);
+        }
         let maker = match &*b.right {
             ast::Expr::Ident(c) if self.in_javascript || self.classes_named(&c.sym).is_some() && func.binding(&c.sym).is_none() => None,
-            e if self.in_javascript || !matches!(e, ast::Expr::Ident(_) | ast::Expr::Member(_)) => None,
+            _ if self.in_javascript => None,
             e => match self.type_aside(func, e) {
                 Ok(Ty::Fn(f)) => Some(self.sig_of(f).ret),
                 // With static members.
@@ -357,28 +442,68 @@ impl<'a> Compiler<'a> {
                     Some((_, Ty::Fn(f))) => Some(self.sig_of(f).ret),
                     _ => None,
                 },
+                // One of several classes.
+                Ok(Ty::Union(u)) if self.members(u).iter().all(|t| matches!(t, Ty::Fn(_)) || self.call_type(*t).is_some()) => {
+                    several = true;
+                    None
+                }
+                // `x instanceof c` with an `any`
+                Ok(t) if self.is_unknown(t) => {
+                    several = true;
+                    Some(t)
+                }
                 _ => None,
             },
         };
-        if let Some((Ty::Obj(c), Some((idx, Ty::Obj(of))))) = maker.map(|t| (t, if let Ty::Obj(c) = t { self.maker_of(c) } else { None })) {
+        // Where only an interface is known, any of them.
+        let shown = |c: usize| matches!(self.maker_of(c), Some((_, Ty::Obj(_))));
+        let makers: Vec<usize> = match maker {
+            Some(Ty::Obj(c)) if shown(c) => vec![c],
+            Some(ty) if self.is_unknown(ty) || matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some()) => (0..self.classes.len()).filter(|&c| shown(c)).collect(),
+            _ => Vec::new(),
+        };
+        if !makers.is_empty() {
             let unknown = self.unknown();
             let ty = self.expr(func, &b.left)?;
             self.coerce(func, b.left.span(), unknown, ty)?;
             let x = func.temp(unknown);
-            func.emit(&format!("local.tee {x}"));
-            self.test(func, Ty::Obj(c));
-            func.emit(&format!("if (result i32)\nlocal.get {x}\nref.cast (ref ${})", self.cname(c)));
-            func.emit(&self.get_field(c, idx));
-            let f = self.field(of, "f").expect("it is `declared_maker`").0;
-            func.emit(&self.get_field(of, f));
-            func.scopes.push(Default::default());
-            self.bind_local(func, "%made", unknown);
-            let same = ast::BinExpr { span: b.span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::records::ident("%made", b.span)), right: b.right.clone() };
-            let r = self.expr(func, &ast::Expr::Bin(same));
-            func.scopes.pop();
-            r?;
-            func.emit("else\ni32.const 0\nend");
+            func.emit(&format!("local.set {x}"));
+            for &c in &makers {
+                let Some((idx, Ty::Obj(of))) = self.maker_of(c) else { unreachable!("just checked") };
+                func.emit(&format!("local.get {x}"));
+                self.test(func, Ty::Obj(c));
+                func.emit(&format!("if (result i32)\nlocal.get {x}\nref.cast (ref ${})", self.cname(c)));
+                func.emit(&self.get_field(c, idx));
+                let f = self.field(of, "f").expect("it is `declared_maker`").0;
+                func.emit(&self.get_field(of, f));
+                func.scopes.push(Default::default());
+                self.bind_local(func, "%made", unknown);
+                let same = ast::BinExpr { span: b.span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::records::ident("%made", b.span)), right: b.right.clone() };
+                let r = self.expr(func, &ast::Expr::Bin(same));
+                func.scopes.pop();
+                r?;
+                func.emit("else");
+            }
+            if makers.len() == 1 && matches!(maker, Some(Ty::Obj(c)) if c == makers[0]) {
+                func.emit("i32.const 0");
+            } else {
+                func.emit(&format!("local.get {x}"));
+                let right = self.function_in(func, &b.right).unwrap_or_else(|| (*b.right).clone());
+                self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg(right)], None)?;
+            }
+            func.emit(&"\nend".repeat(makers.len())[1..]);
             return Ok(Ty::Bool);
+        }
+        if !self.in_javascript && !matches!(&*b.right, ast::Expr::Ident(c) if func.binding(&c.sym).is_none() && self.classes_named(&c.sym).is_some()) {
+            if several {
+                let unknown = self.unknown();
+                let ty = self.expr(func, &b.left)?;
+                self.coerce(func, b.left.span(), unknown, ty)?;
+                return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+            }
+            if let Some(right) = self.function_in(func, &b.right) {
+                return self.instance_of(func, &ast::BinExpr { right: Box::new(right), ..b.clone() });
+            }
         }
         let ast::Expr::Ident(c) = &*b.right else {
             // `x instanceof types.Item`
@@ -403,6 +528,16 @@ impl<'a> Compiler<'a> {
                 let ty = self.expr(func, &b.left)?;
                 self.coerce(func, b.left.span(), unknown, ty)?;
                 return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
+            }
+            // One of Node's that is missing here: a program that makes none
+            // compiles, and nothing is an instance.
+            const MISSING: [&str; 14] = [
+                "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
+            ];
+            if MISSING.contains(&&*c.sym) && !self.class_ids.contains_key(&*c.sym) {
+                self.effect(func, &b.left)?;
+                func.emit("i32.const 0");
+                return Ok(Ty::Bool);
             }
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };

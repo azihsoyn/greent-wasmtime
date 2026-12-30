@@ -210,7 +210,12 @@ export class Place {
   at: number;
   size: number;
   constructor(path: string, syscall: string, at: number) {
-    const p = clean(path);
+    let p = clean(path);
+    // From the working directory, if the directories have only full names.
+    if (!p.startsWith("/") && !dirs().some((d) => !d.name.startsWith("/"))) {
+      const cwd = strings(true).find((s) => s.startsWith("PWD="));
+      if (cwd !== undefined) p = clean(cwd.slice(4) + "/" + p);
+    }
     let fd = -1, rest = "", longest = -1;
     for (const d of dirs()) {
       const inside = d.name === "." ? !p.startsWith("/") : p === d.name || p.startsWith(d.name === "/" ? "/" : d.name + "/");
@@ -220,6 +225,15 @@ export class Place {
       fd = d.fd;
       rest = p.slice(length);
       while (rest.startsWith("/")) rest = rest.slice(1);
+    }
+    if (fd < 0 && p.startsWith("/")) {
+      // By its full name, in the working directory.
+      const here = dirs().find((d) => d.name === "."), cwd = clean(strings(true).find((s) => s.startsWith("PWD="))?.slice(4) ?? "/");
+      if (here !== undefined && (p === cwd || p.startsWith(cwd === "/" ? "/" : cwd + "/"))) {
+        fd = here.fd;
+        rest = p.slice(cwd.length);
+        while (rest.startsWith("/")) rest = rest.slice(1);
+      }
     }
     if (fd < 0) throw new SystemError(path === "" ? 44 : 76, syscall, path);
     const text = __bytes(rest === "" ? "." : rest);

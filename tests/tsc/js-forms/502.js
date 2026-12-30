@@ -1,0 +1,1 @@
+const f = (v) => [v.length, v[0], v.byteLength].join(); console.log(f(new ArrayBuffer(2)), f(new Uint8Array(2)), f([1, 2]), f("ab"), f(new DataView(new ArrayBuffer(3)))); const b = new ArrayBuffer(2); console.log(b.length, b[0], "length" in b);

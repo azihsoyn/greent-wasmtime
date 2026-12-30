@@ -54,8 +54,80 @@ impl Visit for Grows {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The names that are stored in `this`, and the functions that are called with
+/// it: `init.call(this)`.
+#[derive(Default)]
+struct OnThis {
+    names: HashSet<String>,
+    calls: HashSet<String>,
+}
+
+/// Also after `this::take`.
+fn is_this(e: &ast::Expr) -> bool {
+    e.is_this() || matches!(e, ast::Expr::Ident(i) if &*i.sym == super::this::NAME)
+}
+
+impl Visit for OnThis {
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = t {
+            if is_this(obj) {
+                self.names.insert(p.sym.to_string());
+            }
+        }
+        t.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let (ast::Callee::Expr(f), Some(this)) = (&c.callee, c.args.first()) {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(how), .. }) = &**f {
+                if let (ast::Expr::Ident(f), "call" | "apply", true) = (super::strip(obj), &*how.sym, is_this(&this.expr)) {
+                    self.calls.insert(f.sym.to_string());
+                }
+            }
+        }
+        if let (ast::Callee::Expr(call), [f, this, ..]) = (&c.callee, &c.args[..]) {
+            if let (ast::Expr::Ident(call), ast::Expr::Ident(f), true) = (&**call, super::strip(&f.expr), is_this(&this.expr)) {
+                if &*call.sym == "__callThis" {
+                    self.calls.insert(f.sym.to_string());
+                }
+            }
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// What the functions that are declared anywhere store in their `this`.
+#[derive(Default)]
+struct Stores(HashMap<String, HashSet<String>>);
+
+impl Stores {
+    fn function(&mut self, name: &str, f: &ast::Function) {
+        let mut on = OnThis::default();
+        f.body.visit_with(&mut on);
+        if !on.names.is_empty() {
+            self.0.entry(name.to_string()).or_default().extend(on.names);
+        }
+    }
+}
+
+impl Visit for Stores {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.function(&f.ident.sym, &f.function);
+        f.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Fn(f))) = (&d.name, d.init.as_deref().map(super::strip)) {
+            self.function(&i.id.sym, &f.function);
+        }
+        d.visit_children_with(self);
+    }
+}
+
 #[derive(Default)]
 struct Found {
+    /// See `Stores`.
+    stores: HashMap<String, HashSet<String>>,
     grown: HashSet<String>,
     parents: HashMap<String, String>,
     /// The classes of which a variable holds an instance.
@@ -199,7 +271,17 @@ impl Visit for Found {
             self.parents.insert(name.clone(), p.sym.to_string());
         }
         let mut grows = Grows(false);
+        let mut on = OnThis::default();
         for m in &c.class.body {
+            match m {
+                ast::ClassMember::Constructor(k) => k.body.visit_with(&mut on),
+                ast::ClassMember::Method(m) if !m.is_static => {
+                    m.function.body.visit_with(&mut on);
+                    on.names.extend(super::objects::prop_name(&m.key));
+                }
+                ast::ClassMember::ClassProp(p) if !p.is_static => on.names.extend(super::objects::prop_name(&p.key)),
+                _ => {}
+            }
             match m {
                 ast::ClassMember::Constructor(k) => k.body.visit_with(&mut grows),
                 ast::ClassMember::Method(m) if !m.is_static => m.function.body.visit_with(&mut grows),
@@ -208,7 +290,9 @@ impl Visit for Found {
                 _ => {}
             }
         }
-        if grows.0 {
+        // A function that the constructor calls with `this` can store more.
+        let more = on.calls.iter().filter_map(|f| self.stores.get(f)).flatten().any(|n| !on.names.contains(n));
+        if grows.0 || more {
             self.grown.insert(name);
         }
         c.visit_children_with(self);
@@ -276,7 +360,9 @@ pub(super) struct Grown {
 
 /// `given` are more classes with such instances, which the inference found.
 pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown {
-    let mut found = Found::default();
+    let mut stores = Stores::default();
+    files.iter().for_each(|f| f.visit_with(&mut stores));
+    let mut found = Found { stores: stores.0, ..Default::default() };
     files.iter().for_each(|f| f.visit_with(&mut found));
     for (f, at, x) in std::mem::take(&mut found.given) {
         if found.puts.contains(&(f, at)) {
@@ -323,6 +409,10 @@ pub(super) fn before(c: &ast::Class, above: bool) -> &[ast::Stmt] {
 struct Tables(bool);
 
 impl Visit for Tables {
+    fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+        self.0 |= matches!(&p.key, ast::PropName::Ident(k) if &*k.sym == MORE);
+        p.visit_children_with(self);
+    }
     fn visit_class_prop(&mut self, p: &ast::ClassProp) {
         self.0 |= matches!(&p.key, ast::PropName::Ident(n) if *n.sym == *MORE);
         p.visit_children_with(self);
@@ -376,6 +466,7 @@ fn closed(e: &ast::Expr) -> bool {
     match plain(e) {
         ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Regex(_)) => true,
         ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date")),
+        ast::Expr::Call(c) => ["resolve", "reject", "all", "race", "any", "allSettled"].iter().any(|n| super::is_member(&c.callee, "Promise", n)),
         _ => false,
     }
 }
@@ -384,6 +475,10 @@ impl Visit for Lists {
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
             self.assigned |= closed(&to.expr);
+        }
+        // `const { promise } = Promise.withResolvers()`
+        if super::is_member(&c.callee, "Promise", "withResolvers") {
+            self.arrays.insert("promise".into());
         }
         c.visit_children_with(self);
     }
@@ -394,6 +489,15 @@ impl Visit for Lists {
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
             self.given(Some(i.id.sym.to_string()), init);
+        }
+        if let ast::Pat::Object(o) = &d.name {
+            for p in &o.props {
+                if let ast::ObjectPatProp::KeyValue(kv) = p {
+                    if super::objects::prop_name(&kv.key).as_deref() == Some("promise") {
+                        self.arrays.extend(kv.value.as_ident().map(|i| i.id.sym.to_string()));
+                    }
+                }
+            }
         }
         d.visit_children_with(self);
     }
@@ -591,4 +695,52 @@ pub(super) fn with_setters(text: String, files: &[Vec<ast::Stmt>]) -> (String, V
     }
     let f = format!("function __setterNamed(x: any, key: string, v: any): boolean {{ switch (key) {{{cases} }} return false; }}\n");
     (text.replace("//%s ", "") + &f, classes)
+}
+
+/// Whether TypeScript has an `any` or an `unknown`: an object that was one can
+/// have more than the type that it is taken as.
+pub(super) fn has_any(body: &[ast::ModuleItem]) -> bool {
+    struct Any(bool);
+    impl Visit for Any {
+        fn visit_ts_keyword_type(&mut self, k: &ast::TsKeywordType) {
+            self.0 |= matches!(k.kind, ast::TsKeywordTypeKind::TsAnyKeyword | ast::TsKeywordTypeKind::TsUnknownKeyword);
+        }
+        // `JSON.parse` gives an `any`.
+        fn visit_callee(&mut self, c: &ast::Callee) {
+            self.0 |= super::is_member(c, "JSON", "parse");
+            c.visit_children_with(self);
+        }
+    }
+    let mut any = Any(false);
+    body.iter().for_each(|i| i.visit_with(&mut any));
+    any.0
+}
+
+/// Whether errors may be given names that are only known at run time: files
+/// that make some, and that store such names in what is not `this` or an
+/// object literal.
+pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> bool {
+    #[derive(Default)]
+    struct Finds {
+        makes: bool,
+        stores: bool,
+    }
+    impl Visit for Finds {
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            self.stores |= matches!(target(e), Some(t) if !matches!(t, ast::Expr::This(_) | ast::Expr::Object(_) | ast::Expr::Fn(_) | ast::Expr::Arrow(_)));
+            let of = match e {
+                ast::Expr::New(n) => Some(super::strip(&n.callee)),
+                ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") => match c.args.first().map(|a| super::strip(&a.expr)) {
+                    Some(ast::Expr::Member(m)) => Some(super::strip(&m.obj)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.makes |= matches!(of, Some(ast::Expr::Ident(i)) if super::prototypes::is_error(&i.sym));
+            e.visit_children_with(self);
+        }
+    }
+    let mut found = Finds::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.makes && found.stores
 }

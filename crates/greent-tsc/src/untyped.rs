@@ -62,6 +62,29 @@ pub(super) fn deleted(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
     found.0
 }
 
+/// `P` in `Object.create(P.prototype)`.
+fn created_by(c: &ast::CallExpr) -> Option<String> {
+    let a = c.args.first().filter(|_| super::is_member(&c.callee, "Object", "create"))?;
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(&a.expr) else { return None };
+    obj.as_ident().filter(|_| &*p.sym == "prototype").map(|i| i.sym.to_string())
+}
+
+/// All of these: no constructor stores the fields of
+/// such an instance.
+pub(super) fn created(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    #[derive(Default)]
+    struct Created(HashSet<String>);
+    impl Visit for Created {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0.extend(created_by(c));
+            c.visit_children_with(self);
+        }
+    }
+    let mut found = Created::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
 /// What is stored in instances of classes from outside, as in
 /// `const p = new P(); p.x = 1`, by the names of the classes.
 fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
@@ -71,9 +94,11 @@ fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
         stored: Vec<(String, String)>,
     }
     fn made(e: &ast::Expr) -> Option<String> {
-        let ast::Expr::New(n) = e else { return None };
-        let ast::Expr::Ident(i) = &*n.callee else { return None };
-        Some(i.sym.to_string())
+        match e {
+            ast::Expr::New(n) => n.callee.as_ident().map(|i| i.sym.to_string()),
+            ast::Expr::Call(c) => created_by(c),
+            _ => None,
+        }
     }
     impl Visit for Instances {
         fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
@@ -108,8 +133,14 @@ fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
 /// The names that a constructor stores in `this` whatever happens.
 fn surely(c: &ast::Class) -> HashSet<String> {
     #[derive(Default)]
-    struct Sure(Stored);
+    struct Sure(Stored, bool);
     impl Visit for Sure {
+        fn visit_stmt(&mut self, s: &ast::Stmt) {
+            if !self.1 {
+                s.visit_children_with(self);
+                self.1 = super::makers::ends(s);
+            }
+        }
         fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
             if a.op == ast::AssignOp::Assign {
                 self.0.visit_assign_expr(a);
@@ -126,6 +157,12 @@ fn surely(c: &ast::Class) -> HashSet<String> {
         fn visit_while_stmt(&mut self, _: &ast::WhileStmt) {}
         fn visit_cond_expr(&mut self, _: &ast::CondExpr) {}
         fn visit_bin_expr(&mut self, _: &ast::BinExpr) {}
+        fn visit_try_stmt(&mut self, t: &ast::TryStmt) {
+            if t.handler.is_none() {
+                t.block.visit_with(self);
+            }
+            t.finalizer.visit_with(self);
+        }
     }
     let mut sure = Sure::default();
     for m in &c.body {
@@ -145,7 +182,7 @@ pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
 }
 
 /// What errors have.
-const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
+pub(super) const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
 
 /// Whether the files make or catch errors that a variable holds.
 fn held_errors(files: &[Vec<ast::Stmt>]) -> bool {
@@ -162,6 +199,11 @@ struct Errors {
 /// `new Error(...)`, or that of a class with such a name.
 fn makes_error(e: &ast::Expr) -> bool {
     let f = match e {
+        // `Object.create(TypeError.prototype)`
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") => match c.args.first().map(|a| super::strip(&a.expr)) {
+            Some(ast::Expr::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") => &m.obj,
+            _ => return false,
+        },
         ast::Expr::New(n) => &n.callee,
         ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f,
         _ => return false,
@@ -272,6 +314,8 @@ impl VisitMut for TopThis {
 pub(super) struct Added {
     /// Where the functions start that take a `this`.
     pub(super) taken: HashSet<u32>,
+    /// Whether functions get a `this` where the program calls them.
+    pub(super) gives_this: bool,
     /// Whether the names of methods can be computed.
     pub(super) by_name: bool,
     /// Whether these can be methods of arrays, strings and numbers.
@@ -288,21 +332,25 @@ pub(super) struct Added {
 
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
-pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Added {
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, prototypes: &mut dyn FnMut(&mut [Vec<ast::Stmt>])) -> Added {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::apply_lists::rewrite(files);
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
+    super::same_methods::rewrite(files);
+    super::overrides::rewrite(files);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
+    prototypes(files);
     let reflects = super::reflect::rewrite(files, super::set_protos::any(files));
     super::mixins::forward(files);
     super::templates::keep_raw(files);
@@ -311,12 +359,12 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let in_functions = super::function_props::any(files);
     let names = super::class_values::methods(files);
     files.iter().for_each(|f| f.visit_with(&mut extended));
-    let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, this: super::this::take(files) };
+    let mut plainer = Plainer { declared: super::undeclared::declared(files), own: own.0, extended: extended.0, bare: HashSet::new(), this: super::this::take(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut plainer));
     let mut by_name = HashSet::new();
     let mut unowned = std::collections::BTreeSet::new();
     let infer = loop {
-        let mut i = infer::infer(files, outside, &by_name, &new_fields);
+        let mut i = infer::infer(files, outside, &plainer.bare, &by_name, &new_fields);
         if i.stored_by_name.is_subset(&by_name) && i.onto.iter().all(|n| new_fields.contains(n)) {
             break i;
         }
@@ -350,13 +398,14 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         }
     }
     onto.retain(|c, _| !grown.all.contains(c));
-    let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), grown };
+    let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), created: created(files), grown };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
         f.visit_mut_with(&mut types);
         f.visit_mut_with(&mut Parents(&line));
     }
+    super::grown_literals::rewrite(files);
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
@@ -364,7 +413,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if !super::undeclared::declared(files).contains("Object") {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut ObjectProto));
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, on_errors, names }
+    Added { gives_this: plainer.this.any(), taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, on_errors, names }
 }
 
 /// `Object.prototype` where nothing else knew what to do with it.
@@ -507,6 +556,13 @@ fn or_nothing(s: &Set, t: Box<ast::TsType>, span: Span) -> Box<ast::TsType> {
         return types.remove(0);
     }
     Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+}
+
+/// `undefined`, as the table of an object that has got none yet.
+pub(super) fn no_table(span: Span) -> ast::Expr {
+    let type_ann = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(span), span);
+    let nothing = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span)));
+    ast::Expr::TsAs(ast::TsAsExpr { span, expr: nothing, type_ann })
 }
 
 /// `{ [k: string]: any }`.
@@ -793,6 +849,8 @@ struct Types {
     onto: HashMap<String, Vec<String>>,
     /// The names of the properties that are deleted.
     deleted: HashSet<String>,
+    /// The classes that have instances without their fields.
+    created: HashSet<String>,
     /// The classes whose instances get other properties while the program runs.
     grown: super::grown::Grown,
 }
@@ -1020,7 +1078,17 @@ impl Types {
                 let mut heads = Names::default();
                 v.decls.iter().for_each(|d| d.name.visit_with(&mut heads));
                 let early = |i: &ast::Ident| inside.contains(&*i.sym) || v.decls.len() > 1 && names.0.iter().filter(|n| n.sym == i.sym).count() > 1;
-                if v.kind == ast::VarDeclKind::Var && heads.0.iter().any(early) {
+                // `const next = attempt(f)`, where `f` is declared further
+                // down and uses `next`.
+                let mut through = HashSet::new();
+                let mut todo: Vec<&String> = names.0.iter().filter_map(|n| functions.get(&*n.sym)).flatten().collect();
+                while let Some(n) = todo.pop() {
+                    if through.insert(n.clone()) {
+                        todo.extend(functions.get(n).into_iter().flatten());
+                    }
+                }
+                let own = heads.0.iter().any(|i| through.contains(&*i.sym));
+                if v.kind == ast::VarDeclKind::Var && heads.0.iter().any(early) || own {
                     let one = |d: &ast::VarDeclarator| ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { kind: ast::VarDeclKind::Let, decls: vec![d.clone()], ..(**v).clone() })));
                     let split: Vec<ast::Stmt> = v.decls.iter().map(one).collect();
                     let n = split.len();
@@ -1162,10 +1230,11 @@ impl Types {
             stored = self.classes[n].2.clone();
         }
         let classes = Classes(self.classes.clone());
+        let bare = name.is_some_and(|n| self.created.iter().any(|c| c == n || classes.extends(c, n)));
         for m in &mut c.body {
             if let ast::ClassMember::ClassProp(p) = m {
                 // It is not there after `delete x.p`.
-                p.declare |= !p.is_static && member_name(&p.key).is_some_and(|n| self.deleted.contains(&n));
+                p.declare |= !p.is_static && (bare || member_name(&p.key).is_some_and(|n| self.deleted.contains(&n)));
             }
         }
         let mut fields = Vec::new();
@@ -1181,7 +1250,7 @@ impl Types {
             }
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
-                declare: !sure.contains(&x) || self.deleted.contains(&x),
+                declare: bare || !sure.contains(&x) || self.deleted.contains(&x),
                 type_ann: field(&x, c.span),
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
                 ..Default::default()
@@ -1475,6 +1544,8 @@ struct Plainer {
     /// The names of the classes that others extend.
     extended: HashSet<String>,
     this: super::this::Taken,
+    /// Where `Object.create(null)` was.
+    bare: HashSet<u32>,
 }
 
 /// Finds the names that a program declares, also those of members.
@@ -1542,7 +1613,7 @@ fn stores_in(e: &ast::Expr, x: &ast::Expr) -> bool {
     a.op == ast::AssignOp::Assign && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if i.id.sym == x.sym)
 }
 
-fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
+pub(super) fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
     match (a, b) {
         (ast::Expr::This(_), ast::Expr::This(_)) => true,
         (ast::Expr::Ident(a), ast::Expr::Ident(b)) => a.sym == b.sym,
@@ -1568,7 +1639,7 @@ impl VisitMut for Arguments {
 }
 
 /// `function f(a) { arguments }` as `function f(...args) { var a = args[0]; }`.
-fn with_arguments<'p>(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
+pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
     let mut found = Arguments(false);
     let Some(body) = body else { return Err(params) };
     if params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
@@ -1757,7 +1828,12 @@ impl Plainer {
             },
             _ => false,
         };
-        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) && !known(&m.obj) {
+        // `xs.push.apply(xs, ys)`
+        let of_array = |f: &ast::Expr| match (f, c.args.first()) {
+            (ast::Expr::Member(f), Some(a)) => super::by_name::methods("Array", true).contains(&&*member_prop(f)) && plain(&f.obj) && same_name(&a.expr, &f.obj),
+            _ => false,
+        };
+        if !matches!(how, "call" | "apply" | "bind") || self.own.contains(how) && !known(&m.obj) && !of_array(&m.obj) {
             return None;
         }
         if c.args.iter().any(|a| a.spread.is_some()) {
@@ -1801,7 +1877,13 @@ impl Plainer {
                     let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
                     Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
                 }
-                ("Array" | "String" | "RegExp" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
+                // These only work on their own class.
+                ("String" | "Number" | "Boolean" | "Symbol", "valueOf" | "toString") | ("Map" | "Set" | "WeakMap" | "WeakSet" | "Date", _) if super::builtin_protos::branded(of, this).is_some() => {
+                    let is = super::builtin_protos::branded(of, this).expect("it was there");
+                    let obj = Box::new(super::this::call("__branded", vec![this.clone(), is, super::records::text(of, f.span), super::records::text(&member_prop(f), f.span)], f.span));
+                    Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
+                }
+                ("Array" | "String" | "RegExp" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Boolean" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
                 _ => None,
             };
             if let Some(callee) = callee {
@@ -1826,6 +1908,9 @@ impl Plainer {
             ast::Expr::Member(f) => of(f) && (how != "bind" || plain(&f.obj)),
             _ => false,
         };
+        if how == "bind" && c.args.len() == 1 && matches!(&*m.obj, ast::Expr::Member(f) if of(f) && plain(&f.obj)) {
+            return Some(super::this::call(super::method_objects::BOUND, vec![(*m.obj).clone()], c.span));
+        }
         // A function that is computed, such as `(o.f ?? o.g).bind(o)`.
         let computed = !fits && how == "bind" && !matches!(&*m.obj, ast::Expr::Ident(_));
         if computed || self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
@@ -2064,7 +2149,7 @@ impl VisitMut for Plainer {
                     "globalThis" | "process" | "Intl" | "JSON" | "Math" | "Reflect" | "Atomics" | "console" | "performance" => Some("object"),
                     "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap" | "WeakSet"
                     | "WeakRef" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ArrayBuffer" | "DataView" | "Uint8Array" | "Float64Array" | "Int32Array" | "BigInt64Array" | "BigUint64Array" | "Buffer" | "URL" | "URLSearchParams"
-                    | "TextEncoder" | "TextDecoder" | "AbortController" | "AbortSignal" | "EventTarget" | "Event" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
+                    | "TextEncoder" | "TextDecoder" | "AbortController" | "AbortSignal" | "EventTarget" | "Event" | "CustomEvent" | "structuredClone" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "clearTimeout" | "clearInterval" => Some("function"),
                     _ => None,
                 };
                 if let Some(what) = what {
@@ -2093,6 +2178,13 @@ impl VisitMut for Plainer {
         // `xs.forEach(f, t)`: `f` gets `t` as its `this`.
         if let (true, ast::Callee::Expr(f), [_, _]) = (self.this.any(), &c.callee, &c.args[..]) {
             let each = |m: &ast::MemberExpr| matches!(member_prop(m), "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap") && !self.own.contains(member_prop(m));
+            // A class of the program has such a method, too: `xs.map(this.f, this)`
+            // is the same for both with a function that knows its object.
+            let named = matches!(&**f, ast::Expr::Member(m) if matches!(member_prop(m), "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap") && !each(m));
+            if named && matches!(&*c.args[0].expr, ast::Expr::Member(f) if plain(&f.obj) && same_name(&c.args[1].expr, &f.obj)) {
+                let f = &mut c.args[0].expr;
+                **f = super::this::call(super::method_objects::BOUND, vec![(**f).clone()], f.span());
+            }
             if matches!(&**f, ast::Expr::Member(m) if each(m)) && !matches!(&*c.args[0].expr, ast::Expr::Arrow(_)) {
                 let (this, span) = (*c.args.pop().expect("two").expr, c.span);
                 let f = &mut c.args[0].expr;
@@ -2113,10 +2205,8 @@ impl VisitMut for Plainer {
             }
         }
         let ast::Callee::Expr(f) = &mut c.callee else { return };
-        if let ast::Expr::Member(m) = &mut **f {
-            if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "Object") && member_prop(m) == "getOwnPropertyNames" {
-                m.prop = ast::MemberProp::Ident(ast::IdentName::new("keys".into(), m.span));
-            }
+        if super::is_member(&ast::Callee::Expr(f.clone()), "Object", "getOwnPropertyNames") {
+            **f = ast::Expr::Ident(ast::Ident::new_no_ctxt("__ownNames".into(), f.span()));
         }
         // `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
         if let (true, [ast::ExprOrSpread { spread: None, expr }]) = (super::is_member(&c.callee, "Array", "from"), &c.args[..]) {
@@ -2152,6 +2242,7 @@ impl VisitMut for Plainer {
         let ast::Callee::Expr(f) = &c.callee else { return };
         // `Object.create(null)` as `{}`.
         if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Null(_)))) {
+            self.bare.insert(c.span.lo.0);
             *e = ast::Expr::Object(ast::ObjectLit { span: c.span, props: Vec::new() });
             return;
         }

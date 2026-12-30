@@ -347,8 +347,8 @@ impl<'a> Compiler<'a> {
             Ty::Arr(k) => self.elem(k),
             Ty::Obj(c) => match self.record_value(of) {
                 Some(v) => v,
-                None if self.is_tuple(c) || self.classes[c].object.is_none() || self.classes[c].fields.is_empty() => return None,
-                None => self.union_of(self.classes[c].fields.iter().map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect()),
+                None if self.is_tuple(c) || self.classes[c].object.is_none() || self.named(c).next().is_none() => return None,
+                None => self.union_of(self.named(c).map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect()),
             },
             _ => return None,
         };
@@ -395,6 +395,17 @@ impl<'a> Compiler<'a> {
             }
             None => ty,
         }
+    }
+
+    /// What a variable holds after `a`, which stores a `got`: a `T` after
+    /// `x = x as T`, though `got` is still what it was before.
+    pub(super) fn cast_in_place(&self, func: &Func, a: &ast::AssignExpr, got: Ty) -> Ty {
+        let (ast::Expr::TsAs(cast), false) = (strip(&a.right), self.in_javascript) else { return got };
+        let (ast::Expr::Ident(to), ast::Expr::Ident(from)) = (&super::assign_target(a), strip(&cast.expr)) else { return got };
+        if a.op != ast::AssignOp::Assign || to.sym != from.sym || self.var_key(func, &to.sym).is_none() {
+            return got;
+        }
+        self.ty(&cast.type_ann).ok().filter(|t| matches!(t, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && *t == self.non_nullish(got)).unwrap_or(got)
     }
 
     /// After a store of a `got`: a variable or field declared as a union is
@@ -507,6 +518,8 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn narrow_stored(&self, func: &mut Func, key: String, ty: Ty, got: Ty) {
+        // `result = run()` of a `run` that gives nothing.
+        let got = if got == Ty::Void && ty != Ty::Void { Ty::Undef } else { got };
         let got = if got == Ty::Int { Ty::Num } else { got };
         // What an `any` is, only the declared type says. In the last way, many
         // things are `unknown` that TypeScript knows more of.
@@ -641,6 +654,9 @@ impl<'a> Compiler<'a> {
                 } else if let (B::In, ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, strip(&b.left)) {
                     let (me, name) = (self, s.value.to_string_lossy().into_owned());
                     (&*b.right, Box::new(move |m: Ty| me.always_has(m, &name).is_none_or(|has| has != negate)))
+                } else if let (B::InstanceOf, Some((class, _))) = (b.op, super::captures::asked(&b.right)) {
+                    let named = ast::Expr::Bin(ast::BinExpr { right: Box::new(ast::Expr::Ident(class.clone())), ..b.clone() });
+                    return self.narrow_more(func, &named, negate, so_far);
                 } else if b.op == B::InstanceOf {
                     // `e instanceof types.Err`: a value that makes instances of
                     // one class.

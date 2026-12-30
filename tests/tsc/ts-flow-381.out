@@ -1,0 +1,94 @@
+5 5 3 3
+1 [ 1, 2 ] [ 1 ]
+2 1
+3 1
+3 1
+2 2
+3 1
+3 1
+3 1
+2 1 1 2
+[ [ 0, 0 ], [ 0, 1 ], [ 0, 2 ] ]
+[ 0, 1, 2 ]
+[ [ 0n, 0n ], [ 0n, 1n ], [ 0n, 2n ] ]
+[ [ 0 ], [ 1 ], [ 2 ] ]
+[ [ 0, 0 ], [ 0, 1 ], [ 0, 2 ] ]
+3 4 5 7
+7
+3
+2
+2 sig3
+11 13 3 5
+aa bz
+3 5
+true false
+3 5
+true false
+3
+3
+1
+6
+4
+4
+4
+4
+[ 15, 4 ]
+4
+2 1
+1 4 3
+3
+3n
+2 1
+1 2
+undefined undefined
+true false
+undefined undefined
+4 undefined
+6 10
+3 4 10 6 3 {
+  keygen: [Function: keygen],
+  sign: [Function: sign],
+  u: { t: [Function: t] },
+  len: { s: 3 }
+}
+3 { a: 1, f: [Function: f] }
+g { k: [Function: k], m: [Function: m] } z 2
+[ 'function', 'a', undefined, 4 ]
+[ 'function', 'a', undefined, 4 ]
+1
+1
+1
+2
+2
+1
+number
+number
+number
+number
+number
+[ 'z', 'b' ] 2 2 1
+a!13
+b!z3
+a!13
+[ 3, 2, 1 ]
+3
+[ 3n, 6n ]
+15
+[ 4n, 6n ] 11n [ 0n, 0n ]
+{
+  sg: { s: 1 },
+  vs: {
+    a: Uint8Array(2) [ 0, 0 ],
+    b: Uint8Array(1) [ 0 ],
+    k1: Uint8Array(3) [ 0, 0, 0 ]
+  }
+}
+{ a: Uint8Array(1) [ 0 ] }
+{ a: Uint8Array(2) [ 0, 0 ] }
+{ a: Uint8Array(1) [ 0 ] }
+{ vs: { a: Uint8Array(1) [ 0 ] } }
+{ a: 2 } { a: 2 }
+{ a: [ 'b' ] }
+Map(2) { 'a' => 1, 'b' => 1 } Map(2) { 0 => '0', 1 => '1' } 1
+[ 'a', 1n, 2, undefined ] [ 'z', 1n, 2, true ] { D: 'k' }
+{ D: 'a', p: 1n, m: 2, e: 'q' } 1n q

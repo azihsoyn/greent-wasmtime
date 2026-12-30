@@ -1,0 +1,1 @@
+const { toString: ots } = Object.prototype; function k(c) { const n = ots.call(c); return [n, n === "[object ArrayBuffer]", Number.isInteger(c.byteLength), Number.isInteger(c.byteOffset), ots.call(c.buffer)]; } console.log(k(new Uint8Array([1, 2])), k(new Uint8Array([1]).buffer), k(new DataView(new ArrayBuffer(2))));

@@ -1,0 +1,1 @@
+const p = { map: function (...a) { return this.map(...a); }, at: function (...a) { return this.at(...a); } }; for (const k of Object.keys(p)) Object.defineProperty(p, k, { enumerable: false }); console.log(Object.getOwnPropertyNames(p), Object.keys(p), "map" in p, p.hasOwnProperty("map"), Reflect.ownKeys(p), typeof p.map);

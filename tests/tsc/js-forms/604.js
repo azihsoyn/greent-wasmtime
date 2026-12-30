@@ -1,0 +1,1 @@
+const o = { a: 1, set y(v) { this.a = v; } }; console.log(o, Object.keys(o), Object.values(o), Object.entries(o), JSON.stringify(o), { ...o }); for (const k in o) console.log(k); o.y = 4; console.log(o.a, o.y);

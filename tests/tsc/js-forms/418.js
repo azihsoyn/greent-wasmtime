@@ -1,0 +1,1 @@
+const e = Object.create(Error.prototype); e.message = "m"; console.log(String(e), e.name); const f = Object.create(TypeError.prototype); f.code = 5; console.log(f.code, String(f), f instanceof TypeError);

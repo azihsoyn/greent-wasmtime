@@ -1,0 +1,1 @@
+function F() {} F.prototype.opts = { a: 1 }; F.prototype.tags = []; F.prototype.k = -1; F.prototype.g = function () { return this.opts; }; const f = new F(), h = new F(); h.opts = { a: 2 }; h.k = 5; f.tags.push(1); console.log(f.g(), h.g(), f.k, h.k, h.tags, Object.keys(h), f.opts === new F().opts);

@@ -1,0 +1,1 @@
+function call(cb, that) { var n; if ((n = arguments.length - 2) > 0) for (var args = new Array(n), i = 0; i < n; ++i) args[i] = arguments[i + 2]; return cb.apply(that, args); } console.log(call(function () { return arguments.length; }, null), call(function (a, b) { return a + b; }, null, 1, 2));

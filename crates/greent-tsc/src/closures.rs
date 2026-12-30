@@ -113,9 +113,9 @@ impl Visit for Changed {
 
 /// Everything a closure body uses, at any depth.
 #[derive(Default)]
-struct Used {
+pub(super) struct Used {
     names: HashSet<String>,
-    this: bool,
+    pub(super) this: bool,
 }
 
 impl Visit for Used {
@@ -505,7 +505,8 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (local.set $f (ref.cast (ref $CL) (struct.get $CL 2 {f}))) (br $next)))))");
         }
         if !self.given.is_empty() {
-            // The function that these capture is alone in its cell.
+            // The function that these capture is alone in its cell. It can be
+            // one with properties, which is an object.
             let f = "(ref.cast (ref $CL) (local.get $f))";
             let b = self.box_type(self.unknown());
             let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -517,7 +518,7 @@ impl<'a> Compiler<'a> {
             }
             let number = format!("(struct.get $CL 0 {f})");
             let test = ranges.iter().map(|(a, z)| format!("(i32.le_u (i32.sub {number} (i32.const {a})) (i32.const {}))", z - a)).reduce(|a, b| format!("(i32.or {a} {b})")).expect("has one");
-            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if {test} (then (local.set $f (ref.cast (ref $CL) (struct.get $B{b} 0 (ref.cast (ref $B{b}) (struct.get $CL 2 {f}))))) (br $next)))))");
+            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if {test} (then (local.set $f (struct.get $B{b} 0 (ref.cast (ref $B{b}) (struct.get $CL 2 {f})))) (br $next)))))");
         }
         out.push_str(")\nlocal.get $f)\n");
         out
@@ -688,7 +689,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if whole && !used.this && self.classes[c].object.is_none() {
-            return self.method_value(func, span, c, name);
+            return self.method_object(func, span, c, name);
         }
         func.emit("drop");
         let mut sig = self.classes[c].methods[name].0.clone();
@@ -929,10 +930,24 @@ impl<'a> Compiler<'a> {
             }
         }
         let any = hint.filter(|t| self.is_unknown(*t));
-        let hint = match hint {
+        let wanted = hint;
+        let mut hint = match hint {
             Some(Ty::Fn(i)) => Some(self.sig_of(i)),
             _ => None,
         };
+        // One of JavaScript gets it as those do.
+        if let (Some(true), true, Some(want)) = (hint.as_ref().map(|h| h.this), super::this::taken(e), wanted) {
+            let unknown = self.unknown();
+            let got = self.closure(func, e, Some(unknown))?;
+            self.coerce(func, span, unknown, got)?;
+            self.take(func, want);
+            return Ok(want);
+        }
+        // One that does not take the `this` is not given it.
+        if let Some(h) = hint.as_mut().filter(|h| h.this && !pats.first().is_some_and(|p| super::applied::is_this(p))) {
+            h.params.remove(0);
+            h.this = false;
+        }
         let loose = std::mem::replace(&mut self.loose, false);
         let r = self.closure_with(func, e, hint, any, (span, pats, body, ret_ann));
         self.loose = loose;
@@ -1117,8 +1132,8 @@ impl<'a> Compiler<'a> {
             (None, Body::Block(b)) => {
                 let (mut probe, _) = build(self, Ty::Void);
                 match self.body_type(&mut probe, &b.stmts)? {
-                    Ty::Null | Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
-                    Ty::Null => return self.err(span, "the function needs a return type"),
+                    Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
+                    Ty::Null => Some(self.unknown()),
                     t => Some(t),
                 }
             }
@@ -1154,12 +1169,11 @@ impl<'a> Compiler<'a> {
                         inner.emit("f64.convert_i32_s");
                         Ty::Num
                     }
-                    None if matches!(got, Ty::Null | Ty::Undef) && self.loose_arrays(func) => {
+                    None if got == Ty::Null || (got == Ty::Undef && self.loose_arrays(func)) => {
                         let any = self.unknown();
                         self.coerce(&mut inner, x.span(), any, got)?;
                         any
                     }
-                    None if got == Ty::Null => return self.err(x.span(), "the function needs a return type"),
                     None => got,
                 };
                 inner.ret = ret;
@@ -1199,6 +1213,9 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         if let Some(own) = self.functions.get(&span.lo.0) {
             self.fn_names.insert(format!("${name}"), own.clone());
+            if let Some(text) = self.sources.get(&super::modules::original(span).lo.0) {
+                self.fn_sources.insert(format!("${name}"), text.clone());
+            }
         }
         let number = self.fn_number(format!("${name}"));
         if let (Some(class), false, true) = (this, matches!(e, ast::Expr::Arrow(_)), func.literal_this.is_some()) {
@@ -1221,6 +1238,13 @@ impl<'a> Compiler<'a> {
             func.emit("ref.null none");
         }
         func.emit("struct.new $CL");
+        if !self.in_javascript && !func.name.starts_with("__") {
+            match e {
+                ast::Expr::Arrow(a) => self.note_value(&super::read_only::function(a), f),
+                ast::Expr::Fn(e) => self.note_value(&e.function, f),
+                _ => {}
+            }
+        }
         Ok(Ty::Fn(f))
     }
 
@@ -1243,6 +1267,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let Ty::Fn(f) = self.fn_type(sig.clone()) else { unreachable!() };
+        if let (Some(d), false) = (self.decls.get(name).copied(), name.starts_with("__")) {
+            self.note_value(d, f);
+        }
         // It may be called with any number.
         for (i, ty) in own.iter().enumerate() {
             if *ty == Ty::Num && self.plain_param(name, i, *ty) == Ty::Int {
@@ -1286,10 +1313,12 @@ impl<'a> Compiler<'a> {
             // An instance of a generic function has the name of that.
             let base = name.rsplit_once("__g").map(|(base, _)| base).filter(|base| self.generics.contains_key(*base)).unwrap_or(name);
             let own = self.own.get(base).cloned().unwrap_or(base.to_string());
-            // Its kind can be kept with the name it has here.
-            let kind = self.fn_lengths.get(name).filter(|_| *own != *name).map_or(0, |n| n & !0xFFFF);
-            let length = self.fn_lengths.get(&own).copied().unwrap_or(sig.params.len()) | kind;
+            // Both are kept with the name it has here, if that is another one.
+            let length = self.fn_lengths.get(name).or_else(|| self.fn_lengths.get(base)).or_else(|| self.fn_lengths.get(&own)).copied().unwrap_or(sig.params.len());
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
+            if let Some(text) = self.decls.get(name).or_else(|| self.decls.get(base)).and_then(|f| self.sources.get(&super::modules::original(f.span).lo.0)) {
+                self.fn_sources.insert(wrapper.clone(), text.clone());
+            }
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
             let table = if self.own_properties() { " (ref.null none)" } else { "" };
@@ -1316,8 +1345,9 @@ impl<'a> Compiler<'a> {
         if let (false, Some((last, before))) = (self.in_javascript, args.split_last()) {
             // Those before a rest parameter, which takes what is left.
             let plain = sig.params.len() - usize::from(sig.rest);
-            let ident = matches!(super::strip(&last.expr), ast::Expr::Ident(_));
-            if last.spread.is_some() && ident && (if sig.rest { before.len() < plain } else { before.len() <= plain }) && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(_)) {
+            let ident = matches!(super::desugar::uncast(&last.expr), ast::Expr::Ident(_));
+            if last.spread.is_some() && ident && (if sig.rest { before.len() < plain } else { before.len() <= plain }) && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, super::desugar::uncast(&last.expr))?, Ty::Arr(_)) {
+                let last = &ast::ExprOrSpread { spread: last.spread, expr: Box::new(super::desugar::uncast(&last.expr).clone()) };
                 let mut env = self.env();
                 let mut all = before.to_vec();
                 for (i, ty) in sig.params.iter().enumerate().take(plain).skip(before.len()) {
@@ -1353,10 +1383,18 @@ impl<'a> Compiler<'a> {
             }
             without.extend(args.iter().skip(sig.params.len()).cloned());
         }
-        let args = if without.is_empty() { args } else { &without[..] };
-        let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
+        let given = if without.is_empty() { args } else { &without[..] };
+        let args = &self.arguments(func, given, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
+        // `f(...xs)` of a list of any length.
+        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) {
+            func.code.push_str(callee);
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, Ty::Fn(f))?;
+            func.this_given = this;
+            return self.any_call(func, span, given);
+        }
         // `make(opts as O)`, where `O` is `undefined` and `make` takes nothing.
         let quiet = |a: &ast::ExprOrSpread| {
             let mut e = super::strip(&a.expr);

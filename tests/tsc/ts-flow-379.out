@@ -1,0 +1,152 @@
+[ 6, 0, 255 ]
+6 9 25 5
+6
+x1
+true true neg
+1 2
+7 7 true
+shape 3 4 false
+sq 9 16 true
+a a 1
+b b 2
+11 true 12
+[ 't', 11, 3 ]
+3
+20 20
+a,b,c
+N125
+function 1
+1 2
+1 2 2
+5
+[ 1, 'a', 0 ]
+E1 true true
+E2 false true
+1 true true
+7 [ 'p2undefined', 'p12' ]
+2 1
+k 1
+3
+3
+[ 1 ]
+[ 3 ] true
+2 2 [ 1, 2 ]
+3 b
+3 b
+b a b b! b!
+[ 'aa!a', 'bb!b', 'bb!b' ]
+A B
+9 9 9 3 10
+11
+[ A32 { x: 8 }, B32 { x: 8, y: 2 } ] 2
+[class A33] { id: 'a', n: 1 } [class B33 extends A33] { m: 2 } {
+  A33: [class A33] { id: 'a', n: 1 },
+  B33: [class B33 extends A33] { m: 2 }
+}
+true function A33
+1 4 true {}
+3
+4
+q
+x by
+s true false
+2
+3
+9
+2 3
+1 3
+1 1
+15 function
+true false
+6 3 2
+a 1
+b 2
+1 2
+1 true true
+2 true false
+3 s3
+2
+2 1
+function number
+2 1
+2
+j
+s
+5
+j
+s
+function
+2
+1
+n 1
+z 0
+0n [ -1n, -2n ]
+2 undefined
+3n
+bigint
+number
+3
+3
+3
+true
+true
+3
+3
+2n
+1
+3 undefined undefined
+3
+5 2
+5
+3 1
+true 3n
+-3n 6n
+12
+12
+4
+10
+1
+2
+6 103 9
+6 103
+7 2
+bad 1
+true
+false
+true
+2
+9
+8
+[ 'a', 'b' ] 3
+3
+6
+6
+[ 0, 1, 2 ]
+3
+2
+4
+3
+3
+9
+9
+9
+9
+9
+9
+3
+3
+11 4
+A11 B77
+true false
+true false false
+true false false true false
+true
+caught
+true false
+true false
+true false false
+P1 3s P2 2 false false
+8 8
+true 1
+true 2
+true false false true

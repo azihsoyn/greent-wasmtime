@@ -1,0 +1,1 @@
+const f = (o, k) => k in o; const c = Object.create(null); c.a = 1; console.log(f({}, "constructor"), f(c, "constructor"), "toString" in c, "a" in c, "toString" in {}, "valueOf" in [], f(() => 1, "call"));

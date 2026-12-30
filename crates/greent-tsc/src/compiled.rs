@@ -763,7 +763,8 @@ fn gives_inherits(e: &ast::Expr) -> Option<bool> {
 }
 
 /// Calls of `inherits(B, A)`, from the package `inherits` or from `util`, as
-/// `util.inherits(B, A)`, which `prototypes.rs` knows.
+/// `%util.inherits(B, A)`, which `prototypes.rs` knows, whatever the file calls
+/// `util`.
 fn inherits(m: &mut ast::Module) {
     struct Calls {
         functions: HashSet<String>,
@@ -787,7 +788,7 @@ fn inherits(m: &mut ast::Module) {
             let Some(mut c) = self.known(&s) else { return vec![s] };
             let span = c.span;
             let member = |of: ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(of), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
-            c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(member(ast::Expr::Ident(ident("util", span)), "inherits"))));
+            c.callee = ast::Callee::Expr(Box::new(ast::Expr::Member(member(ast::Expr::Ident(ident("%util", span)), "inherits"))));
             let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member((*c.args[0].expr).clone(), "super_")));
             let set = ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: c.args[1].expr.clone() };
             let statement = |e: ast::Expr| ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) });
@@ -1192,7 +1193,59 @@ fn enums(m: &mut ast::Module) {
     }
 }
 
+/// `var x = __toESM(require("m"));` of esbuild and rolldown is what TypeScript
+/// writes with `__importDefault`. With a second argument, as for a file that
+/// Node takes as a module, `x.default` is all of `m`.
+fn to_esm(m: &mut ast::Module) -> bool {
+    fn var<'d>(i: &'d mut ast::ModuleItem) -> Option<&'d mut Vec<ast::VarDeclarator>> {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i { Some(&mut v.decls) } else { None }
+    }
+    let named = |d: &ast::VarDeclarator, name: &str| matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == *name);
+    if !m.body.iter_mut().filter_map(var).flatten().any(|d| named(d, "__toESM")) {
+        return false;
+    }
+    let mut whole = HashSet::new();
+    for d in m.body.iter_mut().filter_map(var).flatten() {
+        let (ast::Pat::Ident(name), Some(init)) = (&d.name, &mut d.init) else { continue };
+        let ast::Expr::Call(c) = open(init) else { continue };
+        let ast::Callee::Expr(f) = &c.callee else { continue };
+        if !is_name(f, "__toESM") || !c.args.first().is_some_and(|a| required(&a.expr).is_some()) {
+            continue;
+        }
+        let mut c = c.clone();
+        if c.args.len() > 1 {
+            whole.insert(name.id.sym.to_string());
+            *init = c.args.swap_remove(0).expr;
+        } else {
+            c.callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("__importDefault", c.span))));
+            **init = ast::Expr::Call(c);
+        }
+    }
+    struct Whole(HashSet<String>);
+    impl VisitMut for Whole {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            if let ast::Expr::Member(m) = e {
+                if matches!((&*m.obj, &m.prop), (ast::Expr::Ident(i), ast::MemberProp::Ident(p)) if &*p.sym == "default" && self.0.contains(&*i.sym)) {
+                    *e = (*m.obj).clone();
+                }
+            }
+        }
+    }
+    m.visit_mut_with(&mut Whole(whole));
+    for helper in ["__toESM", "__copyProps"] {
+        let mut names = OfModules(helper, 0, 0);
+        m.visit_with(&mut names);
+        if names.2 == 1 {
+            m.body.iter_mut().filter_map(var).for_each(|v| v.retain(|d| !named(d, helper)));
+        }
+    }
+    m.body.retain(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.decls.is_empty()));
+    true
+}
+
 pub(super) fn rewrite(m: &mut ast::Module) {
+    let esm = to_esm(m);
     enums(m);
     inherits(m);
     super::peg::rewrite(m);
@@ -1202,6 +1255,9 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     m.visit_mut_with(&mut Plain { assigned, errors: errors(m) });
     let mut helpers: HashSet<String> = if tslib(m) { TSLIB.iter().map(|n| n.to_string()).collect() } else { HashSet::new() };
     helpers.extend(babel);
+    if esm {
+        helpers.insert("__importDefault".into());
+    }
     for i in &mut m.body {
         let ast::ModuleItem::Stmt(s) = i else { continue };
         if let Some((name, _)) = helper(s) {

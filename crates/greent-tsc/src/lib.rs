@@ -32,12 +32,14 @@ use std::fmt::Write;
 use swc_common::{SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
 
+mod array_likes;
 mod aliases;
 mod units;
 mod arms;
 mod asked;
 mod assigns;
 mod auto_or;
+mod big_kernels;
 mod bigint;
 mod bits;
 mod bundles;
@@ -69,10 +71,13 @@ mod known;
 mod last_uses;
 mod empties;
 mod lazy;
+mod lenient;
 mod makers;
 mod packages;
 mod error_fields;
 mod exceptions;
+mod field_types;
+mod frozen_classes;
 mod filled;
 mod flow;
 mod fresh_lists;
@@ -85,17 +90,28 @@ mod node_forms;
 mod rest_overrides;
 mod globals;
 mod grown;
+mod grown_literals;
 mod grown_results;
+mod own_iterators;
+mod wrappers;
 mod own_methods;
 mod pairs;
 mod peeks;
 mod guards;
 mod heirs;
+mod builtin_protos;
+mod early;
+mod fixed_stores;
+mod shown;
+mod tdz;
+mod inherited;
+mod create_require;
 mod held;
 mod hoist;
 mod library;
 mod lists;
 mod merged;
+mod method_objects;
 mod method_slots;
 mod mixins;
 mod long_lists;
@@ -107,12 +123,28 @@ mod again;
 mod given_back;
 mod natives;
 mod peg;
+mod given;
+mod env_classes;
+mod extras;
+mod assigned_values;
+mod given_globals;
+mod idle;
+mod optional_binds;
+mod given_args;
+mod overrides;
+mod same_methods;
+mod sources;
+mod same_types;
+mod js_statics;
 mod made_statics;
 mod nested;
+mod nested_any;
+mod never_fields;
 mod narrow;
 mod numstr;
 mod objects;
 mod applied;
+mod apply_lists;
 mod decided;
 mod growing;
 mod quoted;
@@ -128,12 +160,15 @@ mod records;
 mod resume;
 mod primitives;
 mod promises;
+mod proto_values;
+mod proto_helpers;
 mod protos;
 mod prototypes;
 mod retyped;
 mod returns;
 mod setters;
 mod static_this;
+mod static_values;
 mod spread_this;
 mod strings;
 mod symbols;
@@ -144,6 +179,7 @@ mod takes;
 mod threads;
 mod templates;
 mod this;
+mod this_args;
 mod begun;
 mod big_typed;
 mod typed;
@@ -292,6 +328,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
 /// As `compile_to_wat`, with `load` reading what it imports.
 pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
     by_name::without_methods(false);
+    STOPS.take();
     let e = match compile_in_turn(filename, source, load) {
         // Not every method can be a value yet: without the look-up of methods
         // by names that are only known as the program runs.
@@ -343,6 +380,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
     let mut relearn = false;
+    let mut stopping = 0;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
     let null_names = begun::nulls(module);
@@ -351,6 +389,18 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let guards = std::rc::Rc::new(guards::Guards::of(module));
     let stored_names = aliases::stored(module, &|s| at(s).starts_with("library.ts:"));
     let named_functions = read_only::functions(module, &|s| at(s).starts_with("library.ts:"));
+    // What the program says is the same each time.
+    let patterns = std::rc::Rc::new(patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")));
+    let steady = std::rc::Rc::new(read_only::steady(module, &|s| at(s).starts_with("library.ts:")));
+    let last_casts = std::rc::Rc::new(last_uses::last_casts(module));
+    let queried = std::rc::Rc::new(queries::queried(module));
+    let empties = std::rc::Rc::new(empties::types(module));
+    let stored_fields = std::rc::Rc::new(instances::stored(module, &|s| at(s).starts_with("library.ts:")));
+    let assigned_inside = {
+        let mut inside = narrow::AssignedInside::default();
+        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
+        std::rc::Rc::new(inside.vars)
+    };
     loop {
         any_classes.2.set(false);
         let mut c = Compiler {
@@ -363,11 +413,19 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             class_ids: HashMap::new(),
             bare: BTreeSet::new(),
             bound: HashMap::new(),
+            method_objects: HashMap::new(),
+            making_method: false,
+            asked: None,
+            null_tells: false,
+            made_rows: false,
+            flow_sources: std::cell::OnceCell::new(),
+            known_unknown: RefCell::new(None),
+            refusals: BTreeSet::new(),
             arrays: RefCell::new(vec![Ty::Int, Ty::Int, Ty::Int, Ty::Num]),
             texts: RefCell::default(),
             stores: Cell::new(false),
             overloads: HashMap::new(),
-            patterns: patterns::Literals::of(module, |s| at(s).starts_with("library.ts:")),
+            patterns: patterns.clone(),
             dispatch: BTreeSet::new(),
             lits: Vec::new(),
             lit_ids: HashMap::new(),
@@ -404,6 +462,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             itself: RefCell::default(),
             wide_maps: RefCell::default(),
             partial: Default::default(),
+            defaults: Default::default(),
             any_records: Default::default(),
             any_instances: Default::default(),
             record_vars: RefCell::default(),
@@ -421,18 +480,21 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             unlearned: Cell::new(false),
             too_deep: RefCell::default(),
             deepest: false,
+            stops: Vec::new(),
+            probing: 0,
+            stopping,
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             constants: HashSet::new(),
             guards: guards.clone(),
-            assigned_inside: HashSet::new(),
+            assigned_inside: assigned_inside.clone(),
             top_groups: Vec::new(),
-            steady: read_only::steady(module, &|s| at(s).starts_with("library.ts:")),
-            last_casts: last_uses::last_casts(module),
+            steady: steady.clone(),
+            last_casts: last_casts.clone(),
             inferred: None,
-            queried: queries::queried(module),
-            empties: empties::types(module),
-            stored_fields: instances::stored(module, &|s| at(s).starts_with("library.ts:")),
+            queried: queried.clone(),
+            empties: empties.clone(),
+            stored_fields: stored_fields.clone(),
             no_class: &no_class,
             generic_objects: HashMap::new(),
             members: &members,
@@ -457,7 +519,10 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             bare_literals: &needs.bare,
             functions: needs.functions.0.clone(),
             fn_lengths: needs.functions.1.clone(),
+            called: &needs.functions.2,
             fn_names: HashMap::new(),
+            sources: &needs.sources,
+            fn_sources: HashMap::new(),
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -489,6 +554,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.postponed.take().map_or(out, Err);
         let out = c.find_types(out);
+        // With statements that did not compile, it goes on as after an error.
+        let stops = std::mem::take(&mut c.stops);
+        let (stopped, out) = match (stops.first(), out) {
+            (Some(e), Ok(text)) => (Some(text), Err(e.clone())),
+            (_, out) => (None, out),
+        };
         spec.numbers = c.spec.numbers.clone();
         let mut too_deep = c.too_deep.take();
         generics::with_users(module, &mut too_deep, &|s| at(s).starts_with("library.ts:"));
@@ -589,9 +660,14 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec.partial_records = true;
             continue;
         }
+        // Or what a function of JavaScript gives.
+        if out.is_err() && !spec.defaults && c.defaults.get() {
+            spec.defaults = true;
+            continue;
+        }
         // Or that a list is a `Record<string, any>` as well.
         if out.is_err() && !spec.any_records && c.any_records.get() {
-            spec = Spec { copies: spec.copies, shallow: spec.shallow, any_records: true, any_instances: spec.any_instances, ..Spec::default() };
+            spec = Spec { copies: spec.copies, shallow: spec.shallow, any_records: true, defaults: spec.defaults, any_instances: spec.any_instances, ..Spec::default() };
             continue;
         }
         // Or that an `Item<any>[]` is an `Item<string>[]`.
@@ -668,8 +744,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec = Spec { copies: true, shallow: spec.shallow.clone(), any_records: spec.any_records, any_instances: spec.any_instances.clone(), ..Spec::default() };
             continue;
         }
-        let out = out?;
+        // Nothing more is learned: now statements may end the program, those
+        // of functions whose types are looked for last.
+        if out.is_err() && lenient::on() && (stopped.is_none() || c.spec == spec) && stopping < 2 {
+            stopping += 1;
+            continue;
+        }
+        let out = stopped.map_or(out, Ok)?;
         if c.spec == spec {
+            STOPS.set(stops.into_iter().collect::<BTreeSet<_>>().into_iter().collect());
             return Ok(out);
         }
         spec = c.spec;
@@ -722,6 +805,9 @@ struct Spec {
     /// Fields that object types (by name) do not have, but that are stored in
     /// their objects through a type that has them.
     more_fields: BTreeMap<String, BTreeMap<String, generics::TyKey>>,
+    /// Object types (by name) of which an object may have been given more
+    /// properties than the type names (`extras.rs`).
+    extras: BTreeSet<String>,
     /// Loops of TypeScript, by the function and the place of the body, with
     /// the variables that do not have the type at the end of a pass that they
     /// were narrowed to before the loop.
@@ -773,6 +859,8 @@ struct Spec {
     /// match that took no part, or `words[i]` past the end. Such a `null` is
     /// `undefined`, unless `null_casts`.
     lost_strings: bool,
+    /// The same for `undefined as string | number`: `typeof` asks for it.
+    lost_unions: bool,
     null_casts: bool,
     /// The `T`s for which some `Promise<A>` becomes a `Promise<T>` where a
     /// value only changes its type (`Compiler::promise_as`).
@@ -784,6 +872,9 @@ struct Spec {
     /// Whether a `Partial<Record<string, V>>` is a record of `V | undefined`,
     /// for programs that store an `undefined` in one.
     partial_records: bool,
+    /// Whether what a function of JavaScript gives for `x === undefined ? f() :
+    /// x` is taken to be of the type of `x`, and checked.
+    defaults: bool,
     /// Whether a `Record<string, any>` is an `any` (the last way only), as it
     /// can be a list.
     any_records: bool,
@@ -791,8 +882,8 @@ struct Spec {
     /// last way only).
     any_instances: BTreeSet<String>,
     /// The variables without a type whose object literals are records or have
-    /// a named type, by their names.
-    record_vars: HashMap<String, BTreeSet<TyKey>>,
+    /// a named type, by their names and the types that they have themselves.
+    record_vars: HashMap<String, BTreeSet<(String, TyKey)>>,
     /// The unions that the program writes with `false` and no other boolean,
     /// as in `Plugin | false`, and those with a boolean that can be `true`
     /// (`Compiler::only_false`).
@@ -807,6 +898,8 @@ struct Spec {
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The types of the objects that are frozen (`fixed_stores.rs`).
+    fixed: BTreeSet<String>,
     /// The numbers of the instances of generic functions.
     numbers: generics::Numbers,
     /// The return types that the source does not give, by function.
@@ -821,6 +914,20 @@ struct Spec {
 /// What a test proved about an integer variable: its value is in lo..=hi.
 type Bound = (String, i64, i64);
 const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
+
+thread_local! {
+    /// The errors of the statements that the last compile replaced.
+    static STOPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// As `compile_with`, but a statement of JavaScript that does not compile ends
+/// the program when it gets there. Gives the errors of these, too.
+pub fn compile_leniently(filename: &str, source: &str, load: Load) -> Result<(Vec<u8>, Vec<String>), String> {
+    compile_with(filename, source, load).map(|wasm| (wasm, Vec::new())).or_else(|e| {
+        let out = lenient::with(|| compile_with(filename, source, load));
+        out.map(|wasm| (wasm, STOPS.take())).map_err(|_| e)
+    })
+}
 
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
@@ -846,7 +953,25 @@ struct Compiler<'a> {
     /// The classes with instances that no constructor made (`reflect.rs`).
     /// Methods that are read through an optional member of an interface, and
     /// the type of the closures (`bound_method`).
-    bound: HashMap<(usize, String), Ty>,
+    bound: HashMap<(usize, String), (Ty, usize)>,
+    /// The types of the methods that are values (`method_objects.rs`), and
+    /// how many functions there were once they were made.
+    method_objects: HashMap<(usize, String), (Ty, usize)>,
+    /// Whether one of these is being made.
+    making_method: bool,
+    /// The variable that was just found to have its value (`tdz.rs`).
+    asked: Option<String>,
+    /// Whether a `() => null` says what a type parameter is (`infer_args`).
+    null_tells: bool,
+    /// Whether the array that is cast is one that a `map` has just made.
+    made_rows: bool,
+    /// The classes of `Spec::flows` by where they go, which stay as they are
+    /// while a program is compiled once.
+    flow_sources: std::cell::OnceCell<std::collections::HashMap<String, Vec<String>>>,
+    /// What `in_unknown` has found, with how many types there were.
+    known_unknown: RefCell<Option<((usize, usize, usize), std::rc::Rc<BTreeSet<usize>>)>>,
+    /// The functions of `refused`.
+    refusals: BTreeSet<String>,
     bare: BTreeSet<usize>,
     /// Element types of the array types in use; `Ty::Arr(i)` is `$A<i>`.
     arrays: RefCell<Vec<Ty>>,
@@ -855,7 +980,7 @@ struct Compiler<'a> {
     /// The signatures of overloaded functions.
     overloads: HashMap<String, Vec<&'a ast::Function>>,
     /// The variables that hold a literal pattern.
-    patterns: patterns::Literals,
+    patterns: std::rc::Rc<patterns::Literals>,
     /// Whether the first of them, those of typed arrays, are used.
     stores: Cell<bool>,
     /// (class, method) calls that need `$d_<class>_<method>`, which picks
@@ -867,21 +992,21 @@ struct Compiler<'a> {
     /// The constants at the top that hold a group of a match (`patterns.rs`).
     top_groups: Vec<String>,
     /// Arguments that are arrays which never change (`read_only.rs`).
-    steady: HashSet<u32>,
+    steady: std::rc::Rc<HashSet<u32>>,
     /// Casts of objects that nothing uses afterwards (`last_uses.rs`).
-    last_casts: HashSet<u32>,
+    last_casts: std::rc::Rc<HashSet<u32>>,
     /// The type parameters of the function whose type arguments are found.
     inferred: Option<Box<ast::TsTypeParamDecl>>,
     /// The variables that a `typeof x` in a type names.
-    queried: HashSet<String>,
+    queried: std::rc::Rc<HashSet<String>>,
     /// The types of array and object literals where an `unknown` is wanted (`empties.rs`).
-    empties: HashMap<u32, Box<ast::TsType>>,
+    empties: std::rc::Rc<HashMap<u32, Box<ast::TsType>>>,
     /// The fields that the program stores into (`instances.rs`).
-    stored_fields: HashSet<String>,
+    stored_fields: std::rc::Rc<HashSet<String>>,
     /// The constants at the top of the program that are declared so far.
     constants: HashSet<String>,
     guards: std::rc::Rc<guards::Guards>,
-    assigned_inside: HashSet<String>,
+    assigned_inside: std::rc::Rc<HashSet<String>>,
     fns: HashMap<String, Sig>,
     globals: HashMap<String, Ty>,
     strings: Vec<u8>,
@@ -913,7 +1038,12 @@ struct Compiler<'a> {
     functions: HashMap<u32, (String, usize)>,
     /// By the names of declared functions.
     fn_lengths: HashMap<String, usize>,
+    /// What each call calls, for errors.
+    called: &'a HashMap<(u32, u32), String>,
     fn_names: HashMap<String, (String, usize)>,
+    /// See `sources.rs`; and of the functions that are values.
+    sources: &'a HashMap<u32, String>,
+    fn_sources: HashMap<String, String>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
     /// Generic functions, the instances asked for (name and type
@@ -964,6 +1094,8 @@ struct Compiler<'a> {
     /// Whether there is a `Partial` of a record, and whether some value did not
     /// fit only since it can be `undefined`.
     partial: [std::cell::Cell<bool>; 2],
+    /// Whether there is such a default (`Spec::defaults`).
+    defaults: std::cell::Cell<bool>,
     /// Whether a list goes where a `Record<string, any>` is expected.
     any_records: std::cell::Cell<bool>,
     /// See `Spec::any_instances`.
@@ -972,7 +1104,7 @@ struct Compiler<'a> {
     /// (`type_maps.rs`).
     any_templates: RefCell<HashSet<u32>>,
     /// See `Spec::record_vars`.
-    record_vars: RefCell<HashMap<String, BTreeSet<TyKey>>>,
+    record_vars: RefCell<HashMap<String, BTreeSet<(String, TyKey)>>>,
     /// See `Spec::booleans`.
     booleans: RefCell<Vec<(Ty, bool)>>,
     /// For `Spec::nullable`.
@@ -1073,6 +1205,14 @@ struct Compiler<'a> {
     asked_methods: RefCell<BTreeSet<(usize, String)>>,
     /// What a class lacked, if `find_types` can find it.
     late_error: Option<String>,
+    /// The errors of the statements that end the program (`lenient.rs`), and
+    /// how many expressions around are compiled only for their type.
+    stops: Vec<String>,
+    probing: usize,
+    /// 0 while errors may be ones that the next compile does not have, 1 if
+    /// statements end the program, and 2 if they do where types are looked
+    /// for, too.
+    stopping: u8,
     /// What `this` is in the interface that the next `object_members` reads,
     /// for one that extends it.
     heir: Cell<Option<Ty>>,
@@ -1231,6 +1371,8 @@ struct Func {
     /// The variables that can be `undefined`, though TypeScript does not
     /// say so: a `return` gives it on, and other reads miss it.
     perhaps: HashSet<String>,
+    /// The parameters whose types say that they are never `null` (`decided.rs`).
+    never_null: HashSet<String>,
     /// How many literals one with spreads may still become (`wide_spread`).
     copies: usize,
     /// The constants (by their keys) that are never `true`: of
@@ -1316,6 +1458,7 @@ impl Func {
             resume: None,
             tested: Default::default(),
             perhaps: HashSet::new(),
+            never_null: HashSet::new(),
             copies: MOST_COPIES,
             never_true: HashSet::new(),
             rights: HashMap::new(),
@@ -1459,9 +1602,6 @@ impl<'a> Compiler<'a> {
             Err(e) if self.asks_early() => _ = self.late_error.get_or_insert(e),
             r => r?,
         }
-        let mut inside = narrow::AssignedInside::default();
-        swc_ecma_visit::VisitWith::visit_with(module, &mut inside);
-        self.assigned_inside = inside.vars;
         // Signatures first, so calls may come before the declaration.
         let mut later = self.late_error.take();
         for s in &stmts {
@@ -1526,7 +1666,7 @@ impl<'a> Compiler<'a> {
                         if self.globals.contains_key(&name) || self.fns.contains_key(&name) {
                             return self.err(d.span, format!("`{name}` is declared twice"));
                         }
-                        let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(&start, d)).or_else(|| self.null_type(&start, &name, d, v.kind));
+                        let ann = ann.or_else(|| self.record_var(&mut start, &name, d)).or_else(|| self.filled_type(&start, d)).or_else(|| self.null_type(&start, &name, d, v.kind));
                         let ty = match &d.init {
                             Some(init) => {
                                 let mut missing = start.tested.missing(&name);
@@ -1691,7 +1831,7 @@ impl<'a> Compiler<'a> {
                 // `Handler<string>` as a `Handler<any>`, can need adapters,
                 // and these can need more of what is above.
                 if !self.in_javascript && !self.accesses.borrow().is_empty() {
-                    let sizes = |this: &Self| (this.fn_types.borrow().len(), this.arrays.borrow().len(), this.classes.len());
+                    let sizes = |this: &Self| (this.library.len(), this.lifted.len(), this.fn_types.borrow().len(), this.arrays.borrow().len(), this.classes.len());
                     let before = sizes(self);
                     self.access_funcs()?;
                     if taken < self.takes.borrow().len() || sizes(self) != before {
@@ -1923,6 +2063,8 @@ impl<'a> Compiler<'a> {
                     t @ Ty::Arr(_) => Ok((b.id.sym.to_string(), Some(t))),
                     t @ Ty::Obj(c) if self.is_tuple(c) => Ok((b.id.sym.to_string(), Some(t))),
                     t if self.erases() && self.is_unknown(t) => Ok((b.id.sym.to_string(), Some(self.array(t)))),
+                    // `...rest: Drop<F>` of an `F` that is not known.
+                    t if !self.in_javascript && (self.is_unknown(t) || t == Ty::Void) => Ok((b.id.sym.to_string(), Some(self.array(self.unknown())))),
                     _ => self.err(r.span, "a rest parameter must be an array"),
                 },
                 (ast::Pat::Ident(b), None) => Ok((b.id.sym.to_string(), None)),
@@ -2051,6 +2193,9 @@ impl<'a> Compiler<'a> {
             let ty = if kind == Kind::Int { self.int_param(name, i, ty.unwrap()) } else { self.plain_param(name, i, ty.unwrap()) };
             let wasm = format!("$p_{pname}");
             func.scopes[0].insert(pname, (wasm.clone(), ty, Slot::Param(i)));
+            if decided::never_null(f, &p.pat) {
+                func.never_null.insert(wasm.clone());
+            }
             self.note_param(&mut func, &p.pat);
             params.push((wasm, ty));
         }
@@ -2296,7 +2441,7 @@ impl<'a> Compiler<'a> {
     /// with what it holds.
     fn fields_of_record(&self, func: &mut Func, span: Span, c: usize, got: Ty) -> R<()> {
         // What the record does not have, the object does not either.
-        for (name, t) in &self.classes[c].fields {
+        for (name, t) in self.named(c) {
             if self.takes_undefined(*t) && !func.name.starts_with("__") {
                 self.left_out.borrow_mut().insert((self.classes[c].name.clone(), name.clone()));
             }
@@ -2352,7 +2497,7 @@ impl<'a> Compiler<'a> {
         if let (Ty::Obj(c), Ty::Obj(_), false) = (want, got, self.in_javascript) {
             let fields = &self.classes[c].fields;
             if self.classes[c].object.is_some() && !fields.is_empty() && self.record_value(want).is_none()
-                && self.record_value(got).is_some_and(|v| fields.iter().all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
+                && self.record_value(got).is_some_and(|v| self.named(c).all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
             {
                 return self.fields_of_record(func, span, c, got);
             }
@@ -2513,6 +2658,7 @@ impl<'a> Compiler<'a> {
     fn enter(&mut self, span: Span) -> bool {
         let before = self.in_javascript;
         if !self.javascript.is_empty() && !span.is_dummy() {
+            let span = modules::original(span);
             self.in_javascript = self.javascript.iter().any(|f| f.contains(span));
         }
         before
@@ -2525,7 +2671,16 @@ impl<'a> Compiler<'a> {
         func.dead = false;
         // What a read in the statement before was asked for ends there.
         func.missing = records::Missing::Trap;
+        let stop = self.may_stop(func);
         let mut r = self.with_queried(func, |this, func| this.stmt_in(func, s));
+        if let Some(stop) = stop {
+            let dead = func.dead && matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
+            func.dead = false;
+            r = self.or_stop(func, s, stop, r);
+            func.dead |= dead;
+            self.in_javascript = before;
+            return r;
+        }
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         // A function for types that nothing may ever have.
         if r.is_err() && !self.in_javascript && self.deepest {
@@ -2587,7 +2742,7 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let ann = ann.or_else(|| self.record_var(&name, d)).or_else(|| self.filled_type(func, d)).or_else(|| self.null_type(func, &name, d, v.kind));
+                    let ann = ann.or_else(|| self.record_var(func, &name, d)).or_else(|| self.filled_type(func, d)).or_else(|| self.null_type(func, &name, d, v.kind));
                     let mut stored = Ty::Void;
                     let mut group = false;
                     let mut perhaps = None;
@@ -2729,9 +2884,9 @@ impl<'a> Compiler<'a> {
                     // `return f();`, where `f` gives nothing either.
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     // `const r = f(); return r;` where `R` is void.
-                    (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Ident(_)) => self.effect(func, e)?,
+                    (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Ident(i) if !self.in_javascript || i.sym.starts_with('%')) => self.effect(func, e)?,
                     // `return void f();`, `return ok ? f() : g();`
-                    (Some(e), Ty::Void) if !self.in_javascript && (matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef))) => self.effect(func, e)?,
+                    (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let perhaps = matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) && self.takes_undefined(ret);
@@ -3167,7 +3322,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `o.x = v`, or `o.x += v` with `op`, where `x` is a setter.
-    fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
+    pub(crate) fn set_accessor(&mut self, func: &mut Func, span: Span, m: &ast::MemberExpr, op: Option<ast::BinaryOp>, right: &ast::Expr, keep: bool) -> R<Option<Ty>> {
         let ast::MemberProp::Ident(p) = &m.prop else { return Ok(None) };
         let set = format!("set.{}", p.sym);
         if !(0..self.classes.len()).any(|c| self.has_accessor(c, &set)) {
@@ -3184,6 +3339,12 @@ impl<'a> Compiler<'a> {
         if let Some(op) = op {
             // `o` once, for the getter and the setter.
             self.bind_local(func, "%set", ty);
+            if values::is_logical(op) {
+                let target = ast::MemberExpr { obj: ident("%set"), ..m.clone() };
+                let ty = self.logical_store(func, span, &target, op, right, keep)?;
+                func.scopes.pop();
+                return Ok(Some(ty));
+            }
             self.expr(func, &ident("%set"))?;
             let left = Box::new(ast::Expr::Member(ast::MemberExpr { obj: ident("%set"), ..m.clone() }));
             value = ast::Expr::Bin(ast::BinExpr { span, op, left, right: Box::new(value) });
@@ -3270,6 +3431,15 @@ impl<'a> Compiler<'a> {
             return self.super_accessor(func, s, "set.", vec![ast::ExprOrSpread { spread: None, expr: a.right.clone() }]);
         }
         if let ast::Expr::Member(m) = assign_target(a) {
+            // `promise.off = f`, for what the class does not have.
+            if let (ast::MemberProp::Ident(p), true) = (&m.prop, self.loose_arrays(func)) {
+                if matches!(self.type_aside(func, &m.obj), Ok(Ty::Obj(c)) if self.is_opaque(c) && self.field(c, &p.sym).is_none() && !self.has_accessor(c, &format!("set.{}", p.sym))) {
+                    let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                    let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, ..m }));
+                    return self.assign(func, &ast::AssignExpr { left, ..a.clone() }, keep);
+                }
+            }
             if let Some(classes) = self.union_target(func, &m)? {
                 return match a.op.to_update() {
                     None => self.union_store(func, a, &m, &classes, keep),
@@ -3354,7 +3524,8 @@ impl<'a> Compiler<'a> {
         self.evolve(func, &assign_target(a), got);
         self.coerce(func, a.right.span(), ty, got)?;
         self.place_set(func, &place, ty, keep);
-        self.narrow_assigned(func, &assign_target(a), got);
+        let known = self.cast_in_place(func, a, got);
+        self.narrow_assigned(func, &assign_target(a), known);
         // `(m = new Map())` is a `Map`, though `m` can be undefined.
         if let (Ty::Union(_), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_), true, false) = (ty, got, keep, self.in_javascript) {
             self.from_union(func, got);
@@ -3716,6 +3887,13 @@ impl<'a> Compiler<'a> {
 
     fn expr_in(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         use ast::Expr as E;
+        if let E::Ident(i) = e {
+            if i.optional && self.asked.as_deref() != Some(&*i.sym) && self.var(func, i.span, &tdz::flag(&i.sym)).is_ok() {
+                let raw = std::mem::take(&mut func.raw);
+                self.effect(func, &tdz::question(&i.sym, i.span))?;
+                func.raw = raw;
+            }
+        }
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Str(s)) => Ok(self.string_lit(func, s)),
@@ -3796,7 +3974,12 @@ impl<'a> Compiler<'a> {
                 };
                 Ok(self.narrowed_read(func, raw, Some(key), ty))
             }
-            E::Paren(p) => self.expr(func, &p.expr),
+            E::Paren(p) => {
+                if tdz::name(p).is_some() {
+                    return self.expr_hint(func, e, None);
+                }
+                self.expr(func, &p.expr)
+            }
             E::Lit(ast::Lit::Null(_)) => {
                 func.emit("ref.null none");
                 Ok(Ty::Null)
@@ -3834,7 +4017,7 @@ impl<'a> Compiler<'a> {
             E::TsAs(a) if aliases::parts(&a.type_ann).is_some() => {
                 let (record, keys) = aliases::parts(&a.type_ann).expect("just checked");
                 let of = desugar::uncast(&a.expr);
-                let itself = matches!(self.type_aside(func, of)?, t if self.is_unknown(t)) || !matches!(of, E::Call(_)) && matches!(self.type_aside(func, of)?, t @ Ty::Obj(c) if self.record_value(t).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() && keys.iter().all(|k| self.field(c, k).is_some()));
+                let itself = matches!(self.type_aside(func, of)?, t if self.is_unknown(t)) || !matches!(of, E::Call(_)) && matches!(self.type_aside(func, of)?, t @ Ty::Obj(c) if self.record_value(t).is_none() && !self.is_tuple(c) && self.named(c).next().is_some() && keys.iter().all(|k| self.field(c, k).is_some()));
                 if itself {
                     return self.expr(func, of);
                 }
@@ -3872,6 +4055,14 @@ impl<'a> Compiler<'a> {
                     let ty = self.expr_hint(func, &o, Some(want));
                     self.type_env.borrow_mut().pop();
                     return self.cast(func, a.span, want, ty?);
+                }
+                // `f as unknown as <T>(x: T) => T`
+                if self.is_generic_fn(want) && !self.in_javascript && matches!(strip(&a.expr), E::TsAs(_)) {
+                    let of = desugar::uncast(&a.expr);
+                    if matches!(self.type_aside(func, of)?, Ty::Fn(_)) {
+                        let got = self.expr(func, of)?;
+                        return self.cast(func, a.span, want, got);
+                    }
                 }
                 let begins = self.begins(func, &a.expr, want);
                 let before = std::mem::replace(&mut self.beginning, begins);
@@ -3922,7 +4113,10 @@ impl<'a> Compiler<'a> {
                     self.from_union(func, want);
                     return Ok(want);
                 }
-                self.cast(func, a.span, want, got)
+                self.made_rows = matches!(strip(&a.expr), E::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(strip(f), E::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym == *"map"))));
+                let ty = self.cast(func, a.span, want, got);
+                self.made_rows = false;
+                ty
             }
             E::TsConstAssertion(a) => {
                 let hint = match self.fixed_rows(func, &a.expr)? {
@@ -3951,6 +4145,10 @@ impl<'a> Compiler<'a> {
                     if own && self.type_aside(func, &a.expr).is_ok() {
                         return self.expr(func, &a.expr);
                     }
+                }
+                // `Object.freeze({ .. }) satisfies T` can have more than a `T`.
+                if matches!(strip(&a.expr), ast::Expr::Call(_)) && !self.in_javascript && self.type_aside(func, &a.expr).is_ok() {
+                    return self.expr(func, &a.expr);
                 }
                 let got = self.expr_hint(func, &a.expr, Some(want))?;
                 self.check(a.span, want, got)?;
@@ -4104,6 +4302,18 @@ impl<'a> Compiler<'a> {
                 *ty = Ty::Undef;
             }
         }
+        if let ast::Expr::Bin(b) = &*c.test {
+            if !self.in_javascript && !func.name.starts_with("__") && default(b) && self.is_unknown(cons_ty) && matches!(alt_ty, Ty::Obj(_) | Ty::Arr(_) | Ty::Str | Ty::Num) {
+                if self.spec.defaults {
+                    let before = std::mem::replace(&mut func.code, cons);
+                    self.take(func, alt_ty);
+                    cons = std::mem::replace(&mut func.code, before);
+                    cons_ty = alt_ty;
+                } else {
+                    self.defaults.set(true);
+                }
+            }
+        }
         let optional = |t: Ty| t.numeric() || matches!(t, Ty::Undef | Ty::Opt);
         // Two functions of different types, of which one can stand for the other.
         if let (Ty::Fn(_), Ty::Fn(_), true) = (cons_ty, alt_ty, cons_ty != alt_ty && !self.loose_arrays(func)) {
@@ -4155,7 +4365,7 @@ impl<'a> Compiler<'a> {
         let fields = &self.classes[got].fields;
         let plain = matches!(self.classes[got].object, Some(objects::Object::Shape(_))) && !fields.is_empty() && self.classes[got].methods.is_empty();
         let is = |v: Ty, t: Ty| matches!((v, t), (Ty::Fn(_), Ty::Fn(_))) && self.assignable(v, t);
-        !self.in_javascript && plain && self.record_value(want).is_some_and(|v| fields.iter().all(|(name, t)| !name.contains(['.', '#', '%']) && is(v, *t)))
+        !self.in_javascript && plain && self.record_value(want).is_some_and(|v| self.named(got).all(|(name, t)| !name.contains(['.', '#', '%']) && is(v, *t)))
     }
 
     /// Whether functions of type `from` give all that those of type `to` do,
@@ -4345,7 +4555,7 @@ impl<'a> Compiler<'a> {
             }
             // `defaults as Record<string, any>` of a `{}`, which can be a
             // record or any other object.
-            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[g].object.is_some() && self.classes[g].fields.is_empty()
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[g].object.is_some() && self.named(g).next().is_none()
                 && self.record_value(got).is_none() && self.record_value(want).is_some() =>
             {
                 let unknown = self.unknown();
@@ -4353,13 +4563,48 @@ impl<'a> Compiler<'a> {
                 self.take(func, want);
                 Ok(want)
             }
+            // `validated as Curve` of an object that may lack some of it.
+            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.fits_but_missing(w, g) => {
+                self.flow(want, got);
+                Ok(want)
+            }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
                 Ok(want)
             }
-            // The same of an object that may lack it.
-            (Ty::Obj(w), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.fits_but_missing(w, g) => {
-                self.flow(want, got);
+            // A generic function as one for values of any type.
+            (Ty::Fn(w), Ty::Obj(_)) if !self.in_javascript && self.is_generic_fn(got) && {
+                let sig = self.sig_of(w);
+                sig.params.iter().chain([&sig.ret]).all(|t| self.is_unknown(*t) || matches!(t, Ty::Arr(_) | Ty::Fn(_)))
+            } =>
+            {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
+            // `dispatch as <T extends A>(action: T) => T`: for each way in
+            // which that is called, a function that takes what this one gives.
+            (Ty::Obj(w), Ty::Fn(_)) if !self.in_javascript && self.is_generic_fn(want) && self.named(w).all(|f| self.method_base(&f.0) == objects::CALL) => {
+                let from = format!("%as{}", func.label_ids);
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                self.bind_local(func, &from, got);
+                let mut props = Vec::new();
+                for (i, (name, ty)) in self.classes[w].fields.clone().into_iter().enumerate() {
+                    let unknown = self.unknown();
+                    self.expr(func, &records::ident(&from, span))?;
+                    self.coerce(func, span, unknown, got)?;
+                    self.take(func, ty);
+                    let one = format!("{from}.{i}");
+                    self.bind_local(func, &one, ty);
+                    let key = ast::PropName::Ident(ast::IdentName::new(name.as_str().into(), span));
+                    let value = Box::new(records::ident(&one, span));
+                    props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value }))));
+                }
+                let ty = self.object_lit(func, &ast::ObjectLit { span, props }, Some(want));
+                func.scopes.pop();
+                self.coerce(func, span, want, ty?)?;
                 Ok(want)
             }
             // `get as () => T` of a `() => T | undefined`: a function that
@@ -4393,14 +4638,16 @@ impl<'a> Compiler<'a> {
             // filled: an object with those fields.
             (Ty::Obj(c), Ty::Obj(_))
                 if self.classes[c].object.is_some()
-                    && self.record_value(got).is_some_and(|v| self.is_unknown(v) || !self.in_javascript && self.record_value(want).is_none() && self.classes[c].fields.iter().all(|f| self.assignable(f.1, v))) =>
+                    && self.record_value(got).is_some_and(|v| self.is_unknown(v) || !self.in_javascript && self.record_value(want).is_none()
+                        // Also `{ name?: string }` of a `Record<string, string | number>`: each is looked at.
+                        && self.named(c).all(|f| self.assignable(f.1, v) || self.assignable(v, self.non_nullish_undefined(f.1)))) =>
             {
                 self.fields_of_record(func, span, c, got)?;
                 Ok(want)
             }
             // `(point as Record<string, unknown>)[k]`: a record of its fields.
-            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !self.functions_for(want, g) && self.record_value(got).is_none() && !self.is_tuple(g) && !self.classes[g].fields.is_empty()
-                && self.record_value(want).is_some_and(|v| self.is_unknown(v) || self.classes[g].fields.iter().all(|f| self.assignable(v, f.1))) =>
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !self.functions_for(want, g) && self.record_value(got).is_none() && !self.is_tuple(g) && self.named(g).next().is_some()
+                && self.record_value(want).is_some_and(|v| self.is_unknown(v) || self.named(g).all(|f| self.assignable(v, f.1))) =>
             {
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, got)?;
@@ -4414,7 +4661,7 @@ impl<'a> Compiler<'a> {
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
                 self.bind_local(func, &from, got);
-                let props = self.classes[g].fields.iter().map(|(name, _)| {
+                let props = self.named(g).map(|(name, _)| {
                     let ident = ast::IdentName::new(name.as_str().into(), span);
                     let value = ast::MemberExpr { span, obj: Box::new(records::ident(&from, span)), prop: ast::MemberProp::Ident(ident) };
                     let key = ast::PropName::Str(name.as_str().into());
@@ -4435,7 +4682,9 @@ impl<'a> Compiler<'a> {
             }
             // `xs.map(f) as [number, number]`: a tuple of the elements.
             (Ty::Obj(c), Ty::Arr(k)) if self.is_tuple(c) => {
-                let casts = !self.in_javascript && matches!(self.elem(k), Ty::Union(_)) && self.classes[c].fields.iter().any(|f| !self.assignable(f.1, self.elem(k)));
+                // `rows.map((r) => [...r]) as [[number, number], [number, number]]`
+                let rows = matches!(self.elem(k), Ty::Arr(_)) && std::mem::take(&mut self.made_rows);
+                let casts = !self.in_javascript && (matches!(self.elem(k), Ty::Union(_)) || rows) && self.named(c).any(|f| !self.assignable(f.1, self.elem(k)));
                 let from = format!("%list{}", func.label_ids);
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
@@ -4675,7 +4924,8 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         match strip(e) {
             ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
-            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => {
+            // Unless it could be read before it is there (`tdz.rs`).
+            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() && !(i.optional && self.asked.as_deref() != Some(&*i.sym)) => {
                 self.consts.get(&*i.sym).copied()
             }
             ast::Expr::Unary(u) => {
@@ -5335,7 +5585,8 @@ impl<'a> Compiler<'a> {
             if let ast::Expr::Ident(i) = &**e {
                 if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
                     let (want, wants) = self.overload(func, c, &i.sym, &all, None)?;
-                    let got = self.with_overload(c, wants, |me, c| me.call_one(func, c))?;
+                    let own = self.fns.get(&*i.sym).map(|s| s.params.clone()).unwrap_or_default();
+                    let got = self.with_overload(c, wants, &own, |me, c| me.call_one(func, c))?;
                     let of: Vec<&ast::Function> = self.decls.get(&*i.sym).copied().into_iter().collect();
                     return self.overload_result(func, c.span, &of, (want, got));
                 }
@@ -5420,6 +5671,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let Some(ty) = self.surely_free(func, c)? {
+            return Ok(ty);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__hash") {
             return self.hash(func, c);
         }
@@ -5457,6 +5711,12 @@ impl<'a> Compiler<'a> {
         }
         if let Some(ty) = self.promise_call(func, c, None)? {
             return Ok(ty);
+        }
+        if let Some(ty) = self.method_form(func, c)? {
+            return Ok(ty);
+        }
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__given") {
+            return self.given_object(func, c, None);
         }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__learn") {
             return self.learn(func, c);
@@ -5534,7 +5794,9 @@ impl<'a> Compiler<'a> {
             return self.method_call(func, c, m);
         }
         if let (ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }), true) = (&**callee, self.takes_this()) {
-            return self.method_call(func, c, m);
+            if self.in_javascript || self.type_aside(func, callee).is_ok_and(|t| self.is_unknown(t) || matches!(t, Ty::Fn(_))) {
+                return self.method_call(func, c, m);
+            }
         }
         if let ast::Expr::SuperProp(s) = &**callee {
             return self.super_method(func, c, s);
@@ -5584,6 +5846,11 @@ impl<'a> Compiler<'a> {
             return self.call_closure(func, c.span, f, &code, &c.args);
         }
         let ast::Expr::Ident(name) = &**callee else { unreachable!() };
+        if let Some(f) = self.generics.get(&*name.sym).copied().filter(|_| self.is_generic(func, &name.sym)) {
+            if let Some(each) = self.by_each_key(func, c, f, &HashMap::new()) {
+                return self.expr(func, &each);
+            }
+        }
         let callee = if self.is_generic(func, &name.sym) {
             self.instance(func, c, &name.sym, name.span)?
         } else {
@@ -5617,13 +5884,15 @@ impl<'a> Compiler<'a> {
         let left_out = |i: usize| defaults[i].is_some() || self.takes_undefined(params[i]);
         let least = (0..params.len()).rposition(|i| !left_out(i)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, params.len())?[..];
-        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) && func.binding(&name.sym).is_none() {
+        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) {
             let ty = self.expr(func, &ast::Expr::Ident(name.clone()))?;
             let unknown = self.unknown();
             self.coerce(func, c.span, unknown, ty)?;
             return self.any_call(func, c.span, &c.args);
         }
-        if args.len() < least || args.len() > params.len() {
+        // In JavaScript the functions of the language take anything.
+        let anything = callee.starts_with("__") && !func.name.starts_with("__") && self.loose_arrays(func);
+        if args.len() < least && !anything || args.len() > params.len() {
             let n = if least == params.len() { format!("{least}") } else { format!("{least} to {}", params.len()) };
             return self.err(c.span, format!("`{}` takes {n} arguments", name.sym));
         }
@@ -5643,6 +5912,12 @@ impl<'a> Compiler<'a> {
                 Some(a) => &a.expr,
                 None => match defaults[i] {
                     Some(value) => value,
+                    None if anything && !self.takes_undefined(want) => {
+                        func.emit("global.get $undef");
+                        let unknown = self.unknown();
+                        self.for_language(func, c.span, &callee, want, unknown)?;
+                        continue;
+                    }
                     None => {
                         func.emit(self.undefined_of(want));
                         continue;
@@ -5674,10 +5949,28 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
             }
+            // In JavaScript the language makes a number of what its functions get.
+            let number = matches!(want, Ty::Num | Ty::Int) && !matches!(got, Ty::Num | Ty::Int | Ty::Void) && !(got == Ty::Undef && defaults[i].is_some());
+            if number && callee.starts_with("__") && !func.name.starts_with("__") && self.loose_arrays(func) {
+                let got = match defaults[i].filter(|_| self.takes_undefined(got) || self.is_unknown(got)) {
+                    Some(value) => {
+                        let or = ast::ExprOrSpread { spread: None, expr: Box::new(value.clone()) };
+                        self.library_call(func, a.span(), "__numberOr", got, vec![or], None)?
+                    }
+                    None => self.to_number(func, a.span(), got)?,
+                };
+                self.pass(func, a.span(), want, got)?;
+                continue;
+            }
             let copied = !callee.starts_with("__") && !(sig.rest && i + 1 == args.len()) && self.wide_copy_of(func, a.span(), (&name.sym, i), (want, got))?;
-            if !copied {
+            if !copied && anything {
+                self.for_language(func, a.span(), &callee, want, got)?;
+            } else if !copied {
                 self.pass(func, a.span(), want, got)?;
             }
+        }
+        if callee == "__construct" {
+            self.site(func, c.span);
         }
         if int {
             func.emit(&format!("call $i_{callee}"));
@@ -5765,7 +6058,7 @@ fn cmp32(op: ast::BinaryOp) -> Option<&'static str> {
 
 fn strip(e: &ast::Expr) -> &ast::Expr {
     match e {
-        ast::Expr::Paren(p) => strip(&p.expr),
+        ast::Expr::Paren(p) => strip(tdz::asked(p).unwrap_or(&p.expr)),
         e => e,
     }
 }

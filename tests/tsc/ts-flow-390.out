@@ -1,0 +1,21 @@
+Cannot access 'x' before initialization
+1
+Cannot access 'stop' before initialization
+7
+Cannot access 'z' before initialization
+3
+Cannot access 'm' before initialization
+4
+true true
+Cannot assign to read only property 'x' of object '#<Object>'
+{ x: 1, tags: [ 'a', 'b' ] } true
+Cannot add property 3, object is not extensible
+Cannot assign to read only property '0' of object '[object Array]'
+Cannot assign to read only property '0' of object '[object Array]'
+Cannot delete property '2' of [object Array]
+Cannot assign to read only property 'length' of object '[object Array]'
+[ 3, 1, 2 ]
+Cannot assign to read only property 'n' of object '#<C7>'
+C7 { n: 1 } C7 { n: 2 }
+Cannot add property b, object is not extensible
+{} false

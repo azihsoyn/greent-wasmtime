@@ -120,11 +120,14 @@ impl<'a> Compiler<'a> {
         }
         self.inferring.push(key.clone());
         let before = self.snapshot();
-        let skipped = self.skipped;
+        let (skipped, stops) = (self.skipped, self.stops.len());
         let ty = self.body_type(func, stmts);
         self.restore(before);
         self.inferring.pop();
         let mut ty = ty?;
+        if ty == Ty::Void && self.stops.len() > stops {
+            ty = self.unknown();
+        }
         // The statement that returns something may be one of them.
         if ty == Ty::Void && self.skipped > skipped {
             return self.err(span, "the function needs a return type");
@@ -132,8 +135,9 @@ impl<'a> Compiler<'a> {
         if self.circular.remove(&key) && !matches!(ty, Ty::Num | Ty::Int | Ty::Str | Ty::Bool | Ty::Void) {
             ty = self.unknown();
         }
+        // One that only gives `null`.
         if ty == Ty::Null {
-            return self.err(span, "the function needs a return type");
+            ty = self.unknown();
         }
         self.spec.returns.insert(key, self.ty_key(ty));
         Ok(ty)
@@ -233,7 +237,7 @@ impl<'a> Compiler<'a> {
                 continue;
             };
             let ty = self.ty(&t.type_ann)?;
-            let plain = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(ty).is_none() && self.classes[c].fields.iter().all(|f| matches!(f.1, Ty::Num | Ty::Int | Ty::Opt | Ty::Str | Ty::Bool)));
+            let plain = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(ty).is_none() && self.named(c).all(|f| matches!(f.1, Ty::Num | Ty::Int | Ty::Opt | Ty::Str | Ty::Bool)));
             let cast = plain && self.record_value(*w).is_some();
             any |= cast;
             env.insert(format!("%read{k}"), ty);
@@ -378,7 +382,14 @@ impl<'a> Compiler<'a> {
 
     /// Turns arguments of any type into numbers: `Number(x)` for each `x`.
     pub(super) fn to_numbers(&mut self, func: &mut Func, args: &mut [ast::ExprOrSpread]) -> R<()> {
-        let simple = |e: &ast::Expr| matches!(strip(e), ast::Expr::Bin(_) | ast::Expr::Unary(_) | ast::Expr::Update(_) | ast::Expr::Lit(ast::Lit::Num(_)));
+        use ast::BinaryOp::{Add, LogicalAnd, LogicalOr, NullishCoalescing};
+        let simple = |e: &ast::Expr| match strip(e) {
+            // These give what they are given, or text.
+            ast::Expr::Bin(b) => !matches!(b.op, Add | LogicalAnd | LogicalOr | NullishCoalescing),
+            ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde),
+            ast::Expr::Update(_) | ast::Expr::Lit(ast::Lit::Num(_)) => true,
+            _ => false,
+        };
         for a in args.iter_mut().filter(|a| !simple(&a.expr)) {
             let span = a.span();
             let to = match a.spread {
@@ -420,6 +431,11 @@ impl<'a> Compiler<'a> {
                     }
                     ("String", [a]) if a.spread.is_none() => {
                         let ty = self.expr(func, &a.expr)?;
+                        if self.has_symbols() && (self.is_symbol(ty) || self.is_unknown(ty)) {
+                            let unknown = self.unknown();
+                            self.coerce(func, a.span(), unknown, ty)?;
+                            return self.library_call(func, c.span, "__textOfAny", unknown, Vec::new(), None).map(Some);
+                        }
                         self.to_string(func, a.span(), ty)?;
                         return Ok(Some(Ty::Str));
                     }
@@ -638,7 +654,7 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, unknown, ty)?;
                 return self.to_number(func, span, unknown);
             }
-            t if self.is_bigint(t) => {
+            t if self.is_bigint(t) || self.is_symbol(t) => {
                 self.library_call(func, span, "__valueToNumber", t, Vec::new(), None)?;
             }
             t if self.loose_arrays(func) && t != Ty::Void => {

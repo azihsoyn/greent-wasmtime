@@ -1,0 +1,1 @@
+const chain = (path = []) => new Proxy(function () {}, { get: (_, k) => chain([...path, k]), apply: (_, __, a) => path.join(".") + "(" + a.join() + ")" }); console.log(chain().user.list.get(1, 2), chain().a(3));

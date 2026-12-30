@@ -1,0 +1,1 @@
+const b = (f, t) => f.bind(t); console.log(b(function () { return this.q; }, { q: 4 })()); const c = (f, ...a) => f.bind(...a); console.log(c(function (x, y) { return [this.q, x, y]; }, { q: 4 }, 5)(6));

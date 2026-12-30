@@ -12,6 +12,11 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::undeclared;
 
+/// Whether `name` is a function of the language.
+pub(super) fn is_function(name: &str) -> bool {
+    FUNCTIONS.iter().any(|f| f.0 == name)
+}
+
 /// Functions, and their parameters as values.
 const FUNCTIONS: [(&str, &str); 20] = [
     ("setTimeout", "f, ms, ...a"),
@@ -46,7 +51,7 @@ const CONSTANTS: &str = "random: () => Math.random(), E: 2.718281828459045, LN10
     PI: 3.141592653589793, SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951";
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "warn", "error"];
 /// The classes that can be values (`class_values.rs`).
-const CLASSES: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
+const CLASSES: [&str; 19] = ["Symbol", "Proxy", "String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
 
 /// The name that JavaScript gives the function in such a variable.
 pub(super) fn shown(name: &str) -> String {
@@ -138,7 +143,7 @@ impl Values {
         let known = if is_global(name) {
             "globalThis"
         } else {
-            let all = ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
+            let all = ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
             all.into_iter().find(|n| *n == name)?
         };
         self.used.insert(known);
@@ -154,6 +159,12 @@ impl Values {
 
 fn ident(name: &str, span: Span) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
+}
+
+/// `new Buffer(x)` and `Buffer(x)`.
+fn new_buffer(of: &ast::Expr, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
+    let f = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new("__new".into(), span)) };
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() })
 }
 
 impl VisitMut for Values {
@@ -209,10 +220,18 @@ impl VisitMut for Values {
                     f => f.visit_mut_with(self),
                 }
                 c.args.visit_mut_with(self);
+                if let ast::Callee::Expr(f) = &c.callee {
+                    if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Buffer") && !self.declared.contains("Buffer") {
+                        *e = new_buffer(f, std::mem::take(&mut c.args), c.span);
+                    }
+                }
                 return;
             }
             ast::Expr::New(n) if matches!(&*n.callee, ast::Expr::Ident(_)) => {
                 n.args.visit_mut_with(self);
+                if matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Buffer") && !self.declared.contains("Buffer") {
+                    *e = new_buffer(&n.callee, n.args.take().unwrap_or_default(), n.span);
+                }
                 return;
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && matches!(&*u.arg, ast::Expr::Ident(i) if !self.stored.contains(&*i.sym)) => return,
@@ -233,7 +252,8 @@ impl VisitMut for Values {
                         return;
                     }
                     ast::MemberProp::Ident(_) => {
-                        if self.stored.contains(&*o.sym) {
+                        // `queueMicrotask.bind(x)`
+                        if self.stored.contains(&*o.sym) || is_function(&o.sym) {
                             m.obj.visit_mut_with(self);
                         }
                         return;
@@ -278,7 +298,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     }
     let mut members = Vec::new();
     if values.used.contains("globalThis") {
-        for n in ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
+        for n in ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
             if said.names.contains(n) {
                 values.used.insert(n);
                 members.push(format!("{n}: {}", value(n)));
@@ -298,8 +318,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     for &i in &values.statics {
         let _ = writeln!(out, "const {} = ({}) => {};", static_name(i), STATICS[i].2, STATICS[i].3);
     }
+    let reflect = || STATICS.iter().filter(|s| s.0 == "Reflect" && said.names.contains(s.1)).map(|s| format!("{}: ({}) => {}", s.1, s.2, s.3)).collect::<Vec<_>>().join(", ");
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
-    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into())] {
+    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into()), ("Reflect", reflect())] {
         if values.used.contains(name) {
             let _ = writeln!(out, "const {} = {{ {members} }};", value(name));
         }
@@ -313,7 +334,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 35] = [
+const STATICS: [(&str, &str, &str, &str); 48] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -349,6 +370,31 @@ const STATICS: [(&str, &str, &str, &str); 35] = [
     ("Object", "getOwnPropertyNames", "x", "Object.getOwnPropertyNames(x)"),
     ("Object", "getOwnPropertySymbols", "x", "Object.getOwnPropertySymbols(x)"),
     ("Math", "random", "", "Math.random()"),
+    ("performance", "now", "", "performance.now()"),
+    ("Symbol", "for", "x", "Symbol.for(String(x))"),
+    ("Symbol", "keyFor", "x", "Symbol.keyFor(x)"),
+    ("Reflect", "apply", "f, x, a", "Reflect.apply(f, x, a)"),
+    ("Reflect", "construct", "f, a", "Reflect.construct(f, a)"),
+    ("Reflect", "defineProperty", "x, k, p", "Reflect.defineProperty(x, k, p)"),
+    ("Reflect", "deleteProperty", "x, k", "Reflect.deleteProperty(x, k)"),
+    ("Reflect", "get", "x, k", "Reflect.get(x, k)"),
+    ("Reflect", "getOwnPropertyDescriptor", "x, k", "Reflect.getOwnPropertyDescriptor(x, k)"),
+    ("Reflect", "getPrototypeOf", "x", "Reflect.getPrototypeOf(x)"),
+    ("Reflect", "has", "x, k", "Reflect.has(x, k)"),
+    ("Reflect", "ownKeys", "x", "Reflect.ownKeys(x)"),
+    ("Reflect", "set", "x, k, v", "Reflect.set(x, k, v)"),
+];
+/// Those of `Buffer`, where it is a value.
+const OF_BUFFER: [(&str, &str, &str, &str); 9] = [
+    ("Buffer", "from", "x, y, z", "Buffer.from(x, y, z)"),
+    ("Buffer", "alloc", "n, x, y", "Buffer.alloc(n, x, y)"),
+    ("Buffer", "allocUnsafe", "n", "Buffer.allocUnsafe(n)"),
+    ("Buffer", "allocUnsafeSlow", "n", "Buffer.allocUnsafe(n)"),
+    ("Buffer", "concat", "x, n", "Buffer.concat(x, n)"),
+    ("Buffer", "isBuffer", "x", "Buffer.isBuffer(x)"),
+    ("Buffer", "byteLength", "x, y", "Buffer.byteLength(x, y)"),
+    ("Buffer", "compare", "x, y", "Buffer.compare(x, y)"),
+    ("Buffer", "isEncoding", "x", "Buffer.isEncoding(x)"),
 ];
 const PLAIN: usize = 14;
 const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
@@ -359,7 +405,7 @@ pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>], reflects: bool) -> 
     let mut said = Said::default();
     files.iter().for_each(|f| f.visit_with(&mut said));
     let mut out = String::new();
-    for &(_, name, params, body) in STATICS.iter().filter(|s| s.0 == class && said.names.contains(s.1)) {
+    for &(_, name, params, body) in STATICS.iter().chain(&OF_BUFFER).filter(|s| s.0 == class && said.names.contains(s.1)) {
         let body = match name {
             "create" | "getPrototypeOf" | "defineProperty" if !reflects => continue,
             "create" => "__create(x, p)",
@@ -373,6 +419,11 @@ pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>], reflects: bool) -> 
             None => format!("{p}?: any"),
         }).collect();
         let _ = write!(out, " case \"{name}\": return ({}): any => {body};", typed.join(", "));
+    }
+    if class == "Symbol" {
+        for n in ["iterator", "asyncIterator", "toPrimitive", "toStringTag"].into_iter().filter(|n| said.names.contains(*n)) {
+            let _ = write!(out, " case \"{n}\": return Symbol.{n};");
+        }
     }
     if class == "Number" {
         for n in NUMBERS.iter().filter(|n| said.names.contains(**n)) {
@@ -393,6 +444,9 @@ impl Counts {
 }
 
 impl Visit for Counts {
+    fn visit_import_specifier(&mut self, i: &ast::ImportSpecifier) {
+        self.add(i.local());
+    }
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
         self.add(&i.id);
     }
@@ -557,6 +611,7 @@ impl VisitMut for Direct {
             }
         }
         e.visit_mut_children_with(self);
+        undeclared::plain_object(e);
     }
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
         if let ast::Prop::Shorthand(i) = p {
@@ -574,12 +629,15 @@ impl VisitMut for Direct {
 /// that no other variable has, `Counts` of whose names is not 1.
 struct Apart {
     again: HashMap<String, usize>,
+    /// Names that keep theirs, as others import them.
+    kept: HashSet<String>,
     made: usize,
     typed: bool,
 }
 
 impl Apart {
-    fn scope(&mut self, stmts: &mut Vec<ast::Stmt>) {
+    /// Gives the names in `stmts` that it changed, with their new ones.
+    fn scope(&mut self, stmts: &mut Vec<ast::Stmt>) -> Vec<(String, String)> {
         let mut names: Vec<String> = Vec::new();
         for d in stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Var(v)) = s { Some(&v.decls) } else { None }).flatten() {
             if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
@@ -588,11 +646,12 @@ impl Apart {
                     || self.typed && matches!(super::strip(init), ast::Expr::Member(m) if m.prop.is_ident() && matches!(&*m.obj, ast::Expr::Ident(i) if builtin(&i.sym)));
                 let of_language = of_language || matches!(super::strip(init), ast::Expr::Ident(i) if &*i.sym == "BigInt" && !self.again.contains_key("BigInt"));
                 let of_language = of_language && !(self.typed && i.type_ann.is_some());
-                if of_language && self.again.contains_key(&*i.id.sym) {
+                if of_language && self.again.contains_key(&*i.id.sym) && !self.kept.contains(&*i.id.sym) {
                     names.push(i.id.sym.to_string());
                 }
             }
         }
+        let mut changed = Vec::new();
         for n in names {
             let mut own = Counts::default();
             stmts.iter().filter(|s| matches!(s, ast::Stmt::Decl(_))).for_each(|s| match s {
@@ -604,8 +663,10 @@ impl Apart {
                 self.made += 1;
                 let new = format!("{n}%u{}", self.made);
                 stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut super::nested::Global(&n, &new)));
+                changed.push((n, new));
             }
         }
+        changed
     }
 }
 
@@ -695,7 +756,7 @@ pub(super) fn aliases_typed(module: &mut ast::Module) {
     // Two functions that each have a `const { floor } = Math`.
     let mut again = count(module);
     again.retain(|_, n| *n > 1);
-    module.visit_mut_with(&mut Apart { again, made: 0, typed: true });
+    module.visit_mut_with(&mut Apart { again, made: 0, typed: true, kept: HashSet::new() });
     found.counts = count(module);
     let mut classes = Classes::default();
     module.visit_with(&mut classes);
@@ -1114,23 +1175,40 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
     counts.0.retain(|_, n| *n > 1);
     let assigned = super::captures::assigned(module);
     module.visit_mut_with(&mut Constant(assigned));
-    if module.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
-        let mut stmts: Vec<ast::Stmt> = std::mem::take(&mut module.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
-        let mut apart = Apart { again: counts.0, made: 0, typed: false };
-        stmts.visit_mut_with(&mut apart);
-        module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    // The statements between imports and exports.
+    let mut apart = Apart { again: counts.0, made: 0, typed: false, kept: exported.clone() };
+    let mut others = Vec::new();
+    let mut stmts = Vec::new();
+    for (n, i) in std::mem::take(&mut module.body).into_iter().enumerate() {
+        match i {
+            ast::ModuleItem::Stmt(s) => stmts.push(s),
+            i => others.push((n, i)),
+        }
+    }
+    let changed = apart.scope(&mut stmts);
+    stmts.visit_mut_children_with(&mut apart);
+    module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
+    for (n, mut i) in others {
+        i.visit_mut_children_with(&mut apart);
+        for (old, new) in &changed {
+            i.visit_mut_with(&mut super::nested::Global(old, new));
+        }
+        module.body.insert(n, i);
     }
     aliases(std::slice::from_mut(module), Some(&exported));
 }
 
 fn aliases<N>(files: &mut [N], outside: Option<&HashSet<String>>)
 where
-    N: VisitWith<Counts>,
+    N: VisitWith<Counts> + VisitWith<Classes>,
     N: for<'n> VisitMutWith<Aliases<'n>> + VisitMutWith<Direct> + for<'d> VisitMutWith<super::known::Known<'d>>,
 {
     let mut counts = Counts::default();
     files.iter().for_each(|f| f.visit_with(&mut counts));
-    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new(), typed: false, classes: HashSet::new() };
+    let mut classes = Classes::default();
+    files.iter().for_each(|f| f.visit_with(&mut classes));
+    classes.0.retain(|n| counts.0.get(n) == Some(&1));
+    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new(), typed: false, classes: classes.0 };
     // One can say more about another.
     loop {
         let before = found.answers.len();

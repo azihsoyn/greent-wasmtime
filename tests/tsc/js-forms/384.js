@@ -1,0 +1,1 @@
+function F(a) { if (!(this instanceof F)) return new F(a); this.a = a; } F.prototype = { "a": 1, "b": 0, dbl: function () { return this.a * 2; } }; const mk = (n) => { const f = Object.create(F.prototype); f["a"] = n; return f; }; console.log(mk(4).dbl(), mk(3).b, F(2).dbl(), mk(1) instanceof F);

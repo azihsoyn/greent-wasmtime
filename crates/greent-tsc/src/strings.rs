@@ -195,7 +195,7 @@ impl Compiler<'_> {
     pub(super) fn primitive(&mut self, func: &mut Func, span: Span, ty: Ty, how: &str) -> R<Option<Ty>> {
         let Ty::Obj(c) = ty else { return Ok(None) };
         // Dates and bigints have their own ways.
-        if self.is_bigint(ty) || self.library_class(ty, "Date").is_some() {
+        if self.is_bigint(ty) || self.is_symbol(ty) || self.library_class(ty, "Date").is_some() {
             return Ok(None);
         }
         let method = |name: &str| match self.classes[c].methods.get(name) {
@@ -254,6 +254,12 @@ impl Compiler<'_> {
             }
             Ty::Union(u) if self.members(u).contains(&Ty::Any) => {
                 self.library_call(func, span, "__text", ty, Vec::new(), None)?;
+            }
+            // It throws.
+            Ty::Obj(_) if self.is_symbol(ty) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, ty)?;
+                self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
             }
             Ty::Union(u) => self.union_to_string(func, span, u)?,
             Ty::Obj(c) if self.classes[c].methods.contains_key("toString") => {
@@ -348,6 +354,13 @@ impl Compiler<'_> {
             }
         }
         let c = texts.as_ref().unwrap_or(c);
+        let absent: &[(usize, f64)] = match method {
+            "at" | "codePointAt" | "padStart" | "padEnd" => &[(0, 0.0)],
+            "substr" => &[(0, 0.0), (1, f64::INFINITY)],
+            _ => &[],
+        };
+        let numbers = self.with_numbers(func, c, absent)?;
+        let c = numbers.as_ref().unwrap_or(c);
         if method == "codePointAt" {
             if let Some(ty) = self.code_point_at(func, c)? {
                 return Ok(ty);
@@ -469,6 +482,11 @@ impl Compiler<'_> {
                     self.library_call(func, a.expr_span(), "__valueToNumber", t, Vec::new(), None)?;
                     func.emit("call $rt_toint32");
                 }
+                t if self.loose_arrays(func) => {
+                    if self.to_number(func, a.expr_span(), t)? == Ty::Num {
+                        func.emit("call $rt_toint32");
+                    }
+                }
                 t => return self.err(a.expr_span(), format!("a code unit must be a number, not {}", self.tn(t))),
             }
             func.emit("i32.const 65535\ni32.and");
@@ -491,6 +509,9 @@ impl Compiler<'_> {
             }
             Ty::Int => func.emit("f64.convert_i32_s"),
             Ty::Num => {}
+            t if self.loose_arrays(func) && t != Ty::Void => {
+                self.to_number(func, a.expr_span(), t)?;
+            }
             t => return self.err(a.expr_span(), format!("expected a number, not {}", self.tn(t))),
         }
         Ok(())

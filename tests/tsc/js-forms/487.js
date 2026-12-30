@@ -1,0 +1,1 @@
+var util = require("util"); var St = require("stream"); function D(x) { this.b = null; this.writable = true; if (!x) { this.b = 0; return this; } this.b = x; } util.inherits(D, St); D.prototype.g = function () { return this.b; }; console.log(new D().g(), new D(9).g());

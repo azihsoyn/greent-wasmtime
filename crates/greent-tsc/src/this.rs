@@ -13,11 +13,14 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 /// In the number of a function in `names.rs`: it takes its `this`.
 pub(super) const TAKES: usize = 4 << 16;
 
+/// Is in the table of functions if the JavaScript of the program calls no
+/// function with a `this`: a method that is a value has to know its object.
+pub(super) const NOT_GIVEN: u32 = u32::MAX - 11;
 /// Where the functions are that the compiler makes around others, which take
 /// a `this` to pass it on.
 pub(super) const AROUND: Span = Span { lo: BytePos(u32::MAX - 9), hi: BytePos(u32::MAX - 9) };
 
-const NAME: &str = "%this";
+pub(super) const NAME: &str = "%this";
 
 pub(super) type Stored = HashMap<String, HashSet<Option<String>>>;
 
@@ -36,6 +39,11 @@ struct Uses {
     /// The names that are stored in properties of a variable, with `None` for
     /// those that are computed.
     stored: Stored,
+    /// The classes, the variables that each class is given, and those that
+    /// classes from elsewhere are given.
+    classes: HashSet<String>,
+    given_to: HashMap<String, HashSet<String>>,
+    given: HashSet<String>,
     /// Functions that are declared, with and without a `this`.
     with: HashSet<String>,
     without: HashSet<String>,
@@ -52,6 +60,17 @@ impl Uses {
 }
 
 impl Visit for Uses {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.classes.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        if let ast::Expr::Ident(c) = super::strip(&n.callee) {
+            let names = n.args.iter().flatten().filter_map(|a| super::strip(&a.expr).as_ident()).map(|i| i.sym.to_string());
+            self.given_to.entry(c.sym.to_string()).or_default().extend(names);
+        }
+        n.visit_children_with(self);
+    }
     fn visit_callee(&mut self, c: &ast::Callee) {
         match c {
             ast::Callee::Expr(f) => match &**f {
@@ -192,6 +211,13 @@ pub(super) fn takes(f: &ast::Function) -> bool {
     found.0
 }
 
+/// Whether `take` has rewritten the function `e`.
+pub(super) fn taken(e: &ast::Expr) -> bool {
+    let ast::Expr::Fn(f) = e else { return false };
+    let first = f.function.body.as_ref().and_then(|b| b.stmts.first());
+    matches!(first, Some(ast::Stmt::Decl(ast::Decl::Var(v))) if matches!(&v.decls[..], [d] if matches!(&d.name, ast::Pat::Ident(i) if &*i.id.sym == NAME)))
+}
+
 /// What a program stores in properties of its variables.
 pub(super) fn stored(files: &[Vec<ast::Stmt>]) -> Stored {
     let mut uses = Uses::default();
@@ -223,8 +249,13 @@ pub(super) fn call(name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
 
 pub(super) struct Taken {
     uses: Uses,
+    /// Whether the next literal goes to a class from elsewhere, which can
+    /// give its methods another `this`: `new Transform({ transform() {} })`.
+    given: bool,
     /// Where the functions that take a `this` start.
     pub(super) at: HashSet<u32>,
+    /// Whether methods of classes are such functions.
+    methods: bool,
 }
 
 impl Taken {
@@ -263,7 +294,22 @@ impl Taken {
         let read = |k: &ast::PropName| super::objects::prop_name(k).is_none_or(|k| self.uses.values.contains(&k));
         // With such a key it is a table, not an object of a class.
         let computed = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Computed(k) if !matches!(&*k.expr, ast::Expr::Lit(_) | ast::Expr::Member(_)))));
+        let given = std::mem::take(&mut self.given) || name.is_some_and(|n| self.uses.given.contains(n));
+        // `q.m = f` gives one with getters, which has a type of its own,
+        // another method.
+        let own = o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_) | ast::Prop::Setter(_))));
+        let over = |k: &ast::PropName| super::objects::prop_name(k).is_some_and(|k| self.uses.stored.values().any(|s| s.contains(&Some(k.clone()))));
+        let replaced = |p: &ast::PropOrSpread| match p {
+            ast::PropOrSpread::Prop(p) => match &**p {
+                ast::Prop::Method(m) => takes(&m.function) && over(&m.key),
+                ast::Prop::KeyValue(kv) => matches!(&*kv.value, ast::Expr::Fn(f) if takes(&f.function)) && over(&kv.key),
+                _ => false,
+            },
+            _ => false,
+        };
         let loose = copied
+            || given
+            || own && o.props.iter().any(replaced)
             || grows(o, name.and_then(|n| self.uses.stored.get(n)))
             || self.uses.keys
             || o.props.iter().any(computed)
@@ -294,7 +340,7 @@ impl Taken {
 
     /// Whether some function of the program takes a `this`.
     pub(super) fn any(&self) -> bool {
-        !self.at.is_empty()
+        self.methods || !self.at.is_empty()
     }
 
     /// Whether `f` is the name of a function that has no `this`.
@@ -320,16 +366,165 @@ impl VisitMut for Taken {
         }
         d.visit_mut_children_with(self);
     }
+    fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+        n.callee.visit_mut_with(self);
+        let elsewhere = matches!(super::strip(&n.callee), ast::Expr::Ident(c) if !self.uses.classes.contains(&*c.sym));
+        for a in n.args.iter_mut().flatten() {
+            self.given = elsewhere && a.expr.is_object();
+            a.visit_mut_with(self);
+        }
+    }
     fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
         self.literal(o, None);
     }
+}
+
+/// Methods of classes that are read as values, by their names, apart from
+/// what only asks whether they are there and `x.m.bind(x)`.
+#[derive(Default)]
+struct Reads {
+    names: HashSet<String>,
+    /// Whether there are computed names, the strings that these can be made
+    /// of, and whether the program asks for the names of all methods.
+    computed: bool,
+    texts: HashSet<String>,
+    all: bool,
+}
+
+impl Reads {
+    /// `x.m` where only the truth of a value matters.
+    fn asked(&mut self, e: &ast::Expr) {
+        match super::strip(e) {
+            ast::Expr::Member(m) if !m.prop.is_computed() => m.obj.visit_with(self),
+            e => e.visit_with(self),
+        }
+    }
+}
+
+impl Visit for Reads {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            if let ast::Expr::Member(m) = super::strip(f) {
+                match (super::strip(&m.obj), &m.prop, &c.args[..]) {
+                    (ast::Expr::Member(of), ast::MemberProp::Ident(p), [a]) if &*p.sym == "bind" && super::untyped::plain(&of.obj) && super::untyped::same_name(&a.expr, &of.obj) => {}
+                    _ => m.obj.visit_with(self),
+                }
+                m.prop.visit_with_computed(self);
+                c.args.visit_with(self);
+                return;
+            }
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_member_prop(&mut self, p: &ast::MemberProp) {
+        if let ast::MemberProp::Ident(i) = p {
+            self.names.insert(i.sym.to_string());
+            self.all |= matches!(&*i.sym, "getOwnPropertyNames" | "ownKeys");
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_str(&mut self, s: &ast::Str) {
+        self.texts.insert(s.value.to_string_lossy().into_owned());
+    }
+    fn visit_tpl_element(&mut self, t: &ast::TplElement) {
+        self.texts.insert(t.raw.to_string());
+    }
+    fn visit_computed_prop_name(&mut self, c: &ast::ComputedPropName) {
+        self.computed |= !matches!(super::strip(&c.expr), ast::Expr::Lit(_) | ast::Expr::Update(_));
+        c.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        match p {
+            ast::Prop::Shorthand(i) => _ = self.texts.insert(i.sym.to_string()),
+            ast::Prop::KeyValue(kv) => self.texts.extend(super::objects::prop_name(&kv.key)),
+            ast::Prop::Method(m) => self.texts.extend(super::objects::prop_name(&m.key)),
+            _ => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Member(m) => {
+                m.obj.visit_with(self);
+                m.prop.visit_with_computed(self);
+            }
+            t => t.visit_children_with(self),
+        }
+    }
+    fn visit_object_pat_prop(&mut self, p: &ast::ObjectPatProp) {
+        match p {
+            ast::ObjectPatProp::Assign(a) => _ = self.names.insert(a.key.id.sym.to_string()),
+            ast::ObjectPatProp::KeyValue(kv) => self.names.extend(super::objects::prop_name(&kv.key)),
+            ast::ObjectPatProp::Rest(_) => {}
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        match u.op {
+            ast::UnaryOp::TypeOf | ast::UnaryOp::Bang => self.asked(&u.arg),
+            _ => u.visit_children_with(self),
+        }
+    }
+    fn visit_if_stmt(&mut self, i: &ast::IfStmt) {
+        self.asked(&i.test);
+        i.cons.visit_with(self);
+        i.alt.visit_with(self);
+    }
+    fn visit_cond_expr(&mut self, c: &ast::CondExpr) {
+        self.asked(&c.test);
+        c.cons.visit_with(self);
+        c.alt.visit_with(self);
+    }
+    fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        match b.op {
+            ast::BinaryOp::LogicalAnd => {
+                self.asked(&b.left);
+                b.right.visit_with(self);
+            }
+            _ => b.visit_children_with(self),
+        }
+    }
+}
+
+trait Computed {
+    fn visit_with_computed(&self, v: &mut Reads);
+}
+
+impl Computed for ast::MemberProp {
+    fn visit_with_computed(&self, v: &mut Reads) {
+        if let ast::MemberProp::Computed(c) = self {
+            c.visit_with(v);
+        }
+    }
+}
+
+/// Whether some method of a class that uses its `this` is a value.
+fn methods(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Methods(HashSet<String>);
+    impl Visit for Methods {
+        fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+            if !m.is_static && m.kind == ast::MethodKind::Method && takes(&m.function) {
+                self.0.extend(super::objects::prop_name(&m.key));
+            }
+            m.visit_children_with(self);
+        }
+    }
+    let mut all = Methods(HashSet::new());
+    files.iter().for_each(|f| f.visit_with(&mut all));
+    let mut reads = Reads::default();
+    files.iter().for_each(|f| f.visit_with(&mut reads));
+    let part = |rest: Option<&str>| rest.is_some_and(|r| !r.is_empty() && reads.texts.contains(r));
+    let by_name = |m: &str| reads.all || reads.texts.contains(m) || (1..m.len()).filter(|&i| m.is_char_boundary(i)).any(|i| part(m.get(..i)) || part(m.get(i..)));
+    all.0.iter().any(|m| reads.names.contains(m) || reads.computed && by_name(m))
 }
 
 /// Rewrites the functions of the files.
 pub(super) fn take(files: &mut [Vec<ast::Stmt>]) -> Taken {
     let mut uses = Uses::default();
     files.iter().for_each(|f| f.visit_with(&mut uses));
-    let mut taken = Taken { uses, at: HashSet::new() };
+    let given = uses.given_to.iter().filter(|(c, _)| !uses.classes.contains(*c)).flat_map(|(_, names)| names.iter().cloned()).collect();
+    uses.given = given;
+    let mut taken = Taken { uses, given: false, at: HashSet::new(), methods: methods(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut taken));
     taken
 }

@@ -1,0 +1,1 @@
+function* f(x) { try { const r = yield 1; return r; } catch (e) { return "c" + e; } } const fs = { f }; function* h(x) { const v = yield* fs["f"](x); return v; } const g = h(3); console.log(g.next(), g.throw("a"), g.next());

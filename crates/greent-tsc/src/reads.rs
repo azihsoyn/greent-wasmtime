@@ -169,7 +169,16 @@ impl<'a> Compiler<'a> {
     /// the text. A name that the type does not have is left out.
     fn read_object(&mut self, func: &mut Func, c: usize) -> R<()> {
         self.spec.made.insert(self.classes[c].name.clone());
-        let fields = self.classes[c].fields.clone();
+        self.given_extras(c);
+        if self.is_in_unknown(c) {
+            self.want_extras(c)?;
+        }
+        let table = self.field(c, super::grown::MORE).map(|(i, ty)| {
+            func.emit(self.undefined_of(ty));
+            self.bind_local(func, "%more", ty);
+            (i, func.binding("%more").expect("just bound").0, ty)
+        });
+        let fields: Vec<(String, Ty)> = self.named(c).cloned().collect();
         let (seen, hit) = (func.temp(Ty::Bool), func.temp(Ty::Bool));
         let mut parts = Vec::new();
         self.expr(func, &on_parser("open", Vec::new()))?;
@@ -187,7 +196,13 @@ impl<'a> Compiler<'a> {
             parts.push(part);
         }
         func.emit(&format!("local.get {hit}\ni32.eqz\nif"));
-        self.effect(func, &on_parser("skip", Vec::new()))?;
+        if let Some((_, x, ty)) = &table {
+            let got = self.expr(func, &on_parser("skipInto", vec![ident("%more", DUMMY_SP)]))?;
+            self.coerce(func, DUMMY_SP, *ty, got)?;
+            func.emit(&format!("local.set {x}"));
+        } else {
+            self.effect(func, &on_parser("skip", Vec::new()))?;
+        }
         self.expr(func, &on_parser("another", Vec::new()))?;
         func.emit("i32.eqz\nbr_if $read_end\nend\nbr $read_next\nend\nend\nend");
         let all = ((1u64 << fields.len()) - 1) as u32 as i32;
@@ -202,10 +217,16 @@ impl<'a> Compiler<'a> {
             func.emit("end");
         }
         func.emit(&format!("end\ni32.const {c}"));
-        for (i, ((_, ty), part)) in fields.iter().zip(&parts).enumerate() {
+        let mut parts = fields.iter().zip(&parts);
+        for i in 1..=self.classes[c].fields.len() {
+            if let Some((_, x, _)) = table.as_ref().filter(|t| t.0 == i) {
+                func.emit(&format!("local.get {x}"));
+                continue;
+            }
+            let ((_, ty), part) = parts.next().expect("one for each other field");
             func.emit(&format!("local.get {part}"));
             if *ty == Ty::Int {
-                self.demote_field(c, i + 1);
+                self.demote_field(c, i);
                 func.emit("i32.trunc_sat_f64_s");
             }
         }

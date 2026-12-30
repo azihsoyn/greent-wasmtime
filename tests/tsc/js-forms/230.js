@@ -1,0 +1,1 @@
+const f = (x) => { switch (x.constructor) { case String: return "s"; case Array: return "a"; case Function: return "f"; case RegExp: return "r"; } return "?"; }; console.log(f("a"), f([]), f(f), f(/a/), f({}));

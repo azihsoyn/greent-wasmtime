@@ -1,0 +1,1 @@
+class T { constructor() { this.a = 1; } next() { this.a++; } } const mk = (c) => { let s = ""; const p = Object.assign(new T(), c, { substring: (a, b) => s.substring(a, b), value() { return this.substring(0, this.a); } }); return Object.assign(function (x) { s = x; p.next(); return p[c.name].call(p); }, { T }); }; console.log(mk({ name: "value" })("hello"));

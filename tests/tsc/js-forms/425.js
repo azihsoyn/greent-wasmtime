@@ -1,0 +1,1 @@
+class A { m() {} go(...x) { return this.m(...x); } } class B extends A { m(x, y) { return [x, y]; } } class C extends A { m(...r) { return r; } } console.log(new B().go(1, 2), new C().go(1, 2, 3), new A().go(1));

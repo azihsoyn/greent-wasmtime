@@ -1,0 +1,1 @@
+class E { constructor() { for (const k of ["emit", "go"]) Object.defineProperty(this, k, { value: this[k].bind(this), configurable: true }); } emit(a, b) { return [arguments.length, a, b]; } go(a) { return a + 1; } } const e = new E(); console.log(e.go(1)); console.log(e.emit("a", 1), e.emit("b"), e.emit());

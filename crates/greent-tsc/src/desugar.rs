@@ -60,6 +60,24 @@ fn call(callee: ast::Expr, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args, ..Default::default() })
 }
 
+/// Whether `e` has an `await` or `yield` of this function.
+fn suspends(e: &ast::Expr) -> bool {
+    struct Found(bool);
+    impl Visit for Found {
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    }
+    let mut found = Found(false);
+    e.visit_with(&mut found);
+    found.0
+}
+
 fn stmt(e: ast::Expr) -> ast::Stmt {
     ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
 }
@@ -163,9 +181,15 @@ pub(super) fn reflect(e: &mut ast::Expr) {
     let at = |x: &ast::Expr, k: &ast::Expr| ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(k.clone()) }) };
     let of = |x: &ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: p.span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), p.span)) });
     *e = match (&*p.sym, &args[..]) {
-        ("ownKeys", [x]) => call(of(&ident("Object", span), "keys"), vec![x.clone()], span),
+        ("ownKeys", [x]) => call(ident("__ownNames", span), vec![x.clone()], span),
         ("has", [x, k]) => ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(k.clone()), right: Box::new(x.clone()) }),
         ("get", [x, k]) => ast::Expr::Member(at(x, k)),
+        ("isExtensible", [x]) => call(of(&ident("Object", span), "isExtensible"), vec![x.clone()], span),
+        ("preventExtensions", [x]) => {
+            let does = call(of(&ident("Object", span), "preventExtensions"), vec![x.clone()], span);
+            let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
+            ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
+        }
         ("apply", [f, this, list]) => call(of(f, "apply"), vec![this.clone(), list.clone()], span),
         ("construct", [k, list]) => {
             let args = match list {
@@ -202,7 +226,7 @@ fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
 /// `x` of `x as A as B`.
 pub(super) fn uncast(e: &ast::Expr) -> &ast::Expr {
     match e {
-        ast::Expr::Paren(p) => uncast(&p.expr),
+        ast::Expr::Paren(p) => uncast(super::tdz::asked(p).unwrap_or(&p.expr)),
         ast::Expr::TsAs(a) => uncast(&a.expr),
         ast::Expr::TsNonNull(n) => uncast(&n.expr),
         e => e,
@@ -289,6 +313,7 @@ fn shown_call(c: &ast::CallExpr) -> Option<ast::TsKeywordTypeKind> {
             "Number" | "parseInt" | "parseFloat" => Some(K::TsNumberKeyword),
             "String" => Some(K::TsStringKeyword),
             "Boolean" => Some(K::TsBooleanKeyword),
+            "BigInt" => Some(K::TsBigIntKeyword),
             _ => None,
         },
         ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => match (&**obj, &*p.sym) {
@@ -313,6 +338,7 @@ pub(super) fn shown_type(e: &ast::Expr) -> Option<ast::TsType> {
         ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, span)),
         ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, span)),
         ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, span)),
+        ast::Expr::Lit(ast::Lit::BigInt(_)) => Some(keyword(K::TsBigIntKeyword, span)),
         ast::Expr::Unary(u) => match u.op {
             ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde => Some(keyword(K::TsNumberKeyword, span)),
             ast::UnaryOp::Bang => Some(keyword(K::TsBooleanKeyword, span)),
@@ -623,13 +649,23 @@ impl File {
                 }
             }
             ast::Pat::Object(o) => {
+                let literal = matches!(from, ast::Expr::Object(_));
                 let from = self.simple(from, span, out);
+                // Nothing else would read a property of `null`.
+                if !literal && matches!(o.props.first(), None | Some(ast::ObjectPatProp::Rest(_))) {
+                    let t = self.temp();
+                    out.push((ident(&t, span), None, call(ident("__present", span), vec![from.clone()], span)));
+                }
                 let mut taken = Vec::new();
                 for p in o.props {
                     match p {
                         ast::ObjectPatProp::Assign(a) => {
                             taken.push(string(&a.key.id.sym, a.span));
-                            let value = member(from.clone(), &a.key.id.sym, a.span);
+                            let value = if !self.typed && &*a.key.id.sym == "constructor" {
+                                call(ident("__constructorOf", a.span), vec![from.clone()], a.span)
+                            } else {
+                                member(from.clone(), &a.key.id.sym, a.span)
+                            };
                             out.push((ast::Expr::Ident(a.key.id), None, or_default(value, a.value.map(|v| *v), a.span)));
                         }
                         ast::ObjectPatProp::KeyValue(kv) => {
@@ -645,6 +681,7 @@ impl File {
                             };
                             taken.push(key.clone());
                             let value = match &kv.key {
+                                ast::PropName::Ident(k) if !self.typed && &*k.sym == "constructor" => call(ident("__constructorOf", k.span), vec![from.clone()], k.span),
                                 ast::PropName::Ident(k) => member(from.clone(), &k.sym, k.span),
                                 _ => {
                                     let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(key) });
@@ -779,8 +816,23 @@ impl File {
             }
         }
         let mut sets: Vec<Vec<ast::Stmt>> = vec![Vec::new(); rest.len() + 1];
-        for (f, at) in fns.into_iter().zip(at) {
+        for (mut f, at) in fns.into_iter().zip(at) {
             let span = f.ident.span;
+            // One of JavaScript that calls itself, where nothing told all of its type.
+            if !self.typed && uses(&*f.function, &f.ident.sym) {
+                let any = || Some(ann(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword })));
+                f.function.return_type = f.function.return_type.take().or_else(any);
+                for p in &mut f.function.params {
+                    match &mut p.pat {
+                        ast::Pat::Ident(b) => b.type_ann = b.type_ann.take().or_else(any),
+                        ast::Pat::Rest(r) if r.type_ann.is_none() => {
+                            let elem_type = any().expect("it is one").type_ann;
+                            r.type_ann = Some(ann(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type })));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let ret = f.function.return_type.as_ref();
             let t = ret.and_then(|r| with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span), &f.function.type_params));
             let value = ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function });
@@ -899,6 +951,10 @@ impl File {
         if let Some(b) = &mut f.body {
             if f.return_type.is_none() && !f.is_async && !f.is_generator && !returns_value(&b.stmts) {
                 f.return_type = Some(ann(keyword(ast::TsKeywordTypeKind::TsVoidKeyword, f.span)));
+            }
+            let mut first = first;
+            if f.is_generator && !first.is_empty() {
+                first.push(stmt(string(super::resume::BEGINS, f.span)));
             }
             b.stmts.splice(0..0, first);
         }
@@ -1043,6 +1099,7 @@ impl VisitMut for File {
                 });
             }
         }
+        super::same_types::rewrite(m);
         super::aliases::records(m);
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
@@ -1230,6 +1287,16 @@ impl VisitMut for File {
             *s = b;
         }
         if let ast::Stmt::Expr(e) = s {
+            // `x = 1, [a, b] = [b, a];`
+            let is_pattern = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Assign(a) if matches!(a.left, ast::AssignTarget::Pat(_)));
+            if let ast::Expr::Seq(all) = super::strip(&e.expr) {
+                if all.exprs.iter().any(|e| is_pattern(e)) {
+                    let stmts = all.exprs.iter().map(|e| stmt((**e).clone())).collect();
+                    *s = ast::Stmt::Block(ast::BlockStmt { span: e.span, stmts, ..Default::default() });
+                    s.visit_mut_children_with(self);
+                    return;
+                }
+            }
             // `[a, b] = [b, a];`
             let e = match &*e.expr {
                 ast::Expr::Paren(p) => &p.expr,
@@ -1436,6 +1503,21 @@ impl VisitMut for File {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `c && ([a, b] = [b, a])`: a statement of a function of its own.
+        if let ast::Expr::Assign(a) = e {
+            if a.op == ast::AssignOp::Assign && matches!(a.left, ast::AssignTarget::Pat(_)) && !suspends(&a.right) {
+                let (span, t) = (a.span, self.temp());
+                let value = std::mem::replace(&mut a.right, Box::new(ident(&t, span)));
+                let stmts = vec![
+                    var(ast::VarDeclKind::Const, ast::Ident::new_no_ctxt(t.as_str().into(), span), None, Some(*value)),
+                    stmt(ast::Expr::Assign(a.clone())),
+                    ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ident(&t, span))) }),
+                ];
+                let body = Box::new(ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts, ..Default::default() }));
+                let f = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() })) });
+                *e = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), ..Default::default() });
+            }
+        }
         // `console.table?.(rows)`
         if let ast::Expr::OptChain(o) = e {
             if let ast::OptChainBase::Call(c) = &*o.base {
@@ -1660,6 +1742,8 @@ pub(super) struct Program {
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
     /// The enums that are used as objects.
     enum_objects: HashSet<String>,
+    /// The top-level constants that are text, whose names nothing else has.
+    texts: HashMap<String, ast::Str>,
     /// The class whose static members are being visited.
     this: Option<String>,
     /// How many patterns there are.
@@ -1676,6 +1760,13 @@ impl Program {
     /// The variable for `Kid.x`, where `x` is a static field of a class that
     /// `Kid` extends.
     fn inherited(&self, class: &str, member: &str) -> Option<String> {
+        self.above(class, member).filter(|n| self.static_vars.contains(n))
+    }
+
+    /// The variable or function for `Kid.x`, where `x` is a static member of
+    /// a class that `Kid` extends. Methods with a `this` have been copied to
+    /// `Kid` (`static_this.rs`).
+    fn above(&self, class: &str, member: &str) -> Option<String> {
         let own = |c: &str| self.statics.get(c).is_some_and(|s| s.contains(member));
         let mut at = class;
         for _ in 0..self.parents.len() {
@@ -1684,7 +1775,7 @@ impl Program {
             }
             at = self.parents.get(at)?;
         }
-        Some(static_name(at, member)).filter(|n| at != class && own(at) && self.static_vars.contains(n))
+        Some(static_name(at, member)).filter(|_| at != class && own(at))
     }
 
     /// `Kid.count = 1` gives `Kid` a variable of its own.
@@ -1700,7 +1791,42 @@ impl Program {
         }
     }
 
+    /// The constants of `texts`.
+    fn find_texts(&mut self, m: &ast::Module) {
+        #[derive(Default)]
+        struct Names(HashMap<String, usize>);
+        impl Visit for Names {
+            fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+                *self.0.entry(b.id.sym.to_string()).or_default() += 1;
+            }
+        }
+        for item in &m.body {
+            let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = item else { continue };
+            for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+                let value = match d.init.as_deref().map(super::strip) {
+                    Some(ast::Expr::TsConstAssertion(a)) => Some(super::strip(&a.expr)),
+                    e => e,
+                };
+                let text = match value {
+                    Some(ast::Expr::Lit(ast::Lit::Str(s))) => Some(s.clone()).filter(|s| !s.value.is_empty()),
+                    // `export default key`
+                    Some(ast::Expr::Ident(i)) => self.texts.get(&*i.sym).cloned(),
+                    _ => None,
+                };
+                if let (ast::Pat::Ident(n), Some(s)) = (&d.name, text) {
+                    self.texts.insert(n.id.sym.to_string(), s);
+                }
+            }
+        }
+        if !self.texts.is_empty() {
+            let mut names = Names::default();
+            m.visit_with(&mut names);
+            self.texts.retain(|n, _| names.0.get(n) == Some(&1));
+        }
+    }
+
     pub(super) fn run(&mut self, m: &mut ast::Module) {
+        self.find_texts(m);
         for item in &m.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item else { continue };
             match d {
@@ -1889,7 +2015,8 @@ impl Program {
             _ => return None,
         };
         let ast::MemberProp::Ident(p) = &m.prop else { return None };
-        Some(static_name(class, &p.sym)).filter(|n| self.accessors.contains(n))
+        let own = static_name(class, &p.sym);
+        if self.accessors.contains(&own) { Some(own) } else { self.above(class, &p.sym).filter(|n| self.accessors.contains(n)) }
     }
 
     /// `C.x = v`, `C.x += v` and `C.x++`, where `x` is a static accessor.
@@ -2085,6 +2212,34 @@ impl Program {
 }
 
 impl VisitMut for Program {
+    /// `{ [E.A]: 1 }`
+    fn visit_mut_prop_name(&mut self, k: &mut ast::PropName) {
+        k.visit_mut_children_with(self);
+        if let ast::PropName::Computed(c) = k {
+            match super::strip(&c.expr) {
+                // `const key = "a"; ... { [key]: 1 }`, also of another file.
+                ast::Expr::Ident(i) if self.texts.contains_key(&*i.sym) => *k = ast::PropName::Str(self.texts[&*i.sym].clone()),
+                ast::Expr::Lit(ast::Lit::Str(s)) if !s.value.is_empty() => *k = ast::PropName::Str(s.clone()),
+                ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value.fract() == 0.0 => *k = ast::PropName::Num(n.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// `[E.A]: number` in a type.
+    fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
+        p.visit_mut_children_with(self);
+        if let (true, ast::Expr::Lit(l)) = (p.computed, &*p.key) {
+            let name = match l {
+                ast::Lit::Str(s) => s.value.to_string_lossy().into_owned(),
+                ast::Lit::Num(n) => n.value.to_string(),
+                _ => return,
+            };
+            *p.key = ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), p.key.span()));
+            p.computed = false;
+        }
+    }
+
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
         match self.member_type(t) {
             Some(value) => *t = value,
@@ -2161,7 +2316,7 @@ impl VisitMut for Program {
                             *e = ident(&static_name(&class, &p.sym), m.span);
                             return;
                         }
-                        if let Some(n) = self.inherited(&class, &p.sym) {
+                        if let Some(n) = self.above(&class, &p.sym).filter(|n| !self.accessors.contains(n)) {
                             *e = ident(&n, m.span);
                             return;
                         }

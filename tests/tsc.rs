@@ -573,6 +573,7 @@ fn bigint_matches_node() {
     run_file("bigint", "ts");
     run_file("bigint-types", "ts");
     run_file("bigint-random", "ts");
+    run_file("bigint-sizes", "ts");
 }
 
 #[test]
@@ -606,6 +607,11 @@ fn js_programs_2_match_node() {
 }
 
 #[test]
+fn class_values_beside_javascript_match_node() {
+    run_file("class-values-js", "ts");
+}
+
+#[test]
 fn js_props_match_node() {
     run_file("js-props", "js");
 }
@@ -631,6 +637,11 @@ fn js_tags_match_node() {
 }
 
 #[test]
+fn js_made_classes_match_node() {
+    run_file("js-made-classes", "js");
+}
+
+#[test]
 fn js_reflect_matches_node() {
     run_file("js-reflect", "js");
     run_file("js-created", "js");
@@ -639,6 +650,12 @@ fn js_reflect_matches_node() {
 #[test]
 fn js_primitives_match_node() {
     run_file("js-primitives", "js");
+}
+
+/// Forms that the JavaScript of published packages has.
+#[test]
+fn js_packages_match_node() {
+    run_file("js-packages", "js");
 }
 
 /// Classes as values.
@@ -663,6 +680,57 @@ fn js_later_functions_match_node() {
 #[test]
 fn import_names_match_node() {
     run("import-names");
+}
+
+/// The functions of `node:fs` that take a callback.
+#[test]
+fn file_callbacks_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/callbacks.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+/// Folders of `node:fs` with their entries and the folders below.
+#[test]
+fn folders_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/dirs.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-dirs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+/// A statement that does not compile ends the program where it is reached,
+/// past every `catch` and `finally`; the rest of the program runs.
+#[test]
+fn a_lenient_program_ends_where_it_cannot_go_on() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/lenient.js");
+    let source = std::fs::read_to_string(&file).unwrap();
+    let load = |path: &Path| std::fs::read_to_string(path).ok();
+    let name = file.to_str().unwrap();
+    let strict = greent_tsc::compile_with(name, &source, &load).unwrap_err();
+    assert!(strict.contains("lenient.js:4:"), "{strict}");
+    let (wasm, stops) = greent_tsc::compile_leniently(name, &source, &load).unwrap();
+    assert_eq!(stops, [strict]);
+    let path = std::env::temp_dir().join(format!("greent-tsc-lenient-{}.wasm", std::process::id()));
+    std::fs::write(&path, wasm).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg(&path).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&[]), (Some(0), "before\nfinally\nafter\n".into(), String::new()));
+    let (code, out, error) = run(&["x"]);
+    assert_eq!((code, out.as_str()), (Some(1), "before\n"));
+    assert!(error.starts_with("greent-tsc cannot compile this yet: ") && error.contains("lenient.js:4:"), "{error}");
+    let _ = std::fs::remove_file(&path);
 }
 
 /// `node:fs`, `node:path` and `process`.
@@ -1102,6 +1170,12 @@ fn js_cycles_matches_node() {
 #[test]
 fn js_with_ts_matches_node() {
     run_file("js-with-ts", "js");
+}
+
+/// Enums as the keys of objects and types.
+#[test]
+fn enum_keys_match_node() {
+    run("enum-keys");
 }
 
 /// Enums that TypeScript has compiled to JavaScript, used from TypeScript.
@@ -1716,6 +1790,85 @@ fn js_forms_3_match_node() {
     run_file("js-forms-3", "js");
 }
 
+/// Values on prototypes that instances store over, comparisons of methods,
+/// constructors that make other objects, and what compilers to JavaScript
+/// write.
+#[test]
+fn js_forms_4_match_node() {
+    run_file("js-forms-4", "js");
+}
+
+/// The same, with `constructor` as a value, properties of functions, and
+/// methods of iterators.
+#[test]
+fn js_forms_5_match_node() {
+    run_file("js-forms-5", "js");
+    run_file("js-forms-6", "js");
+}
+
+/// Iterators of the program's own, wrapper objects, `apply` without a list,
+/// objects with getters that grow, collections made from any value, `in` for
+/// methods, and numbers from what the language's functions are given.
+#[test]
+fn js_forms_7_match_node() {
+    run_file("js-forms-7", "js");
+}
+
+#[test]
+fn js_forms_8_match_node() {
+    run_file("js-forms-8", "js");
+}
+
+/// Names used before their declarations, parameters of generators, `||=` of
+/// accessors, prototypes filled by functions, and `constructor` in patterns.
+#[test]
+fn js_forms_9_match_node() {
+    run_file("js-forms-9", "js");
+}
+
+#[test]
+fn js_forms_10_match_node() {
+    run_file("js-forms-10", "js");
+}
+
+#[test]
+fn js_forms_11_match_node() {
+    run_file("js-forms-11", "js");
+}
+
+#[test]
+fn js_forms_12_match_node() {
+    run_file("js-forms-12", "js");
+}
+
+#[test]
+fn js_forms_13_match_node() {
+    run_file("js-forms-13", "js");
+}
+
+#[test]
+fn js_forms_14_match_node() {
+    run_file("js-forms-14", "js");
+}
+
+/// Objects that are frozen, variables that are read before they are there, and
+/// `for...in` over what a prototype has.
+#[test]
+fn js_forms_15_match_node() {
+    run_file("js-forms-15", "js");
+}
+
+/// Small programs with `node:` modules, streams and async functions.
+#[test]
+fn js_modules_2_match_node() {
+    run_file("js-modules-2", "mjs");
+    run_file("js-modules-3", "mjs");
+    run_file("js-modules-4", "mjs");
+    run_file("js-modules-5", "mjs");
+    run_file("js-modules-6", "mjs");
+    run_file("js-modules-7", "mjs");
+}
+
 /// Threads that use the same objects as keys for the first time at once, and
 /// `Symbol.for` on several threads.
 #[test]
@@ -2099,7 +2252,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=109 {
+    for i in 1..=112 {
         run(&format!("threads-program-{i}"));
     }
 }
@@ -2117,7 +2270,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=378 {
+    for i in 1..=390 {
         run(&format!("ts-flow-{i}"));
     }
 }

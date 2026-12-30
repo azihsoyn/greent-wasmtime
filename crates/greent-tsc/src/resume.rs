@@ -185,6 +185,10 @@ pub(super) struct Rewrite {
     names: usize,
     /// How many functions are around what is visited.
     depth: usize,
+    javascript: bool,
+    /// The variables for what a `yield*` of an async generator gives, and
+    /// for what is sent on to it.
+    through: Option<(String, String)>,
     pub(super) error: Option<(Span, String)>,
 }
 
@@ -218,6 +222,10 @@ fn type_args(ret: Option<&ast::TsType>, names: &[&str]) -> Vec<Box<ast::TsType>>
 }
 
 impl Rewrite {
+    pub(super) fn for_javascript() -> Self {
+        Rewrite { javascript: true, ..Default::default() }
+    }
+
     fn name(&mut self, of: &str, span: Span) -> String {
         self.names += 1;
         format!("{of}{}_{}", span.lo.0, self.names)
@@ -276,6 +284,7 @@ impl Rewrite {
     /// and `return()` of the iterator if it is left early.
     fn for_await(&mut self, f: ast::ForOfStmt) -> Vec<ast::Stmt> {
         let span = f.span;
+        let through = self.through.take();
         let (i, r, ended) = (self.name("%i", span), self.name("%r", span), self.name("%e", span));
         let wait = |e| ast::Expr::Await(ast::AwaitExpr { span, arg: Box::new(e) });
         let set = |value| {
@@ -288,9 +297,15 @@ impl Rewrite {
         };
         v.decls.truncate(1);
         v.decls[0].init = Some(Box::new(member(ident(&r, span), "value", span)));
-        let leave = Box::new(block(vec![set(true), ast::Stmt::Break(ast::BreakStmt { span, label: None })], span));
+        let store = |to: &str, value: ast::Expr| {
+            let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(to.into(), span).into()));
+            effect(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(value) }))
+        };
+        let result = through.as_ref().map(|(last, _)| store(last, member(ident(&r, span), "value", span)));
+        let sent = through.iter().filter(|_| self.javascript).map(|(_, sent)| ident(sent, span)).collect();
+        let leave = Box::new(block(result.into_iter().chain([set(true), ast::Stmt::Break(ast::BreakStmt { span, label: None })]).collect(), span));
         let pass = vec![
-            declare(ast::VarDeclKind::Const, &r, None, Some(wait(method(&i, "next", Vec::new(), span))), span),
+            declare(ast::VarDeclKind::Const, &r, None, Some(wait(method(&i, "next", sent, span))), span),
             ast::Stmt::If(ast::IfStmt { span, test: Box::new(member(ident(&r, span), "done", span)), cons: leave, alt: None }),
             set(false),
             ast::Stmt::Decl(ast::Decl::Var(v)),
@@ -312,7 +327,11 @@ impl Rewrite {
     }
 
     /// The new body of a generator that gives a `ret`.
-    fn generator(&mut self, stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, waits: bool, span: Span) -> Vec<ast::Stmt> {
+    fn generator(&mut self, mut stmts: Vec<ast::Stmt>, ret: Option<&ast::TsType>, waits: bool, span: Span) -> Vec<ast::Stmt> {
+        // The call itself fills in and takes apart what it was given.
+        let begins = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *BEGINS));
+        let mut before: Vec<_> = stmts.iter().position(begins).map(|at| stmts.drain(..=at).collect()).unwrap_or_default();
+        before.pop();
         let me = self.name("%g", span);
         let item = self.name(GUESS, span);
         let names: &[&str] = if waits {
@@ -330,9 +349,14 @@ impl Rewrite {
         let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits, direct: false };
         body.stmts(stmts, &mut out);
         out.push(body.done(span));
-        started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span)
+        before.extend(started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span));
+        before
     }
 }
+
+/// The statement before the body of a generator, after those that are about
+/// its parameters.
+pub(super) const BEGINS: &str = "%begins";
 
 /// `new class<types>()`, or a call of the function `class`.
 fn made(class: &str, types: Vec<Box<ast::TsType>>, span: Span) -> ast::Expr {
@@ -669,10 +693,22 @@ impl Body<'_> {
                 let x = self.pass.name("%d", span);
                 let each = E::Yield(ast::YieldExpr { span, arg: Some(Box::new(ident(&x, span))), delegate: false });
                 let ast::Stmt::Decl(ast::Decl::Var(left)) = declare(ast::VarDeclKind::Const, &x, None, None, span) else { unreachable!() };
+                let (last, sent) = (self.pass.name("%l", span), self.pass.name("%s", span));
+                let any = || Some(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                for name in [&last, &sent] {
+                    out.push(declare(ast::VarDeclKind::Let, name, any(), Some(ident("undefined", span)), span));
+                }
+                let each = if self.pass.javascript {
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ast::Ident::new_no_ctxt(sent.as_str().into(), span).into()));
+                    E::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(each) })
+                } else {
+                    call(ident("__notSent", span), vec![each], span)
+                };
                 let (right, body) = (y.arg.expect("`yield*` has a value"), Box::new(block(vec![effect(each)], span)));
+                self.pass.through = Some((last.clone(), sent));
                 let all = self.pass.for_await(ast::ForOfStmt { span, is_await: true, left: ast::ForHead::VarDecl(left), right, body });
                 self.stmts(all, out);
-                ident("undefined", span)
+                ident(&last, span)
             }
             E::Yield(y) if y.delegate => {
                 let from = self.take(*y.arg.expect("`yield*` has a value"), out);
@@ -1149,8 +1185,12 @@ impl<'a> Compiler<'a> {
         if matches!(ty, Ty::Obj(k) if matches!(&self.classes[k].generic, Some((g, _)) if g == "Generator")) {
             return self.accessor(func, c.span, ty, "__delegated", Vec::new());
         }
-        func.emit("drop\nglobal.get $undef");
-        Ok(self.unknown())
+        let unknown = self.unknown();
+        if matches!(ty, Ty::Arr(_) | Ty::Str) {
+            func.emit("drop\nglobal.get $undef");
+            return Ok(unknown);
+        }
+        self.library_call(func, c.span, "__endOf", ty, Vec::new(), None)
     }
 
     /// `__passed(me.__sent(), me, x)` after a `yield` of `yield* x`: a
@@ -1159,8 +1199,19 @@ impl<'a> Compiler<'a> {
         let [sent, me, from] = &c.args[..] else { unreachable!("made by `Body::take`") };
         let ty = self.type_aside(func, &from.expr)?;
         if !matches!(ty, Ty::Obj(k) if matches!(&self.classes[k].generic, Some((g, _)) if g == "Generator")) {
-            let ty = self.expr(func, &sent.expr)?;
-            if ty != Ty::Void {
+            let e = if matches!(ty, Ty::Arr(_) | Ty::Str) {
+                (*sent.expr).clone()
+            } else {
+                if matches!(ty, Ty::Obj(k) if self.classes[k].methods.get("next").is_some_and(|m| !m.0.params.is_empty())) {
+                    return self.err(c.span, "`yield*` of an iterator whose `next` takes a value is not supported yet");
+                }
+                let of = |name: &str| member((*me.expr).clone(), name, c.span);
+                let test = Box::new(call(ident("__passOn", c.span), vec![(*from.expr).clone(), of("how"), of("error"), of("input")], c.span));
+                let cons = Box::new(call(of("__passedOn"), Vec::new(), c.span));
+                let alt = Box::new(call(ident("__sendOn", c.span), vec![(*sent.expr).clone()], c.span));
+                ast::Expr::Cond(ast::CondExpr { span: c.span, test, cons, alt })
+            };
+            if self.expr(func, &e)? != Ty::Void {
                 func.emit("drop");
             }
             return Ok(Ty::Void);

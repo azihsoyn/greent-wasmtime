@@ -143,7 +143,7 @@ impl VisitMut for Functions {
 }
 
 /// Whether a file starts with "use strict".
-fn strict(m: &ast::Module) -> bool {
+pub(super) fn strict(m: &ast::Module) -> bool {
     m.body.iter().map_while(|i| match i {
         ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) => match &*e.expr {
             ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy() == "use strict"),

@@ -1,0 +1,1 @@
+const B = Buffer; console.log(typeof B, B.name, B.from("x").length, B.isBuffer(B.alloc(1))); const r = { Buffer }; console.log(r.Buffer.from("zz"), new r.Buffer(2)); console.log(Buffer.from("a") instanceof r.Buffer, new Uint8Array(1) instanceof r.Buffer);

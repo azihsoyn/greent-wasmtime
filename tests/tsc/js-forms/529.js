@@ -1,0 +1,1 @@
+(function () { function C() { r.call(this); function r() { this.c = copy(5); } } function S() { C.call(this); } S.prototype = Object.create(C.prototype); function D() { C.call(this); } if (typeof ZZ === "undefined") { D.prototype = Object.create(C.prototype); } function copy(x) { return x; } console.log(new S().c, new D().c); })();

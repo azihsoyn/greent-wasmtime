@@ -1,0 +1,1 @@
+function T(x) { this.x = x; } function make(x) { var t = new T(x); return t; } var p = make.prototype = T.prototype; p.get = function () { return this.x; }; p.copy = function () { return new T(this.x + 1); }; console.log(make(3).get(), make(3).copy().get(), make(1) instanceof make);

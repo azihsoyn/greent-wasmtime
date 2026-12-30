@@ -43,6 +43,14 @@ fn set_at_once(class: &ast::Class, name: &str) -> bool {
 }
 
 impl<'a> Compiler<'a> {
+    /// Whether class `c` of the language has instances whose other properties
+    /// the library keeps apart: `__opaque` there.
+    pub(super) fn is_opaque(&self, c: usize) -> bool {
+        let class = &self.classes[c];
+        let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp")
+    }
+
     pub(super) fn wt(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Bool => "i32".into(),
@@ -262,6 +270,10 @@ impl<'a> Compiler<'a> {
                                     let all = self.members(u).into_iter().filter_map(|t| if let Ty::Fn(f) = t { Some(self.sig_of(f).ret) } else { None });
                                     Ok(self.union_of(all.collect()))
                                 }
+                                // `ReturnType<any>`
+                                t if !self.in_javascript && self.is_unknown(t) => Ok(t),
+                                // `ReturnType<F[0]>` of an empty list
+                                t if self.erases() && t.nullish() => Ok(self.unknown()),
                                 t => self.err(r.span, format!("{} is not a function", self.tn(t))),
                             },
                         },
@@ -347,11 +359,20 @@ impl<'a> Compiler<'a> {
                 self.used_early.borrow_mut().insert(x.sym.to_string());
                 self.err(*span, format!("the type of `{}` is not known here", x.sym))
             }
+            // Of a function of JavaScript.
+            ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None, .. })
+                if self.decls.get(&*x.sym).or_else(|| self.generics.get(&*x.sym)).is_some_and(|f| self.javascript.iter().any(|j| j.contains(super::modules::original(f.span)))) =>
+            {
+                Ok(self.unknown())
+            }
             // `typeof identity` of a generic function, in the last way to
             // compile a program: one of values of any type.
             ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None }) if self.erases() && self.generics.contains_key(&*x.sym) => {
                 let f = self.generics[&*x.sym];
-                let written = f.return_type.as_ref().and_then(|ret| super::desugar::fn_type(f.params.iter().map(|p| &p.pat), &ret.type_ann, *span));
+                // What it gives, where that is not written, can be anything.
+                let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span: *span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+                let ret = f.return_type.as_ref().map_or(&any, |t| &*t.type_ann);
+                let written = super::desugar::fn_type(f.params.iter().map(|p| &p.pat), ret, *span);
                 let Some(t) = written else { return self.err(*span, unsupported) };
                 let env = Self::type_param_names(&f.type_params).into_iter().map(|n| (n, self.unknown())).collect();
                 self.with_types(env, Default::default(), || self.ty(&t))
@@ -510,7 +531,7 @@ impl<'a> Compiler<'a> {
                     }
                     // `readonly kind = "a"` for the parent's `kind: string`:
                     // the same field, which gets another value.
-                    let old = self.classes[id].parent.and_then(|k| self.classes[k].fields.iter().find(|(f, _)| *f == *key.sym)).map(|f| f.1);
+                    let old = self.classes[id].parent.and_then(|k| self.named(k).find(|(f, _)| *f == *key.sym)).map(|f| f.1);
                     // An earlier compile has not found the type of that one yet.
                     if old == Some(Ty::Undef) && p.value.is_some() && !self.in_javascript {
                         continue;
@@ -655,10 +676,8 @@ impl<'a> Compiler<'a> {
                             continue;
                         }
                         if (old.params != sig.params || old.ret != sig.ret) && !self.stands_for(&sig, old) {
-                            return self.err(
-                                m.span,
-                                format!("`{name}` overrides a method with another signature"),
-                            );
+                            let (old, new) = (self.tn(self.fn_type(old.clone())), self.tn(self.fn_type(sig.clone())));
+                            return self.err(m.span, format!("`{name}` overrides a method with another signature: {new} for {old}"));
                         }
                     }
                     methods.insert(name, (sig, id));
@@ -1243,9 +1262,42 @@ impl<'a> Compiler<'a> {
         Some(ast::Expr::Arrow(ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(new))), ..Default::default() }))
     }
 
+    /// `return undefined as T;`, where a `T` cannot be `undefined`; false for
+    /// anything else.
+    fn missing_as(&mut self, func: &mut Func, a: &ast::TsAsExpr, want: Ty) -> R<bool> {
+        let nothing = matches!(super::desugar::uncast(&a.expr), ast::Expr::Ident(i) if &*i.sym == "undefined") && func.binding("undefined").is_none();
+        if !nothing || self.in_javascript || func.name.starts_with("__") || self.takes_undefined(want) || self.ty(&a.type_ann)? != want {
+            return Ok(false);
+        }
+        if want == Ty::Str && !self.lose_strings(func) {
+            return Ok(false);
+        }
+        func.emit(if want == Ty::Str { "ref.null none" } else { "global.get $undef" });
+        if matches!(want, Ty::Union(_)) {
+            self.spec.lost_unions = true;
+        } else if want != Ty::Str {
+            // Such a value cannot be `undefined`: it traps, as other casts to
+            // what a value is not.
+            self.take(func, want);
+        }
+        Ok(true)
+    }
+
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        // `(x%ready || __early("x"), x)`
+        if let ast::Expr::Paren(p) = e {
+            if let (Some(name), Some(x)) = (super::tdz::name(p), super::tdz::asked(p)) {
+                if self.asked.as_deref() != Some(name) {
+                    self.effect(func, &super::tdz::question(name, p.span))?;
+                }
+                let before = self.asked.replace(name.to_string());
+                let r = self.expr_hint(func, x, hint);
+                self.asked = before;
+                return r;
+            }
+        }
         if let (Some(want), ast::Expr::Array(_) | ast::Expr::Object(_), false) = (hint, super::strip(e), self.empties.is_empty()) {
             let at = swc_common::Spanned::span(super::strip(e)).lo.0;
             if let Some(ty) = self.empties.get(&at).filter(|_| self.is_unknown(want)).cloned() {
@@ -1270,6 +1322,11 @@ impl<'a> Compiler<'a> {
                 let params = names.into_iter().map(|n| ast::Pat::Ident(n.into())).collect();
                 let arrow = ast::ArrowExpr { span, params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(call))), ..Default::default() };
                 return self.expr_hint(func, &ast::Expr::Arrow(arrow), hint);
+            }
+        }
+        if let (Some(want @ (Ty::Str | Ty::Union(_) | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Bool)), ast::Expr::TsAs(a)) = (hint, super::strip(e)) {
+            if self.missing_as(func, a, want)? {
+                return Ok(want);
             }
         }
         if let Some(ty) = self.reads_fields(func, e, hint)? {
@@ -1574,7 +1631,7 @@ impl<'a> Compiler<'a> {
                 h => vec![h],
             };
             let of = |t: &Ty| match t {
-                Ty::Obj(c) if self.classes[*c].object.is_some() => matches!(&self.classes[*c].fields[..], [(n, Ty::Fn(_))] if n == "call").then_some(*t),
+                Ty::Obj(c) if self.classes[*c].object.is_some() => matches!(self.named(*c).collect::<Vec<_>>()[..], [(n, Ty::Fn(_))] if n == "call").then_some(*t),
                 _ => None,
             };
             if let (Some(want), false) = (members.iter().find_map(of), members.iter().any(|t| matches!(t, Ty::Fn(_)))) {
@@ -1717,7 +1774,7 @@ impl<'a> Compiler<'a> {
             // `[a, { x: 2, y: 3 }]` for an `a` that is an `{ x: number }`.
             let more = match elem {
                 Ty::Obj(c) if free && super::strip(&el.expr).is_object() => match self.type_aside(func, &el.expr) {
-                    Ok(Ty::Obj(d)) => d != c && self.classes[d].fields.iter().any(|f| self.field(c, &f.0).is_none()),
+                    Ok(Ty::Obj(d)) => d != c && self.named(d).any(|f| self.field(c, &f.0).is_none()),
                     _ => false,
                 },
                 _ => false,
@@ -1868,7 +1925,7 @@ impl<'a> Compiler<'a> {
     /// The type of an array literal by its elements.
     /// The type of the elements of tuple `id` together.
     pub(super) fn tuple_elem(&self, id: usize) -> Option<Ty> {
-        self.classes[id].fields.iter().map(|f| f.1).reduce(|a, b| self.joined(a, b))
+        self.named(id).map(|f| f.1).reduce(|a, b| self.joined(a, b))
     }
 
     /// The elements of the tuple in the variable `name`, as an array.
@@ -1936,7 +1993,7 @@ impl<'a> Compiler<'a> {
     /// The arguments that a function with `n` parameters takes: JavaScript
     /// leaves out the others, once they are computed.
     pub(super) fn fitting<'e>(&mut self, func: &mut Func, args: &'e [ast::ExprOrSpread], n: usize) -> R<std::borrow::Cow<'e, [ast::ExprOrSpread]>> {
-        if !self.loose_arrays(func) || args.len() <= n || args.iter().any(|a| a.spread.is_some()) {
+        if !self.loose_arrays(func) || args.len() <= n || args[..n].iter().any(|a| a.spread.is_some()) {
             return Ok(args.into());
         }
         for a in &args[n..] {
@@ -1974,7 +2031,7 @@ impl<'a> Compiler<'a> {
                 (e, Some(_)) => match if let Some((_, one)) = self.or_none(func, e)? { one } else { self.aside(func, e)?.0 } {
                     Ty::Arr(k) => self.elem(k),
                     Ty::Str => Ty::Str,
-                    Ty::Obj(c) if self.is_tuple(c) && !self.classes[c].fields.is_empty() => self.tuple_elem(c).expect("it has elements"),
+                    Ty::Obj(c) if self.is_tuple(c) && self.named(c).next().is_some() => self.tuple_elem(c).expect("it has elements"),
                     t if self.iterated(t).is_some() => self.iterated(t).expect("just checked"),
                     t if self.is_unknown(t) => t,
                     t if self.any_item(t).is_some() => self.any_item(t).expect("just checked"),
@@ -2064,7 +2121,7 @@ impl<'a> Compiler<'a> {
         // `new Map(x)` and `new Set(x)` take anything that can be iterated.
         let spread;
         let mut n = n;
-        if let ("Map" | "Set", Some([a])) = (&*c.sym, n.args.as_deref()) {
+        if let ("Map" | "Set" | "WeakMap" | "WeakSet", Some([a])) = (&*c.sym, n.args.as_deref()) {
             if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
                 let mut from = a.expr.clone();
                 let mut all_of = self.or_none(func, &a.expr)?.is_some();
@@ -2090,6 +2147,15 @@ impl<'a> Compiler<'a> {
                     let callee = ast::Callee::Expr(Box::new(super::records::ident("__pairsOf", a.span())));
                     let pairs = ast::Expr::Call(ast::CallExpr { span: a.span(), callee, args: vec![super::records::arg((*from).clone())], ..Default::default() });
                     spread = ast::NewExpr { args: Some(vec![super::records::arg(pairs)]), ..n.clone() };
+                    n = &spread;
+                } else if !all_of && self.in_javascript && { let t = self.type_aside(func, &a.expr)?; self.is_unknown(t) } {
+                    let items = ast::Expr::Call(ast::CallExpr {
+                        span: a.span(),
+                        callee: ast::Callee::Expr(Box::new(super::records::ident("__itemsFor", a.span()))),
+                        args: vec![super::records::arg((*from).clone())],
+                        ..Default::default()
+                    });
+                    spread = ast::NewExpr { args: Some(vec![super::records::arg(items)]), ..n.clone() };
                     n = &spread;
                 } else if all_of || self.wider_items(func, n, c, &a.expr, hint) {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };
@@ -2213,6 +2279,13 @@ impl<'a> Compiler<'a> {
     /// that is taken as an `A`.
     fn cast_member(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<Ty>> {
         let (ast::Expr::TsAs(a), ast::MemberProp::Ident(p), false) = (super::strip(&m.obj), &m.prop, self.in_javascript || func.name.starts_with("__")) else { return Ok(None) };
+        // `(values as ArrayLike<any>).length` of a `bigint[]`, or of a string:
+        // reading the length makes no other list of it.
+        if &*p.sym == "length" && matches!(self.ty(&a.type_ann)?, Ty::Arr(_)) {
+            if matches!(self.type_aside(func, &a.expr), Ok(Ty::Arr(_) | Ty::Str)) {
+                return self.member(func, &ast::MemberExpr { obj: a.expr.clone(), ..m.clone() }).map(Some);
+            }
+        }
         if !a.type_ann.is_ts_type_lit() {
             return Ok(None);
         }
@@ -2266,7 +2339,7 @@ impl<'a> Compiler<'a> {
             if matches!(&*p.sym, "name" | "length") && self.generics.contains_key(&*f.sym) && !self.globals.contains_key(&*f.sym) {
                 if &*p.sym == "length" {
                     let own = self.own.get(&*f.sym).map_or(&*f.sym, |n| n);
-                    let n = self.fn_lengths.get(own).or_else(|| self.fn_lengths.get(&*f.sym)).map_or(0, |n| n & 0xffff);
+                    let n = self.fn_lengths.get(&*f.sym).or_else(|| self.fn_lengths.get(own)).map_or(0, |n| n & 0xffff);
                     return Ok(Self::number(func, n as f64));
                 }
                 let name = self.own.get(&*f.sym).cloned().unwrap_or(f.sym.to_string());
@@ -2399,7 +2472,7 @@ impl<'a> Compiler<'a> {
                 return Ok(Self::number(func, self.classes[c].fields.len() as f64));
             }
             if self.loose_arrays(func) && self.classes[c].methods.contains_key(&name) {
-                let ty = self.method_value(func, m.span, c, &name)?;
+                let ty = self.method_object(func, m.span, c, &name)?;
                 let unknown = self.unknown();
                 self.coerce(func, m.span, unknown, ty)?;
                 return Ok(unknown);
@@ -2411,9 +2484,21 @@ impl<'a> Compiler<'a> {
             if self.iterator_end(c, m).is_some() {
                 return self.accessor(func, m.span, obj, "__ends", Vec::new());
             }
+            // `x.m`, where `x` is of a class of the language and a class of the
+            // program has such a method.
+            if self.in_javascript && name.ends_with(super::own_methods::OWN) {
+                func.emit("drop\nglobal.get $undef");
+                return Ok(Ty::Undef);
+            }
+            // What the program gave a promise, a map, …
+            if self.loose_arrays(func) && self.is_opaque(c) {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                return self.any_member(func, m.span, &m.prop, unknown);
+            }
             // What a type parameter stands for may lack an optional field of
             // the type that the parameter extends.
-            if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) && !self.in_javascript && (!self.env().is_empty() || self.classes[c].fields.is_empty()) && !self.is_tuple(c) {
+            if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) && !self.in_javascript && (!self.env().is_empty() || self.named(c).next().is_none()) && !self.is_tuple(c) {
                 func.emit("drop\nglobal.get $undef");
                 return Ok(Ty::Undef);
             }
@@ -2764,6 +2849,12 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Whether field `name` is the setter of an object literal that has no
+    /// getter with it.
+    pub(super) fn only_sets(&self, c: usize, name: &str) -> bool {
+        name.strip_prefix("set.").is_some_and(|n| self.classes[c].object.is_some() && self.field(c, &format!("get.{n}")).is_none())
+    }
+
     pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
         self.classes[c].methods.contains_key(name) || self.field(c, name).is_some()
     }
@@ -2883,7 +2974,8 @@ local.set $x
     /// Whether something of type `ty` can be one of several functions, or
     /// something else in JavaScript.
     pub(super) fn either_fn(&self, func: &Func, ty: Ty) -> bool {
-        self.loose_arrays(func) && matches!(ty, Ty::Union(_)) || self.given_by_any(func, ty).is_some()
+        let none = matches!(ty, Ty::Union(_) | Ty::Num | Ty::Int | Ty::Opt | Ty::Bool | Ty::Str | Ty::Lit(_) | Ty::Arr(_) | Ty::Null | Ty::Undef) || matches!(ty, Ty::Obj(_)) && self.call_type(ty).is_none();
+        self.loose_arrays(func) && none || self.given_by_any(func, ty).is_some()
     }
 
     /// What one of the functions of the union `ty` gives, in TypeScript.
@@ -2892,7 +2984,7 @@ local.set $x
         if self.in_javascript || func.name.starts_with("__") {
             return None;
         }
-        let one = |t: Ty| if let Ty::Fn(f) = t { Some(self.sig_of(f).ret) } else { None };
+        let one = |t: Ty| if let Some(Ty::Fn(f)) = self.call_type(t).or(Some(t)) { Some(self.sig_of(f).ret) } else { None };
         let all: Vec<Ty> = self.members(u).into_iter().map(one).collect::<Option<_>>()?;
         Some(if all.contains(&Ty::Void) { Ty::Void } else { all.into_iter().reduce(|a, b| self.joined(a, b))? })
     }
@@ -2925,6 +3017,15 @@ local.set $x
     ) -> R<Ty> {
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
+            let any = self.takes_this() && !super::untyped::plain(&m.obj) && !matches!(&*m.obj, ast::Expr::SuperProp(_) | ast::Expr::This(_));
+            if any && self.type_aside(func, &m.obj).is_ok_and(|t| self.is_unknown(t)) {
+                // `f()[k](x)`: the object is also the `this`.
+                let of = self.expr(func, &m.obj)?;
+                return self.with_value(func, c.span, of, |me, func, x| {
+                    let m = ast::MemberExpr { obj: Box::new(x), ..m.clone() };
+                    me.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(m))), ..c.clone() })
+                });
+            }
             if self.takes_this() && super::untyped::plain(&m.obj) {
                 func.receiver = super::opt::receiver(&m.obj);
                 let ty = self.expr(func, &m.obj)?;
@@ -3070,7 +3171,7 @@ local.set $x
             return self.primitive_method(func, c, p, obj);
         }
         // `untyped.rs` leaves these if the program has methods of that name.
-        let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply");
+        let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply" | "bind");
         if self.is_unknown(obj) || ((matches!(obj, Ty::Union(_)) || calls || obj.nullish()) && self.loose_arrays(func)) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
@@ -3243,6 +3344,14 @@ local.set $x
                 let p = if of == "iter" && name == "reduce" && c.args.len() == 1 { &one } else { p };
                 return self.library_method(func, c, p, of, obj);
             }
+            // `promise.off()`, for what the program gave one.
+            if self.loose_arrays(func) && self.is_opaque(cid) {
+                func.code.truncate(start);
+                let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { obj, ..m.clone() })));
+                return self.call(func, &ast::CallExpr { callee, ..c.clone() });
+            }
             return self.err(
                 p.span,
                 format!("`{}` has no method `{}`", self.classes[cid].shown, p.sym),
@@ -3282,7 +3391,7 @@ local.set $x
             let (want, wants) = self.overload(func, c, &name, &all, Some(cid))?;
             (Some(want), wants)
         };
-        self.with_overload(c, wants, |me, c| me.args(func, c.span, &c.args, &sig.params, sig.rest, key))?;
+        self.with_overload(c, wants, &sig.params, |me, c| me.args(func, c.span, &c.args, &sig.params, sig.rest, key))?;
         func.emit(&format!("call ${target}"));
         if let Some(want) = want {
             let of: Vec<&ast::Function> = defs.iter().filter_map(|d| self.method_decl(*d, &name)).collect();

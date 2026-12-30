@@ -108,6 +108,8 @@ struct Class {
     parent: Option<String>,
     /// Whether it extends something that is not a class of the file.
     foreign: bool,
+    /// Whether it is so only because it extends an error of the language.
+    of_error: bool,
     methods: HashMap<String, u32>,
     getters: HashMap<String, u32>,
     setters: HashMap<String, u32>,
@@ -178,18 +180,36 @@ pub(super) struct Infer {
 /// names differ. `outside` are the names that files of TypeScript use, if
 /// the program has any: what they do with values is not looked at.
 /// `grown` are classes with a table that `grown.rs` does not find itself.
-pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, grown: &HashSet<String>, onto: &[(String, String)]) -> Infer {
+pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>, bare: &HashSet<u32>, grown: &HashSet<String>, onto: &[(String, String)]) -> Infer {
     let mut i = Infer { open: outside.is_some(), tables: super::grown::grown(files, grown).all, bigints: super::bigint::named(files), ..Infer::default() };
     files.iter().for_each(|f| f.visit_with(&mut Collect(&mut i)));
+    // `Object.create(null)`: only a dictionary can tell that it has no
+    // prototype.
+    for c in bare.iter().filter_map(|at| i.shape_at.get(at).copied()).collect::<Vec<_>>() {
+        i.dictionary(c);
+    }
     for c in 0..i.classes.len() {
         let Some(p) = i.classes[c].parent.clone() else { continue };
-        i.classes[c].foreign |= !i.class_named.contains_key(&p);
+        let foreign = !i.class_named.contains_key(&p);
+        i.classes[c].of_error = foreign && !i.classes[c].foreign && super::error_fields::ERRORS.contains(&&*p);
+        i.classes[c].foreign |= foreign;
     }
     for (class, x) in onto {
         if let Some(&c) = i.class_named.get(class) {
             i.classes[c].fields.insert(x.clone());
             // It is not there until something outside of the class stores it.
             i.slots.entry(Slot::Field(c, x.clone())).or_default().bits |= UNDEF;
+        }
+    }
+    // Nor are those of an instance that `Object.create` made.
+    for class in super::untyped::created(files) {
+        let mut at = i.class_named.get(&class).copied();
+        for _ in 0..=i.classes.len() {
+            let Some(c) = at else { break };
+            for x in i.classes[c].fields.clone() {
+                i.slots.entry(Slot::Field(c, x)).or_default().bits |= UNDEF;
+            }
+            at = i.classes[c].parent.as_ref().and_then(|p| i.class_named.get(p)).copied();
         }
     }
     for name in super::typed::names().filter(|n| !i.class_named.contains_key(*n)).collect::<Vec<_>>() {
@@ -1013,7 +1033,7 @@ impl Infer {
             let line = self.line(c);
             let known = |k: &usize| {
                 let k = &self.classes[*k];
-                k.foreign || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
+                k.foreign && !(k.of_error && !super::untyped::OF_ERRORS.contains(&x)) || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
             };
             let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
             if !self.is_shape(c) && !below && !line.iter().any(known) {
@@ -1704,6 +1724,11 @@ impl Infer {
                 self.function_value(&f.function, None);
                 self.scopes.pop();
                 set
+            }
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == super::method_objects::BOUND)) => {
+                let v = self.eval(&c.args[0].expr);
+                self.escape(&v);
+                just(ANY)
             }
             ast::Expr::Call(c) => {
                 let v = self.call(&c.callee, &c.args);
@@ -2451,7 +2476,7 @@ impl Visit for Collect<'_> {
                     k.constructor = Some(f.span.lo.0);
                     if let Some(b) = &f.body {
                         b.visit_with(&mut stored);
-                        let mut first = First { set: std::mem::take(&mut k.set), clean: true };
+                        let mut first = First { set: std::mem::take(&mut k.set), clean: true, ended: false };
                         b.stmts.iter().for_each(|s| first.stmt(s));
                         (k.set, k.clean) = (first.set, first.clean);
                     }
@@ -2466,6 +2491,15 @@ impl Visit for Collect<'_> {
                         (_, ast::MethodKind::Setter) => &mut k.setters,
                     };
                     to.insert(name, m.function.span.lo.0);
+                }
+                ast::ClassMember::PrivateMethod(m) if !m.is_static => {
+                    m.function.body.iter().for_each(|b| b.visit_with(&mut stored));
+                    let to = match m.kind {
+                        ast::MethodKind::Method => continue,
+                        ast::MethodKind::Getter => &mut k.getters,
+                        ast::MethodKind::Setter => &mut k.setters,
+                    };
+                    to.insert(format!("#{}", m.key.name), m.function.span.lo.0);
                 }
                 ast::ClassMember::ClassProp(p) if !p.is_static => {
                     let Some(name) = member_name(&p.key) else { continue };
@@ -2510,6 +2544,8 @@ impl Visit for Collect<'_> {
 struct First {
     set: HashSet<String>,
     clean: bool,
+    /// Whether the constructor may be over.
+    ended: bool,
 }
 
 impl First {
@@ -2519,7 +2555,10 @@ impl First {
         }
         match s {
             ast::Stmt::Expr(e) => self.expr(&e.expr),
-            s => self.check(s),
+            s => {
+                self.check(s);
+                self.ended |= super::makers::ends(s);
+            }
         }
     }
 
@@ -2529,6 +2568,7 @@ impl First {
                 self.expr(&a.right);
                 match &a.left {
                     ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if self.clean => match (&*m.obj, &m.prop) {
+                        (ast::Expr::This(_), ast::MemberProp::Ident(_)) if self.ended => {}
                         (ast::Expr::This(_), ast::MemberProp::Ident(p)) => drop(self.set.insert(p.sym.to_string())),
                         _ => self.check(m),
                     },

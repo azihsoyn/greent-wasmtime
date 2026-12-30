@@ -1,0 +1,1 @@
+class A { m() { throw new Error("abstract"); } go() { return this.m(); } } class B extends A { m() { return 3; } } console.log(new B().go()); try { new A().go(); } catch (e) { console.log(e.message); }

@@ -1,0 +1,1 @@
+const object = {}; const has = object.hasOwnProperty; const forOwn = (object, cb) => { for (const k in object) { if (has.call(object, k)) { cb(k, object[k]); } } }; const extend = (d, s) => { if (!s) return d; forOwn(s, (k, v) => { d[k] = v; }); return d; }; console.log(extend({ a: 1 }, { b: 2, a: 3 }), extend({ a: 1 }));

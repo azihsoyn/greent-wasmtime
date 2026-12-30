@@ -1,0 +1,1 @@
+class C { constructor() { this.k = 1; } index(n) { return n + this.k; } name2() { return "c"; } } const c = new C(); c.index = (n) => n * 10; const m = /b/.exec("abc"); console.log(c.index(2), m.index, m && m.index + m[0].length, new C().index(2)); const f = c.index; console.log(f(3)); const o = { index: 5 }; console.log(o.index);

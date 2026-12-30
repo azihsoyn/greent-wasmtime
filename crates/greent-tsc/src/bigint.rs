@@ -95,7 +95,9 @@ pub(super) fn library(text: &str, used: &Used) -> String {
         out.push_str(line.trim_start().strip_prefix("//%n ").unwrap_or(line));
         out.push('\n');
     }
-    out.push_str(include_str!("bigint.ts"));
+    // `primitives.rs` has been through the rest.
+    let own = include_str!("bigint.ts");
+    out.push_str(&if text.contains("function __primitive(") { own.replace("//% ", "") } else { own.to_string() });
     for d in &used.literals {
         out.push_str(&format!("const {LITERAL}{d}: {CLASS} = __bigLiteral(\"{d}\");\n"));
     }
@@ -137,6 +139,12 @@ impl Compiler<'_> {
         }
     }
 
+    /// The same for what it is as a primitive value, which an object's
+    /// `valueOf()` says.
+    fn gives_bigint(&self, func: &Func, ty: Ty) -> bool {
+        self.may_be_bigint(ty) || matches!(ty, Ty::Obj(_)) && self.has_primitives(func)
+    }
+
     /// The class of BigInts, if the program has it.
     pub(super) fn bigint_class(&self) -> Option<usize> {
         self.class_ids.get(CLASS).copied().filter(|_| self.decls.contains_key("__bigBinary"))
@@ -146,11 +154,11 @@ impl Compiler<'_> {
     /// of the right side, an `r`. `None`, with nothing done, if neither side
     /// can be a BigInt.
     pub(super) fn big_binary(&mut self, func: &mut Func, span: Span, op: ast::BinaryOp, l: Ty, (r, code): (Ty, &str)) -> R<Option<Ty>> {
-        if !self.has_bigints(func) || !(self.may_be_bigint(l) || self.may_be_bigint(r)) {
+        if !self.has_bigints(func) || !(self.gives_bigint(func, l) || self.gives_bigint(func, r)) {
             return Ok(None);
         }
         // These join strings, too.
-        let joins = |t: Ty| t == Ty::Str || self.may_be_bigint(t) && !self.is_bigint(t);
+        let joins = |t: Ty| t == Ty::Str || self.gives_bigint(func, t) && !self.is_bigint(t);
         if op == ast::BinaryOp::Add && (joins(l) || joins(r)) {
             return Ok(None);
         }
@@ -180,7 +188,7 @@ impl Compiler<'_> {
 
     /// `-x`, or `~x` if `not`, with `x`, a `ty`, on the stack. As above.
     pub(super) fn big_unary(&mut self, func: &mut Func, span: Span, ty: Ty, not: bool) -> R<Option<Ty>> {
-        if !self.has_bigints(func) || !self.may_be_bigint(ty) {
+        if !self.has_bigints(func) || !self.gives_bigint(func, ty) {
             return Ok(None);
         }
         if self.is_bigint(ty) {
@@ -218,13 +226,15 @@ impl Compiler<'_> {
 
     /// `$u_eq` or `$u_truthy` for BigInts, which are of class `c`.
     pub(super) fn with_bigints(&self, name: &str, code: &str, c: usize) -> String {
-        let (class, (at, _)) = (self.cname(c), self.field(c, "__n").expect("it has one"));
+        let (class, (at, ty)) = (self.cname(c), self.field(c, "__n").expect("it has one"));
         let is = |v: &str| format!("(ref.test (ref ${class}) (local.get {v}))");
         let of = |v: &str| format!("(ref.cast (ref ${class}) (local.get {v}))");
         let (last, more) = if name == "$u_eq" {
             ("  (i32.const 0))", format!("  (if (i32.and {} {}) (then (return (call $f___bigSame {} {}))))\n", is("$a"), is("$b"), of("$a"), of("$b")))
         } else {
-            ("  (i32.const 1))", format!("  (if {} (then (return (f64.ne (struct.get ${class} {at} {}) (f64.const 0)))))\n", is("$v"), of("$v")))
+            // The field is an i32 where the program makes no BigInts itself.
+            let num = if ty == Ty::Int { "i32" } else { "f64" };
+            ("  (i32.const 1))", format!("  (if {} (then (return ({num}.ne (struct.get ${class} {at} {}) ({num}.const 0)))))\n", is("$v"), of("$v")))
         };
         let at = code.rfind(last).expect("it ends with that");
         format!("{}{more}{}", &code[..at], &code[at..])

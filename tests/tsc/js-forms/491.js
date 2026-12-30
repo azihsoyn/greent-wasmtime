@@ -1,0 +1,1 @@
+const w = new Boolean(false); console.log(typeof w, w.valueOf(), Boolean.prototype.valueOf.call(w)); const s = new String("ab"); console.log(String.prototype.valueOf.call(s), Object.prototype.toString.call(w));

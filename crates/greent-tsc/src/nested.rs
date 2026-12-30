@@ -325,6 +325,15 @@ impl VisitMut for Global<'_> {
     fn visit_mut_ts_type_alias_decl(&mut self, a: &mut ast::TsTypeAliasDecl) {
         self.within(heads(&a.type_params), a);
     }
+    fn visit_mut_ts_mapped_type(&mut self, m: &mut ast::TsMappedType) {
+        self.within(HashSet::from([m.type_param.name.sym.to_string()]), m);
+    }
+    fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
+        self.within(heads(&f.type_params), f);
+    }
+    fn visit_mut_ts_constructor_type(&mut self, f: &mut ast::TsConstructorType) {
+        self.within(heads(&f.type_params), f);
+    }
     // The names of members in types are identifiers, but use nothing.
     fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
         if p.computed {
@@ -335,6 +344,9 @@ impl VisitMut for Global<'_> {
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         if m.computed {
             m.key.visit_mut_with(self);
+        }
+        if heads(&m.type_params).contains(self.0) {
+            return;
         }
         m.type_params.visit_mut_with(self);
         m.params.visit_mut_with(self);
@@ -710,6 +722,8 @@ struct Lift {
     tops: HashMap<String, ast::Class>,
     /// Whether what is visited can run more than once.
     again: bool,
+    /// Whether the file has proxies.
+    proxies: bool,
 }
 
 impl Lift {
@@ -745,8 +759,11 @@ impl Lift {
         if self.javascript {
             super::prototypes::classes(stmts);
             later(stmts);
+            if self.again {
+                super::js_statics::take_out(stmts, super::captures::MARK);
+            }
         }
-        let needs = super::captures::close(stmts, &self.needs, &self.tops);
+        let needs = super::captures::close(stmts, &self.needs, &self.tops, self.again && !self.javascript, (self.again && self.javascript).then_some(self.proxies));
         if !self.javascript {
             super::closed::close(stmts, &self.around, &self.changed);
         }
@@ -1370,8 +1387,7 @@ fn take_apart(m: &mut ast::Module, lifted: &[ast::Stmt], bare: Option<&HashSet<S
 pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
     if !javascript {
         let mut with = m.clone();
-        let mut names = super::made_statics::take(&mut with);
-        if super::made_statics::left(&with) {
+        if let Some(mut names) = super::made_statics::take(&mut with) {
             names.append(&mut lift_all(&mut with, false));
             if !super::made_statics::left(&with) {
                 *m = with;
@@ -1418,7 +1434,12 @@ fn lift_all(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
             }
         }
     }
-    let mut lift = Lift { javascript, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), again: false, changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
+    let mut used = Used::default();
+    if javascript {
+        m.visit_with(&mut used);
+    }
+    let proxies = used.0.contains("Proxy");
+    let mut lift = Lift { javascript, proxies, around: Vec::new(), lifted: Vec::new(), names: inside.names, needs: Default::default(), tops: HashMap::new(), again: false, changed: if javascript { HashSet::new() } else { super::captures::assigned(m) } };
     if javascript {
         m.visit_mut_with(&mut Blocks);
         let mut body = Vec::new();

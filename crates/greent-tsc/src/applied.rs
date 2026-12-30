@@ -637,8 +637,32 @@ impl Compiler<'_> {
         let args = match c.args.split_first() {
             Some(_) if self.sig_of(f).this => &c.args[..],
             Some((this, rest)) if this.spread.is_none() => {
-                self.effect(func, &this.expr)?;
-                rest
+                if self.takes_this() && how == "bind" && rest.is_empty() {
+                    let unknown = self.unknown();
+                    self.coerce(func, c.span, unknown, Ty::Fn(f))?;
+                    let none = arg(ast::Expr::Array(ast::ArrayLit { span: c.span, elems: Vec::new() }));
+                    let got = self.library_call(func, c.span, "__bindThis", unknown, vec![this.clone(), none], None)?;
+                    self.coerce(func, c.span, unknown, got)?;
+                    self.coerce(func, c.span, Ty::Fn(f), unknown)?;
+                    return Ok(Ty::Fn(f));
+                }
+                if self.takes_this() && how != "bind" {
+                    // A method that was read as a value may be the function.
+                    let t = func.temp(Ty::Fn(f));
+                    func.emit(&format!("local.set {t}"));
+                    let of = self.expr(func, &this.expr)?;
+                    if of == Ty::Void {
+                        func.emit("global.get $undef");
+                    }
+                    let of = if of == Ty::Void { Ty::Undef } else { of };
+                    let x = func.temp(of);
+                    func.emit(&format!("local.set {x}\nlocal.get {t}"));
+                    func.this_given = Some((x, of));
+                    rest
+                } else {
+                    self.effect(func, &this.expr)?;
+                    rest
+                }
             }
             Some(_) => return self.err(c.span, "a spread for `this` is not supported yet"),
             None => &[],

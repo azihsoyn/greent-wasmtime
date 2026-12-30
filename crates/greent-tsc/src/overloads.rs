@@ -77,7 +77,8 @@ impl<'a> Compiler<'a> {
         }
         let mut first = None;
         // An `any` is taken by each of them, if none is for `any`s.
-        let any = !self.in_javascript && given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
+        // In JavaScript, what can be `undefined` is taken as if it is not.
+        let any = self.in_javascript || given.iter().any(|t| t.is_some_and(|t| self.is_unknown(t)));
         let rounds = all.iter().map(|f| (f, false)).chain(all.iter().map(|f| (f, true)).filter(|_| any));
         for (f, any) in rounds {
             // `...a: [...A, Last]` does not say which one gets the last.
@@ -148,7 +149,7 @@ impl<'a> Compiler<'a> {
                 wants.push(want);
                 fits = fits
                     && match got {
-                        Some(got) if any && self.is_unknown(*got) => true,
+                        Some(got) if any && (self.is_unknown(*got) || self.in_javascript && self.assignable(*got, want)) => true,
                         Some(got) => (self.assignable(want, *got) || self.made_as(func, &args[i].expr, want)) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
                         None => self.literal_is(func, &args[i].expr, want),
                     };
@@ -205,8 +206,9 @@ impl<'a> Compiler<'a> {
 
     /// The arguments of `c` as what an overload with type parameters takes,
     /// so that `call` compiles them for that and not for the function's own
-    /// parameters, which are often `any`.
-    pub(super) fn with_overload<T>(&mut self, c: &ast::CallExpr, wants: Vec<Ty>, call: impl FnOnce(&mut Self, &ast::CallExpr) -> R<T>) -> R<T> {
+    /// parameters, which are often `any`. An object literal for one of these
+    /// (`own`) that is a record becomes that record.
+    pub(super) fn with_overload<T>(&mut self, c: &ast::CallExpr, wants: Vec<Ty>, own: &[Ty], call: impl FnOnce(&mut Self, &ast::CallExpr) -> R<T>) -> R<T> {
         if wants.is_empty() {
             return call(self, c);
         }
@@ -214,6 +216,16 @@ impl<'a> Compiler<'a> {
         let mut c = c.clone();
         c.type_args = None;
         for (i, (a, want)) in c.args.iter_mut().zip(wants).enumerate().filter(|(_, (a, _))| a.spread.is_none()) {
+            let record = own.get(i).is_some_and(|t| match t {
+                Ty::Union(u) if !self.is_unknown(*t) => {
+                    let all = self.members(*u);
+                    all.iter().any(|m| self.record_value(*m).is_some()) && !all.iter().any(|m| matches!(m, Ty::Obj(_)) && self.record_value(*m).is_none())
+                }
+                t => self.record_value(*t).is_some(),
+            });
+            if record && !self.in_javascript && matches!(want, Ty::Obj(c) if self.classes[c].object.is_some()) && self.record_value(want).is_none() && strip(&a.expr).is_object() {
+                continue;
+            }
             let name = format!("%want{i}");
             let span = a.expr.span();
             env.insert(name.clone(), want);
@@ -245,6 +257,13 @@ impl<'a> Compiler<'a> {
                 let any = self.fn_type(super::Sig { ret: self.unknown(), ..self.sig_of(g) });
                 self.coerce(func, span, any, got)?;
                 self.coerce(func, span, want, any)?;
+            }
+            // `(s: { n: number }) => { n: number }` of one that takes and gives
+            // a `{ [k: string]: any }`.
+            (Ty::Fn(_), Ty::Fn(_)) if !self.in_javascript && !self.assignable(want, got) => {
+                let any = self.unknown();
+                self.coerce(func, span, any, got)?;
+                self.take(func, want);
             }
             _ => self.coerce(func, span, want, got)?,
         }

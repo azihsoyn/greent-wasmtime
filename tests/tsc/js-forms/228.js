@@ -1,0 +1,1 @@
+const f = (x) => { const c = x.constructor; return [c === String, c === Number, c === Function, c === Date, c === RegExp, c === Boolean]; }; console.log(f("a"), f(5), f(() => 1), f(new Date()), f(/a/), f(true));

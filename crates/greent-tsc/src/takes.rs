@@ -22,7 +22,7 @@ fn bin(op: ast::BinaryOp, left: ast::Expr, right: ast::Expr) -> ast::Expr {
     ast::Expr::Bin(ast::BinExpr { span: DUMMY_SP, op, left: Box::new(left), right: Box::new(right) })
 }
 
-fn call(name: &str, args: Vec<ast::Expr>) -> ast::CallExpr {
+pub(super) fn call(name: &str, args: Vec<ast::Expr>) -> ast::CallExpr {
     ast::CallExpr {
         callee: ast::Callee::Expr(Box::new(ident(name, DUMMY_SP))),
         args: args.into_iter().map(arg).collect(),
@@ -134,7 +134,7 @@ impl<'a> Compiler<'a> {
         let sig = self.sig_of(f);
         self.views = true;
         func.emit("local.get $p_v\ncall $is_fn\ni32.eqz\nif\nunreachable\nend");
-        // The function that is held is not given the `this`.
+        // The function that is held gets the `this` as JavaScript passes it.
         let own = sig.this as usize;
         let names: Vec<String> = (0..sig.params.len()).map(|i| if i < own { "%this".into() } else { format!("%f{i}") }).collect();
         let mut params: Vec<ast::Pat> = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
@@ -145,7 +145,11 @@ impl<'a> Compiler<'a> {
         } else {
             params = names.iter().map(|n| ast::Pat::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), DUMMY_SP).into())).collect();
         }
-        let body = ast::Expr::Call(passed);
+        let mut body = ast::Expr::Call(passed);
+        if own == 1 && self.takes_this() {
+            let give = ast::Expr::Call(call("__giveThis", vec![ident(OTHER, DUMMY_SP), ident("%this", DUMMY_SP)]));
+            body = ast::Expr::Seq(ast::SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(give), Box::new(body)] });
+        }
         let arrow = ast::ArrowExpr { params, body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() };
         // The closure captures it.
         func.captured.insert(OTHER.into());
@@ -222,15 +226,30 @@ impl<'a> Compiler<'a> {
         self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
         // A function with fields can also be one that was given them as an
         // `any`.
-        let called = self.field(c, super::objects::CALL).is_some();
+        let called = self.field(c, super::objects::CALL).is_some() || self.is_generic_fn(Ty::Obj(c));
         if called {
             func.emit("drop");
         } else {
             func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend"));
         }
+        // Those that the type does not name, for whoever reads the object as an
+        // `any` again. The next compile has a place for them.
+        let more = super::grown::MORE;
+        self.given_extras(c);
+        if self.is_in_unknown(c) {
+            self.want_extras(c)?;
+        }
         func.emit(&format!("i32.const {c}"));
         for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {
-            if name == super::objects::CALL {
+            // For each way in which a generic function is called, too.
+            if name == more {
+                let names: String = self.classes[c].fields.iter().filter(|f| f.0 != more).map(|f| format!(",{}", f.0)).collect();
+                let own = self.classes[c].fields.iter().filter(|f| f.0 != more);
+                let always = if own.clone().any(|f| self.takes_undefined(f.1)) { 0 } else { own.count() };
+                self.call(func, &call("__extras", vec![ident(VALUE, DUMMY_SP), text(&(names + ","), DUMMY_SP), super::library::number(always as f64, DUMMY_SP)]))?;
+                continue;
+            }
+            if self.method_base(&name) == super::objects::CALL {
                 func.emit("local.get $p_v\ncall $is_fn\nif (result eqref)\nlocal.get $p_v\nelse");
                 self.views = true;
                 self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;

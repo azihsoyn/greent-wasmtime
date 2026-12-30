@@ -1,0 +1,1 @@
+function f(x) { return "k" + x; } console.log(f(1), f({}), f([1, 2])); try { console.log(f(Symbol("z"))); } catch (e) { console.log(e.name, e.message); } var t = "a"; try { t += Symbol("w"); } catch (e) { console.log(e.message); }

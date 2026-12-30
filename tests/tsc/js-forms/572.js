@@ -1,0 +1,1 @@
+var o = Object.seal({ a: 1 }); o.a = 2; o.b = 3; delete o.a; console.log(o, Object.isSealed(o)); var p = Object.preventExtensions({ x: 1 }); p.y = 2; p.x = 5; delete p.x; console.log(p, Object.isExtensible(p));

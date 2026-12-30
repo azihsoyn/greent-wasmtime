@@ -42,7 +42,7 @@ impl Changed {
                         self.0.insert(s.value.to_string_lossy().into_owned());
                     }
                 }
-                ast::MemberProp::PrivateName(_) => {}
+                ast::MemberProp::PrivateName(p) => _ = self.0.insert(format!("#{}", p.name)),
             }
         }
     }
@@ -74,6 +74,13 @@ impl Visit for Changed {
         m.visit_children_with(self);
         self.1 = before;
     }
+}
+
+/// The names of members that a file assigns to.
+pub(super) fn changed(m: &ast::Module) -> HashSet<String> {
+    let mut changed = Changed::default();
+    m.visit_with(&mut changed);
+    changed.0
 }
 
 /// `this` of a static member as the class `.0`. `.1` is whether there is
@@ -140,18 +147,23 @@ fn keyword(kind: ast::TsKeywordTypeKind, span: Span) -> ast::TsType {
 }
 
 /// The type of a static field, where it can be told without compiling.
-fn type_of(p: &ast::ClassProp) -> Option<ast::TsType> {
-    use ast::TsKeywordTypeKind as K;
-    if let Some(t) = &p.type_ann {
-        return Some((*t.type_ann).clone());
+pub(super) fn type_of(p: &ast::ClassProp) -> Option<ast::TsType> {
+    match &p.type_ann {
+        Some(t) => Some((*t.type_ann).clone()),
+        None => shown(p.value.as_deref()?, p.span),
     }
-    match super::strip(p.value.as_deref()?) {
-        ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, p.span)),
-        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, p.span)),
-        ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, p.span)),
+}
+
+/// The type of a value, where it can be told without compiling.
+pub(super) fn shown(e: &ast::Expr, span: Span) -> Option<ast::TsType> {
+    use ast::TsKeywordTypeKind as K;
+    match super::strip(e) {
+        ast::Expr::Lit(ast::Lit::Num(_)) => Some(keyword(K::TsNumberKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_) => Some(keyword(K::TsStringKeyword, span)),
+        ast::Expr::Lit(ast::Lit::Bool(_)) => Some(keyword(K::TsBooleanKeyword, span)),
         ast::Expr::New(n) => {
             let ast::Expr::Ident(c) = &*n.callee else { return None };
-            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span: p.span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: n.type_args.clone() }))
+            Some(ast::TsType::TsTypeRef(ast::TsTypeRef { span, type_name: ast::TsEntityName::Ident(c.clone()), type_params: n.type_args.clone() }))
         }
         _ => None,
     }
@@ -177,6 +189,41 @@ fn accessors(key: &str, own: &str, ty: &ast::TsType, span: Span) -> [ast::PropOr
     [ast::Prop::Getter(getter), ast::Prop::Setter(setter)].map(|p| ast::PropOrSpread::Prop(Box::new(p)))
 }
 
+/// The private static members of a class as others, `#n` with the `#` in the
+/// name. The class has no accessors for them (`Statics::take`).
+fn unhidden(c: &mut ast::Class) {
+    struct Named<'n>(&'n HashSet<String>);
+    impl VisitMut for Named<'_> {
+        fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+            m.visit_mut_children_with(self);
+            if let ast::MemberProp::PrivateName(p) = &m.prop {
+                if self.0.contains(&*p.name) {
+                    m.prop = ast::MemberProp::Ident(ast::IdentName::new(format!("#{}", p.name).into(), p.span));
+                }
+            }
+        }
+    }
+    let key = |k: &ast::PrivateName| ast::PropName::Ident(ast::IdentName::new(format!("#{}", k.name).into(), k.span));
+    let mut names = HashSet::new();
+    for m in &mut c.body {
+        match m {
+            ast::ClassMember::PrivateProp(p) if p.is_static => {
+                names.insert(p.key.name.to_string());
+                let (span, value, type_ann) = (p.span, p.value.take(), p.type_ann.take());
+                *m = ast::ClassMember::ClassProp(ast::ClassProp { span, key: key(&p.key), value, type_ann, is_static: true, readonly: p.readonly, ..Default::default() });
+            }
+            ast::ClassMember::PrivateMethod(p) if p.is_static && p.kind == ast::MethodKind::Method => {
+                names.insert(p.key.name.to_string());
+                *m = ast::ClassMember::Method(ast::ClassMethod { span: p.span, key: key(&p.key), function: p.function.clone(), kind: p.kind, is_static: true, ..Default::default() });
+            }
+            _ => {}
+        }
+    }
+    if !names.is_empty() {
+        c.visit_mut_children_with(&mut Named(&names));
+    }
+}
+
 fn is_static(m: &ast::ClassMember) -> bool {
     match m {
         ast::ClassMember::Method(m) => m.is_static,
@@ -188,6 +235,31 @@ fn is_static(m: &ast::ClassMember) -> bool {
     }
 }
 
+/// `class A { m() { return f(A); } }` as `class A { m() { return f(A%self); } }
+/// const A%self = A;`: what a class uses itself as is a variable like others.
+fn of_itself(stmts: &[ast::Stmt], at: usize) -> Option<Vec<ast::Stmt>> {
+    let ast::Stmt::Decl(ast::Decl::Class(c)) = &stmts[at] else { return None };
+    if c.class.type_params.is_some() {
+        return None;
+    }
+    let (name, span) = (c.ident.sym.to_string(), c.class.span);
+    let (marked, itself) = (format!("{name}%own"), format!("{name}%self"));
+    let mut class = c.clone();
+    class.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global(&name, &marked)));
+    // Static members have been moved, if they can be.
+    if !super::captures::is_value(&[ast::Stmt::Decl(ast::Decl::Class(class.clone()))], &marked, &HashSet::new()) || class.class.body.iter().any(is_static) {
+        return None;
+    }
+    super::captures::bind_values(&mut class.class, &marked, &itself);
+    class.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Rename(&marked, &name)));
+    let mut out = stmts.to_vec();
+    out[at] = ast::Stmt::Decl(ast::Decl::Class(class));
+    // After the static members.
+    let after = out.iter().position(|s| of(s, &name).is_some()).unwrap_or(at);
+    out.insert(after + 1, super::captures::constant(&itself, ast::Expr::Ident(ident(&name, span)), span));
+    Some(out)
+}
+
 #[derive(Default)]
 struct Statics {
     changed: HashSet<String>,
@@ -195,6 +267,8 @@ struct Statics {
     around: Vec<HashSet<String>>,
     /// The new names of classes, and the old ones.
     names: Vec<(String, String)>,
+    /// Whether some members were moved.
+    taken: bool,
 }
 
 impl Statics {
@@ -204,16 +278,29 @@ impl Statics {
         if !c.class.body.iter().any(is_static) || c.class.type_params.is_some() {
             return None;
         }
+        let mut stmts = stmts.to_vec();
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = &mut stmts[at] {
+            unhidden(&mut c.class);
+        }
+        let stmts = &stmts[..];
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = &stmts[at] else { return None };
         let name = c.ident.sym.to_string();
         let class = |s: &ast::Stmt, n: &str| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == *n);
         let uses = free(&*c.class);
-        if !uses.iter().any(|n| *n != name && self.around.iter().any(|a| a.contains(n)) && !stmts.iter().any(|s| class(s, n))) {
+        // Each class that a call of the function makes has fields of its own.
+        let literal = |e: &Option<Box<ast::Expr>>| e.as_deref().is_some_and(|e| matches!(super::strip(e), ast::Expr::Lit(_)));
+        let own_state = c.class.body.iter().any(|m| match m {
+            ast::ClassMember::ClassProp(p) if p.is_static => !literal(&p.value) || !p.readonly && super::objects::prop_name(&p.key).is_none_or(|k| self.changed.contains(&k)),
+            _ => false,
+        });
+        if !own_state && !uses.iter().any(|n| *n != name && self.around.iter().any(|a| a.contains(n)) && !stmts.iter().any(|s| class(s, n))) {
             return None;
         }
         let marked = format!("{name}%own");
         let mut out = stmts.to_vec();
         out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(&name, &marked)));
-        if !super::captures::is_value(&out, &marked, &HashSet::new()) {
+        let is_value = super::captures::is_value(&out, &marked, &HashSet::new());
+        if !is_value && !own_state {
             return None;
         }
         let ast::Stmt::Decl(ast::Decl::Class(c)) = &mut out[at] else { unreachable!("just matched") };
@@ -256,6 +343,9 @@ impl Statics {
             m.visit_with(&mut Names(&mut accessed));
         }
         let (mut new, mut props) = (Vec::new(), Vec::new());
+        // The variables that the class uses come first: an object that one
+        // static field holds can use a later one, once that is there.
+        let mut held = Vec::new();
         for mut m in statics {
             let key = of_static(&m)?;
             let own = moved(&marked, &key);
@@ -290,17 +380,28 @@ impl Statics {
                     // One that does not use the class can come before it.
                     let of_value = free(&value);
                     let alone = !of_value.contains(&marked) && !all.iter().any(|n| of_value.contains(&moved(&marked, n)));
-                    let changes = self.changed.contains(&key);
+                    let (changes, hidden) = (self.changed.contains(&key), key.starts_with('#'));
+                    if changes && alone && type_of(p).is_none() {
+                        // It has the type of its value.
+                        let of_own = ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(ident(&own, span)));
+                        if !hidden {
+                            props.extend(accessors(&key, &own, &ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: of_own, type_args: None }), span));
+                        }
+                        before.push(var(ast::VarDeclKind::Let, ident(&own, p.span).into(), Some(value), p.span));
+                        continue;
+                    }
                     if changes {
                         let ty = type_of(p)?;
-                        props.extend(accessors(&key, &own, &ty, span));
+                        if !hidden {
+                            props.extend(accessors(&key, &own, &ty, span));
+                        }
                         if alone {
                             before.push(var(ast::VarDeclKind::Let, typed(ty), Some(value), p.span));
                             continue;
                         }
                     }
                     if (changes || in_class.contains(&own)) && !alone {
-                        new.push(var(ast::VarDeclKind::Let, typed(type_of(p)?), None, p.span));
+                        held.push(var(ast::VarDeclKind::Let, typed(type_of(p)?), None, p.span));
                         let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident(&own, p.span).into()));
                         let set = ast::Expr::Assign(ast::AssignExpr { span: p.span, op: ast::AssignOp::Assign, left, right: value });
                         new.push(ast::Stmt::Expr(ast::ExprStmt { span: p.span, expr: Box::new(set) }));
@@ -317,13 +418,18 @@ impl Statics {
             if this.1 {
                 return None;
             }
+            if key.starts_with('#') {
+                continue;
+            }
             let key = ast::PropName::Ident(ast::IdentName::new(key.into(), span));
             props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(ast::Expr::Ident(ident(&own, span))) }))));
         }
         let object = ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Object(ast::ObjectLit { span, props })) };
         let callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ident(&format!("{name}{STATICS}"), span))));
-        new.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args: vec![object], ..Default::default() })) }));
-        out.splice(at + 1..at + 1, new);
+        if is_value {
+            new.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args: vec![object], ..Default::default() })) }));
+        }
+        out.splice(at + 1..at + 1, held.into_iter().chain(new));
         out.splice(at..at, before);
         out.iter_mut().for_each(|s| s.visit_mut_with(&mut Rename(&marked, &name)));
         Some(out)
@@ -364,6 +470,11 @@ impl Statics {
                 stmts.insert(at, ast::Stmt::Decl(ast::Decl::Class(c)));
             }
             if let Some(new) = self.take(stmts, at) {
+                self.taken = true;
+                *stmts = new;
+            }
+            if let Some(new) = of_itself(stmts, at) {
+                self.taken = true;
                 *stmts = new;
             }
             at += 1;
@@ -403,13 +514,11 @@ impl VisitMut for Statics {
 }
 
 /// Moves the static members in a file. Gives the new names of classes, each
-/// with the old one.
-pub(super) fn take(m: &mut ast::Module) -> Vec<(String, String)> {
-    let mut changed = Changed::default();
-    m.visit_with(&mut changed);
-    let mut statics = Statics { changed: changed.0, ..Default::default() };
+/// with the old one, or `None` if there are no such members.
+pub(super) fn take(m: &mut ast::Module) -> Option<Vec<(String, String)>> {
+    let mut statics = Statics { changed: changed(m), ..Default::default() };
     m.visit_mut_with(&mut statics);
-    statics.names
+    statics.taken.then_some(statics.names)
 }
 
 /// The members in `s`, if it has those of class `name`.

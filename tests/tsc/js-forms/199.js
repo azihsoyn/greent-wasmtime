@@ -1,0 +1,1 @@
+class P { constructor(a) { this.a = a; } m() { return this.a; } } function f(o) { return { ...o, __proto__: P.prototype }; } const p = f({ a: 3, b: 4 }); console.log(p.m(), p, p instanceof P, Object.keys(p));

@@ -4,7 +4,7 @@
 //! `new c()` of a variable calls it. `class_values.rs` does this for
 //! JavaScript.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use swc_common::Span;
@@ -163,6 +163,8 @@ struct Values<'c> {
     /// Those that can be, with the parameters of their constructors and how
     /// many type parameters they have, which are `any` there.
     can: &'c HashMap<String, (Vec<ast::Pat>, usize)>,
+    /// Those whose static members are read of a value (`static_values.rs`).
+    with: &'c HashMap<String, BTreeSet<String>>,
     found: BTreeMap<String, Span>,
     promises: bool,
 }
@@ -175,6 +177,11 @@ impl Values<'_> {
             ast::Expr::TsSatisfies(a) => self.value(&mut a.expr),
             ast::Expr::Ident(i) if self.can.contains_key(&*i.sym) => {
                 self.found.entry(i.sym.to_string()).or_insert(i.span);
+                if self.with.contains_key(&*i.sym) {
+                    let callee = ast::Callee::Expr(Box::new(ident(&super::static_values::value(&i.sym), i.span)));
+                    *e = ast::Expr::Call(ast::CallExpr { span: i.span, callee, ..Default::default() });
+                    return;
+                }
                 i.sym = maker(&i.sym).into();
             }
             ast::Expr::Ident(i) if self.promises && &*i.sym == "Promise" => i.sym = "__promiseMade".into(),
@@ -187,6 +194,8 @@ impl VisitMut for Values<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         match e {
+            // `C[k]`
+            ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Computed(k) if !k.expr.is_lit()) && matches!(&*m.obj, ast::Expr::Ident(i) if self.with.contains_key(&*i.sym)) => self.value(&mut m.obj),
             ast::Expr::Assign(a) if matches!(a.op, ast::AssignOp::Assign | ast::AssignOp::NullishAssign | ast::AssignOp::OrAssign) => self.value(&mut a.right),
             ast::Expr::Cond(c) => {
                 self.value(&mut c.cons);
@@ -205,6 +214,19 @@ impl VisitMut for Values<'_> {
             }
             _ => {}
         }
+    }
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        // `A.make%(Kid)` (`static_this.rs`) makes a `Kid`: it takes the
+        // function itself.
+        if let (ast::Callee::Expr(f), Some(ast::ExprOrSpread { spread: None, expr })) = (&c.callee, c.args.first_mut()) {
+            if let (ast::Expr::Ident(f), ast::Expr::Ident(i)) = (&**f, &mut **expr) {
+                if f.sym.ends_with('%') && self.can.contains_key(&*i.sym) {
+                    self.found.entry(i.sym.to_string()).or_insert(i.span);
+                    i.sym = maker(&i.sym).into();
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
     }
     fn visit_mut_expr_or_spread(&mut self, a: &mut ast::ExprOrSpread) {
         a.visit_mut_children_with(self);
@@ -251,13 +273,22 @@ impl VisitMut for Values<'_> {
         t.visit_mut_children_with(self);
         let ast::TsType::TsTypeQuery(ast::TsTypeQuery { span, expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(i)), .. }) = t else { return };
         let Some((params, n)) = self.can.get(&*i.sym) else { return };
-        let of = |p: &ast::Pat| match p {
-            ast::Pat::Ident(b) => ast::TsFnParam::Ident(b.clone()),
-            ast::Pat::Rest(r) => ast::TsFnParam::Rest(r.clone()),
-            _ => unreachable!("`params` takes no others"),
-        };
-        let f = ast::TsFnType { span: *span, params: params.iter().map(of).collect(), type_params: None, type_ann: class_type(&i.sym, *n, *span) };
+        if self.with.contains_key(&*i.sym) {
+            self.found.entry(i.sym.to_string()).or_insert(i.span);
+            i.sym = super::static_values::class(&i.sym).into();
+            *t = ast::TsType::TsTypeRef(ast::TsTypeRef { span: *span, type_name: ast::TsEntityName::Ident(i.clone()), type_params: None });
+            return;
+        }
+        let f = ast::TsFnType { span: *span, params: params.iter().map(of_type).collect(), type_params: None, type_ann: class_type(&i.sym, *n, *span) };
         *t = ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f));
+    }
+}
+
+fn of_type(p: &ast::Pat) -> ast::TsFnParam {
+    match p {
+        ast::Pat::Ident(b) => ast::TsFnParam::Ident(b.clone()),
+        ast::Pat::Rest(r) => ast::TsFnParam::Rest(r.clone()),
+        _ => unreachable!("`params` takes no others"),
     }
 }
 
@@ -283,11 +314,49 @@ fn signature(members: &[ast::TsTypeElement]) -> Option<ast::TsType> {
     Some(ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f)))
 }
 
+/// The function that `new (a: A): R` is, with type parameters as `any`.
+fn as_call(s: &ast::TsConstructSignatureDecl) -> ast::TsCallSignatureDecl {
+    let mut s = s.clone();
+    let mut anys = Anys(s.type_params.take().iter().flat_map(|t| &t.params).map(|p| p.name.sym.to_string()).collect());
+    s.params.visit_mut_with(&mut anys);
+    s.type_ann.visit_mut_with(&mut anys);
+    ast::TsCallSignatureDecl { span: s.span, params: s.params, type_ann: s.type_ann, type_params: None }
+}
+
+/// `{ new (a: A): R; zero: R }` is a function with a property `zero`.
+fn with_members(members: &mut [ast::TsTypeElement]) {
+    let called = |m: &&ast::TsTypeElement| matches!(m, ast::TsTypeElement::TsConstructSignatureDecl(_) | ast::TsTypeElement::TsCallSignatureDecl(_));
+    if members.iter().filter(called).count() != 1 {
+        return;
+    }
+    for m in members {
+        if let ast::TsTypeElement::TsConstructSignatureDecl(s) = m {
+            *m = ast::TsTypeElement::TsCallSignatureDecl(as_call(s));
+        }
+    }
+}
+
 impl VisitMut for Signatures {
+    fn visit_mut_ts_interface_body(&mut self, b: &mut ast::TsInterfaceBody) {
+        b.visit_mut_children_with(self);
+        if b.body.len() > 1 {
+            with_members(&mut b.body);
+        }
+    }
+    fn visit_mut_ts_type_lit(&mut self, l: &mut ast::TsTypeLit) {
+        l.visit_mut_children_with(self);
+        if l.members.len() > 1 {
+            with_members(&mut l.members);
+        }
+    }
     fn visit_mut_decl(&mut self, d: &mut ast::Decl) {
         d.visit_mut_children_with(self);
         let ast::Decl::TsInterface(i) = d else { return };
-        let Some(t) = signature(&i.body.body).filter(|_| i.extends.is_empty()) else { return };
+        if !i.extends.is_empty() {
+            with_members(&mut i.body.body);
+            return;
+        }
+        let Some(t) = signature(&i.body.body) else { return };
         *d = ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span: i.span, declare: false, id: i.id.clone(), type_params: i.type_params.clone(), type_ann: Box::new(t) }));
     }
     fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
@@ -353,15 +422,31 @@ impl Visit for Bound {
     }
 }
 
+/// `C.make%(C)` as `C.make%(C%new)`.
+struct Given<'n>(&'n str);
+
+impl VisitMut for Given<'_> {
+    fn visit_mut_expr_or_spread(&mut self, a: &mut ast::ExprOrSpread) {
+        a.visit_mut_children_with(self);
+        if let ast::Expr::Ident(i) = &mut *a.expr {
+            if *i.sym == *self.0 {
+                i.sym = maker(self.0).into();
+            }
+        }
+    }
+}
+
 /// What is known of the functions that are made.
 #[derive(Default)]
 pub(super) struct Made {
     /// Whether `Promise` can be a value.
     pub(super) promises: bool,
+    /// Whether they can throw a `TypeError`.
+    pub(super) throws: bool,
     /// Their names, how many parameters they have, and those of the classes.
     pub(super) functions: Vec<(String, usize, String)>,
-    /// What the library's `__classIs` and `__classMember` do, where class `n`
-    /// has the name `$Cn`.
+    /// What the library's `__classIs` and `__classMember` do. `$C{n}` stands
+    /// for `classes[n - named]` (`rewrite`).
     pub(super) is: String,
     pub(super) member: String,
     pub(super) classes: Vec<String>,
@@ -370,18 +455,24 @@ pub(super) struct Made {
 /// The name of a static field that everyone sees.
 fn public(m: &ast::ClassMember) -> Option<String> {
     match m {
-        ast::ClassMember::ClassProp(ast::ClassProp { is_static: true, declare: false, key: ast::PropName::Ident(k), .. }) => Some(k.sym.to_string()),
+        ast::ClassMember::ClassProp(ast::ClassProp { is_static: true, declare: false, key: ast::PropName::Ident(k), .. }) if !k.sym.starts_with('#') => Some(k.sym.to_string()),
         _ => None,
     }
 }
 
 /// Rewrites the statements of a program; `shown` gives the names that the
-/// source has.
-pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>, shown: &dyn Fn(&str) -> String) -> Made {
+/// source has. `scripts` are the classes of JavaScript files, which stay. The
+/// classes get numbers from `first` on, and `$C{named}` is the first of them.
+pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>, shown: &dyn Fn(&str) -> String, scripts: &HashSet<String>, first: usize, named: usize, calls: &mut super::static_this::Calls) -> Made {
     let mut classes = HashMap::new();
     for i in body.iter() {
         if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i {
             classes.insert(c.ident.sym.to_string(), (*c.class).clone());
+        }
+    }
+    for (c, m) in std::mem::take(&mut calls.methods) {
+        if let Some(c) = classes.get_mut(&c) {
+            c.body.push(ast::ClassMember::Method(m));
         }
     }
     let mut promises = Promises::default();
@@ -392,15 +483,18 @@ pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>, shown: &dyn Fn(&str) -> S
     let mut bound = Bound::default();
     body.iter().for_each(|i| i.visit_with(&mut bound));
     let plain = |(name, c): (&String, &ast::Class)| {
-        let ok = !c.is_abstract && !bound.0.contains(name);
+        let ok = !c.is_abstract && !scripts.contains(name) && !bound.0.contains(name);
         ok.then(|| params(&classes, c)).flatten().map(|p| (name.clone(), (p, c.type_params.as_ref().map_or(0, |t| t.params.len()))))
     };
     let can: HashMap<String, (Vec<ast::Pat>, usize)> = classes.iter().filter_map(plain).collect();
-    let mut values = Values { can: &can, found: BTreeMap::new(), promises: promises.0 };
+    let with = super::static_values::wanted(body, &classes);
+    let mut values = Values { can: &can, with: &with, found: BTreeMap::new(), promises: promises.0 };
     body.iter_mut().for_each(|i| i.visit_mut_with(&mut values));
     let found = values.found;
     let mut made = Made { promises: promises.0, ..Made::default() };
-    for (n, (name, span)) in found.iter().enumerate() {
+    let names: HashSet<String> = found.keys().cloned().collect();
+    for (i, (name, span)) in found.iter().enumerate() {
+        let (n, at) = (first + i, named + i);
         let params = can[name].clone();
         let needed = params.0.iter().take_while(|p| matches!(p, ast::Pat::Ident(i) if !i.id.optional)).count();
         made.functions.push((maker(name), needed, shown(name)));
@@ -408,13 +502,22 @@ pub(super) fn rewrite(body: &mut Vec<ast::ModuleItem>, shown: &dyn Fn(&str) -> S
             Some(ast::Expr::Ident(p)) => format!(" extends {}", shown(&p.sym)),
             _ => String::new(),
         };
-        let _ = write!(made.is, " if (n === {n}) return x instanceof $C{n};");
+        let _ = write!(made.is, " if (n === {n}) return x instanceof $C{at};");
         let _ = write!(made.member, " if (n === {n} && key === \"%extends\") return \"{extends}\";");
-        let fields: String = classes[name].body.iter().filter_map(public).map(|f| format!("{f}: $C{n}.{f}, ")).collect();
+        let fields: String = classes[name].body.iter().filter_map(public).map(|f| format!("{f}: $C{at}.{f}, ")).collect();
         if !fields.is_empty() {
             let _ = write!(made.member, " if (n === {n} && key === \"%fields\") return {{ {fields} }};");
         }
         made.classes.push(name.clone());
+        if with.contains_key(name) {
+            made.throws = true;
+            let types = params.0.iter().map(of_type).collect();
+            let [one, value, mut class] = super::static_values::made(name, &classes, &with, &names, types, class_type(name, params.1, *span), &maker(name), *span);
+            class.visit_mut_with(calls);
+            class.visit_mut_with(&mut Given(name));
+            body.insert(0, one);
+            body.extend([value, class]);
+        }
         let f = function(name, params, *span);
         body.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))));
     }

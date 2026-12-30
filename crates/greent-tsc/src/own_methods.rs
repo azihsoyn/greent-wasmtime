@@ -16,7 +16,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::this::call;
 
 /// What the name of the method of the class ends with.
-const OWN: &str = "%own";
+pub(super) const OWN: &str = "%own";
 
 #[derive(Default)]
 struct Class {
@@ -49,6 +49,8 @@ fn binds(e: &ast::Expr, name: &str) -> bool {
 /// What the program has.
 #[derive(Default)]
 struct Found {
+    /// Whether some `this.m = this.m.bind(this)` is there.
+    binds: bool,
     classes: HashMap<String, Class>,
     /// The classes of which a variable holds an instance.
     held: HashMap<String, HashSet<String>>,
@@ -111,6 +113,7 @@ impl Visit for Found {
         d.visit_children_with(self);
     }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.binds |= target(a).is_some_and(|t| binds(&a.right, t.1));
         if let Some((x, name)) = target(a).filter(|t| !binds(&a.right, t.1)) {
             match (x, &self.this) {
                 (ast::Expr::This(_), Some(c)) => drop(self.in_this.insert((c.clone(), name.to_string()))),
@@ -197,10 +200,13 @@ impl Change {
     }
 
     /// Method `name` that looks in the table of the instance first.
-    fn finds(&self, name: &str, m: &ast::ClassMethod) -> ast::ClassMember {
+    ///
+    /// One that overrides a method of `Map` or `Set` (`builtin`) has the same
+    /// parameters.
+    fn finds(&self, name: &str, m: &ast::ClassMethod, builtin: bool) -> ast::ClassMember {
         let span = m.span;
-        let plain = !self.found.arguments && !self.found.any.contains(name) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
-        let count = m.function.params.len().max(self.found.given.get(name).copied().unwrap_or(0));
+        let plain = (builtin || !self.found.arguments && !self.found.any.contains(name)) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
+        let count = m.function.params.len().max(self.found.given.get(name).copied().filter(|_| !builtin).unwrap_or(0));
         // The inference knows variables and functions by where they are.
         let first = self.places.get();
         self.places.set(first - (count as u32 + 3));
@@ -235,6 +241,22 @@ impl Change {
 }
 
 impl VisitMut for Change {
+    /// `function $$m$go(...a) { return this.go(...a); }`, what `x[k]` gives for
+    /// a method, calls that of the class: an instance can store what it gave.
+    fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
+        let name = f.ident.sym.strip_prefix(super::modules::METHOD).map(str::to_string);
+        let name = name.filter(|n| self.names.contains(n));
+        let last = f.function.body.as_mut().and_then(|b| b.stmts.last_mut());
+        if let (Some(name), Some(ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. }))) = (name, last) {
+            let ast::Expr::Call(plain) = &**e else { return };
+            let (span, own) = (plain.span, member(ast::Expr::This(ast::ThisExpr { span: plain.span }), &format!("{name}{OWN}"), plain.span));
+            let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(own.clone()), right: Box::new(ident("undefined", span)) }));
+            let alt = Box::new(ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(Box::new(own)), ..plain.clone() }));
+            **e = ast::Expr::Cond(ast::CondExpr { span, test, cons: e.clone(), alt });
+            return;
+        }
+        f.visit_mut_children_with(self);
+    }
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
         let before = self.class.replace(c.ident.sym.to_string());
         c.class.visit_mut_children_with(self);
@@ -245,7 +267,8 @@ impl VisitMut for Change {
             let ast::ClassMember::Method(m) = m else { continue };
             let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && self.changed(&class, n)) else { continue };
             if self.found.first(&class, &name).as_ref() == Some(&class) {
-                more.push(self.finds(&name, m));
+                let builtin = matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(p)) if matches!(&*p.sym, "Map" | "Set")) && matches!(&*name, "get" | "set" | "add" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach" | "@iterator");
+                more.push(self.finds(&name, m, builtin));
             }
             m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
         }
@@ -269,7 +292,10 @@ impl VisitMut for Change {
         }
     }
     fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
-        let kept = target(a).is_some_and(|t| binds(&a.right, t.1));
+        // `this.m = this.m.bind(this)`: calls still go to the method, and a
+        // field has the function for where it is a value.
+        let changed = |name: &str| self.class.as_ref().is_some_and(|c| self.changed(c, name));
+        let kept = target(a).is_some_and(|t| matches!(t.0, ast::Expr::This(_)) && binds(&a.right, t.1) && !changed(t.1) && self.class.as_ref().is_some_and(|c| self.found.first(c, t.1).is_some()));
         let stores = match target(a) {
             Some((ast::Expr::This(_), name)) if !kept => self.class.as_ref().is_some_and(|c| self.changed(c, name)),
             Some((ast::Expr::Ident(i), name)) => self.found.held.get(&*i.sym).is_some_and(|all| all.iter().any(|c| self.changed(c, name))),
@@ -284,7 +310,10 @@ impl VisitMut for Change {
             }
         }
         if !kept {
-            a.visit_mut_children_with(self);
+            return a.visit_mut_children_with(self);
+        }
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })) = &mut a.left {
+            p.sym = format!("{}{}", p.sym, super::heirs::STORED).into();
         }
     }
     fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
@@ -364,7 +393,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         }
     }
     let methods: HashSet<_> = stored.into_iter().filter_map(|(c, m)| Some((found.first(&c, &m)?, m))).collect();
-    if methods.is_empty() {
+    if methods.is_empty() && !found.binds {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();

@@ -1,0 +1,1 @@
+class S { write(x) { throw new Error("no write"); } run() { return this.write === S.prototype.write ? "none" : this.write(1); } } class T extends S { k = 2; write(x) { return x + this.k; } } class U extends S {} console.log(new S().run(), new T().run(), new U().run(), new T().write !== S.prototype.write, new U().write === S.prototype.write);

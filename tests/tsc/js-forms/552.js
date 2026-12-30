@@ -1,0 +1,1 @@
+class A { constructor() { this.n = 3; } h() { return this.n; } } var a = new A(), f = a.h; try { f(); } catch (e) { console.log(e.name, e.message); } console.log(f.call(a), f.apply(a, []), f.bind(a)(), a.h.call(new A()));

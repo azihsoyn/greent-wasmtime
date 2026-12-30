@@ -1,0 +1,1 @@
+function C(a) { return new D(a); } C.prototype.k = 1; C.make = function (a) { return new D(a); }; D.prototype = Object.create(C.prototype); function D(a) { this.a = a; } D.prototype.m = function () { return this.a; }; console.log(new C(2).m(), C.make(3).k);

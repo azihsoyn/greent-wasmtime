@@ -1,0 +1,1 @@
+const s = Object.prototype.toString; console.log(s.call([].values()), s.call(new Map().keys()), s.call(new Set().values()), s.call("a"[Symbol.iterator]()), s.call((function* () {})()), s.call("a".matchAll(/a/g)));

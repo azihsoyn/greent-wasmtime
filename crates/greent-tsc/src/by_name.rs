@@ -106,6 +106,17 @@ pub(super) fn without_methods(without: bool) -> bool {
     })
 }
 
+/// Whether TypeScript goes without what such a look-up needs.
+pub(super) fn goes_without() -> bool {
+    METHODS.with(|m| m.0.get())
+}
+
+/// Notes that there is something of that kind: without it, the program may
+/// compile where it does not now.
+pub(super) fn note_methods() {
+    METHODS.with(|m| m.1.set(true));
+}
+
 /// Whether the library's `__methodNamed` is needed in TypeScript.
 pub(super) fn finds_methods(body: &[ast::ModuleItem]) -> bool {
     METHODS.with(|m| {
@@ -135,6 +146,13 @@ fn reads_any(body: &[ast::ModuleItem]) -> bool {
                 self.any.insert(i.id.sym.to_string());
             }
         }
+        // `name in x`
+        fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+            b.visit_children_with(self);
+            if let (ast::BinaryOp::In, false, ast::Expr::Ident(i)) = (b.op, matches!(super::strip(&b.left), ast::Expr::Lit(_)), super::strip(&b.right)) {
+                self.of.insert(i.sym.to_string());
+            }
+        }
         fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
             m.visit_children_with(self);
             let ast::MemberProp::Computed(k) = &m.prop else { return };
@@ -156,6 +174,10 @@ fn reads_any(body: &[ast::ModuleItem]) -> bool {
 const MATH: [&str; 35] = [
     "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2",
     "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+];
+/// The functions of `Object` that take one value.
+const OF_ONE: [&str; 11] = [
+    "entries", "freeze", "getOwnPropertyNames", "getPrototypeOf", "isExtensible", "isFrozen", "isSealed", "keys", "preventExtensions", "seal", "values",
 ];
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "error", "warn"];
 
@@ -182,6 +204,7 @@ impl VisitMut for Computed<'_> {
         let names: &[&str] = match &*of.sym {
             "console" => &CONSOLE,
             "Math" => &MATH,
+            "Object" => &OF_ONE,
             _ => return,
         };
         let names: Vec<&str> = names.iter().copied().filter(|n| self.texts.contains(*n) || (1..n.len()).any(|i| self.texts.contains(&n[..i]) && self.texts.contains(&n[i..]))).collect();
@@ -240,7 +263,8 @@ pub(super) fn methods(class: &str, on_prototype: bool) -> &'static [&'static str
         ],
         ("Array", false) => &["from", "isArray", "of"],
         ("ArrayBuffer", false) => &["isView"],
-        ("Symbol", true) => &["toString", "valueOf"],
+        ("Symbol" | "Boolean", true) => &["toString", "valueOf"],
+        ("Number", true) => &["toExponential", "toFixed", "toLocaleString", "toPrecision", "toString", "valueOf"],
         ("RegExp", true) => &["exec", "test", "toString"],
         ("Number", false) => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
         ("String", false) => &["fromCharCode", "fromCodePoint", "raw"],
@@ -250,6 +274,28 @@ pub(super) fn methods(class: &str, on_prototype: bool) -> &'static [&'static str
         ("Symbol", false) => &["for", "iterator", "asyncIterator", "keyFor", "toPrimitive", "toStringTag"],
         ("Reflect", false) => &["apply", "construct", "defineProperty", "get", "getPrototypeOf", "has", "ownKeys", "set"],
         _ => &[],
+    }
+}
+
+/// Whether the language gives texts, numbers or booleans a member `name`, also
+/// one that is not supported.
+pub(super) fn of_primitive(name: &str) -> bool {
+    const MORE: [&str; 17] = [
+        "anchor", "big", "blink", "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup", "isWellFormed", "toWellFormed", "hasOwnProperty", "propertyIsEnumerable",
+    ];
+    has_method(name) || MORE.contains(&name) || name == "isPrototypeOf" || name.starts_with("__")
+}
+
+/// `a.b.c` as it is written.
+pub(super) fn shown(e: &ast::Expr) -> Option<String> {
+    match super::strip(e) {
+        ast::Expr::Ident(i) => Some(i.sym.split(['%', '$']).next().filter(|n| !n.is_empty())?.to_string()),
+        ast::Expr::This(_) => Some("this".into()),
+        ast::Expr::Member(m) => match &m.prop {
+            ast::MemberProp::Ident(p) => Some(format!("{}.{}", shown(&m.obj)?, p.sym)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -341,6 +387,15 @@ pub(super) fn asks_iterators(body: &[ast::ModuleItem]) -> bool {
     let mut asks = Asks(false);
     body.iter().for_each(|i| i.visit_with(&mut asks));
     asks.0
+}
+
+/// Whether `e` can be written twice.
+fn repeats(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Array(a) => a.elems.is_empty(),
+        ast::Expr::Lit(ast::Lit::Str(_)) => true,
+        e => super::untyped::plain(e),
+    }
 }
 
 /// `own`, which is `x[Symbol.iterator]`, or the one of an array or string.
@@ -457,8 +512,22 @@ impl Looked<'_> {
         }
     }
     fn is_there(&self, e: &ast::Expr) -> bool {
-        member_of(e).is_some_and(|(class, name, on)| !self.own.contains(class) && methods(class, on).contains(&name))
+        member_of(e).is_some_and(|(class, name, on)| !self.own.contains(class) && (methods(class, on).contains(&name) || on && super::modules::methods_of(class).contains(&name)))
     }
+}
+
+/// `typeof x === "string"`
+pub(super) fn type_is(x: ast::Expr, name: &str) -> ast::Expr {
+    let span = Span::default();
+    let kind = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::TypeOf, arg: Box::new(x) });
+    ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text(name, span)) })
+}
+
+/// `__kind(x) === 6`
+pub(super) fn kind_is(x: ast::Expr, kind: f64) -> ast::Expr {
+    let span = Span::default();
+    let right = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: kind, raw: None })));
+    ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::this::call("__kind", vec![x], span)), right })
 }
 
 /// What `e` is, if it only has `true` and `false` in it.
@@ -556,7 +625,7 @@ impl VisitMut for Looked<'_> {
         // `Array.prototype.concat(x)` is called on an empty array.
         if let (ast::Callee::Expr(f), false) = (&mut c.callee, self.own.contains("Array")) {
             if let ast::Expr::Member(m) = &mut **f {
-                if matches!(&*m.obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if &*c.sym == "Array")) {
+                if !matches!(&m.prop, ast::MemberProp::Ident(p) if super::builtin_protos::of_all(&p.sym)) && matches!(&*m.obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if &*c.sym == "Array")) {
                     *m.obj = ast::Expr::Array(ast::ArrayLit { span: m.obj.span(), elems: Vec::new() });
                 }
             }
@@ -577,6 +646,18 @@ impl VisitMut for Looked<'_> {
         if all_globals(e) && !self.own.contains("Function") {
             *e = ident("globalThis", e.span());
             return;
+        }
+        // `x[Symbol.iterator]()`
+        if let ast::Expr::Call(c) = e {
+            if let (ast::Callee::Expr(f), []) = (&mut c.callee, &c.args[..]) {
+                if let ast::Expr::Member(m) = &mut **f {
+                    if iterator_of(m).is_some_and(repeats) {
+                        m.obj.visit_mut_with(self);
+                        *e = super::this::call("__iterateOnce", vec![(*m.obj).clone()], c.span);
+                        return;
+                    }
+                }
+            }
         }
         if let Some(args) = made_function(e).filter(|_| !self.own.contains("Function")) {
             let args = args.iter().map(|a| (*a.expr).clone()).collect();
@@ -658,13 +739,21 @@ impl VisitMut for Looked<'_> {
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, &there),
             // `x[Symbol.iterator]`, which arrays and strings have too.
-            ast::Expr::Member(m) if iterator_of(m).is_some_and(super::untyped::plain) => {
+            ast::Expr::OptChain(ast::OptChainExpr { base, .. }) if matches!(&**base, ast::OptChainBase::Member(m) if iterator_of(m).is_some_and(super::untyped::plain)) => {
+                let ast::OptChainBase::Member(m) = &**base else { unreachable!("just checked") };
+                let none = ast::BinExpr { span, op: ast::BinaryOp::EqEq, left: m.obj.clone(), right: Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span }))) };
+                let own = iterator((*m.obj).clone(), ast::Expr::Member(m.clone()), span);
+                let c = ast::CondExpr { span, test: Box::new(ast::Expr::Bin(none)), cons: Box::new(ident("undefined", span)), alt: Box::new(own) };
+                *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Cond(c)) });
+                return;
+            }
+            ast::Expr::Member(m) if iterator_of(m).is_some_and(repeats) => {
                 let x = (*m.obj).clone();
                 *e = iterator(x, std::mem::replace(e, ident("undefined", span)), span);
                 return;
             }
             // `Symbol.iterator in x` and `Symbol.iterator in Object(x)`
-            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && is_iterator(&b.left) && super::untyped::plain(self.made_object(&b.right).unwrap_or(&b.right)) => {
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && is_iterator(&b.left) && repeats(self.made_object(&b.right).unwrap_or(&b.right)) => {
                 let made = self.made_object(&b.right).cloned();
                 let any = made.is_some();
                 let x = made.unwrap_or_else(|| (*b.right).clone());
@@ -713,7 +802,7 @@ impl VisitMut for Looked<'_> {
             }
             ast::Expr::Member(_) if there(e) => {
                 if let Some((class, name, true)) = member_of(e) {
-                    let f = format!("{name}%{class}");
+                    let f = super::builtin_protos::function(class, name);
                     self.made.insert(f.clone(), (class.to_string(), name.to_string()));
                     *e = ident(&f, span);
                 }
@@ -778,7 +867,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], own: &HashSet<String>) {
 
 /// `x instanceof Array`, `Function`, `Object` and the classes of strings and
 /// numbers, of which there are no objects here.
-struct Instances(HashSet<String>);
+struct Instances(HashSet<String>, bool);
 
 impl VisitMut for Instances {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
@@ -800,6 +889,8 @@ impl VisitMut for Instances {
                 ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text("function", span)) })
             }
             "Object" => super::this::call("__isObject", vec![x], span),
+            // `wrappers.rs`
+            "String" | "Number" | "Boolean" if self.1 => return,
             "String" | "Number" | "Boolean" | "BigInt" | "Symbol" => ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(x), Box::new(not(false))] }),
             _ => return,
         };
@@ -807,7 +898,7 @@ impl VisitMut for Instances {
     }
 }
 
-pub(super) fn instances(module: &mut ast::Module) {
+pub(super) fn instances(module: &mut ast::Module, javascript: bool) {
     let own = super::undeclared::declared_in(module);
-    module.visit_mut_with(&mut Instances(own));
+    module.visit_mut_with(&mut Instances(own, javascript));
 }
