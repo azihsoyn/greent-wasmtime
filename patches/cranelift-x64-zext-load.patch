@@ -1,0 +1,440 @@
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index f86a9019..c1596220 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -1744,6 +1744,14 @@
+ (rule (value32_zeros_upper32 (bxor _ _ _)) true)
+ (rule (value32_zeros_upper32 (ishl _ _ _)) true)
+ (rule (value32_zeros_upper32 (ushr _ _ _)) true)
++;; greent patch (on unless `GREENT_CRANELIFT_ZEXT_LOAD=0`): loads that give an
++;; I32, and zero-extensions to it.
++(decl pure zext_load () bool)
++(extern constructor zext_load zext_load)
++(rule (value32_zeros_upper32 (load _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uload8 _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uload16 _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uextend _ _)) (zext_load))
+ (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
+ (rule -1 (value32_zeros_upper32 _) false)
+ 
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index 1ace1ddd..5fbfb7c6 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -318,6 +318,17 @@ fn cmp_mask_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn zext_load_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ZEXT_LOAD").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn zext_load_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn store_xchg_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -337,6 +348,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
+ 
++    fn zext_load(&mut self) -> bool {
++        zext_load_enabled()
++    }
++
+     /// greent patch: whether an atomic store is an `xchg`.
+     fn cmp_mask(&mut self) -> bool {
+         cmp_mask_enabled()
+diff --git a/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif b/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
+index d8af832f..b8b1a381 100644
+--- a/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
++++ b/cranelift/filetests/filetests/isa/x64/loop-regalloc-15553.clif
+@@ -153,7 +153,6 @@ block2:
+ ;   uninit  rdx
+ ;   xor edx, edx
+ ;   mov r10, rdx
+-;   mov ecx, ecx
+ ;   mov rsi, r10
+ ;   jmp     label5
+ ; block5:
+@@ -161,8 +160,7 @@ block2:
+ ;   test edi, edi
+ ;   jz      label18; j label6
+ ; block6:
+-;   mov edx, edi
+-;   mov r8d, dword ptr [rax+rdx*1+0x4]
++;   mov r8d, dword ptr [rax+rdi*1+0x4]
+ ;   mov edx, 0xffffffff
+ ;   jmp     label7
+ ; block14:
+@@ -246,96 +244,94 @@ block2:
+ ;   movq %rsp, %rbp
+ ;   movq 8(%rdi), %r10
+ ;   cmpq 0x10(%r10), %rsp
+-;   jb 0xdc
++;   jb 0xd4
+ ; block1: ; offset 0x12
+ ;   testl %edx, %edx
+-;   je 0x9a
+-; block2: ; offset 0x1a
++;   je 0x92
++; block2: ; offset 0x16
+ ;   movq 0x38(%rdi), %rax
+ ;   movq %rdi, %r11
+ ;   movl %edx, %ecx
+ ;   movl 4(%rax, %rcx), %ecx ; trap: heap_oob
+ ;   testl %ecx, %ecx
+-;   je 0x9f
+-; block3: ; offset 0x2b
++;   je 0x97
++; block3: ; offset 0x27
+ ;   xorl %edx, %edx
+ ;   movq %rdx, %r10
+-;   movl %ecx, %ecx
+ ;   movq %r10, %rsi
+-; block4: ; offset 0x35
++; block4: ; offset 0x2f
+ ;   movl 4(%rax, %rcx), %edi ; trap: heap_oob
+ ;   testl %edi, %edi
+-;   je 0xa4
+-; block5: ; offset 0x3d
+-;   movl %edi, %edx
+-;   movl 4(%rax, %rdx), %r8d ; trap: heap_oob
++;   je 0x9c
++; block5: ; offset 0x37
++;   movl 4(%rax, %rdi), %r8d ; trap: heap_oob
+ ;   movl $0xffffffff, %edx
+-;   jmp 0x54
+-; block6: ; offset 0x4b
++;   jmp 0x4c
++; block6: ; offset 0x43
+ ;   leal 0x10(%rdi, %rdx, 4), %r9d
+ ;   addl (%rax, %r9), %r10d ; trap: heap_oob
+-; block7: ; offset 0x54
++; block7: ; offset 0x4c
+ ;   addl $1, %edx
+ ;   cmpl %edx, %r8d
+-;   jbe 0x64
+-; block8: ; offset 0x5c
++;   jbe 0x5c
++; block8: ; offset 0x54
+ ;   movl $1, %r9d
+-;   jmp 0x6a
+-; block9: ; offset 0x64
++;   jmp 0x62
++; block9: ; offset 0x5c
+ ;   xorl %r9d, %r9d
+ ;   movq %r8, %rdx
+-; block10: ; offset 0x6a
++; block10: ; offset 0x62
+ ;   testl %r9d, %r9d
+-;   je 0x7f
+-; block11: ; offset 0x6f
++;   je 0x77
++; block11: ; offset 0x67
+ ;   cmpl %r8d, %edx
+-;   jae 0xc0
+-; block12: ; offset 0x74
++;   jae 0xb8
++; block12: ; offset 0x6c
+ ;   testl %edi, %edi
+-;   je 0xa9
+-; block13: ; offset 0x78
++;   je 0xa1
++; block13: ; offset 0x70
+ ;   cmpl %r8d, %edx
+-;   jae 0xae
+-;   jmp 0x4b
+-; block14: ; offset 0x7f
++;   jae 0xa6
++;   jmp 0x43
++; block14: ; offset 0x77
+ ;   addl $1, %esi
+ ;   cmpl $0x10, %esi
+-;   jl 0x35
+-; block15: ; offset 0x87
++;   jl 0x2f
++; block15: ; offset 0x7f
+ ;   movq %r10, %rdx
+ ;   movq %r11, %rsi
+ ;   movq %rsi, %rdi
+-;   callq 0x95 ; reloc_external CallPCRel4 u0:1 -4
++;   callq 0x8d ; reloc_external CallPCRel4 u0:1 -4
+ ;   movq %rbp, %rsp
+ ;   popq %rbp
+ ;   retq
+-; block16: ; offset 0x9a
++; block16: ; offset 0x92
+ ;   movq %rdi, %rsi
+-;   jmp 0xcd
+-; block17: ; offset 0x9f
++;   jmp 0xc5
++; block17: ; offset 0x97
+ ;   movq %r11, %rsi
+-;   jmp 0xcd
+-; block18: ; offset 0xa4
++;   jmp 0xc5
++; block18: ; offset 0x9c
+ ;   movq %r11, %rsi
+-;   jmp 0xcd
+-; block19: ; offset 0xa9
++;   jmp 0xc5
++; block19: ; offset 0xa1
+ ;   movq %r11, %rsi
+-;   jmp 0xcd
+-; block20: ; offset 0xae
++;   jmp 0xc5
++; block20: ; offset 0xa6
+ ;   movq %r11, %rsi
+ ;   movl $2, %edx
+ ;   movq %rsi, %rdi
+-;   callq 0xbe ; reloc_external CallPCRel4 u0:2 -4
++;   callq 0xb6 ; reloc_external CallPCRel4 u0:2 -4
+ ;   ud2 ; trap: user12
+-; block21: ; offset 0xc0
++; block21: ; offset 0xb8
+ ;   movq %r11, %rsi
+ ;   movq %rsi, %rdi
+-;   callq 0xcb ; reloc_external CallPCRel4 u0:0 -4
++;   callq 0xc3 ; reloc_external CallPCRel4 u0:0 -4
+ ;   ud2 ; trap: user12
+-; block22: ; offset 0xcd
++; block22: ; offset 0xc5
+ ;   movl $1, %edx
+ ;   movq %rsi, %rdi
+-;   callq 0xda ; reloc_external CallPCRel4 u0:2 -4
++;   callq 0xd2 ; reloc_external CallPCRel4 u0:2 -4
+ ;   ud2 ; trap: user12
+ ;   ud2 ; trap: stk_ovf
+ 
+diff --git a/cranelift/filetests/filetests/isa/x64/zext-load.clif b/cranelift/filetests/filetests/isa/x64/zext-load.clif
+new file mode 100644
+index 00000000..eb61671a
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/x64/zext-load.clif
+@@ -0,0 +1,173 @@
++test compile precise-output
++set opt_level=speed
++target x86_64
++
++;; greent patch: a load of an I32 clears the upper half of the register.
++function %byte(i64) -> i32, i32 {
++block0(v0: i64):
++    v1 = uload8.i32 notrap v0
++    v2 = uextend.i64 v1
++    v3 = iadd v0, v2
++    v4 = load.i32 notrap v3
++    return v1, v4
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   movzx rax, byte ptr [rdi]
++;   mov edx, dword ptr [rdi+rax*1]
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movzbq (%rdi), %rax
++;   movl (%rdi, %rax), %edx
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %half(i64) -> i32, i64 {
++block0(v0: i64):
++    v1 = uload16.i32 notrap v0
++    v2 = uextend.i64 v1
++    return v1, v2
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   movzx rdx, word ptr [rdi]
++;   mov rax, rdx
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movzwq (%rdi), %rdx
++;   movq %rdx, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %word(i64) -> i32, i64 {
++block0(v0: i64):
++    v1 = load.i32 notrap v0
++    v2 = uextend.i64 v1
++    return v1, v2
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   mov edx, dword ptr [rdi]
++;   mov rax, rdx
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movl (%rdi), %edx
++;   movq %rdx, %rax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %extended(i8) -> i32, i64 {
++block0(v0: i8):
++    v1 = uextend.i32 v0
++    v2 = uextend.i64 v1
++    return v1, v2
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   movzx eax, dil
++;   movzx rdx, dil
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movzbl %dil, %eax
++;   movzbq %dil, %rdx
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++;; These don't.
++function %signed(i64) -> i32, i64 {
++block0(v0: i64):
++    v1 = sload8.i32 notrap v0
++    v2 = uextend.i64 v1
++    return v1, v2
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   movsx rax, byte ptr [rdi]
++;   mov edx, eax
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movsbq (%rdi), %rax
++;   movl %eax, %edx
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
++function %param(i32) -> i64 {
++block0(v0: i32):
++    v1 = uextend.i64 v0
++    return v1
++}
++
++; VCode:
++;   push rbp
++;   mov rbp, rsp
++; block0:
++;   mov eax, edi
++;   mov rsp, rbp
++;   pop rbp
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   pushq %rbp
++;   movq %rsp, %rbp
++; block1: ; offset 0x4
++;   movl %edi, %eax
++;   movq %rbp, %rsp
++;   popq %rbp
++;   retq
++
+diff --git a/cranelift/filetests/filetests/runtests/greent-zext-load.clif b/cranelift/filetests/filetests/runtests/greent-zext-load.clif
+new file mode 100644
+index 00000000..2f577c4a
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-zext-load.clif
+@@ -0,0 +1,41 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %load(i64, i32) -> i64 {
++    ss0 = explicit_slot 8
++block0(v0: i64, v1: i32):
++    v2 = stack_addr.i64 ss0
++    store v0, v2
++    v3 = load.i32 v2
++    v4 = uextend.i64 v3
++    v5 = uload8.i32 v2
++    v6 = uextend.i64 v5
++    v7 = uload16.i32 v2
++    v8 = uextend.i64 v7
++    v9 = iadd v4, v6
++    v10 = iadd v9, v8
++    v11 = iadd v3, v5
++    v12 = iadd v11, v7
++    v13 = iadd v12, v1
++    v14 = uextend.i64 v13
++    v15 = bxor v10, v14
++    return v15
++}
++; run: %load(0xffffffffffffffff, 0) == 0x100000000
++; run: %load(0x1122334455667788, 0) == 0
++; run: %load(0xffffffff80000080, 0) == 0
++
++function %extended(i8) -> i64 {
++block0(v0: i8):
++    v1 = uextend.i32 v0
++    v2 = uextend.i64 v1
++    v3 = sextend.i32 v0
++    v4 = uextend.i64 v3
++    v5 = bxor v2, v4
++    return v5
++}
++; run: %extended(0xff) == 0xffffff00
++; run: %extended(1) == 0

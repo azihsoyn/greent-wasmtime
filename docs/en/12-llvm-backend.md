@@ -1091,6 +1091,27 @@ Sightglass's 29 programs, medians over 10 machines:
 
 The other programs can't be told from the difference between two runs of the same code, which is within 0.5% for most, and −4.3 to +1.9% for hashset on V3. For rust-json, adding one part to the other three gives, on N2 and V3, −7.2% and −4.6% for the table's address, −2.7% and −1.6% for the constants, and −0.4% on both for the short constants. The code on x86_64 does not change.
 
+## A loaded 32-bit value is a 64-bit one without a copy (2026-12-30)
+
+`patches/cranelift-x64-zext-load.patch`, `GREENT_CRANELIFT_ZEXT_LOAD` (`=0` turns it off), x86_64.
+
+On x86_64 an instruction that writes a 32-bit register clears the upper 32 bits. Cranelift relied on that for the results of additions and the like, but put in a `mov` only to clear the upper half when a loaded value, or one zero-extended from 8 or 16 bits, was used in an address. That `mov` is gone.
+
+Mean over Sightglass's 29 programs (number of machines):
+
+| | |
+| --- | --- |
+| Intel 6975P (7) | −0.80% |
+| Intel 6973P (1) | −0.62% |
+| Intel 8573C (2) | −0.22% |
+| EPYC 9V74 (4) | −0.44% |
+| EPYC 9V45 (4) | −0.39% |
+| EPYC 7763 (2) | −0.30% |
+
+For the 7763, with 2 machines, two runs of the same code also differed by −0.31%, so this shows no difference. ocaml-raytrace (1.8 to 3.4%, not on the 9V74), kotlin-richards (2.4 to 3.5% on Intel and the 9V45), dart-deltablue (2.4 to 3.5% on Intel) and rust-wasmprinter (1.7 to 2.7% on Intel) get faster. Some programs get slower: wat-bytecode-interp by 2 to 5% on Intel, dotnet-raytracer by about 0.4 to 1.9% except on the 9V74, and kotlin-richards on the 9V74 and dart-deltablue on the 7763 by about 1%. The main loop of wat-bytecode-interp only loses an instruction; why it takes longer was not looked into.
+
+With only the 8- and 16-bit loads, the mean hardly changed.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
