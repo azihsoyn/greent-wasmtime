@@ -1112,6 +1112,33 @@ For the 7763, with 2 machines, two runs of the same code also differed by −0.3
 
 With only the 8- and 16-bit loads, the mean hardly changed.
 
+## A value still in a register isn't reloaded in the next block (2026-12-30)
+
+`patches/cranelift-aarch64-reload-across.patch` and `patches/cranelift-aarch64-wide-shift.patch`, aarch64 only.
+
+This started from the function of starlingmonkey-markdown that runs a regular expression one instruction at a time. Cranelift stored the instruction it had read to the stack before each dispatch and reloaded it to the same register after it: what is known about the registers that still hold a spilled value (`GREENT_CRANELIFT_RELOAD_COPY`) was forgotten at the start of every block. Three changes:
+
+- **One way in** (`GREENT_CRANELIFT_RELOAD_ACROSS`): a block that only one other leads to starts with what is known at the end of that one.
+- **Merges** (`GREENT_CRANELIFT_RELOAD_MERGE`): if at least three quarters of the ways into a block have a value in the same register, and it is reloaded to that register further on, the other ways get a move or a reload. That nothing further on needs the register's old value is computed from the allocated code.
+- **Shifts in addresses** (`GREENT_CRANELIFT_WIDE_SHL`): when an index has a known bound, as in `table[i & 63]`, the multiplication by 4 becomes part of the load's address.
+
+The change in time on Sightglass's 29 programs with all three:
+
+| | N2 (7 machines) | V3 (9) |
+| --- | --- | --- |
+| tinygo-regex | −2.8% | −0.2% |
+| cm-online-stats | −2.3% | −0.7% |
+| starlingmonkey-markdown | −0.6% | −0.3% |
+| kotlin-richards | −0.5% | −0.2% |
+| dotnet-raytracer | −0.4% | +0.4% |
+| Mean | −0.22% | −0.03% |
+
+hashset takes 1.2% more on V3: the function it measures only loses a second copy of a load, and what follows moves by 4 bytes, so this is its placement. dotnet-raytracer takes 0.4% more on V3, and libsodium-hash3 0.3% more on N2. Compiling a large module takes about 2% more CPU time.
+
+The gap to LLVM on starlingmonkey-markdown (about 7.5% on N2) hardly closed, so the reloads are not its main cause.
+
+x86_64 doesn't get this: the mean stayed within the noise, and kotlin-richards took 6 to 8% more on each of three EPYC 7763.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
