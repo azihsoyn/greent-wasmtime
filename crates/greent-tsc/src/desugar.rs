@@ -184,6 +184,12 @@ pub(super) fn reflect(e: &mut ast::Expr) {
         ("ownKeys", [x]) => call(ident("__ownNames", span), vec![x.clone()], span),
         ("has", [x, k]) => ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(k.clone()), right: Box::new(x.clone()) }),
         ("get", [x, k]) => ast::Expr::Member(at(x, k)),
+        ("isExtensible", [x]) => call(of(&ident("Object", span), "isExtensible"), vec![x.clone()], span),
+        ("preventExtensions", [x]) => {
+            let does = call(of(&ident("Object", span), "preventExtensions"), vec![x.clone()], span);
+            let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
+            ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
+        }
         ("apply", [f, this, list]) => call(of(f, "apply"), vec![this.clone(), list.clone()], span),
         ("construct", [k, list]) => {
             let args = match list {
@@ -220,7 +226,7 @@ fn shown_binary(b: &ast::BinExpr) -> Option<ast::TsType> {
 /// `x` of `x as A as B`.
 pub(super) fn uncast(e: &ast::Expr) -> &ast::Expr {
     match e {
-        ast::Expr::Paren(p) => uncast(&p.expr),
+        ast::Expr::Paren(p) => uncast(super::tdz::asked(p).unwrap_or(&p.expr)),
         ast::Expr::TsAs(a) => uncast(&a.expr),
         ast::Expr::TsNonNull(n) => uncast(&n.expr),
         e => e,

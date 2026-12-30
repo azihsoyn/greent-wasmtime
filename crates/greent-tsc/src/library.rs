@@ -730,6 +730,15 @@ impl<'a> Compiler<'a> {
                 objects += "(block $no (result eqref) (return (call $hash_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
             }
             out.push_str(&HASH_ANY.replace("OBJECT", &objects).replace("ARRAYS", &arrays));
+            if self.spec.library.iter().any(|n| n == "__levelOf") {
+                let mut has = "";
+                if self.spec.identity {
+                    let bits = self.class_bits();
+                    let _ = write!(out, "(func $numbered_obj (param $o (ref null $O)) (result i32)\n(if (ref.is_null (local.get $o)) (then (return (i32.const 1))))\n(i32.ne (i32.shr_u (struct.get $O 0 (local.get $o)) (i32.const {bits})) (i32.const 0)))\n");
+                    has = "(block $no (result eqref) (return (call $numbered_obj (br_on_cast_fail $no eqref (ref $O) (local.get $v)))))\ndrop\n";
+                }
+                let _ = write!(out, "(func $v_numbered (param $v eqref) (result i32)\n{has}(i32.const 1))\n");
+            }
         }
         out
     }

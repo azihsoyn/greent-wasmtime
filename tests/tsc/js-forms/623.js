@@ -1,0 +1,1 @@
+"use strict"; const ks = ["push", "indexOf", "join"]; const xs = Object.freeze([1, 2]), ys = [1, 2]; for (const k of ks) { try { console.log(xs[k](7)); } catch (e) { console.log(e.message); } console.log(ys[k](7)); }

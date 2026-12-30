@@ -174,6 +174,7 @@ impl Visit for Inside {
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         let ast::Callee::Expr(f) = &c.callee else { return c.visit_children_with(self) };
         match &**f {
+            ast::Expr::Ident(i) if super::fixed_stores::asks(&i.sym) => {}
             ast::Expr::Ident(i) => {
                 self.called(i);
                 c.args.visit_with(self);
@@ -278,7 +279,7 @@ impl Visit for Uses<'_> {
             // `sum(xs)`: what that function does with it is looked at too.
             if let ast::Expr::Ident(f) = &**f {
                 // `Object.prototype.toString.call(x)`
-                if matches!(&*f.sym, "__tag" | "__prototypeOf") && matches!(&c.args[..], [a] if self.is(&a.expr)) {
+                if matches!(&*f.sym, "__tag" | "__prototypeOf") && matches!(&c.args[..], [a] if self.is(&a.expr)) || super::fixed_stores::asks(&f.sym) {
                     return;
                 }
                 if *f.sym != *self.name && c.args.iter().all(|a| a.spread.is_none()) {

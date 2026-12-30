@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__under"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__under" | "__level"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1834,7 +1834,7 @@ impl<'a> Compiler<'a> {
             return (always || !self.takes_undefined(t) && !self.begun(c, name)).then_some(true);
         }
         let k = &self.classes[c];
-        if k.methods.contains_key(name) || k.methods.contains_key(&format!("get.{name}")) {
+        if k.methods.contains_key(name) || self.has_accessor(c, &format!("get.{name}")) || self.has_accessor(c, &format!("set.{name}")) {
             return Some(true);
         }
         (self.leaf(c)).then_some(false)
@@ -1980,7 +1980,8 @@ impl<'a> Compiler<'a> {
                 };
                 let hint = hint.filter(|_| literal);
                 let ty = self.expr_hint(func, &x.expr, hint)?;
-                let known = self.spec.library.contains("__changes");
+                self.fixes(&x.expr, ty);
+                let known = self.spec.library.iter().any(|n| n == "__changes" || n.starts_with("__may"));
                 if !known || matches!(ty, Ty::Int | Ty::Num | Ty::Bool | Ty::Str | Ty::Undef | Ty::Null) {
                     return Ok(Some(ty));
                 }
@@ -2042,7 +2043,8 @@ impl<'a> Compiler<'a> {
             _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
         let fields: Vec<(String, Ty)> = self.named(id).filter_map(shown).collect();
-        if !self.plain_keys(ty) && self.loose_arrays(func) || self.list_of(ty).is_some() {
+        let sets = self.classes[id].fields.iter().any(|f| self.only_sets(id, &f.0));
+        if !self.plain_keys(ty) && self.loose_arrays(func) || self.list_of(ty).is_some() || sets {
             let unknown = self.unknown();
             self.coerce(func, x.span(), unknown, ty)?;
             return self.library_call(func, c.span, &format!("__{what}Of"), unknown, Vec::new(), None).map(Some);

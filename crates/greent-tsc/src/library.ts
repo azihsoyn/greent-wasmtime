@@ -3092,7 +3092,7 @@ class __Inspector {
       for (const i of fields) {
         //%g if (i < 0) { out.push(this.key(grown[-1 - i][0]) + ": " + this.value(grown[-1 - i][1], level + 1)); continue; }
         const how = __accessorAt(x, i);
-        out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : "[Getter/Setter]"));
+        out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : how === 3 ? "[Setter]" : "[Getter/Setter]"));
       }
       //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
     }
@@ -3400,7 +3400,7 @@ function __Object_getOwnPropertyDescriptor(x: unknown, k: unknown): PropertyDesc
   const o = x as any;
   if (__kind(x) === 7) for (let i = 0; i < __size(x); i++) {
     const how = __keyAt(x, i) === name ? __accessorAt(x, i) : 0;
-    if (how > 0) return { get: () => o[name], set: how === 2 ? (v: any) => { o[name] = v; } : undefined, enumerable: true, configurable: true };
+    if (how > 0) return { get: how === 3 ? undefined : () => o[name], set: how >= 2 ? (v: any) => { o[name] = v; } : undefined, enumerable: true, configurable: true };
   }
   return { value: o[name], writable: !Object.isFrozen(x), enumerable: true, configurable: !Object.isSealed(x) };
 }
@@ -3647,6 +3647,8 @@ class __Record<V> {
   //%p __special: boolean = false;
   // Stands for the prototype of a class, which cannot get anything new.
   //%p __closed: boolean = false;
+  // How much `Object.freeze` and the like fixed it.
+  //%G __level: number = 0;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
@@ -4013,6 +4015,7 @@ function __Map_groupBy<T, K>(xs: T[], f: (x: T, i: number) => K): Map<K, T[]> {
 }
 
 function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[]): Record<string, V> {
+  //%G for (const f of from) __mayAssign(to, f);
   for (const r of from) to.__copy(r);
   return to;
 }
@@ -4638,6 +4641,7 @@ function __indexed(x: unknown, k: unknown): unknown {
 }
 // `Object.assign(x, ...from)`.
 function __assignAny(x: unknown, from: unknown[]): unknown {
+  //%G for (const f of from) __mayAssign(x, f);
   for (const f of from) if (__kind(f) > 1) for (const k of __isRecord(f) ? (f as Record<string, unknown>).__all() : __keysOf(f)) __any___put(x, [k, __property(f, k)]);
   return x;
 }
@@ -8829,18 +8833,126 @@ function __structuredClone<T>(x: T, options?: { transfer?: unknown[] }): T {
 }
 
 // What `Object.freeze` (3), `seal` (2) and `preventExtensions` (1) were called
-// with, in programs that ask for it.
+// with, in programs that ask for it: records know it themselves.
 const __fixedObjects: Map<unknown, number> = new Map<unknown, number>();
+// Each has a hash, so that `__numbered` tells the others apart.
+// Of which kinds there are some, a bit for each; 256 for those of the map.
+let __fixedKinds: number = 0;
 function __fixed<T>(x: T, how: number): T {
-  if (__kind(x) >= 5) __fixedObjects.set(x, Math.max(how, __fixedObjects.get(x) ?? 0));
+  const kind = __kind(x);
+  if (kind < 5) return x;
+  if (__fixedKinds === 0) __fixedKinds = 1;
+  //%G if (__isRecord(x)) { const r = x as unknown as Record<string, unknown>; if (how > r.__level) r.__level = how; __hash(x); return x; }
+  __fixedKinds = __fixedKinds | 1 << kind;
+  __fixedObjects.set(x, Math.max(how, __fixedObjects.get(x) ?? 0));
   return x;
+}
+function __levelOf(x: unknown): number {
+  //%G if (__isRecord(x)) return (x as Record<string, unknown>).__level;
+  if (!__numbered(x) || (__fixedKinds >> __kind(x) & 1) === 0) return 0;
+  return __fixedObjects.get(x) ?? 0;
 }
 // Whether `x` is fixed at least as much as by `how`.
 function __changes(x: unknown, how: number): boolean {
   if (__kind(x) < 5) return true;
-  const is = __fixedObjects.get(x) ?? 0;
+  const is = __levelOf(x);
   return is >= how || (is > 0 && __kind(x) !== 5 && __keysOf(x).length === 0);
 }
+function __fixedName(x: unknown): string {
+  if (__kind(x) === 6) return "[object Array]";
+  //%b if (__isRecord(x) && (x as Record<string, unknown>).__bare) return "[object Object]";
+  return __kind(x) === 5 || x instanceof Error ? __text(x) : "#<" + __className(x) + ">";
+}
+function __readOnly(x: unknown, key: string): boolean {
+  throw new TypeError("Cannot assign to read only property '" + key + "' of " + (__kind(x) === 5 ? "function" : "object") + " '" + __fixedName(x) + "'");
+}
+function __notAdded(key: string): boolean { throw new TypeError("Cannot add property " + key + ", object is not extensible"); }
+function __notDropped(x: unknown, key: string): boolean { throw new TypeError("Cannot delete property '" + key + "' of " + __fixedName(x)); }
+// Whether `x[key]` can be stored (`fixed_stores.rs`).
+// `sets`: whether some object of the program has a setter of that name.
+function __mayPut(x: unknown, key: unknown, strict: boolean, sets: boolean): boolean {
+  if (__fixedKinds === 0) return true;
+  const level = __levelOf(x);
+  return level === 0 || __putsIn(x, level, key, strict, sets);
+}
+function __putsIn(x: unknown, level: number, key: unknown, strict: boolean, sets: boolean): boolean {
+  const k = __keyText(key);
+  //%p if (__isRecord(x)) { const d = (x as Record<string, unknown>).__defined(k); if (d !== null && d.__accessor()) return true; }
+  const kind = __kind(x);
+  if (kind === 7 && !__isRecord(x)) {
+    // A field that its class has, or one with a setter.
+    const n = __size(x);
+    for (let i = 0; i < n; i++) if (__slotAt(x, i) === k) {
+      if (__accessorAt(x, i) !== 0) return true;
+      if ((level > 2 || __optionalAt(x, i)) && __valueAt(x, i) === undefined) return strict && __notAdded(k);
+      return level < 3 || (strict && __readOnly(x, k));
+    }
+    if (sets) return true;
+  }
+  // It is taken to get shorter: the new length is not known here.
+  if (kind === 6 && level === 2 && k === "length" && __size(x) > 0) return strict && __notDropped(x, __text(__size(x) - 1));
+  if (kind === 6 ? k === "length" || (__isIndex(k) && __small(k) < __size(x)) : __hasKey(x, k)) return level < 3 || (strict && __readOnly(x, k));
+  return strict && __notAdded(k);
+}
+function __mayDrop(x: unknown, key: unknown, strict: boolean): boolean {
+  if (__fixedKinds === 0) return true;
+  const level = __levelOf(x);
+  if (level < 2) return true;
+  const k = __keyText(key);
+  if (!(__kind(x) === 6 ? __isIndex(k) && __small(k) < __size(x) : __hasKey(x, k))) return true;
+  return strict && __notDropped(x, k);
+}
+// A method of arrays with `count` arguments. The array would grow by `more`,
+// if that is known.
+function __mayChange(x: unknown, name: string, count: number, more: number): boolean {
+  if (__fixedKinds === 0 || __kind(x) !== 6) return true;
+  const level = __levelOf(x);
+  if (level === 0) return true;
+  const n = __size(x);
+  if (name === "push" || name === "unshift") return count > 0 ? __notAdded(__text(n)) : level < 3 || __readOnly(x, "length");
+  if (name === "splice" && more > 0) return __notAdded(__text(n));
+  if (level === 1) return true;
+  if (name === "pop") return n > 0 ? __notDropped(x, __text(n - 1)) : level < 3 || __readOnly(x, "length");
+  if (name === "shift" || name === "splice") {
+    if (name === "splice" ? more === 0 : n === 0) return level < 3 || __readOnly(x, "length");
+    return level < 3 ? __notDropped(x, __text(n - 1)) : __readOnly(x, "0");
+  }
+  return level < 3 || n < (name === "sort" || name === "reverse" ? 2 : 1) || __readOnly(x, "0");
+}
+function __mayAssign(to: unknown, from: unknown): boolean {
+  if (__fixedKinds !== 0 && __kind(from) >= 5 && __levelOf(to) !== 0) for (const k of __keysOf(from)) __mayPut(to, k, true, false);
+  return true;
+}
+function __mayDefine(x: unknown, key: unknown): boolean {
+  if (__fixedKinds === 0) return true;
+  const level = __levelOf(x);
+  if (level === 0) return true;
+  const k = __keyText(key);
+  if (!__hasKey(x, k)) throw new TypeError("Cannot define property " + k + ", object is not extensible");
+  if (level === 3) throw new TypeError("Cannot redefine property: " + k);
+  return true;
+}
+function __mayGetPrototype(x: unknown): boolean {
+  if (__fixedKinds !== 0 && __levelOf(x) !== 0) throw new TypeError(__fixedName(x) + " is not extensible");
+  return true;
+}
+// `x[name](...)`
+function __mayCall(x: unknown, name: unknown, count: number): boolean {
+  if (__fixedKinds === 0 || __kind(x) !== 6) return true;
+  const n = __keyText(name);
+  return !(n === "push" || n === "pop" || n === "shift" || n === "unshift" || n === "splice" || n === "sort" || n === "reverse" || n === "fill" || n === "copyWithin") || __mayChange(x, n, count, n === "splice" ? count - 3 : 0);
+}
+// The same for what has no name; they give `x`.
+function __toChange<T>(x: T, name: string, count: number): T { __mayChange(x, name, count, name === "splice" ? count - 3 : 0); return x; }
+function __toPut<T>(x: T, key: unknown, strict: boolean): T {
+  if (!__mayPut(x, key, strict, true)) __notStored();
+  return x;
+}
+function __toDrop<T>(x: T, key: unknown, strict: boolean): T {
+  if (!__mayDrop(x, key, strict)) __notStored();
+  return x;
+}
+function __notStored(): boolean { __unsupported("the value of a store in a fixed object, in code that is not strict"); return true; }
 
 class WeakMap<K, V> {
   __map: Map<K, V> = new Map<K, V>();
@@ -8880,6 +8992,14 @@ class __NoModule extends Error {
 // A function of one of Node's modules that is not there yet.
 function __lacks(name: string): any { return (...a: any[]): any => { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }; }
 function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
+
+// What a `for...in` of JavaScript goes through (`shown.rs`).
+function __withShown(x: any, names: string[]): any {
+  const all: Record<string, unknown> = {};
+  for (const k of __keysOf(x)) all[k] = true;
+  for (const k of names) all[k] = true;
+  return all;
+}
 
 // `Object(x)`: a string or number stays what it is, as there are no objects
 // for them.

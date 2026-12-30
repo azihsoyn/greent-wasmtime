@@ -1,0 +1,1 @@
+function P() { this.a = 1; } P.prototype.m = function () {}; function R() { P.call(this); this.c = 3; } R.prototype = Object.create(P.prototype); R.prototype.n = function () {}; const ks = []; for (const k in new R()) ks.push(k); console.log(ks.join()); const own = []; const r = new R(); for (const k in r) if (r.hasOwnProperty(k)) own.push(k); console.log(own);

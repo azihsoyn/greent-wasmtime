@@ -86,9 +86,14 @@ impl Names {
 
     fn named(&self, e: &ast::Expr) -> Option<ast::Lit> {
         match strip(e) {
+            // One that could be read before it is there says so (`tdz.rs`).
+            ast::Expr::Ident(i) if i.optional => None,
             ast::Expr::Ident(i) => self.values.get(&*i.sym).cloned(),
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
                 let ast::Expr::Ident(i) = strip(obj) else { return None };
+                if i.optional {
+                    return None;
+                }
                 self.members.get(&*i.sym)?.get(&*p.sym).cloned()
             }
             _ => None,

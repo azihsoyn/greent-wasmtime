@@ -151,7 +151,9 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - A field that a constructor stores after an early `return` is absent if the constructor returned before. Before, it was `0` or `false`
 - `String(f)` and `f.toString()` give the source text, in programs that ask for it (`sources.rs`)
 - Regular expressions have the `v` flag with set operations and the properties of strings such as `\p{RGI_Emoji}`. `\q{...}` is an error. `Intl.Segmenter` splits text into graphemes; the granularities `word` and `sentence` throw
-- `Object.freeze`, `seal` and `preventExtensions` do not stop later stores yet, although `isFrozen` answers `true`
+- A store after `Object.freeze`, `seal` or `preventExtensions` is a `TypeError` with Node's message (`fixed_stores.rs`). Only programs that use them ask before a store whether it may happen. Nothing is asked where the type shows that the value is never fixed, and the question ends at once for an object without a number, one that never was the key of a `Map`. In code that is not strict, using the value of an assignment to a fixed object stops with a message that it cannot be compiled
+- A function that runs before a `let`, `const` or `class` that it reads throws `Cannot access 'x' before initialization` (`tdz.rs`). Whether a declaration has run is only kept for names that a function can read that early. Declarations inside a `switch` are not checked yet
+- `for...in` in JavaScript also lists the enumerable members that were added to a prototype (`shown.rs`)
 - Questions whether `globalThis` has a `Buffer`, a `URL` and the like (`"Buffer" in globalThis`, `const { Buffer: B } = globalThis`) are answered by the compiler (`given_globals.rs`). `idle.rs` removes branches that such answers rule out, and the fixed forms that esbuild and Babel write
 - `x.constructor` of a class that the program does not name is a function, the same one for all of that class. `name` and `===` work, and a call is a `TypeError` (`__nativeClass`)
 - `f.length`, and whether a function takes a `this`, are kept by the names after those of each file were made unique, so several files can have functions with the same name

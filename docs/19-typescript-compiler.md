@@ -151,7 +151,9 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - コンストラクターが途中の `return` より後で書き込むフィールドは、そこで戻ったときには「ない」。前は `0` や `false` になっていた
 - `String(f)` と `f.toString()` は、それを使うプログラムではソースの文字列を返す（`sources.rs`）
 - 正規表現の `v` フラグは、集合の演算と `\p{RGI_Emoji}` などの文字列のプロパティまで使える。`\q{...}` はエラーになる。`Intl.Segmenter` は書記素に分ける。単位が `word` と `sentence` のときは例外を投げる
-- `Object.freeze`・`seal`・`preventExtensions` は、まだ後からの書き込みを止めない。`isFrozen` は `true` を返す
+- `Object.freeze`・`seal`・`preventExtensions` の後の書き込みは、Node と同じメッセージの `TypeError` になる（`fixed_stores.rs`）。これらを使うプログラムだけ、書き込みの前に「変えてよいか」を聞くコードを足す。型から凍結されないと分かる値には聞かず、残りも、番号の付いていない（`Map` の鍵になったことがない）物ならすぐ終わる。strict でないコードで、凍結された物への代入の値を使うところは、コンパイルできないと知らせて止まる
+- 関数が、宣言より前に呼ばれて `let`・`const`・`class` を読むと、`Cannot access 'x' before initialization` になる（`tdz.rs`）。宣言より前に動きうる関数が読む名前だけ、宣言が済んだかを覚える。`switch` の中の宣言は、まだ見ていない
+- JavaScript の `for...in` は、プロトタイプに足された列挙できるメンバーも並べる（`shown.rs`）
 - `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
 - `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
 - `f.length` と、`this` を取るかどうかは、ファイルごとに名前を付け直したあとの名前で持つ。別のファイルに同じ名前の関数があってもよい

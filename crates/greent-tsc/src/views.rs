@@ -75,6 +75,9 @@ impl<'a> Compiler<'a> {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.
             "__kind" => ("$v_kind", Ty::Int),
+            // Whether it can be a key of some `Map`: false for an object that
+            // no hash was asked of.
+            "__numbered" => ("$v_numbered", Ty::Bool),
             // Of a function.
             "__fnName" => ("$v_fname", Ty::Str),
             // Its text, or "" if that is not known (`sources.rs`).
@@ -335,7 +338,7 @@ impl<'a> Compiler<'a> {
             for i in 0..self.classes[c].fields.len() {
                 let name = &self.classes[c].fields[i].0;
                 let name = self.version(c, name).map_or(name.as_str(), |v| v.0);
-                let name = name.strip_prefix("get.").unwrap_or(name).encode_utf16().collect();
+                let name = name.strip_prefix("get.").or(name.strip_prefix("set.")).unwrap_or(name).encode_utf16().collect();
                 lits.push(self.lit_index(name));
             }
         }
@@ -345,7 +348,7 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') || name.starts_with("set.") {
+                if name.starts_with('#') || name.starts_with("set.") && !self.only_sets(c, name) {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
                 }
@@ -390,6 +393,9 @@ impl<'a> Compiler<'a> {
             let fields = &self.classes[c].fields;
             let mut inner = String::new();
             for (i, (name, _)) in fields.iter().enumerate() {
+                if self.only_sets(c, name) {
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const 3))))");
+                }
                 let Some(name) = name.strip_prefix("get.") else { continue };
                 let how = if fields.iter().any(|f| f.0.strip_prefix("set.") == Some(name)) { 2 } else { 1 };
                 let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (return (i32.const {how}))))");
@@ -423,6 +429,10 @@ impl<'a> Compiler<'a> {
                     let ret = self.sig_of(f).ret;
                     let to = if ret == Ty::Void { "(global.get $undef)".to_string() } else { unions::to_union_code(ret).replace('\n', " ") };
                     let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then {get} (struct.get $CL 0 {get}) (call_indirect $fns (type $FT{f})) {to} return))");
+                    continue;
+                }
+                if self.only_sets(c, name) {
+                    let _ = writeln!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then (global.get $undef) return))");
                     continue;
                 }
                 let to = self.field_as_any(c, name, *ty).replace('\n', " ");

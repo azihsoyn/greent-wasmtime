@@ -527,6 +527,8 @@ struct Joiner<'a> {
     on_errors: std::cell::RefCell<Vec<String>>,
     functions: std::cell::RefCell<super::names::Functions>,
     sources: std::cell::RefCell<super::sources::Sources>,
+    /// The files that are strict as a whole.
+    strict: std::cell::RefCell<Vec<Span>>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
     /// The files of CommonJS whose exports are used as one value, and those
@@ -634,7 +636,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
-    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -712,10 +714,16 @@ impl Joiner<'_> {
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
         if name != "library.ts" && !name.starts_with("node:") {
             self.sources.borrow_mut().file(&module, &fm.src);
+            if !javascript || name.ends_with(".mjs") || super::fixed_stores::strict(&module) {
+                self.strict.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
+            }
         }
         if javascript {
             // First, as it goes by the places of the names.
             super::early::rewrite(&mut module);
+            super::tdz::rewrite(&mut module, false);
+        } else if name != "library.ts" && !name.starts_with("node:") {
+            super::tdz::rewrite(&mut module, true);
         }
         if let Some(text) = text {
             let mut again = || {
@@ -1616,7 +1624,7 @@ impl Joiner<'_> {
 
     /// Adds the types to the files of JavaScript, and simplifies them as
     /// `parse` does the others.
-    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)]) -> R<(bool, bool, bool, (bool, bool), Vec<(String, String)>)> {
+    fn typed(&self, scripts: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, renamed: &[(String, String)], fixes: &mut super::fixed_stores::Fixes) -> R<(bool, bool, bool, (bool, bool), Vec<(String, String)>)> {
         if let Some(text) = super::globals::rewrite(scripts, outside) {
             let module = self.parse("globals.js", text)?;
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
@@ -1708,6 +1716,17 @@ impl Joiner<'_> {
             functions.0.extend(found.bound);
             scripts[0].append(&mut stmts);
         }
+        if let Some((text, names)) = super::shown::rewrite(scripts) {
+            let mut module = self.parse("shown.ts", text)?;
+            module.visit_mut_with(&mut super::class_values::Named(&names));
+            scripts[0].extend(module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }));
+        }
+        if fixes.any {
+            scripts.iter().for_each(|s| s.visit_with(fixes));
+            let strict = self.strict.borrow();
+            let is_strict = |s: Span| strict.iter().any(|f| f.contains(original(s)));
+            scripts.iter_mut().for_each(|s| super::fixed_stores::rewrite(s, fixes, &is_strict));
+        }
         let mut simpler = desugar::File::last();
         let mut generators = resume::Rewrite::for_javascript();
         for s in scripts {
@@ -1726,6 +1745,13 @@ impl Joiner<'_> {
     fn finish(mut self, orders: &[Vec<usize>]) -> R<Joined> {
         if !self.bigints.borrow().any {
             self.files.iter_mut().filter(|f| !f.built_in).for_each(|f| f.stmts.visit_mut_with(&mut super::bits::Functions));
+        }
+        // Objects that are frozen, and what stores in them.
+        let mut fixes = super::fixed_stores::Fixes::default();
+        self.files.iter().filter(|f| !f.built_in).for_each(|f| f.stmts.visit_with(&mut fixes));
+        if fixes.any {
+            // Those of JavaScript follow in `typed`, when classes are classes.
+            self.files.iter_mut().filter(|f| !f.built_in && !f.javascript).for_each(|f| super::fixed_stores::rewrite(&mut f.stmts, &fixes, &|_| true));
         }
         // What each file's names mean, for those that are not its own locals.
         let mut meanings = Vec::new();
@@ -1905,7 +1931,7 @@ impl Joiner<'_> {
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
-            let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed)?;
+            let (by_name, on_values, values, (reflects, in_functions), names) = self.typed(&mut scripts, typed.then_some(&outside.0), &renamed, &mut fixes)?;
             renamed.splice(0..0, names);
             script_values = values;
             let class = |s: &ast::Stmt| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.ident.sym.to_string()) } else { None };
@@ -2252,6 +2278,9 @@ impl Joiner<'_> {
         library_text.push_str(&properties.table());
         if properties.sets() {
             library_text = library_text.replace("//%D ", "");
+        }
+        if fixes.any {
+            library_text = library_text.replace("//%G ", "");
         }
         if wanted.contains("__Intl_Segmenter") {
             library_text.push_str(&super::unicode::clusters());

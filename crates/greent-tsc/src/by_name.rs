@@ -175,6 +175,10 @@ const MATH: [&str; 35] = [
     "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2",
     "max", "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
 ];
+/// The functions of `Object` that take one value.
+const OF_ONE: [&str; 11] = [
+    "entries", "freeze", "getOwnPropertyNames", "getPrototypeOf", "isExtensible", "isFrozen", "isSealed", "keys", "preventExtensions", "seal", "values",
+];
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "error", "warn"];
 
 struct Computed<'n> {
@@ -200,6 +204,7 @@ impl VisitMut for Computed<'_> {
         let names: &[&str] = match &*of.sym {
             "console" => &CONSOLE,
             "Math" => &MATH,
+            "Object" => &OF_ONE,
             _ => return,
         };
         let names: Vec<&str> = names.iter().copied().filter(|n| self.texts.contains(*n) || (1..n.len()).any(|i| self.texts.contains(&n[..i]) && self.texts.contains(&n[i..]))).collect();

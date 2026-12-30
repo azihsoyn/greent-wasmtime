@@ -1851,6 +1851,13 @@ fn js_forms_14_match_node() {
     run_file("js-forms-14", "js");
 }
 
+/// Objects that are frozen, variables that are read before they are there, and
+/// `for...in` over what a prototype has.
+#[test]
+fn js_forms_15_match_node() {
+    run_file("js-forms-15", "js");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
@@ -1859,6 +1866,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-4", "mjs");
     run_file("js-modules-5", "mjs");
     run_file("js-modules-6", "mjs");
+    run_file("js-modules-7", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2262,7 +2270,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=389 {
+    for i in 1..=390 {
         run(&format!("ts-flow-{i}"));
     }
 }

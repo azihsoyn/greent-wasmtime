@@ -1,0 +1,1 @@
+const o = { get x() { return 1; }, set y(v) {} }; console.log("x" in o, "y" in o, "z" in o, Object.keys(o)); class A { get g() { return 1; } set s(v) {} } const a = new A(); console.log("g" in a, "s" in a, "t" in a, Object.hasOwn(a, "g"), Object.hasOwn(o, "x"));

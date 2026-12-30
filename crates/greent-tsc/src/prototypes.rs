@@ -209,7 +209,7 @@ fn members(o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
             ast::Prop::Setter(s) => method(s.key.clone(), s.function.clone(), ast::MethodKind::Setter, false, span),
             ast::Prop::KeyValue(kv) => match &*kv.value {
                 ast::Expr::Fn(f) => method(kv.key.clone(), f.function.clone(), ast::MethodKind::Method, false, span),
-                _ if super::objects::prop_name(&kv.key).as_deref() == Some("constructor") => continue,
+                _ if super::objects::prop_name(&kv.key).as_deref() == Some("constructor") => super::shown::constructor(),
                 _ => return None,
             },
             _ => return None,
@@ -279,7 +279,7 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
             if let Some(p) = prototype(of) {
                 let what = match value {
                     ast::Expr::Fn(f) => Says::Members(vec![method(key(prop, span), f.function.clone(), ast::MethodKind::Method, false, span)]),
-                    v if prop == "constructor" && name(v) == Some(p) => Says::Nothing,
+                    v if prop == "constructor" && name(v) == Some(p) => Says::Members(vec![super::shown::constructor()]),
                     // `P.prototype.name = "P"`
                     ast::Expr::Lit(_) => Says::Members(vec![constant(prop, value, span)]),
                     _ => return None,
@@ -991,6 +991,11 @@ fn shared(s: &ast::Stmt) -> Option<(String, String)> {
     (p != q).then(|| (p.to_string(), q.to_string()))
 }
 
+/// `P.prototype = ...;`
+fn whole_prototype(s: &ast::Stmt) -> bool {
+    matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(ast::AssignExpr { left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) if prototype(&ast::Expr::Member(m.clone())).is_some()))
+}
+
 /// `P` in `P.prototype.constructor = P;`
 fn own_constructor(s: &ast::Stmt) -> Option<&str> {
     let (to, value) = stored(s)?;
@@ -1151,12 +1156,21 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
     }
     let mut said = said.into_iter();
     let mut read = ReadNow::default();
+    // Those whose prototype is another object than the one they had, whose
+    // `constructor` was not enumerable.
+    let mut replaced = HashSet::new();
     stmts.retain(|s| {
         read.at += 1;
         s.visit_with(&mut read);
         let Some((p, what)) = said.next().flatten().filter(|(p, _)| made.contains(p)) else { return true };
         match what {
             Says::Members(mut all) => {
+                if whole_prototype(s) {
+                    replaced.insert(p.clone());
+                }
+                if !replaced.contains(&p) {
+                    all.retain(|m| !matches!(m, ast::ClassMember::Empty(_)));
+                }
                 // Those of a class are not enumerable, but those that are
                 // stored are.
                 if matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(_)) || matches!(&*e.expr, ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "assign"))) {
@@ -1187,7 +1201,11 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
                 members.push((p, m));
                 return !whole;
             }
-            Says::Extends(_) | Says::Nothing => {}
+            Says::Extends(_) | Says::Nothing => {
+                if whole_prototype(s) {
+                    replaced.insert(p);
+                }
+            }
         }
         false
     });

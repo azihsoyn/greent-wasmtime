@@ -101,6 +101,9 @@ mod guards;
 mod heirs;
 mod builtin_protos;
 mod early;
+mod fixed_stores;
+mod shown;
+mod tdz;
 mod inherited;
 mod create_require;
 mod held;
@@ -412,6 +415,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             bound: HashMap::new(),
             method_objects: HashMap::new(),
             making_method: false,
+            asked: None,
             null_tells: false,
             made_rows: false,
             flow_sources: std::cell::OnceCell::new(),
@@ -894,6 +898,8 @@ struct Spec {
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The types of the objects that are frozen (`fixed_stores.rs`).
+    fixed: BTreeSet<String>,
     /// The numbers of the instances of generic functions.
     numbers: generics::Numbers,
     /// The return types that the source does not give, by function.
@@ -953,6 +959,8 @@ struct Compiler<'a> {
     method_objects: HashMap<(usize, String), (Ty, usize)>,
     /// Whether one of these is being made.
     making_method: bool,
+    /// The variable that was just found to have its value (`tdz.rs`).
+    asked: Option<String>,
     /// Whether a `() => null` says what a type parameter is (`infer_args`).
     null_tells: bool,
     /// Whether the array that is cast is one that a `map` has just made.
@@ -3879,6 +3887,13 @@ impl<'a> Compiler<'a> {
 
     fn expr_in(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         use ast::Expr as E;
+        if let E::Ident(i) = e {
+            if i.optional && self.asked.as_deref() != Some(&*i.sym) && self.var(func, i.span, &tdz::flag(&i.sym)).is_ok() {
+                let raw = std::mem::take(&mut func.raw);
+                self.effect(func, &tdz::question(&i.sym, i.span))?;
+                func.raw = raw;
+            }
+        }
         match e {
             E::Lit(ast::Lit::Num(n)) => Ok(Self::number(func, n.value)),
             E::Lit(ast::Lit::Str(s)) => Ok(self.string_lit(func, s)),
@@ -3959,7 +3974,12 @@ impl<'a> Compiler<'a> {
                 };
                 Ok(self.narrowed_read(func, raw, Some(key), ty))
             }
-            E::Paren(p) => self.expr(func, &p.expr),
+            E::Paren(p) => {
+                if tdz::name(p).is_some() {
+                    return self.expr_hint(func, e, None);
+                }
+                self.expr(func, &p.expr)
+            }
             E::Lit(ast::Lit::Null(_)) => {
                 func.emit("ref.null none");
                 Ok(Ty::Null)
@@ -4904,7 +4924,8 @@ impl<'a> Compiler<'a> {
         use ast::BinaryOp as B;
         match strip(e) {
             ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
-            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() => {
+            // Unless it could be read before it is there (`tdz.rs`).
+            ast::Expr::Ident(i) if func.binding(&i.sym).is_none() && !(i.optional && self.asked.as_deref() != Some(&*i.sym)) => {
                 self.consts.get(&*i.sym).copied()
             }
             ast::Expr::Unary(u) => {
@@ -5650,6 +5671,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if let Some(ty) = self.surely_free(func, c)? {
+            return Ok(ty);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__hash") {
             return self.hash(func, c);
         }
@@ -6034,7 +6058,7 @@ fn cmp32(op: ast::BinaryOp) -> Option<&'static str> {
 
 fn strip(e: &ast::Expr) -> &ast::Expr {
     match e {
-        ast::Expr::Paren(p) => strip(&p.expr),
+        ast::Expr::Paren(p) => strip(tdz::asked(p).unwrap_or(&p.expr)),
         e => e,
     }
 }

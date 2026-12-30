@@ -1,0 +1,1 @@
+"use strict"; const o = Object.freeze({ a: 1 }); try { Object.assign(o, { a: 2 }); } catch (e) { console.log(e.message); } try { Object.defineProperty(o, "z", { value: 1 }); } catch (e) { console.log(e.message); } try { Reflect.set(o, "a", 3); } catch (e) { console.log(e.message); } console.log(o, Reflect.set(o, "a", 4));

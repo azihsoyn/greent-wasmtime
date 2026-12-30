@@ -1,0 +1,1 @@
+"use strict"; const xs = Object.freeze([1, 2]); const get = () => xs; for (const f of [() => get().push(1), () => get().pop(), () => (get()[0] = 5), () => get()[0]++, () => delete get()[0], () => [3, 1].sort(), () => get().slice().sort()]) try { console.log(f()); } catch (e) { console.log(e.message); } console.log(xs);

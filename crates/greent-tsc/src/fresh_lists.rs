@@ -118,6 +118,11 @@ impl Visit for Uses<'_> {
         self.known += (known && self.is(&m.obj)) as usize;
         m.visit_children_with(self);
     }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let asks = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if super::fixed_stores::asks(&i.sym)));
+        self.known += (asks && self.is(&c.args[0].expr)) as usize;
+        c.visit_children_with(self);
+    }
     fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
         self.known += (!self.inside && r.arg.as_deref().is_some_and(|e| self.is(e))) as usize;
         r.visit_children_with(self);

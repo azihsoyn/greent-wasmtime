@@ -1,0 +1,1 @@
+"use strict"; const o = Object.freeze({ a: 1 }); try { [o.a] = [5]; } catch (e) { console.log(e.message); } try { ({ x: o.a } = { x: 5 }); } catch (e) { console.log(e.message); } for (const k of ["a"]) try { o[k] += 1; } catch (e) { console.log(e.message); } console.log(o.a);

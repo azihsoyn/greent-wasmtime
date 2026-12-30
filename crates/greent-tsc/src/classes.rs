@@ -1286,6 +1286,18 @@ impl<'a> Compiler<'a> {
     /// An expression whose type may come from where it goes: array literals,
     /// closures and `new` of a generic class.
     pub(super) fn expr_hint(&mut self, func: &mut Func, e: &ast::Expr, hint: Option<Ty>) -> R<Ty> {
+        // `(x%ready || __early("x"), x)`
+        if let ast::Expr::Paren(p) = e {
+            if let (Some(name), Some(x)) = (super::tdz::name(p), super::tdz::asked(p)) {
+                if self.asked.as_deref() != Some(name) {
+                    self.effect(func, &super::tdz::question(name, p.span))?;
+                }
+                let before = self.asked.replace(name.to_string());
+                let r = self.expr_hint(func, x, hint);
+                self.asked = before;
+                return r;
+            }
+        }
         if let (Some(want), ast::Expr::Array(_) | ast::Expr::Object(_), false) = (hint, super::strip(e), self.empties.is_empty()) {
             let at = swc_common::Spanned::span(super::strip(e)).lo.0;
             if let Some(ty) = self.empties.get(&at).filter(|_| self.is_unknown(want)).cloned() {
@@ -2835,6 +2847,12 @@ impl<'a> Compiler<'a> {
             let simple = |t: Ty| matches!(t, Ty::Num | Ty::Str | Ty::Bool);
             (simple(t) || simple(of)) && !matches!(t, Ty::Union(_) | Ty::Any | Ty::Opt) && !self.assignable(of, t) && !self.assignable(t, of)
         })
+    }
+
+    /// Whether field `name` is the setter of an object literal that has no
+    /// getter with it.
+    pub(super) fn only_sets(&self, c: usize, name: &str) -> bool {
+        name.strip_prefix("set.").is_some_and(|n| self.classes[c].object.is_some() && self.field(c, &format!("get.{n}")).is_none())
     }
 
     pub(super) fn has_accessor(&self, c: usize, name: &str) -> bool {
