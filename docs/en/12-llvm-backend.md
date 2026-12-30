@@ -1069,6 +1069,28 @@ The first pass of Ayu's JSON parser alone, on an Apple M5 Pro: milliseconds for 
 | random | 3.50 | 3.14 | -10% |
 | gsoc-2018 | 2.83 | 2.71 | -4% |
 
+## Constants are not made again in small loops (2026-12-30)
+
+`patches/cranelift-aarch64-loop-const.patch`, aarch64. It has four parts, and `=0` turns each off.
+
+greent's LLVM code ran Sightglass's rust-json in 7% less time than its Cranelift code on Neoverse N2, and 15% less on V3. Most of the difference was in two functions, in short loops that look through a string by 1 or 8 bytes. Cranelift made the same constants again in every round.
+
+- `GREENT_CRANELIFT_TABLE_BASE`: the address of an entry of a static table indexed by a byte, `heap + zext(x + c)`, is `(heap + c) + zext(x)`, as the sum can't wrap. `heap + c` is computed once in front of the loop. The loop that writes JSON strings goes from 10 instructions a round to 7.
+- `GREENT_CRANELIFT_LOOP_CONST`: a constant that takes two instructions or more is made once in front of the loop.
+- `GREENT_CRANELIFT_SHORT_CONST`: a 64-bit constant such as `0x5c5c5c5c5c5c5c5c` or `0xfefefefefefefeff` takes two instructions, with the immediate of an `orr`, instead of four with `movz` and `movk`.
+- `GREENT_CRANELIFT_ALL_BITS`: `x & c == c` is tested as `~x & c == 0`. `c` is then the immediate of a `tst` and needs no register.
+
+A value made outside a loop keeps a register busy in it. Moving constants out of all loops, as the setting `hoist_large_constants` does, slowed some programs down. So this is only for innermost loops without calls and of 16 blocks at most, for up to 6 values in a loop, and until 20 integers are in use in it. In nested loops they are made right in front of the innermost one.
+
+Sightglass's 29 programs, medians over 10 machines:
+
+| | Neoverse N2 (6) | Neoverse V3 (4) |
+| --- | --- | --- |
+| rust-json | −12.2% | −18.4% |
+| Mean of the 29 | −0.45% | −0.67% |
+
+The other programs can't be told from the difference between two runs of the same code, which is within 0.5% for most, and −4.3 to +1.9% for hashset on V3. For rust-json, adding one part to the other three gives, on N2 and V3, −7.2% and −4.6% for the table's address, −2.7% and −1.6% for the constants, and −0.4% on both for the short constants. The code on x86_64 does not change.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.

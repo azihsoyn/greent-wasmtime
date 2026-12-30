@@ -385,4 +385,10 @@ apply . wasmtime-tls-ring.patch
 # they were: selects of floats on a float comparison (a branch), and 16- and
 # 32-bit narrow stores of constants (from a register).
 apply . cranelift-x64-known-forms.patch
+# aarch64: constants of several instructions and the addresses of tables indexed
+# by a byte are made once, in front of a small loop, constants that repeat a
+# byte take two instructions, and `x & c == c` doesn't need `c` in a register
+# (GREENT_CRANELIFT_LOOP_CONST, _TABLE_BASE, _SHORT_CONST and _ALL_BITS=0 turn
+# them off).
+apply . cranelift-aarch64-loop-const.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

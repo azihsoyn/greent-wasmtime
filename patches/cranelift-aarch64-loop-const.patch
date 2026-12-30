@@ -1,0 +1,1013 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 4f3ec6cd..3edadc82 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -227,6 +227,14 @@ impl Context {
+                 isa.triple().architecture,
+                 target_lexicon::Architecture::Aarch64(_)
+             ) {
++                // greent patch: constants in small loops (`loop_const.rs`).
++                #[cfg(feature = "arm64")]
++                crate::loop_const::do_loop_constants(
++                    &mut self.func,
++                    &self.cfg,
++                    &self.loop_analysis,
++                    crate::isa::aarch64::one_instruction_constant,
++                );
+                 crate::share_addend::do_share_addends(&mut self.func);
+                 // greent patch: the order within blocks (`schedule.rs`).
+                 crate::schedule::do_schedule(&mut self.func, isa.flags().schedule_for());
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index b26a408e..6bc8bdb1 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -5657,6 +5657,25 @@
+       (MInst.AluRRR (ALUOp.AndS) (operand_size ty) (writable_zero_reg) a b))
+     (cond_code cc)))
+ 
++;; greent patch (on unless `GREENT_CRANELIFT_ALL_BITS=0`): whether all bits of a
++;; mask are set, `a & c == c`, as `~a & c == 0`, which doesn't need `c` in a
++;; register.
++(decl pure partial all_bits_mask (Type u64 u64) ImmLogic)
++(extern constructor all_bits_mask all_bits_mask)
++(decl all_bits_flags (Type Value ImmLogic) ProducesFlags)
++(rule (all_bits_flags ty a mask)
++      (tst_imm ty (orr_not ty (zero_reg) a) mask))
++(rule 12 (emit_icmp (IntCC.Equal)
++                    (band _ a @ (value_type (ty_32_or_64 ty)) (u64_from_iconst m))
++                    (u64_from_iconst c))
++      (if-let mask (all_bits_mask ty m c))
++  (CondResult.Cond (all_bits_flags ty a mask) (Cond.Eq)))
++(rule 12 (emit_icmp (IntCC.NotEqual)
++                    (band _ a @ (value_type (ty_32_or_64 ty)) (u64_from_iconst m))
++                    (u64_from_iconst c))
++      (if-let mask (all_bits_mask ty m c))
++  (CondResult.Cond (all_bits_flags ty a mask) (Cond.Ne)))
++
+ ;; greent patch (on unless `GREENT_CRANELIFT_CMN=0`): compare with a small negative
+ ;; constant as `cmn` with its negation (the same flags) instead of
+ ;; materializing it.
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index abce676a..a562d5a9 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -310,6 +310,15 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         UImm5::maybe_from_u8(u8::try_from(x).ok()?)
+     }
+ 
++    /// greent patch: `m`, when it is also `c` and `cmp` can't have it as an
++    /// immediate.
++    fn all_bits_mask(&mut self, ty: Type, m: u64, c: u64) -> Option<ImmLogic> {
++        if m != c || Imm12::maybe_from_u64(c).is_some() || !all_bits_enabled() {
++            return None;
++        }
++        ImmLogic::maybe_from_u64(c, ty)
++    }
++
+     fn test_band_enabled(&mut self) -> bool {
+         test_band_enabled()
+     }
+@@ -563,6 +572,11 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+             _ => value,
+         };
+ 
++        // greent patch (on unless `GREENT_CRANELIFT_SHORT_CONST=0`).
++        if let Some((a, b)) = short_const(value) {
++            return self.emit_short_const(a, b);
++        }
++
+         // Divide the value into 16-bit slices that we can manipulate using
+         // `movz`, `movn`, and `movk`.
+         fn get(value: u64, shift: u8) -> u16 {
+@@ -1108,6 +1122,25 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+ }
+ 
+ impl IsleContext<'_, '_, MInst, AArch64Backend> {
++    /// greent patch: see `short_const`.
++    fn emit_short_const(&mut self, first: ImmLogic, then: Then) -> Reg {
++        let size = OperandSize::Size64;
++        let orr = |ctx: &mut Self, rn, imml| {
++            let rd = ctx.temp_writable_reg(I64);
++            ctx.lower_ctx.emit(MInst::AluRRImmLogic { alu_op: crate::isa::aarch64::inst::ALUOp::Orr, size, rd, rn, imml });
++            rd.to_reg()
++        };
++        let rn = orr(self, zero_reg(), first);
++        match then {
++            Then::Orr(imml) => orr(self, rn, imml),
++            Then::MovK(imm) => {
++                let rd = self.temp_writable_reg(I64);
++                self.lower_ctx.emit(MInst::MovK { rd, rn, imm, size });
++                rd.to_reg()
++            }
++        }
++    }
++
+     /// greent patch: the opcode, the shifted value and the constant amount of
+     /// the instruction that defines `val`, when one operand alone names `val`.
+     fn shift_by_const(&self, val: Value) -> Option<(Opcode, Value, u64)> {
+@@ -1141,6 +1174,67 @@ fn imm24(ty: Type, c: Imm64, neg: bool) -> Option<(Imm12, Imm12)> {
+     Some((Imm12::maybe_from_u64(v & 0xfff000)?, Imm12::maybe_from_u64(v & 0xfff)?))
+ }
+ 
++/// greent patch: the second of two instructions that make a constant, after an
++/// `orr` of the zero register and a logical immediate.
++enum Then {
++    /// Another `orr` of a logical immediate.
++    Orr(ImmLogic),
++    /// The halfword that differs.
++    MovK(MoveWideConst),
++}
++
++/// greent patch: a constant that takes three or four instructions with `movz`,
++/// `movn` and `movk`, in two. Such constants work on the bytes of a word at a
++/// time: 0x5c5c5c5c5c5c5c5c, 0xfefefefefefefeff.
++fn short_const(value: u64) -> Option<(ImmLogic, Then)> {
++    let half = |i: u32| (value >> (16 * i)) & 0xffff;
++    let others = |fill: u64| (0..4).filter(|&i| half(i) != fill).count();
++    if value >> 32 == 0 || others(0) < 3 || others(0xffff) < 3 || !short_const_enabled() {
++        return None;
++    }
++    for i in 0..4 {
++        let rest = value & !(0xffff << (16 * i));
++        for j in 0..4 {
++            if let Some(imm) = ImmLogic::maybe_from_u64(rest | (half(j) << (16 * i)), I64) {
++                let bits = half(i) as u16;
++                return Some((imm, Then::MovK(MoveWideConst { bits, shift: i as u8 })));
++            }
++        }
++    }
++    // A logical immediate is a run of ones, repeated. Take one of two runs away.
++    let size = [8, 16, 32].into_iter().find(|&n| value.rotate_right(n) == value).unwrap_or(64);
++    // The lowest bit of a run, and the bits from there to the next zero.
++    let starts = value & !value.rotate_left(1);
++    let start = starts.trailing_zeros();
++    let len = (!value.rotate_right(start)).trailing_zeros();
++    let one = ((1u64 << len) - 1).rotate_left(start);
++    let run = (0..64 / size).fold(0, |all, i| all | one.rotate_left(i * size));
++    let a = ImmLogic::maybe_from_u64(run, I64)?;
++    let b = ImmLogic::maybe_from_u64(value & !run, I64)?;
++    Some((a, Then::Orr(b)))
++}
++
++/// greent patch: whether `value`, an I32 or I64, takes one instruction to put in
++/// a register, or is an immediate of an addition.
++pub(crate) fn one_instruction_constant(value: u64, ty: Type) -> bool {
++    let not = !value & (u64::MAX >> (64 - ty.bits()));
++    MoveWideConst::maybe_from_u64(value).is_some()
++        || MoveWideConst::maybe_from_u64(not).is_some()
++        || Imm12::maybe_from_u64(value).is_some()
++        || ImmLogic::maybe_from_u64(value, ty).is_some()
++}
++
++#[cfg(feature = "std")]
++fn short_const_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_SHORT_CONST").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn short_const_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn add_imm24_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -1300,6 +1394,17 @@ fn sadd_overflow_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn all_bits_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ALL_BITS").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn all_bits_enabled() -> bool {
++    true
++}
++
+ /// greent patch: whether `icmp cc (band a b), 0` lowers to `tst a, b` for signed `cc`.
+ #[cfg(feature = "std")]
+ fn test_band_enabled() -> bool {
+@@ -1311,3 +1416,46 @@ fn test_band_enabled() -> bool {
+ fn test_band_enabled() -> bool {
+     true
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// What the two instructions of `short_const` make is the constant.
++    #[test]
++    fn short_consts() {
++        let check = |value: u64| {
++            let Some((first, then)) = short_const(value) else { return false };
++            let made = match then {
++                Then::Orr(second) => first.value() | second.value(),
++                Then::MovK(MoveWideConst { bits, shift }) => {
++                    let shift = 16 * u32::from(shift);
++                    first.value() & !(0xffff << shift) | u64::from(bits) << shift
++                }
++            };
++            assert_eq!(made, value, "{value:#x}");
++            true
++        };
++        assert!(check(0x5c5c_5c5c_5c5c_5c5c));
++        assert!(check(0xfefe_fefe_fefe_feff));
++        assert!(check(0xdfdf_dfdf_dfdf_dfe0));
++        assert!(!check(0x1234_5678_9abc_def0));
++        for byte in 0..=0xffu64 {
++            check(byte * 0x0101_0101_0101_0101);
++        }
++        for half in 0..=0xffffu64 {
++            check(half * 0x0001_0001_0001_0001);
++            check(half * 0x0001_0001_0001_0001 ^ 0x0f0f);
++        }
++        let mut x = 0x9e37_79b9_7f4a_7c15u64;
++        for _ in 0..100_000 {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            // Two runs of ones.
++            let run = |x: u64| (u64::MAX >> (x % 63 + 1)).rotate_left((x >> 6) as u32 % 64);
++            check(run(x) | run(x >> 12));
++            check(run(x) ^ run(x >> 12) ^ (x >> 48));
++        }
++    }
++}
+diff --git a/cranelift/codegen/src/isa/aarch64/mod.rs b/cranelift/codegen/src/isa/aarch64/mod.rs
+index 4dfbe5bc..e8ab6395 100644
+--- a/cranelift/codegen/src/isa/aarch64/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/mod.rs
+@@ -27,6 +27,7 @@ mod lower;
+ pub mod settings;
+ 
+ use self::inst::EmitInfo;
++pub(crate) use self::lower::isle::one_instruction_constant;
+ 
+ /// An AArch64 backend.
+ pub struct AArch64Backend {
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index f4928cc8..efc70297 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -90,6 +90,8 @@ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
+ mod loop_address;
++#[cfg(feature = "arm64")]
++mod loop_const;
+ mod schedule;
+ mod share_addend;
+ mod isle_prelude;
+diff --git a/cranelift/codegen/src/loop_address.rs b/cranelift/codegen/src/loop_address.rs
+index cada71a1..3a659d4d 100644
+--- a/cranelift/codegen/src/loop_address.rs
++++ b/cranelift/codegen/src/loop_address.rs
+@@ -264,7 +264,7 @@ fn rewrite(
+ }
+ 
+ /// Removes the sums that no access needs any more.
+-fn remove_unused(func: &mut Function, loops: &LoopAnalysis, changed: &[Loop]) {
++pub(crate) fn remove_unused(func: &mut Function, loops: &LoopAnalysis, changed: &[Loop]) {
+     let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
+     for block in func.layout.blocks() {
+         for inst in func.layout.block_insts(block) {
+@@ -296,7 +296,7 @@ fn remove_unused(func: &mut Function, loops: &LoopAnalysis, changed: &[Loop]) {
+ }
+ 
+ /// `v` as `x + c`.
+-fn sum(func: &Function, v: Value) -> Option<(Value, i32)> {
++pub(crate) fn sum(func: &Function, v: Value) -> Option<(Value, i32)> {
+     let InstructionData::Binary { opcode: Opcode::Iadd, args: [x, y] } =
+         func.dfg.insts[func.dfg.value_def(v).inst()?]
+     else {
+diff --git a/cranelift/codegen/src/loop_const.rs b/cranelift/codegen/src/loop_const.rs
+new file mode 100644
+index 00000000..a436e0ab
+--- /dev/null
++++ b/cranelift/codegen/src/loop_const.rs
+@@ -0,0 +1,192 @@
++//! greent patch: integers that a small innermost loop on aarch64 made again in
++//! every round.
++//!
++//! - `GREENT_CRANELIFT_TABLE_BASE` (on unless `0`): the address of an entry of a
++//!   static table, `heap + zext(x + c)`, where `x` is a loaded byte or the like
++//!   and the sum can't wrap, is `(heap + c) + zext(x)`, with `heap + c` made
++//!   once in front of the loop.
++//! - `GREENT_CRANELIFT_LOOP_CONST` (on unless `0`): so are the constants that
++//!   take several instructions to make.
++//!
++//! They are made right in front of the loop, not of the loops around it, and
++//! only in loops without calls, as each keeps a register busy.
++
++use crate::cursor::{Cursor, FuncCursor};
++use crate::flowgraph::ControlFlowGraph;
++use crate::ir::{Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef, types};
++use crate::loop_address::{remove_unused, sum};
++use crate::loop_analysis::{Loop, LoopAnalysis};
++use crate::{FxHashMap, FxHashSet};
++use alloc::vec::Vec;
++
++/// Loops of more blocks are left alone.
++const MAX_BLOCKS: usize = 16;
++/// Bases and constants made in front of one loop at most.
++const MAX_MADE: usize = 6;
++/// Integers in use in a loop at most, with those made here. There are about 26
++/// registers for them.
++const MAX_LIVE: usize = 20;
++
++/// `cheap`: whether a constant takes one instruction at most.
++pub(crate) fn do_loop_constants(
++    func: &mut Function,
++    cfg: &ControlFlowGraph,
++    loops: &LoopAnalysis,
++    cheap: impl Fn(u64, crate::ir::Type) -> bool,
++) {
++    let mut changed = Vec::new();
++    let all: Vec<Loop> = loops.loops().collect();
++    let outer: FxHashSet<Loop> = all.iter().filter_map(|&lp| loops.loop_parent(lp)).collect();
++    let mut insts: FxHashMap<Loop, (usize, Vec<Inst>)> = FxHashMap::default();
++    for block in func.layout.blocks() {
++        if let Some(lp) = loops.innermost_loop(block).filter(|lp| !outer.contains(lp)) {
++            let (blocks, insts) = insts.entry(lp).or_default();
++            *blocks += 1;
++            insts.extend(func.layout.block_insts(block));
++        }
++    }
++    for lp in all {
++        let Some((blocks, insts)) = insts.remove(&lp) else { continue };
++        if blocks > MAX_BLOCKS || insts.iter().any(|&i| func.dfg.insts[i].opcode().is_call()) {
++            continue;
++        }
++        let header = loops.loop_header(lp);
++        let mut entries = cfg.pred_iter(header).filter(|p| !loops.is_in_loop(p.block, lp));
++        let (Some(entry), None) = (entries.next(), entries.next()) else { continue };
++        let entry = entry.inst;
++
++        let outside = |func: &Function, v| match func.dfg.value_def(v) {
++            ValueDef::Param(block, _) => !loops.is_in_loop(block, lp),
++            ValueDef::Result(inst, _) => {
++                func.layout.inst_block(inst).is_some_and(|b| !loops.is_in_loop(b, lp))
++            }
++            _ => false,
++        };
++        let mut live: FxHashSet<Value> = func.dfg.block_params(header).iter().copied().collect();
++        for &inst in &insts {
++            live.extend(func.dfg.inst_values(inst).filter(|&v| outside(func, v)));
++        }
++        live.retain(|&v| func.dfg.value_type(v).is_int());
++        let mut room = MAX_LIVE.saturating_sub(live.len()).min(MAX_MADE);
++
++        if table_base() {
++            let mut made: FxHashMap<(Value, i64), Value> = FxHashMap::default();
++            for &inst in &insts {
++                let Some((heap, x, c)) = table_access(func, inst) else { continue };
++                if !outside(func, heap) {
++                    continue;
++                }
++                let base = if let Some(&base) = made.get(&(heap, c)) {
++                    base
++                } else if room > 0 {
++                    room -= 1;
++                    let mut pos = FuncCursor::new(func).at_inst(entry);
++                    let k = pos.ins().iconst(types::I64, c);
++                    let base = pos.ins().iadd(heap, k);
++                    made.insert((heap, c), base);
++                    base
++                } else {
++                    continue;
++                };
++                let mut pos = FuncCursor::new(func).at_inst(inst);
++                let index = pos.ins().uextend(types::I64, x);
++                let to = pos.ins().iadd(base, index);
++                match &mut func.dfg.insts[inst] {
++                    InstructionData::Load { arg, .. } => *arg = to,
++                    InstructionData::Store { args, .. } => args[1] = to,
++                    _ => unreachable!(),
++                }
++                if changed.last() != Some(&lp) {
++                    changed.push(lp);
++                }
++            }
++        }
++        if loop_const() {
++            // The same constant may be made in several blocks.
++            let mut made: FxHashMap<(u64, crate::ir::Type), Value> = FxHashMap::default();
++            for &inst in &insts {
++                let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[inst]
++                else {
++                    continue;
++                };
++                let v = func.dfg.first_result(inst);
++                let ty = func.dfg.value_type(v);
++                let bits = imm.bits() as u64 & (u64::MAX >> (64 - ty.bits()));
++                if ty.bits() < 32 || cheap(bits, ty) {
++                    continue;
++                }
++                if let Some(&other) = made.get(&(bits, ty)) {
++                    func.dfg.clear_results(inst);
++                    func.dfg.change_to_alias(v, other);
++                    func.layout.remove_inst(inst);
++                } else if room > 0 {
++                    room -= 1;
++                    func.layout.remove_inst(inst);
++                    func.layout.insert_inst(inst, entry);
++                    made.insert((bits, ty), v);
++                }
++            }
++        }
++    }
++    if !changed.is_empty() {
++        remove_unused(func, loops, &changed);
++    }
++    func.dfg.resolve_all_aliases();
++}
++
++/// `heap`, `x` and `c` of an access to `heap + zext(x + c)` where the sum can't
++/// wrap.
++fn table_access(func: &Function, inst: Inst) -> Option<(Value, Value, i64)> {
++    let addr = match func.dfg.insts[inst] {
++        InstructionData::Load { arg, .. } => arg,
++        InstructionData::Store { args: [_, addr], .. } => addr,
++        _ => return None,
++    };
++    let def = |v| func.dfg.value_def(v).inst().map(|i| func.dfg.insts[i]);
++    let InstructionData::Binary { opcode: Opcode::Iadd, args: [a, b] } = def(addr)? else {
++        return None;
++    };
++    let index = |v| match def(v) {
++        Some(InstructionData::Unary { opcode: Opcode::Uextend, arg })
++            if func.dfg.value_type(arg) == types::I32 =>
++        {
++            sum(func, arg)
++        }
++        _ => None,
++    };
++    let (heap, (x, c)) = match (index(a), index(b)) {
++        (None, Some(s)) => (a, s),
++        (Some(s), None) => (b, s),
++        _ => return None,
++    };
++    let c = u64::from(u32::try_from(c).ok()?);
++    let fits = crate::opts::max_value(&func.dfg, x, 4)? + c <= u64::from(u32::MAX);
++    fits.then_some((heap, x, c as i64))
++}
++
++#[cfg(feature = "std")]
++fn on(name: &str) -> bool {
++    std::env::var_os(name).is_none_or(|v| v != "0")
++}
++
++#[cfg(feature = "std")]
++fn table_base() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| on("GREENT_CRANELIFT_TABLE_BASE"))
++}
++
++#[cfg(feature = "std")]
++fn loop_const() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| on("GREENT_CRANELIFT_LOOP_CONST"))
++}
++
++#[cfg(not(feature = "std"))]
++fn table_base() -> bool {
++    true
++}
++
++#[cfg(not(feature = "std"))]
++fn loop_const() -> bool {
++    true
++}
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 21937440..0ba59366 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -598,7 +598,7 @@ fn low_zeros(
+ 
+ /// An upper bound below 2^32 of the unsigned value of `v`, a 32-bit integer,
+ /// if one is easy to see. Looks at most `depth` instructions back.
+-fn max_value(dfg: &crate::ir::DataFlowGraph, v: Value, depth: usize) -> Option<u64> {
++pub(crate) fn max_value(dfg: &crate::ir::DataFlowGraph, v: Value, depth: usize) -> Option<u64> {
+     const MAX: u64 = u32::MAX as u64;
+     let inst = match dfg.value_def(v) {
+         ValueDef::Union(x, y) => {
+diff --git a/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
+index 080de089..6f96b60f 100644
+--- a/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
++++ b/cranelift/filetests/filetests/egraph/hoist-large-constants-off.clif
+@@ -31,12 +31,12 @@ block2:
+ ;     v4 = iconst.i64 0x1234_5678_9abc
+ ;     v6 = iconst.i64 1000
+ ;     v8 = iconst.i64 -1000
++;     v16 = iconst.i64 0x1234_5678_9abc
+ ;     jump block1(v0, v1)
+ ;
+ ; block1(v2: i32, v3: i64):
+ ;     v14 = iconst.i32 1
+ ;     v15 = isub v2, v14  ; v14 = 1
+-;     v16 = iconst.i64 0x1234_5678_9abc
+ ;     v17 = imul v3, v16  ; v16 = 0x1234_5678_9abc
+ ;     v18 = iconst.i64 1000
+ ;     v19 = imul v3, v18  ; v18 = 1000
+@@ -73,12 +73,12 @@ block2:
+ ;     v10 = iconst.i32 1
+ ;     v4 = iconst.i32 -1640531535
+ ;     v6 = iconst.i32 -1000
++;     v14 = iconst.i32 -1640531535
+ ;     jump block1(v0, v1)
+ ;
+ ; block1(v2: i32, v3: i32):
+ ;     v12 = iconst.i32 1
+ ;     v13 = isub v2, v12  ; v12 = 1
+-;     v14 = iconst.i32 -1640531535
+ ;     v15 = imul v3, v14  ; v14 = -1640531535
+ ;     v16 = iconst.i32 -1000
+ ;     v17 = umulhi v3, v16  ; v16 = -1000
+diff --git a/cranelift/filetests/filetests/isa/aarch64/all-bits.clif b/cranelift/filetests/filetests/isa/aarch64/all-bits.clif
+new file mode 100644
+index 00000000..0838d51b
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/all-bits.clif
+@@ -0,0 +1,90 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++;; greent patch: `a & c == c` without `c` in a register.
++function %ne(i32) -> i8 {
++block0(v0: i32):
++    v1 = iconst.i32 0x8080_8080
++    v2 = band v0, v1
++    v3 = icmp ne v2, v1
++    return v3
++}
++
++; VCode:
++; block0:
++;   orn w2, wzr, w0
++;   ands wzr, w2, #2155905152
++;   cset x0, ne
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mvn w2, w0
++;   tst w2, #0x80808080
++;   cset x0, ne
++;   ret
++
++function %eq(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 0x8080_8080_8080_8080
++    v2 = band v0, v1
++    v3 = icmp eq v2, v1
++    brif v3, block1, block2
++block1:
++    v4 = iconst.i64 7
++    return v4
++block2:
++    return v0
++}
++
++; VCode:
++; block0:
++;   orn x3, xzr, x0
++;   ands xzr, x3, #9259542123273814144
++;   b.eq label2 ; b label1
++; block1:
++;   ret
++; block2:
++;   movz x0, #7
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mvn x3, x0
++;   tst x3, #-0x7f7f7f7f7f7f7f80
++;   b.eq #0x10
++; block1: ; offset 0xc
++;   ret
++; block2: ; offset 0x10
++;   mov x0, #7
++;   ret
++
++;; Another constant.
++function %other(i32) -> i8 {
++block0(v0: i32):
++    v1 = iconst.i32 0x8080_8080
++    v2 = band v0, v1
++    v4 = iconst.i32 0x8080_8000
++    v3 = icmp ne v2, v4
++    return v3
++}
++
++; VCode:
++; block0:
++;   and w5, w0, #2155905152
++;   movz w6, #32768
++;   movk w6, w6, #32896, LSL #16
++;   subs wzr, w5, w6
++;   cset x0, ne
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   and w5, w0, #0x80808080
++;   mov w6, #0x8000
++;   movk w6, #0x8080, lsl #16
++;   cmp w5, w6
++;   cset x0, ne
++;   ret
++
+diff --git a/cranelift/filetests/filetests/isa/aarch64/loop-const.clif b/cranelift/filetests/filetests/isa/aarch64/loop-const.clif
+new file mode 100644
+index 00000000..16ec3a90
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/loop-const.clif
+@@ -0,0 +1,301 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++;; greent patch: a constant that takes several instructions is made once, in
++;; front of a small loop.
++function %constants(i64, i32, i32) -> i32 {
++block0(v0: i64, v1: i32, v2: i32):
++    jump block1(v1)
++
++block1(v3: i32):
++    v4 = uextend.i64 v3
++    v5 = iadd v0, v4
++    v6 = load.i64 notrap v5
++    v7 = iconst.i64 0x5c5c_5c5c_5c5c_5c5c
++    v8 = bxor v6, v7
++    v9 = iconst.i64 -72340172838076673
++    v10 = iadd v8, v9
++    v11 = iconst.i64 0x8080_8080_8080_8080
++    v12 = band v10, v11
++    brif v12, block3, block2
++
++block2:
++    v91 = iconst.i32 8
++    v13 = iadd v3, v91
++    v14 = icmp eq v13, v2
++    brif v14, block3, block1(v13)
++
++block3:
++    return v3
++}
++
++; VCode:
++; block0:
++;   orr x12, xzr, #2025524839466146844
++;   orr x14, x12, #4629771061636907072
++;   orr x13, xzr, #18374403900871474942
++;   movk x13, x13, #65279
++;   mov x3, x0
++;   mov x0, x1
++;   mov x1, x3
++;   b label1
++; block3:
++;   mov x0, x15
++;   b label1
++; block1:
++;   ldr x15, [x1, w0, UXTW]
++;   eor x15, x15, x14
++;   add x15, x15, x13
++;   and x15, x15, #9259542123273814144
++;   cbnz x15, label4 ; b label2
++; block2:
++;   add w15, w0, #8
++;   subs wzr, w15, w2
++;   b.eq label5 ; b label3
++; block4:
++;   b label6
++; block5:
++;   b label6
++; block6:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov x12, #0x1c1c1c1c1c1c1c1c
++;   orr x14, x12, #0x4040404040404040
++;   mov x13, #-0x101010101010102
++;   movk x13, #0xfeff
++;   mov x3, x0
++;   mov x0, x1
++;   mov x1, x3
++;   b #0x24
++; block1: ; offset 0x20
++;   mov x0, x15
++; block2: ; offset 0x24
++;   ldr x15, [x1, w0, uxtw]
++;   eor x15, x15, x14
++;   add x15, x15, x13
++;   and x15, x15, #0x8080808080808080
++;   cbnz x15, #0x44
++; block3: ; offset 0x38
++;   add w15, w0, #8
++;   cmp w15, w2
++;   b.ne #0x20
++; block4: ; offset 0x44
++;   ret
++
++;; The address of a table indexed by a byte.
++function %table(i64, i32, i32) -> i32 {
++block0(v0: i64, v1: i32, v2: i32):
++    jump block1(v1)
++
++block1(v3: i32):
++    v4 = uextend.i64 v3
++    v5 = iadd v0, v4
++    v6 = uload8.i32 notrap v5
++    v92 = iconst.i32 0x101e98
++    v7 = iadd v6, v92
++    v8 = uextend.i64 v7
++    v9 = iadd v0, v8
++    v10 = uload8.i32 notrap v9
++    brif v10, block3, block2
++
++block2:
++    v93 = iconst.i32 1
++    v11 = iadd v3, v93
++    v12 = icmp eq v11, v2
++    brif v12, block3, block1(v11)
++
++block3:
++    return v3
++}
++
++; VCode:
++; block0:
++;   add x8, x0, #1052672
++;   add x10, x8, #3736
++;   mov x13, x0
++;   mov x0, x1
++;   b label1
++; block3:
++;   mov x0, x11
++;   b label1
++; block1:
++;   ldrb w11, [x13, w0, UXTW]
++;   ldrb w11, [x10, w11, UXTW]
++;   cbnz w11, label4 ; b label2
++; block2:
++;   add w11, w0, #1
++;   subs wzr, w11, w2
++;   b.eq label5 ; b label3
++; block4:
++;   b label6
++; block5:
++;   b label6
++; block6:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add x8, x0, #0x101, lsl #12
++;   add x10, x8, #0xe98
++;   mov x13, x0
++;   mov x0, x1
++;   b #0x18
++; block1: ; offset 0x14
++;   mov x0, x11
++; block2: ; offset 0x18
++;   ldrb w11, [x13, w0, uxtw]
++;   ldrb w11, [x10, w11, uxtw]
++;   cbnz w11, #0x30
++; block3: ; offset 0x24
++;   add w11, w0, #1
++;   cmp w11, w2
++;   b.ne #0x14
++; block4: ; offset 0x30
++;   ret
++
++;; The sum can wrap around.
++function %not_a_byte(i64, i32, i32) -> i32 {
++block0(v0: i64, v1: i32, v2: i32):
++    jump block1(v1)
++
++block1(v3: i32):
++    v4 = uextend.i64 v3
++    v5 = iadd v0, v4
++    v6 = load.i32 notrap v5
++    v94 = iconst.i32 0x101e98
++    v7 = iadd v6, v94
++    v8 = uextend.i64 v7
++    v9 = iadd v0, v8
++    v10 = uload8.i32 notrap v9
++    brif v10, block3, block2
++
++block2:
++    v95 = iconst.i32 1
++    v11 = iadd v3, v95
++    v12 = icmp eq v11, v2
++    brif v12, block3, block1(v11)
++
++block3:
++    return v3
++}
++
++; VCode:
++; block0:
++;   movz w10, #7832
++;   movk w10, w10, #16, LSL #16
++;   mov x14, x0
++;   mov x0, x1
++;   b label1
++; block3:
++;   mov x0, x12
++;   b label1
++; block1:
++;   ldr w11, [x14, w0, UXTW]
++;   add w11, w11, w10
++;   ldrb w11, [x14, w11, UXTW]
++;   cbnz w11, label4 ; b label2
++; block2:
++;   add w12, w0, #1
++;   subs wzr, w12, w2
++;   b.eq label5 ; b label3
++; block4:
++;   b label6
++; block5:
++;   b label6
++; block6:
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mov w10, #0x1e98
++;   movk w10, #0x10, lsl #16
++;   mov x14, x0
++;   mov x0, x1
++;   b #0x18
++; block1: ; offset 0x14
++;   mov x0, x12
++; block2: ; offset 0x18
++;   ldr w11, [x14, w0, uxtw]
++;   add w11, w11, w10
++;   ldrb w11, [x14, w11, uxtw]
++;   cbnz w11, #0x34
++; block3: ; offset 0x28
++;   add w12, w0, #1
++;   cmp w12, w2
++;   b.ne #0x14
++; block4: ; offset 0x34
++;   ret
++
++;; A call needs the registers.
++function %call(i64, i32) {
++    fn0 = %f(i64)
++block0(v0: i64, v1: i32):
++    jump block1(v1)
++
++block1(v3: i32):
++    v7 = iconst.i64 0x1234_5678_9abc
++    call fn0(v7)
++    v96 = iconst.i32 -1
++    v11 = iadd v3, v96
++    brif v11, block1(v11), block2
++
++block2:
++    return
++}
++
++; VCode:
++;   sub sp, sp, #32
++;   stp fp, lr, [sp, #16]
++;   add fp, sp, #16
++;   str x19, [sp]
++; block0:
++;   mov x19, x1
++;   b label1
++; block2:
++;   mov x19, x1
++;   b label1
++; block1:
++;   movz x0, #39612
++;   movk x0, x0, #22136, LSL #16
++;   movk x0, x0, #4660, LSL #32
++;   load_ext_name_far x8, TestCase(%f)+0
++;   blr x8
++;   sub w1, w19, #1
++;   cbnz w1, label2 ; b label3
++; block3:
++;   ldr x19, [sp]
++;   ldp fp, lr, [sp, #16]
++;   add sp, sp, #32
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub sp, sp, #0x20
++;   stp x29, x30, [sp, #0x10]
++;   add x29, sp, #0x10
++;   stur x19, [sp]
++; block1: ; offset 0x10
++;   mov x19, x1
++;   b #0x1c
++; block2: ; offset 0x18
++;   mov x19, x1
++; block3: ; offset 0x1c
++;   mov x0, #0x9abc
++;   movk x0, #0x5678, lsl #16
++;   movk x0, #0x1234, lsl #32
++;   ldr x8, #0x30
++;   b #0x38
++;   udf #0 ; reloc_external Abs8 %f 0
++;   udf #0
++;   blr x8
++;   sub w1, w19, #1
++;   cbnz w1, #0x18
++; block4: ; offset 0x44
++;   ldur x19, [sp]
++;   ldp x29, x30, [sp, #0x10]
++;   add sp, sp, #0x20
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/greent-constants.clif b/cranelift/filetests/filetests/runtests/greent-constants.clif
+new file mode 100644
+index 00000000..c8f3523e
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-constants.clif
+@@ -0,0 +1,74 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %two_runs() -> i64 {
++block0:
++    v0 = iconst.i64 0x5c5c_5c5c_5c5c_5c5c
++    return v0
++}
++; run: %two_runs() == 0x5c5c5c5c5c5c5c5c
++
++function %one_half() -> i64 {
++block0:
++    v0 = iconst.i64 0xfefe_fefe_fefe_feff
++    return v0
++}
++; run: %one_half() == 0xfefefefefefefeff
++
++function %middle_half() -> i64 {
++block0:
++    v0 = iconst.i64 0x0ff0_1234_0ff0_0ff0
++    return v0
++}
++; run: %middle_half() == 0x0ff012340ff00ff0
++
++function %runs_around() -> i64 {
++block0:
++    v0 = iconst.i64 0xc000_3ffc_0001_ff03
++    return v0
++}
++; run: %runs_around() == 0xc0003ffc0001ff03
++
++function %all_bits(i32) -> i8 {
++block0(v0: i32):
++    v1 = iconst.i32 0x8080_8080
++    v2 = band v0, v1
++    v3 = icmp eq v2, v1
++    return v3
++}
++; run: %all_bits(0x80808080) == 1
++; run: %all_bits(0xffffffff) == 1
++; run: %all_bits(0x80808000) == 0
++; run: %all_bits(0) == 0
++
++function %not_all_bits(i64) -> i8 {
++block0(v0: i64):
++    v1 = iconst.i64 0x8080_8080_8080_8080
++    v2 = band v0, v1
++    v3 = icmp ne v2, v1
++    return v3
++}
++; run: %not_all_bits(0x8080808080808080) == 0
++; run: %not_all_bits(0x8080808000808080) == 1
++; run: %not_all_bits(-1) == 0
++
++function %sum_in_loop(i64) -> i64 {
++block0(v0: i64):
++    v1 = iconst.i64 0
++    jump block1(v0, v1)
++block1(v2: i64, v3: i64):
++    v4 = iconst.i64 0x5c5c_5c5c_5c5c_5c5c
++    v5 = bxor v2, v4
++    v6 = iconst.i64 0x1234_5678_9abc
++    v7 = imul v5, v6
++    v8 = iadd v3, v7
++    v91 = iconst.i64 -1
++    v9 = iadd v2, v91
++    brif v9, block1(v9, v8), block2
++block2:
++    return v8
++}
++; run: %sum_in_loop(1) == 0xf6f70299ecfbc64c
