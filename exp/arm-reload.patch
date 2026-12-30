@@ -1,0 +1,1034 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 3edadc82..5552eee7 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -467,6 +467,10 @@ impl Context {
+             // greent patch: an address holds a constant only here.
+             fisa.isa
+                 .is_some_and(|isa| isa.triple().architecture == Architecture::X86_64),
++            // greent patch: not faster on x86_64.
++            fisa.isa.is_some_and(|isa| {
++                matches!(isa.triple().architecture, Architecture::Aarch64(_))
++            }),
+         );
+         pass.run();
+         log::debug!("egraph stats: {:?}", pass.stats);
+diff --git a/cranelift/codegen/src/egraph/mod.rs b/cranelift/codegen/src/egraph/mod.rs
+index 8c48bb40..5907ce63 100644
+--- a/cranelift/codegen/src/egraph/mod.rs
++++ b/cranelift/codegen/src/egraph/mod.rs
+@@ -139,6 +139,8 @@ pub struct EgraphPass<'a> {
+     hoist_large_constants: bool,
+     /// greent patch: adds a constant after a zero-extension, on x86_64.
+     wide_sums: bool,
++    /// greent patch: shifts after a zero-extension, on aarch64.
++    wide_shifts: bool,
+ }
+ 
+ /// The maximum number of rewrites we will take from a single call into ISLE.
+@@ -172,6 +174,8 @@ where
+     pub(crate) hoist_large_constants: bool,
+     /// greent patch: see `EgraphPass`.
+     pub(crate) wide_sums: bool,
++    /// greent patch: see `EgraphPass`.
++    pub(crate) wide_shifts: bool,
+     pub(crate) stats: &'opt mut Stats,
+     domtree: &'opt DominatorTree,
+     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
+@@ -845,6 +849,7 @@ impl<'a> EgraphPass<'a> {
+         keep_loop_bound: bool,
+         hoist_large_constants: bool,
+         wide_sums: bool,
++        wide_shifts: bool,
+     ) -> Self {
+         Self {
+             func,
+@@ -857,6 +862,7 @@ impl<'a> EgraphPass<'a> {
+             keep_loop_bound,
+             hoist_large_constants,
+             wide_sums,
++            wide_shifts,
+             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
+             stats: Stats::default(),
+             remat_values: FxHashSet::default(),
+@@ -1062,6 +1068,7 @@ impl<'a> EgraphPass<'a> {
+                     remat_values: &mut self.remat_values,
+                     hoist_large_constants: self.hoist_large_constants,
+                     wide_sums: self.wide_sums,
++                    wide_shifts: self.wide_shifts,
+                     stats: &mut self.stats,
+                     domtree: &self.domtree,
+                     cfg: &*self.cfg,
+diff --git a/cranelift/codegen/src/isa/aarch64/inst/mod.rs b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+index c268f2b2..bfb80910 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/aarch64/inst/mod.rs
+@@ -1389,6 +1389,7 @@ impl MachInst for Inst {
+     }
+ 
+     const EARLY_RELOAD: bool = true;
++    const RELOAD_ACROSS: bool = true;
+ 
+     fn function_alignment() -> FunctionAlignment {
+         // We use 32-byte alignment for performance reasons, but for correctness
+diff --git a/cranelift/codegen/src/machinst/compile.rs b/cranelift/codegen/src/machinst/compile.rs
+index 18b07c7a..ac5a95ae 100644
+--- a/cranelift/codegen/src/machinst/compile.rs
++++ b/cranelift/codegen/src/machinst/compile.rs
+@@ -79,7 +79,8 @@ pub fn compile<B: LowerBackend + TargetIsa>(
+             .expect("register allocation");
+         // greent patch: fewer reloads and moves between registers.
+         let early = <B::MInst as MachInst>::EARLY_RELOAD;
+-        super::rename_moves::rename_moves(&vcode, &mut regalloc_ctx.output, early);
++        let across = <B::MInst as MachInst>::RELOAD_ACROSS;
++        super::rename_moves::rename_moves(&vcode, &mut regalloc_ctx.output, early, across);
+     }
+ 
+     // Run the regalloc checker, if requested.
+diff --git a/cranelift/codegen/src/machinst/mod.rs b/cranelift/codegen/src/machinst/mod.rs
+index a1fb0cc8..c77c460f 100644
+--- a/cranelift/codegen/src/machinst/mod.rs
++++ b/cranelift/codegen/src/machinst/mod.rs
+@@ -436,6 +436,10 @@ pub trait MachInst: Clone + Debug {
+     /// soon reloads it.
+     const EARLY_RELOAD: bool = false;
+ 
++    /// greent patch: whether what registers hold is followed from one block to
++    /// the next, so that a value still in a register isn't reloaded there.
++    const RELOAD_ACROSS: bool = false;
++
+     /// Is this a low-level, one-way branch, not meant for use in a
+     /// VCode body? These instructions are meant to be used only when
+     /// directly emitted, i.e. when `MachInst` is used as an assembler
+diff --git a/cranelift/codegen/src/machinst/rename_moves.rs b/cranelift/codegen/src/machinst/rename_moves.rs
+index 47af4361..046e8fa6 100644
+--- a/cranelift/codegen/src/machinst/rename_moves.rs
++++ b/cranelift/codegen/src/machinst/rename_moves.rs
+@@ -3,7 +3,8 @@
+ //!
+ //! First, a reload of a slot whose value is still in a register becomes a move
+ //! from it, and a spilled value that is reloaded soon is also copied to a
+-//! register that is free until then.
++//! register that is free until then. What the registers hold is known from the
++//! start of the block, or, if one other block leads to it, from that one.
+ //!
+ //! Then (unless `GREENT_CRANELIFT_RENAME_MOVES=0`) moves between registers are
+ //! removed. When the allocator splits the range of a value, the parts can get
+@@ -13,8 +14,12 @@
+ //! once, or what uses it can read it from the first. Both are looked for within
+ //! a block.
+ 
+-use super::slot_copies::{SlotCopies, early_reload_enabled, reload_copy_enabled};
+-use alloc::vec::Vec;
++use super::slot_copies::{
++    SlotCopies, early_reload_enabled, reload_across_enabled, reload_copy_enabled,
++    reload_merge_enabled,
++};
++use crate::FxHashMap;
++use alloc::{vec, vec::Vec};
+ use regalloc2::{
+     Allocation, Edit, Function, Inst, Operand, OperandConstraint, OperandKind,
+     OperandPos, Output, PReg, PRegSet, ProgPoint, RegClass, SpillSlot,
+@@ -35,13 +40,21 @@ enum Item {
+ }
+ 
+ /// `early` is whether a spill may also copy its value to a register for a
+-/// reload that follows soon.
+-pub(super) fn rename_moves<F: Function>(func: &F, out: &mut Output, early: bool) {
++/// reload that follows soon, and `across` whether what registers hold is
++/// followed from one block to the next.
++pub(super) fn rename_moves<F: Function>(func: &F, out: &mut Output, early: bool, across: bool) {
+     if out.edits.is_empty() {
+         return;
+     }
+     let mut items: Vec<Item> = Vec::new();
+-    let mut removed = reload_copy_enabled() && copy_reloads(func, out, &mut items, early);
++    let mut removed = false;
++    if reload_copy_enabled() {
++        let mut merges = Merges::new(func, out, across && reload_across_enabled());
++        removed = copy_reloads(func, out, &mut items, early, &mut merges);
++        if merges.choose(func, out) {
++            removed |= copy_reloads(func, out, &mut items, false, &mut merges);
++        }
++    }
+     // Debug info says which register a value is in.
+     if enabled() && out.debug_locations.is_empty() {
+         removed |= rename(func, out, &mut items);
+@@ -58,7 +71,8 @@ fn rename<F: Function>(func: &F, out: &mut Output, items: &mut Vec<Item>) -> boo
+     let mut changes = Changes::new();
+     let mut next = 0;
+     for block in 0..func.num_blocks() {
+-        if !block_items(func, out, block, &mut next, items, |edit| reg_move(edit).is_some()) {
++        let wanted = |edit: &Edit| reg_move(edit).is_some();
++        if !block_items(func, out, block, &mut next, items, wanted, false) {
+             continue;
+         }
+         for n in 0..items.len() {
+@@ -103,7 +117,8 @@ fn touches_slot(edit: &Edit) -> bool {
+ }
+ 
+ /// Fills `items` with what is in a block, whose edits start at `next`. Returns
+-/// whether any of the edits is one that is `wanted`; if not, it stops there.
++/// whether any of the edits is one that is `wanted`; if not, it stops there,
++/// unless `always` is set.
+ fn block_items<F: Function>(
+     func: &F,
+     out: &Output,
+@@ -111,6 +126,7 @@ fn block_items<F: Function>(
+     next: &mut usize,
+     items: &mut Vec<Item>,
+     wanted: impl Fn(&Edit) -> bool,
++    always: bool,
+ ) -> bool {
+     items.clear();
+     let insts = func.block_insns(regalloc2::Block::new(block));
+@@ -119,7 +135,7 @@ fn block_items<F: Function>(
+     while *next < out.edits.len() && out.edits[*next].0 <= end {
+         *next += 1;
+     }
+-    if !(first..*next).any(|e| wanted(&out.edits[e].1)) {
++    if !always && !(first..*next).any(|e| wanted(&out.edits[e].1)) {
+         return false;
+     }
+     let mut e = first;
+@@ -141,22 +157,36 @@ fn copy_reloads<F: Function>(
+     out: &mut Output,
+     items: &mut Vec<Item>,
+     early: bool,
++    merges: &mut Merges,
+ ) -> bool {
+     let early = early && early_reload_enabled();
+     let mut copies = SlotCopies::default();
+     let mut removed = false;
+     let mut added: Vec<(usize, Edit)> = Vec::new();
+     let mut reserved: Vec<(usize, PReg)> = Vec::new();
++    // What the registers hold at the end of blocks that alone lead to a later one.
++    let mut ends: FxHashMap<regalloc2::Block, SlotCopies> = FxHashMap::default();
+     let mut next = 0;
+     for block in 0..func.num_blocks() {
+-        if !block_items(func, out, block, &mut next, items, touches_slot) {
++        copies.clear();
++        let this = regalloc2::Block::new(block);
++        let follow = merges.follow.get(block).is_some_and(|f| *f);
++        if follow
++            && let [pred] = func.block_preds(this)
++            && let Some(at_end) = ends.get(pred)
++        {
++            copies.clone_from(at_end);
++        }
++        merges.enter(func, this, &mut copies);
++        let always = !copies.is_empty() || merges.root.is_some();
++        if !block_items(func, out, block, &mut next, items, touches_slot, always) {
+             continue;
+         }
+-        copies.clear();
+         reserved.clear();
+         for k in 0..items.len() {
+             match items[k] {
+                 Item::Inst(inst) => {
++                    merges.inst(func, out, inst);
+                     if copies.is_empty() {
+                         continue;
+                     }
+@@ -218,14 +248,21 @@ fn copy_reloads<F: Function>(
+                                     to: Allocation::reg(to),
+                                 };
+                                 removed |= reg == to;
++                            } else {
++                                merges.reload(slot, to);
+                             }
+                             copies.reload(to, slot);
+                         }
+                         _ => {}
+                     }
++                    merges.edit(func, &out.edits[e].1);
+                 }
+             }
+         }
++        if !copies.is_empty() && alone_leads_to(func, this, &merges.follow) {
++            ends.insert(this, copies.clone());
++        }
++        merges.leave(func, this, &copies);
+     }
+     if !added.is_empty() {
+         let mut edits = Vec::with_capacity(out.edits.len() + added.len());
+@@ -242,6 +279,279 @@ fn copy_reloads<F: Function>(
+     removed
+ }
+ 
++/// Slots whose value nearly all ways into a block have in the same register, and
++/// that are reloaded to it after that block, as an interpreter's handlers do
++/// after the dispatch. The other ways in then get a move or a reload, and those
++/// reloads are not needed.
++#[derive(Default)]
++struct Merges {
++    /// Whether each block, or one that it alone leads to, has a reload. Empty if
++    /// registers are not followed from one block to the next.
++    reloads: Vec<bool>,
++    /// The same, or whether such a block is one that several lead to.
++    follow: Vec<bool>,
++    /// Whether to look for them; false once they are chosen.
++    collect: bool,
++    /// The block with several ways in that alone leads to the current one, and
++    /// what was written since its start.
++    root: Option<regalloc2::Block>,
++    regs: PRegSet,
++    slots: Vec<core::ops::Range<usize>>,
++    /// `root`, `regs` and `slots` at the end of blocks.
++    paths: FxHashMap<regalloc2::Block, (regalloc2::Block, PRegSet, Vec<core::ops::Range<usize>>)>,
++    /// How many reloads there are.
++    wanted: FxHashMap<(regalloc2::Block, SpillSlot, PReg), usize>,
++    /// What registers hold at the end of blocks that lead to such a block.
++    ends: FxHashMap<regalloc2::Block, SlotCopies>,
++    chosen: FxHashMap<regalloc2::Block, Vec<(PReg, SpillSlot)>>,
++}
++
++impl Merges {
++    fn new<F: Function>(func: &F, out: &Output, across: bool) -> Self {
++        let mut this = Merges::default();
++        if !across {
++            return this;
++        }
++        this.collect = reload_merge_enabled();
++        this.reloads = vec![false; func.num_blocks()];
++        let mut edits = out.edits.iter().rev().peekable();
++        for b in (0..func.num_blocks()).rev() {
++            let block = regalloc2::Block::new(b);
++            let start = ProgPoint::before(func.block_insns(block).first());
++            let mut reload = alone_leads_to(func, block, &this.reloads);
++            while let Some((_, Edit::Move { from, .. })) = edits.next_if(|e| e.0 >= start) {
++                reload |= from.is_stack();
++            }
++            this.reloads[b] = reload;
++        }
++        this.follow = this.reloads.clone();
++        if this.collect {
++            for b in (0..func.num_blocks()).rev() {
++                let block = regalloc2::Block::new(b);
++                this.follow[b] |= matches!(func.block_succs(block), [succ]
++                        if this.reloads[succ.index()] && func.block_preds(*succ).len() > 1)
++                    || alone_leads_to(func, block, &this.follow);
++            }
++        }
++        this
++    }
++
++    fn enter<F: Function>(&mut self, func: &F, block: regalloc2::Block, copies: &mut SlotCopies) {
++        if let Some(chosen) = self.chosen.get(&block) {
++            for &(reg, slot) in chosen {
++                copies.reload(reg, slot);
++            }
++            return;
++        }
++        self.root = None;
++        if !self.collect || !self.reloads[block.index()] {
++            return;
++        }
++        self.regs = PRegSet::empty();
++        self.slots.clear();
++        match func.block_preds(block) {
++            [] => {}
++            [pred] => {
++                if let Some((root, regs, slots)) = self.paths.get(pred) {
++                    self.root = Some(*root);
++                    self.regs = *regs;
++                    self.slots.clone_from(slots);
++                }
++            }
++            _ if block != func.entry_block() => self.root = Some(block),
++            _ => {}
++        }
++    }
++
++    fn inst<F: Function>(&mut self, func: &F, out: &Output, inst: Inst) {
++        if !self.collect || self.root.is_none() {
++            return;
++        }
++        self.regs.union_from(func.inst_clobbers(inst));
++        for (op, a) in func.inst_operands(inst).iter().zip(out.inst_allocs(inst)) {
++            if op.kind() == OperandKind::Def {
++                self.write(*a, func.spillslot_size(op.class()));
++            }
++        }
++    }
++
++    fn write(&mut self, to: Allocation, size: usize) {
++        if let Some(reg) = to.as_reg() {
++            self.regs.add(reg);
++        } else if let Some(slot) = to.as_stack() {
++            self.slots.push(slot.index()..slot.index() + size);
++        }
++    }
++
++    fn reload(&mut self, slot: SpillSlot, reg: PReg) {
++        if let Some(root) = self.root
++            && self.collect
++            && reg.class() == RegClass::Int
++            && !self.regs.contains(reg)
++            && !self.slots.iter().any(|s| s.contains(&slot.index()))
++        {
++            *self.wanted.entry((root, slot, reg)).or_default() += 1;
++        }
++    }
++
++    fn edit<F: Function>(&mut self, func: &F, edit: &Edit) {
++        if self.collect && self.root.is_some() {
++            let Edit::Move { from, to } = edit;
++            let class = from.as_reg().or(to.as_reg()).map_or(RegClass::Vector, |r| r.class());
++            if from != to {
++                self.write(*to, func.spillslot_size(class));
++            }
++        }
++    }
++
++    fn leave<F: Function>(&mut self, func: &F, block: regalloc2::Block, copies: &SlotCopies) {
++        if !self.collect {
++            return;
++        }
++        if let Some(root) = self.root
++            && alone_leads_to(func, block, &self.reloads)
++        {
++            self.paths.insert(block, (root, self.regs, self.slots.clone()));
++        }
++        if let [succ] = func.block_succs(block)
++            && !copies.is_empty()
++            && self.reloads[succ.index()]
++            && func.block_preds(*succ).len() > 1
++        {
++            self.ends.insert(block, copies.clone());
++        }
++    }
++
++    /// Chooses the slots and registers, and adds the moves and reloads to the
++    /// blocks that need them. Returns whether there are any.
++    fn choose<F: Function>(&mut self, func: &F, out: &mut Output) -> bool {
++        self.collect = false;
++        self.root = None;
++        let mut wanted: Vec<_> = self.wanted.drain().map(|(k, n)| (k.0, n, k.1, k.2)).collect();
++        // The most reloads first, in an order that is always the same.
++        wanted.sort_unstable_by_key(|w| (w.0, usize::MAX - w.1, w.2, w.3));
++        let mut live: Option<Vec<PRegSet>> = None;
++        let mut added: Vec<(ProgPoint, Edit)> = Vec::new();
++        for (block, _, slot, reg) in wanted {
++            let preds = func.block_preds(block);
++            let has = |p: &regalloc2::Block| self.ends.get(p).is_some_and(|c| c.holds(reg, slot));
++            let missing = preds.iter().filter(|p| !has(p)).count();
++            if missing * 4 > preds.len()
++                || !preds.iter().all(|&p| only_jumps(func, p))
++                || self.chosen.get(&block).is_some_and(|c| c.iter().any(|c| c.0 == reg))
++            {
++                continue;
++            }
++            // Nothing after the start of the block reads what `reg` held.
++            let live = live.get_or_insert_with(|| live_in(func, out));
++            if live[block.index()].contains(reg) {
++                continue;
++            }
++            for pred in preds.iter().filter(|p| !has(p)) {
++                // An earlier move may have written the register.
++                let used = |r: &PReg| {
++                    let chosen = self.chosen.get(&block);
++                    chosen.is_some_and(|c| c.iter().any(|c| c.0 == *r))
++                };
++                let from = self.ends.get(pred).and_then(|c| c.find(slot));
++                let from = from.filter(|r| !used(r));
++                let from = from.map_or(Allocation::stack(slot), Allocation::reg);
++                let at = ProgPoint::before(func.block_insns(*pred).last());
++                let to = Allocation::reg(reg);
++                added.push((at, Edit::Move { from, to }));
++            }
++            self.chosen.entry(block).or_default().push((reg, slot));
++        }
++        out.edits.append(&mut added);
++        // A stable sort: the new ones come after those at the same place.
++        out.edits.sort_by_key(|e| e.0);
++        !self.chosen.is_empty()
++    }
++}
++
++/// Whether one of the `wanted` blocks is a later one that `block` alone leads to.
++fn alone_leads_to<F: Function>(func: &F, block: regalloc2::Block, wanted: &[bool]) -> bool {
++    let mut succs = func.block_succs(block).iter();
++    !wanted.is_empty()
++        && succs.any(|b| *b > block && wanted[b.index()] && func.block_preds(*b).len() == 1)
++}
++
++/// Whether a block ends in a jump that writes no register.
++fn only_jumps<F: Function>(func: &F, block: regalloc2::Block) -> bool {
++    let last = func.block_insns(block).last();
++    func.block_succs(block).len() == 1
++        && func.inst_clobbers(last) == PRegSet::empty()
++        && func.inst_operands(last).is_empty()
++}
++
++/// The registers that are read after the start of each block before they are
++/// written.
++fn live_in<F: Function>(func: &F, out: &Output) -> Vec<PRegSet> {
++    let blocks = func.num_blocks();
++    let mut reads = Vec::with_capacity(blocks);
++    let mut writes = Vec::with_capacity(blocks);
++    let mut items = Vec::new();
++    let mut next = 0;
++    for block in 0..blocks {
++        let (mut read, mut written) = (PRegSet::empty(), PRegSet::empty());
++        block_items(func, out, block, &mut next, &mut items, |_| true, true);
++        for item in &items {
++            match *item {
++                Item::Edit(e) => {
++                    let Edit::Move { from, to } = &out.edits[e].1;
++                    if let Some(r) = from.as_reg()
++                        && !written.contains(r)
++                    {
++                        read.add(r);
++                    }
++                    if let Some(r) = to.as_reg() {
++                        written.add(r);
++                    }
++                }
++                Item::Inst(inst) => {
++                    for kind in [OperandKind::Use, OperandKind::Def] {
++                        for (_, op, a) in operands(func, out, inst) {
++                            if let Some(r) = a
++                                && op.kind() == kind
++                            {
++                                if kind == OperandKind::Def {
++                                    written.add(r);
++                                } else if !written.contains(r) {
++                                    read.add(r);
++                                }
++                            }
++                        }
++                    }
++                    written.union_from(func.inst_clobbers(inst));
++                }
++            }
++        }
++        reads.push(read);
++        writes.push(written);
++    }
++    let mut live = reads.clone();
++    loop {
++        let mut changed = false;
++        for block in (0..blocks).rev() {
++            let mut now = reads[block];
++            for succ in func.block_succs(regalloc2::Block::new(block)) {
++                for r in live[succ.index()] {
++                    if !writes[block].contains(r) {
++                        now.add(r);
++                    }
++                }
++            }
++            if now != live[block] {
++                live[block] = now;
++                changed = true;
++            }
++        }
++        if !changed {
++            return live;
++        }
++    }
++}
++
+ /// A register that can hold `reg`, which edit `k` spills to
+ /// `slot`, until a later edit in `items` reloads it, and the index of that
+ /// edit. Nothing in between writes `slot`, and something writes `reg`. It
+diff --git a/cranelift/codegen/src/machinst/slot_copies.rs b/cranelift/codegen/src/machinst/slot_copies.rs
+index 60731a27..afde2c4f 100644
+--- a/cranelift/codegen/src/machinst/slot_copies.rs
++++ b/cranelift/codegen/src/machinst/slot_copies.rs
+@@ -8,7 +8,7 @@ use regalloc2::{PReg, PRegSet, RegClass, SpillSlot};
+ use smallvec::SmallVec;
+ 
+ /// The integer registers known to hold the value of a spill slot.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ pub struct SlotCopies {
+     copies: SmallVec<[(PReg, SpillSlot); 16]>,
+ }
+@@ -24,6 +24,11 @@ impl SlotCopies {
+         self.copies.iter().rev().find(|c| c.1 == slot).map(|c| c.0)
+     }
+ 
++    /// Whether `reg` holds the same value as `slot`.
++    pub fn holds(&self, reg: PReg, slot: SpillSlot) -> bool {
++        self.copies.contains(&(reg, slot))
++    }
++
+     /// `reg` was written.
+     pub fn kill_reg(&mut self, reg: PReg) {
+         self.copies.retain(|c| c.0 != reg);
+@@ -89,6 +94,34 @@ pub fn reload_copy_enabled() -> bool {
+     true
+ }
+ 
++/// Whether what the registers hold is still known in a block that only one other
++/// block leads to.
++#[cfg(feature = "std")]
++pub fn reload_across_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_RELOAD_ACROSS").is_none_or(|v| v != "0"))
++}
++
++/// Whether what the registers hold is still known in a block that only one other
++/// block leads to.
++#[cfg(not(feature = "std"))]
++pub fn reload_across_enabled() -> bool {
++    true
++}
++
++/// Whether nearly all ways into a block having a value in a register is made all.
++#[cfg(feature = "std")]
++pub fn reload_merge_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_RELOAD_MERGE").is_none_or(|v| v != "0"))
++}
++
++/// Whether nearly all ways into a block having a value in a register is made all.
++#[cfg(not(feature = "std"))]
++pub fn reload_merge_enabled() -> bool {
++    true
++}
++
+ /// Whether a spill also copies the value to a register for a reload that
+ /// follows soon.
+ #[cfg(feature = "std")]
+diff --git a/cranelift/codegen/src/opts.rs b/cranelift/codegen/src/opts.rs
+index 0ba59366..5d07785a 100644
+--- a/cranelift/codegen/src/opts.rs
++++ b/cranelift/codegen/src/opts.rs
+@@ -475,6 +475,15 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
+                 .is_some_and(|m| m + c <= u64::from(u32::MAX))
+     }
+ 
++    fn shl_fits_u32(&mut self, x: Value, k: u64) -> bool {
++        // An address can scale its index by 2, 4 or 8.
++        self.ctx.wide_shifts
++            && wide_shl()
++            && (1..=3).contains(&k)
++            && max_value(&self.ctx.func.dfg, x, 4)
++                .is_some_and(|m| m << k <= u64::from(u32::MAX))
++    }
++
+     fn or_is_sum(&mut self, x: Value, c: u64, k: u64) -> bool {
+         // The new constant is small enough to be part of an address.
+         or_sum()
+@@ -544,6 +553,17 @@ fn wide_sum() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn wide_shl() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_WIDE_SHL").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn wide_shl() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn or_sum() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/codegen/src/opts/extends.isle b/cranelift/codegen/src/opts/extends.isle
+index e91e0f89..cb685b7a 100644
+--- a/cranelift/codegen/src/opts/extends.isle
++++ b/cranelift/codegen/src/opts/extends.isle
+@@ -13,6 +13,14 @@
+ (decl pure sum_fits_u32 (Value u64) bool)
+ (extern constructor sum_fits_u32 sum_fits_u32)
+ 
++;; greent patch: the same for `x << k` (on unless `GREENT_CRANELIFT_WIDE_SHL=0`).
++;; The shift can then be part of the address, as for `table[i & 63]`.
++(rule (simplify (uextend $I64 (ishl $I32 x (iconst_u ty k))))
++      (if-let true (shl_fits_u32 x k))
++      (subsume (ishl $I64 (uextend $I64 x) (iconst_u ty k))))
++(decl pure shl_fits_u32 (Value u64) bool)
++(extern constructor shl_fits_u32 shl_fits_u32)
++
+ ;; Once something has be `uextend`ed, further `sextend`ing is the same as `uextend`
+ (rule (simplify (sextend ty (uextend _intermediate_ty x)))
+       (uextend ty x))
+diff --git a/cranelift/filetests/filetests/isa/aarch64/wide-shift.clif b/cranelift/filetests/filetests/isa/aarch64/wide-shift.clif
+new file mode 100644
+index 00000000..30a14998
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/wide-shift.clif
+@@ -0,0 +1,53 @@
++test compile precise-output
++set opt_level=speed
++target aarch64
++
++;; greent patch: `x << k` that can't wrap is shifted after the extension, so
++;; that the shift can be part of an address.
++function %table(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v2 = iconst.i32 63
++    v3 = band v1, v2
++    v4 = iconst.i32 2
++    v5 = ishl v3, v4
++    v6 = uextend.i64 v5
++    v7 = iadd v0, v6
++    v8 = load.i32 notrap v7
++    return v8
++}
++
++; VCode:
++; block0:
++;   and w4, w1, #63
++;   ldr w0, [x0, w4, UXTW #2]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   and w4, w1, #0x3f
++;   ldr w0, [x0, w4, uxtw #2]
++;   ret
++
++;; This one can wrap.
++function %wraps(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++    v2 = iconst.i32 2
++    v3 = ishl v1, v2
++    v4 = uextend.i64 v3
++    v5 = iadd v0, v4
++    v6 = load.i32 notrap v5
++    return v6
++}
++
++; VCode:
++; block0:
++;   lsl w4, w1, #2
++;   ldr w0, [x0, w4, UXTW]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   lsl w4, w1, #2
++;   ldr w0, [x0, w4, uxtw]
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/greent-reload-across.clif b/cranelift/filetests/filetests/runtests/greent-reload-across.clif
+new file mode 100644
+index 00000000..4632e30a
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-reload-across.clif
+@@ -0,0 +1,283 @@
++test run
++set opt_level=speed
++set regalloc_checker=true
++target aarch64
++target x86_64
++
++;; greent patch: more values are live than there are registers, in loops shaped
++;; like an interpreter's. A value that a register still holds isn't reloaded in
++;; a later block.
++
++function %callee(i64, i64) -> i64 {
++block0(v0: i64, v1: i64):
++    v2 = iconst.i64 3
++    v3 = imul v0, v2
++    v4 = iadd v3, v1
++    return v4
++}
++
++function %f0(i64, i64) -> i64 {
++    ss0 = explicit_slot 256
++    fn0 = %callee(i64, i64) -> i64
++block0(v1: i64, v2: i64):
++    v3 = stack_addr.i64 ss0
++    v4 = iconst.i64 0x0
++    jump block1(v4)
++block1(v5: i64):
++    v6 = imul v5, v5
++    v7 = iconst.i64 0x3d1
++    v8 = imul v6, v7
++    v9 = iconst.i64 0x1f
++    v10 = imul v5, v9
++    v11 = iadd v8, v10
++    v12 = iconst.i64 0x5
++    v13 = iadd v11, v12
++    v14 = ireduce.i32 v13
++    v15 = iconst.i64 0x2
++    v16 = ishl v5, v15
++    v17 = iadd v3, v16
++    store notrap v14, v17
++    v18 = iconst.i64 0x1
++    v19 = iadd v5, v18
++    v20 = iconst.i64 0x40
++    v21 = icmp ult v19, v20
++    brif v21, block1(v19), block101
++block101:
++    v22 = iconst.i64 0x0
++    v23 = imul v2, v22
++    v24 = iadd v1, v23
++    v25 = iconst.i64 0x1
++    v26 = imul v2, v25
++    v27 = iadd v1, v26
++    v28 = iconst.i64 0x2
++    v29 = imul v2, v28
++    v30 = iadd v1, v29
++    v31 = iconst.i64 0x3
++    v32 = imul v2, v31
++    v33 = iadd v1, v32
++    v34 = iconst.i64 0x4
++    v35 = imul v2, v34
++    v36 = iadd v1, v35
++    v37 = iconst.i64 0x5
++    v38 = imul v2, v37
++    v39 = iadd v1, v38
++    v40 = iconst.i64 0x6
++    v41 = imul v2, v40
++    v42 = iadd v1, v41
++    v43 = iconst.i64 0x7
++    v44 = imul v2, v43
++    v45 = iadd v1, v44
++    v46 = iconst.i64 0x8
++    v47 = imul v2, v46
++    v48 = iadd v1, v47
++    v49 = iconst.i64 0x9
++    v50 = imul v2, v49
++    v51 = iadd v1, v50
++    v52 = iconst.i64 0xa
++    v53 = imul v2, v52
++    v54 = iadd v1, v53
++    v55 = iconst.i64 0xb
++    v56 = imul v2, v55
++    v57 = iadd v1, v56
++    v58 = ireduce.i32 v1
++    v59 = iconst.i32 0x3ff
++    v60 = band v58, v59
++    v61 = ireduce.i32 v2
++    v62 = iconst.i32 0x0
++    v63 = iconst.i32 0xbd7c38c5
++    v64 = imul v60, v63
++    v65 = iconst.i32 0x636ad9bb
++    v66 = iadd v64, v65
++    v67 = iconst.i32 0xd
++    v68 = ushr v66, v67
++    v69 = bxor v66, v68
++    jump block2(v60, v62, v61, v69, v24, v27, v30, v33, v36, v39, v42, v45, v48, v51, v54, v57)
++block2(v70: i32, v71: i32, v72: i32, v73: i32, v74: i64, v75: i64, v76: i64, v77: i64, v78: i64, v79: i64, v80: i64, v81: i64, v82: i64, v83: i64, v84: i64, v85: i64):
++    v86 = iconst.i32 0x1
++    v87 = iadd v71, v86
++    v88 = iconst.i32 0x34
++    v89 = icmp ugt v87, v88
++    brif v89, block108(v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85), block109
++block109:
++    v90 = iconst.i32 0x3f
++    v91 = band v73, v90
++    v92 = iconst.i32 0x2
++    v93 = ishl v91, v92
++    v94 = uextend.i64 v93
++    v95 = iadd v3, v94
++    v96 = load.i32 notrap v95
++    v97 = iconst.i32 0x7
++    v98 = urem v96, v97
++    br_table v98, block107, [block102, block103, block104, block105, block106]
++block102:
++    v99 = iconst.i64 0x3beba308
++    v100 = bxor v80, v99
++    v101 = uextend.i64 v73
++    v102 = call fn0(v100, v101)
++    v103 = iconst.i32 0x1
++    v104 = iadd v70, v103
++    v105 = iconst.i32 0xbd7c38c5
++    v106 = imul v104, v105
++    v107 = iconst.i32 0x636ad9bb
++    v108 = iadd v106, v107
++    v109 = iconst.i32 0xd
++    v110 = ushr v108, v109
++    v111 = bxor v108, v110
++    jump block2(v104, v87, v72, v111, v74, v75, v76, v102, v78, v79, v80, v81, v82, v83, v84, v85)
++block103:
++    v112 = iconst.i64 0x739
++    v113 = imul v74, v112
++    v114 = uextend.i64 v73
++    v115 = bxor v113, v114
++    v116 = iconst.i32 0x1
++    v117 = iadd v70, v116
++    v118 = iconst.i32 0xbd7c38c5
++    v119 = imul v117, v118
++    v120 = iconst.i32 0x636ad9bb
++    v121 = iadd v119, v120
++    v122 = iconst.i32 0xd
++    v123 = ushr v121, v122
++    v124 = bxor v121, v123
++    v125 = uextend.i64 v124
++    v126 = bxor v76, v125
++    v127 = iadd v115, v77
++    v128 = iadd v127, v84
++    v129 = iadd v128, v78
++    v130 = iconst.i32 0x1
++    v131 = iadd v117, v130
++    v132 = iconst.i32 0xbd7c38c5
++    v133 = imul v131, v132
++    v134 = iconst.i32 0x636ad9bb
++    v135 = iadd v133, v134
++    v136 = iconst.i32 0xd
++    v137 = ushr v135, v136
++    v138 = bxor v135, v137
++    jump block2(v131, v87, v72, v138, v115, v75, v126, v77, v78, v79, v80, v81, v82, v83, v129, v85)
++block104:
++    v139 = iconst.i32 0x1
++    v140 = iadd v70, v139
++    v141 = iconst.i32 0xbd7c38c5
++    v142 = imul v140, v141
++    v143 = iconst.i32 0x636ad9bb
++    v144 = iadd v142, v143
++    v145 = iconst.i32 0xd
++    v146 = ushr v144, v145
++    v147 = bxor v144, v146
++    v148 = uextend.i64 v147
++    v149 = bxor v85, v148
++    v150 = iconst.i32 0x8
++    v151 = ushr v147, v150
++    v152 = uextend.i64 v151
++    v153 = iadd v74, v152
++    v154 = iconst.i64 0x16
++    v155 = iadd v153, v154
++    v156 = iconst.i32 0x1
++    v157 = iadd v140, v156
++    v158 = iconst.i32 0xbd7c38c5
++    v159 = imul v157, v158
++    v160 = iconst.i32 0x636ad9bb
++    v161 = iadd v159, v160
++    v162 = iconst.i32 0xd
++    v163 = ushr v161, v162
++    v164 = bxor v161, v163
++    jump block2(v157, v87, v72, v164, v74, v75, v76, v77, v78, v155, v80, v81, v82, v83, v84, v149)
++block105:
++    v165 = ireduce.i32 v77
++    v166 = band v165, v73
++    v167 = iconst.i32 0xff
++    v168 = band v166, v167
++    brif v168, block110, block111
++block110:
++    v169 = uextend.i64 v73
++    v170 = iadd v77, v169
++    v171 = iconst.i32 0x16
++    v172 = bxor v72, v171
++    jump block112(v70, v87, v172, v73, v74, v75, v76, v170, v78, v79, v80, v81, v82, v83, v84, v85)
++block111:
++    jump block112(v70, v87, v72, v73, v74, v75, v76, v77, v78, v79, v80, v77, v82, v83, v84, v85)
++block112(v173: i32, v174: i32, v175: i32, v176: i32, v177: i64, v178: i64, v179: i64, v180: i64, v181: i64, v182: i64, v183: i64, v184: i64, v185: i64, v186: i64, v187: i64, v188: i64):
++    v189 = iconst.i32 0x1
++    v190 = iadd v173, v189
++    v191 = iconst.i32 0xbd7c38c5
++    v192 = imul v190, v191
++    v193 = iconst.i32 0x636ad9bb
++    v194 = iadd v192, v193
++    v195 = iconst.i32 0xd
++    v196 = ushr v194, v195
++    v197 = bxor v194, v196
++    jump block2(v190, v87, v175, v197, v177, v178, v179, v180, v181, v182, v183, v184, v185, v186, v187, v188)
++block106:
++    v198 = iadd v72, v73
++    v199 = uextend.i64 v198
++    v200 = iadd v198, v73
++    v201 = uextend.i64 v200
++    v202 = iconst.i32 0x1
++    v203 = iadd v70, v202
++    v204 = iconst.i32 0xbd7c38c5
++    v205 = imul v203, v204
++    v206 = iconst.i32 0x636ad9bb
++    v207 = iadd v205, v206
++    v208 = iconst.i32 0xd
++    v209 = ushr v207, v208
++    v210 = bxor v207, v209
++    jump block2(v203, v87, v200, v210, v74, v75, v201, v77, v78, v79, v80, v81, v199, v83, v84, v85)
++block107:
++    v211 = iconst.i32 0x8
++    v212 = ushr v73, v211
++    v213 = uextend.i64 v212
++    v214 = iadd v74, v213
++    v215 = iconst.i32 0x1
++    v216 = iadd v70, v215
++    v217 = iconst.i32 0xbd7c38c5
++    v218 = imul v216, v217
++    v219 = iconst.i32 0x636ad9bb
++    v220 = iadd v218, v219
++    v221 = iconst.i32 0xd
++    v222 = ushr v220, v221
++    v223 = bxor v220, v222
++    jump block2(v216, v87, v72, v223, v214, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85)
++block108(v224: i32, v225: i32, v226: i32, v227: i32, v228: i64, v229: i64, v230: i64, v231: i64, v232: i64, v233: i64, v234: i64, v235: i64, v236: i64, v237: i64, v238: i64, v239: i64):
++    v240 = uextend.i64 v226
++    v241 = iconst.i64 0x1f
++    v242 = imul v240, v241
++    v243 = iadd v242, v228
++    v244 = iconst.i64 0x1f
++    v245 = imul v243, v244
++    v246 = iadd v245, v229
++    v247 = iconst.i64 0x1f
++    v248 = imul v246, v247
++    v249 = iadd v248, v230
++    v250 = iconst.i64 0x1f
++    v251 = imul v249, v250
++    v252 = iadd v251, v231
++    v253 = iconst.i64 0x1f
++    v254 = imul v252, v253
++    v255 = iadd v254, v232
++    v256 = iconst.i64 0x1f
++    v257 = imul v255, v256
++    v258 = iadd v257, v233
++    v259 = iconst.i64 0x1f
++    v260 = imul v258, v259
++    v261 = iadd v260, v234
++    v262 = iconst.i64 0x1f
++    v263 = imul v261, v262
++    v264 = iadd v263, v235
++    v265 = iconst.i64 0x1f
++    v266 = imul v264, v265
++    v267 = iadd v266, v236
++    v268 = iconst.i64 0x1f
++    v269 = imul v267, v268
++    v270 = iadd v269, v237
++    v271 = iconst.i64 0x1f
++    v272 = imul v270, v271
++    v273 = iadd v272, v238
++    v274 = iconst.i64 0x1f
++    v275 = imul v273, v274
++    v276 = iadd v275, v239
++    return v276
++}
++; run: %f0(0x1e5032abb9df3b05, 0x7fd362cab02d1295) == 0xee7d531fb1cf585
++; run: %f0(0x54e5c5a3a211a79, 0xb3) == 0x145dc49c545ba8e7
++; run: %f0(0x12661475725819f0, 0x719a04bd03ccb3d0) == 0x3e19f15c2ed0f04
++; run: %f0(0x8be2586bb53558fb, 0x4b053a52cf834f16) == 0x7b0c9593eb8d2762
++; run: %f0(0x4899f86500f53cc2, 0x7d) == 0xa0e61bd1ed5062a9
+diff --git a/cranelift/filetests/filetests/runtests/greent-wide-shift.clif b/cranelift/filetests/filetests/runtests/greent-wide-shift.clif
+new file mode 100644
+index 00000000..cef546e8
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-wide-shift.clif
+@@ -0,0 +1,29 @@
++test interpret
++test run
++set opt_level=speed
++target aarch64
++target x86_64
++
++function %fits(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 0x1fff_ffff
++    v2 = band v0, v1
++    v3 = iconst.i32 3
++    v4 = ishl v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++; run: %fits(0xffffffff) == 0xfffffff8
++; run: %fits(5) == 40
++
++function %wraps(i32) -> i64 {
++block0(v0: i32):
++    v1 = iconst.i32 0x3fff_ffff
++    v2 = band v0, v1
++    v3 = iconst.i32 3
++    v4 = ishl v2, v3
++    v5 = uextend.i64 v4
++    return v5
++}
++; run: %wraps(0xffffffff) == 0xfffffff8
++; run: %wraps(0x20000001) == 8
