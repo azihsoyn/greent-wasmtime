@@ -347,8 +347,8 @@ impl<'a> Compiler<'a> {
             Ty::Arr(k) => self.elem(k),
             Ty::Obj(c) => match self.record_value(of) {
                 Some(v) => v,
-                None if self.is_tuple(c) || self.classes[c].object.is_none() || self.classes[c].fields.is_empty() => return None,
-                None => self.union_of(self.classes[c].fields.iter().map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect()),
+                None if self.is_tuple(c) || self.classes[c].object.is_none() || self.named(c).next().is_none() => return None,
+                None => self.union_of(self.named(c).map(|f| if f.1 == Ty::Int { Ty::Num } else { f.1 }).collect()),
             },
             _ => return None,
         };

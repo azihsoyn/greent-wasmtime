@@ -1087,6 +1087,10 @@ impl<'a> Compiler<'a> {
                         if u.types.iter().any(|t| !names_type(&**t, p) && tps.iter().any(|q| env.contains_key(q) && names_type(&**t, q))));
                     let nowhere = nowhere || chosen && f.params.iter().filter(|q| names_type(&q.pat, p)).all(other);
                     let nowhere = nowhere || chosen && f.params.iter().filter(|q| names_type(&q.pat, p)).all(|q| tells_by_guard(&q.pat, p));
+                    // `enhancer(createStore)` for a `next: Creator<Ext>` with an
+                    // `Ext extends {}`: a generic function tells nothing.
+                    let empty = of.and_then(|t| t.constraint.as_deref()).is_some_and(|t| matches!(super::strip_ts(t), ast::TsType::TsTypeLit(l) if l.members.is_empty()));
+                    let nowhere = nowhere || chosen && empty && f.params.iter().zip(&c.args).filter(|(q, _)| names_type(&q.pat, p)).all(|(_, a)| matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.is_generic(func, &i.sym)));
                     let Some(default) = of.and_then(|t| t.default.as_ref().or(t.constraint.as_ref().filter(|c| nowhere || chosen && (!self.literals(c, 0).is_empty() || self.ty(c) == Ok(Ty::Str))))) else {
                         return self.err(span, format!("cannot infer `{p}` of `{name}`; give it as `{name}<...>(...)`"));
                     };
@@ -1447,6 +1451,20 @@ impl<'a> Compiler<'a> {
                         gathered = Some((n.sym.to_string(), i, t));
                     }
                 }
+                // `...args: [...first: I, last: (...xs: Of<I>) => R]`: the last
+                // ones have their types, and those before are the tuple `I`.
+                (ast::Pat::Rest(_), ast::TsType::TsTupleType(l)) if typed && first_rest(l, tps).is_some_and(|(_, last)| given(i) >= last.len()) => {
+                    let (name, last) = first_rest(l, tps).expect("just seen");
+                    let (before, after) = args[i..].split_at(given(i) - last.len());
+                    pairs.extend(last.iter().map(|e| &*e.ty).zip(after));
+                    if !env.contains_key(name) {
+                        let mut types = Vec::new();
+                        for a in before {
+                            types.push(self.aside(func, &a.expr)?.0);
+                        }
+                        env.insert(name.to_string(), self.tuple_of(l.span, &types)?);
+                    }
+                }
                 _ => pairs.extend(args.get(i).map(|a| (t, a))),
             }
         }
@@ -1518,7 +1536,13 @@ impl<'a> Compiler<'a> {
         }
         // `memo([a, b], (x, y) => ...)`: the function takes what `[...D]` is.
         if let (Some((_, of, Some(elems))), true) = (&listed, in_list && typed) {
-            let name = bare_name(of).filter(|n| tps.iter().any(|p| p == n) && !env.contains_key(*n) && !elems.iter().any(|a| is_closure(a)));
+            let name = bare_name(of).filter(|n| tps.iter().any(|p| p == n) && !env.contains_key(*n));
+            // Of a function, if all of its parameters have a type.
+            let open = |a: &ast::ExprOrSpread| match super::strip(&a.expr) {
+                ast::Expr::Arrow(f) => !f.params.iter().all(|p| ann(p).is_some()),
+                _ => is_closure(a),
+            };
+            let name = name.filter(|_| !elems.iter().any(|a| open(a)));
             let types: Option<Vec<Ty>> = name.and_then(|_| elems.iter().map(|a| self.aside(func, &a.expr).ok().map(|t| t.0)).collect());
             if let (Some(name), Some(types)) = (name, types) {
                 env.insert(name.to_string(), self.tuple_of(swc_common::Spanned::span(*of), &types)?);
@@ -2048,7 +2072,7 @@ impl<'a> Compiler<'a> {
                     if let ("Record", [key, value], Ty::Obj(c)) = (&*i.sym, &ta.params[..], got) {
                         if self.classes[c].object.is_some() && !self.is_tuple(c) && !self.class_ids.contains_key("Record") {
                             self.unify(key, Ty::Str, tps, env);
-                            let types: Vec<Ty> = self.classes[c].fields.iter().map(|f| f.1).collect();
+                            let types: Vec<Ty> = self.named(c).map(|f| f.1).collect();
                             // `[]` alone says less than the others.
                             let empty = |t: &Ty| matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(*k)));
                             let first = types.iter().find(|t| !empty(t)).or(types.first());
@@ -2110,7 +2134,7 @@ impl<'a> Compiler<'a> {
                     // `A` of `{ [K in keyof S]: Reducer<S[K], A> }`
                     let others: Vec<String> = tps.iter().filter(|t| **t != p).cloned().collect();
                     if let (ast::TsType::TsMappedType(ast::TsMappedType { type_ann: Some(value), .. }), Ty::Obj(c), false) = (ts, got, others.is_empty()) {
-                        for (_, t) in self.classes[c].fields.clone() {
+                        for (_, t) in self.named(c).cloned().collect::<Vec<_>>() {
                             self.unify(value, t, &others, env);
                         }
                     }
@@ -2275,7 +2299,7 @@ impl<'a> Compiler<'a> {
                     if let ast::TsFnParam::Ident(b) = q {
                         if let Some(ta) = &b.type_ann {
                             // `(o?: T) => R`: the `undefined` is not of `T`.
-                            let t = if b.id.optional { self.non_nullish_undefined(t) } else { t };
+                            let t = if b.id.optional && !self.is_unknown(t) { self.non_nullish_undefined(t) } else { t };
                             self.unify(&ta.type_ann, t, tps, env);
                         }
                     }
@@ -2290,7 +2314,7 @@ impl<'a> Compiler<'a> {
     fn has_more(&self, g: usize, c: usize) -> bool {
         let plain = |c: usize| self.classes[c].object.is_some() && !self.is_tuple(c) && self.record_value(Ty::Obj(c)).is_none();
         let more = |f: &(String, Ty)| self.field(c, &f.0).is_none() && !self.classes[c].methods.contains_key(&f.0);
-        plain(g) && plain(c) && self.assignable(Ty::Obj(c), Ty::Obj(g)) && self.classes[g].fields.iter().any(more)
+        plain(g) && plain(c) && self.assignable(Ty::Obj(c), Ty::Obj(g)) && self.named(g).any(more)
     }
 
     /// For `ts`, a `{ [K in keyof T]: Schema<T[K]> }`, `T` and what it is
@@ -2310,7 +2334,7 @@ impl<'a> Compiler<'a> {
         let made = match got {
             Ty::Arr(k) => self.array(one(self.elem(k))?),
             Ty::Obj(c) if self.is_tuple(c) => {
-                let types: Option<Vec<Ty>> = self.classes[c].fields.iter().map(|f| one(f.1)).collect();
+                let types: Option<Vec<Ty>> = self.named(c).map(|f| one(f.1)).collect();
                 self.tuple_of(swc_common::Spanned::span(ts), &types?).ok()?
             }
             Ty::Obj(c) if self.classes[c].object.is_some() && self.record_value(got).is_none() => {
@@ -2537,6 +2561,16 @@ fn mapped_over(t: &ast::TsType) -> Option<(&str, &ast::TsType, &ast::TsType)> {
 /// The name of the type of argument `i` in `of_each`.
 fn item_name(i: usize) -> String {
     format!("%item{i}")
+}
+
+/// Of `[...first: I, last: A, ...]`, where `I` is one of `tps`: `I` and the
+/// elements after it.
+fn first_rest<'t>(t: &'t ast::TsTupleType, tps: &[String]) -> Option<(&'t str, &'t [ast::TsTupleElement])> {
+    let (first, last) = t.elem_types.split_first().filter(|(_, last)| !last.is_empty())?;
+    let ast::TsType::TsRestType(r) = &*first.ty else { return None };
+    let name = bare_name(&r.type_ann).filter(|n| tps.iter().any(|p| p == n))?;
+    let plain = |e: &ast::TsTupleElement| !matches!(&*e.ty, ast::TsType::TsRestType(_) | ast::TsType::TsOptionalType(_));
+    last.iter().all(plain).then_some((name, last))
 }
 
 /// `T` of `{ [K in keyof T]: P<T[K]> }`, and `P<%item0>`, `P<%item1>`, ... for

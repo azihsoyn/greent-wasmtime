@@ -476,7 +476,7 @@ impl<'a> Compiler<'a> {
     /// without fields, as an interface that only has a `[Symbol.observable]`,
     /// would take anything.
     fn takes_iterable(&self, u: usize, got: Ty) -> bool {
-        let empty = |m: &Ty| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.classes[*c].fields.is_empty() && self.record_value(*m).is_none());
+        let empty = |m: &Ty| matches!(m, Ty::Obj(c) if self.classes[*c].object.is_some() && self.named(*c).next().is_none() && self.record_value(*m).is_none());
         let given = matches!(got, Ty::Obj(c) if self.classes[c].object.is_none()) && self.iterated(got).is_some();
         self.in_union(u, got) && !(given && self.members(u).iter().all(|m| *m == Ty::Null || empty(m) || !self.assignable(*m, got)))
     }
@@ -746,7 +746,7 @@ impl<'a> Compiler<'a> {
         }
         ty = self.iterable(func, &f.right, ty)?;
         if let Ty::Obj(c) = ty {
-            if self.is_tuple(c) && !self.classes[c].fields.is_empty() {
+            if self.is_tuple(c) && self.named(c).next().is_some() {
                 func.scopes.push(Default::default());
                 self.bind_local(func, "%tuple", ty);
                 let items = self.tuple_items("%tuple", c, f.right.span());

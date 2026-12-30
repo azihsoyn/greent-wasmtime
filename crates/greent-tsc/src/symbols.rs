@@ -43,8 +43,20 @@ fn call(f: &str, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args, ..Default::default() })
 }
 
+/// `b` of `(a, b)`, which bundlers write for `a` of another file and `b`.
+fn last(e: &ast::Expr) -> &ast::Expr {
+    match strip(e) {
+        ast::Expr::Seq(s) => match s.exprs.split_last() {
+            Some((e, before)) if before.iter().all(|e| matches!(strip(e), ast::Expr::Ident(_) | ast::Expr::Lit(_))) => last(e),
+            _ => e,
+        },
+        _ => e,
+    }
+}
+
 /// The key of `Symbol.iterator` and the others that the language has.
 fn known(e: &ast::Expr) -> Option<(String, String)> {
+    let e = last(e);
     if let ast::Expr::Call(c) = strip(e) {
         // `Symbol.for("name")`
         return match &c.args[..] {
@@ -108,13 +120,58 @@ pub(super) fn asks(keys: &std::collections::HashSet<String>) -> bool {
 }
 
 /// Takes `static get [Symbol.species]()` out of the classes that extend
-/// `RegExp`: what makes others of them here makes a `RegExp`.
-struct Species;
+/// `RegExp`: what makes others of them here makes a `RegExp`. Also out of any
+/// class that has no others in the file which extend it, if it gives the class
+/// itself, as without it.
+#[derive(Default)]
+struct Species {
+    javascript: bool,
+    /// The names of the class that is next.
+    names: Vec<String>,
+    extended: HashSet<String>,
+}
+
+impl Visit for Species {
+    fn visit_class(&mut self, c: &ast::Class) {
+        if let Some(ast::Expr::Ident(i)) = c.super_class.as_deref() {
+            self.extended.insert(i.sym.to_string());
+        }
+        c.visit_children_with(self);
+    }
+}
+
+impl Species {
+    /// Whether the getter `m` gives the class with one of `names`.
+    fn itself(&self, m: &ast::ClassMethod, names: &[String]) -> bool {
+        let Some([ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })]) = m.function.body.as_ref().map(|b| &b.stmts[..]) else { return false };
+        match strip(e) {
+            ast::Expr::This(_) => true,
+            ast::Expr::Ident(i) => names.iter().any(|n| *n == *i.sym) && !names.iter().any(|n| self.extended.contains(n)),
+            _ => false,
+        }
+    }
+}
 
 impl VisitMut for Species {
-    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+    fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        self.names = vec![c.ident.sym.to_string()];
         c.visit_mut_children_with(self);
-        if !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "RegExp") {
+    }
+    fn visit_mut_class_expr(&mut self, c: &mut ast::ClassExpr) {
+        self.names.extend(c.ident.iter().map(|i| i.sym.to_string()));
+        c.visit_mut_children_with(self);
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Class(_))) = (&d.name, d.init.as_deref()) {
+            self.names = vec![i.id.sym.to_string()];
+        }
+        d.visit_mut_children_with(self);
+    }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        let names = std::mem::take(&mut self.names);
+        c.visit_mut_children_with(self);
+        c.body.retain(|m| !matches!(m, ast::ClassMember::Method(m) if m.is_static && m.kind == ast::MethodKind::Getter && matches!(&m.key, ast::PropName::Computed(k) if known(&k.expr).is_some_and(|k| k.1 == "Symbol.species")) && self.itself(m, &names)));
+        if self.javascript || !matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "RegExp") {
             return;
         }
         let species = |k: &ast::PropName| matches!(k, ast::PropName::Computed(c) if known(&c.expr).is_some_and(|k| k.1 == "Symbol.species"));
@@ -124,7 +181,7 @@ impl VisitMut for Species {
 
 impl Symbols {
     fn key(&self, e: &ast::Expr) -> Option<String> {
-        if let ast::Expr::Ident(i) = strip(e) {
+        if let ast::Expr::Ident(i) = strip(last(e)) {
             return self.keys.get(&*i.sym).cloned();
         }
         known(e).map(|k| k.0)
@@ -281,9 +338,9 @@ pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span
     if declares(m) {
         return Ok(());
     }
-    if !javascript {
-        m.visit_mut_with(&mut Species);
-    }
+    let mut species = Species { javascript, ..Species::default() };
+    m.visit_with(&mut species);
+    m.visit_mut_with(&mut species);
     let mut symbols = Symbols { asks: !javascript, ..Symbols::default() };
     let mut consts = Vec::new();
     for i in &m.body {

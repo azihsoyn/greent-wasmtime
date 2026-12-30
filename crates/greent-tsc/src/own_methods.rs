@@ -197,10 +197,13 @@ impl Change {
     }
 
     /// Method `name` that looks in the table of the instance first.
-    fn finds(&self, name: &str, m: &ast::ClassMethod) -> ast::ClassMember {
+    ///
+    /// One that overrides a method of `Map` or `Set` (`builtin`) has the same
+    /// parameters.
+    fn finds(&self, name: &str, m: &ast::ClassMethod, builtin: bool) -> ast::ClassMember {
         let span = m.span;
-        let plain = !self.found.arguments && !self.found.any.contains(name) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
-        let count = m.function.params.len().max(self.found.given.get(name).copied().unwrap_or(0));
+        let plain = (builtin || !self.found.arguments && !self.found.any.contains(name)) && m.function.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_)));
+        let count = m.function.params.len().max(self.found.given.get(name).copied().filter(|_| !builtin).unwrap_or(0));
         // The inference knows variables and functions by where they are.
         let first = self.places.get();
         self.places.set(first - (count as u32 + 3));
@@ -245,7 +248,8 @@ impl VisitMut for Change {
             let ast::ClassMember::Method(m) = m else { continue };
             let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && self.changed(&class, n)) else { continue };
             if self.found.first(&class, &name).as_ref() == Some(&class) {
-                more.push(self.finds(&name, m));
+                let builtin = matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(p)) if matches!(&*p.sym, "Map" | "Set")) && matches!(&*name, "get" | "set" | "add" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach" | "@iterator");
+                more.push(self.finds(&name, m, builtin));
             }
             m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
         }

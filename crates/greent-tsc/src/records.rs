@@ -819,7 +819,7 @@ impl<'a> Compiler<'a> {
         }
         let Ok(of @ Ty::Obj(id)) = self.type_aside(func, &m.obj) else { return Ok(None) };
         let function = |t: &Ty| matches!(t, Ty::Fn(_));
-        if self.classes[id].object.is_some() || self.record_value(of).is_some() || self.is_typed(of) || self.classes[id].name.starts_with("__") || self.classes[id].fields.iter().any(|f| function(&f.1)) {
+        if self.classes[id].object.is_some() || self.record_value(of).is_some() || self.is_typed(of) || self.classes[id].name.starts_with("__") || self.named(id).any(|f| function(&f.1)) {
             return Ok(None);
         }
         let plain = |n: &String| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') && !n.starts_with("__") && !n.contains("__g") && !n.contains('.') && *n != "constructor";
@@ -973,9 +973,9 @@ impl<'a> Compiler<'a> {
         let of = self.type_aside(func, &m.obj)?;
         Ok(match of {
             // `pair[i] = v`
-            Ty::Obj(c) if self.is_tuple(c) && !strings && !self.classes[c].fields.is_empty() => matches!(self.type_aside(func, &k.expr)?, Ty::Num | Ty::Int).then_some(c),
+            Ty::Obj(c) if self.is_tuple(c) && !strings && self.named(c).next().is_some() => matches!(self.type_aside(func, &k.expr)?, Ty::Num | Ty::Int).then_some(c),
             _ if !strings => None,
-            Ty::Obj(c) if self.record_value(of).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() => Some(c),
+            Ty::Obj(c) if self.record_value(of).is_none() && !self.is_tuple(c) && self.named(c).next().is_some() => Some(c),
             _ => None,
         })
     }
@@ -1019,7 +1019,7 @@ impl<'a> Compiler<'a> {
             _ => text(f, span),
         };
         let wide = |t: Ty| if t == Ty::Int { Ty::Num } else { t };
-        let fields: Vec<(String, Ty)> = self.classes[c].fields.iter().map(|f| (f.0.clone(), wide(f.1))).collect();
+        let fields: Vec<(String, Ty)> = self.named(c).map(|f| (f.0.clone(), wide(f.1))).collect();
         let all = self.union_of(fields.iter().map(|f| f.1).collect());
         // `run[k] = (...args) => ...`, where the functions of the fields take
         // different arguments: one is made for the field that `k` names.
@@ -1203,7 +1203,7 @@ impl<'a> Compiler<'a> {
         }
         let of = super::desugar::uncast(&m.obj);
         let Ok(Ty::Obj(c)) = self.type_aside(func, of) else { return None };
-        if self.record_value(Ty::Obj(c)).is_some() || self.is_tuple(c) || self.classes[c].fields.is_empty() {
+        if self.record_value(Ty::Obj(c)).is_some() || self.is_tuple(c) || self.named(c).next().is_none() {
             return None;
         }
         let as_record = match strip(&m.obj) {
@@ -1323,7 +1323,7 @@ impl<'a> Compiler<'a> {
                         (_, t) if self.is_unknown(t) => self.unknown(),
                         (_, t) if self.has_elements(t) || self.several(t) => self.unknown(),
                         (None, Ty::Obj(c)) => {
-                            types.extend(self.classes[c].fields.iter().map(|f| f.1));
+                            types.extend(self.named(c).map(|f| f.1));
                             continue;
                         }
                         _ => return self.err(s.span(), format!("{} cannot be spread into a record yet", self.tn(ty))),
@@ -1399,8 +1399,8 @@ impl<'a> Compiler<'a> {
                         }
                         continue;
                     }
-                    let fields = matches!(got, Ty::Obj(g) if !self.classes[g].fields.iter().any(|f| self.takes_undefined(f.1) || self.begun(g, &f.0)));
-                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got) || matches!(got, Ty::Obj(g) if !self.in_javascript && !self.wider(g).is_empty()))) {
+                    let fields = matches!(got, Ty::Obj(g) if !self.named(g).any(|f| self.takes_undefined(f.1) || self.begun(g, &f.0)));
+                    if self.is_unknown(got) || (any && (!fields || self.has_elements(got) || matches!(got, Ty::Obj(g) if !self.in_javascript && (self.field(g, super::grown::MORE).is_some() || !self.wider(g).is_empty())))) {
                         if !any {
                             // As a record of what this one holds.
                             self.expr(func, &ident(&from, span))?;
@@ -1658,8 +1658,14 @@ impl<'a> Compiler<'a> {
                 return Ok(Ty::Bool);
             }
         }
-        let has = if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
+        // A method is there too, on the prototype.
+        let method = !func.name.starts_with("__") && !matches!(strip(&b.left), ast::Expr::Lit(_)) && !self.is_tuple_or_list(ty);
+        let has = if method { "__inAny" } else if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
+    }
+
+    fn is_tuple_or_list(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Arr(_)) || matches!(ty, Ty::Obj(c) if self.is_tuple(c)) || self.is_typed(ty)
     }
 
     /// Whether records can have a prototype (`set_protos.rs`).
@@ -1819,7 +1825,7 @@ impl<'a> Compiler<'a> {
             if let Some(c) = self.by_key(func, m)? {
                 // Those that the key can name.
                 let texts = if let ast::MemberProp::Computed(k) = &m.prop { self.key_texts(&k.expr) } else { Vec::new() };
-                let named: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| texts.is_empty() || texts.iter().any(|t| t[1..] == f.0)).collect();
+                let named: Vec<&(String, Ty)> = self.named(c).filter(|f| texts.is_empty() || texts.iter().any(|t| t[1..] == f.0)).collect();
                 if !named.is_empty() && named.iter().all(|f| self.takes_undefined(f.1)) {
                     named.iter().for_each(|f| self.may_be_left_out(c, &f.0));
                     let before = std::mem::replace(&mut self.moving, true);
@@ -1947,6 +1953,7 @@ impl<'a> Compiler<'a> {
                 };
                 let literal = match strip(&x.expr) {
                     ast::Expr::Object(o) => !self.in_javascript && (o.props.is_empty() || !hint.is_some_and(|h| self.is_unknown(h))),
+                    ast::Expr::TsConstAssertion(a) => !self.in_javascript && strip(&a.expr).is_array(),
                     e => !self.in_javascript && e.is_array(),
                 };
                 let hint = hint.filter(|_| literal);
@@ -2008,7 +2015,7 @@ impl<'a> Compiler<'a> {
             (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
             _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
-        let fields: Vec<(String, Ty)> = self.classes[id].fields.iter().filter_map(shown).collect();
+        let fields: Vec<(String, Ty)> = self.named(id).filter_map(shown).collect();
         if !self.plain_keys(ty) && self.loose_arrays(func) || self.list_of(ty).is_some() {
             let unknown = self.unknown();
             self.coerce(func, x.span(), unknown, ty)?;
@@ -2028,7 +2035,7 @@ impl<'a> Compiler<'a> {
             }
             let mut types = Vec::new();
             for &c in &all {
-                let shown = self.classes[c].fields.iter().filter(|f| shown(f).is_some());
+                let shown = self.named(c).filter(|f| shown(f).is_some());
                 types.extend(shown.map(|(name, t)| if self.always_there(c, name) { *t } else { self.non_nullish_undefined(if *t == Ty::Opt { Ty::Num } else { *t }) }));
             }
             let unknown = self.unknown();
@@ -2199,7 +2206,7 @@ impl<'a> Compiler<'a> {
                         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
                         let mut own = Vec::new();
                         for (i, (name, t)) in self.classes[id].fields.clone().into_iter().enumerate() {
-                            if name.starts_with('#') {
+                            if name.starts_with('#') || (name == super::grown::MORE && !self.in_javascript) {
                                 continue;
                             }
                             let of = format!("%field{i}");
@@ -2236,7 +2243,7 @@ impl<'a> Compiler<'a> {
                     }
                     let Ty::Obj(s) = ty else { return self.err(f.span(), format!("`Object.assign` from {} is not supported yet", self.tn(ty))) };
                     self.bind_local(func, "%from", ty);
-                    for (name, t) in self.classes[s].fields.clone() {
+                    for (name, t) in self.named(s).cloned().collect::<Vec<_>>() {
                         let maybe = self.takes_undefined(t);
                         // An `undefined` that it was given is copied, where
                         // there can be one.
@@ -2293,7 +2300,7 @@ impl<'a> Compiler<'a> {
             && self.list_of(ty).is_none()
             && !self.open(c)
             && self.leaf(c)
-            && !self.classes[c].fields.iter().any(|f| self.takes_undefined(f.1) || index(&f.0) || self.begun(c, &f.0))
+            && !self.named(c).any(|f| self.takes_undefined(f.1) || index(&f.0) || self.begun(c, &f.0))
     }
 
     /// `__rest(o, "a", "b")`: `o` without those fields, for `...rest` in a
@@ -2326,7 +2333,7 @@ impl<'a> Compiler<'a> {
             .collect();
         if taken.len() + 1 != c.args.len() {
             // One rest for each field that the key can name.
-            let fields: Vec<String> = self.classes[id].fields.iter().map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
+            let fields: Vec<String> = self.named(id).map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
             let at = c.args.iter().skip(1).position(|a| !a.expr.is_lit()).map(|i| i + 1);
             if let (Some(at), true) = (at.filter(|at| c.args[*at].expr.is_ident()), !self.in_javascript && fields.len() <= 16) {
                 return self.with_value(func, c.span, ty, |this, func, x| {
@@ -2576,6 +2583,10 @@ impl<'a> Compiler<'a> {
         // `T[typeof k]`, where `T` is `object`.
         if !self.in_javascript && (of == Ty::Any || self.is_unknown(of)) {
             return Ok(self.unknown());
+        }
+        // `Rest[0]`, where `Rest` is `never`
+        if !self.in_javascript && of == Ty::Void {
+            return Ok(Ty::Void);
         }
         if let Ty::Arr(k) = of {
             return Ok(self.elem(k));

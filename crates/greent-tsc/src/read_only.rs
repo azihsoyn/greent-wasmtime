@@ -728,7 +728,7 @@ impl Compiler<'_> {
         }
         // `f(pair)`, where `f` takes a `readonly string[]`.
         if let (Ty::Arr(to), Ty::Obj(c)) = (want, got) {
-            return self.is_tuple(c) && !self.classes[c].fields.is_empty() && self.classes[c].fields.iter().all(|f| self.assignable(self.elem(to), f.1));
+            return self.is_tuple(c) && self.named(c).next().is_some() && self.classes[c].fields.iter().all(|f| self.assignable(self.elem(to), f.1));
         }
         let (Ty::Arr(to), Ty::Arr(from)) = (want, got) else { return false };
         let (to, from) = (self.elem(to), self.elem(from));

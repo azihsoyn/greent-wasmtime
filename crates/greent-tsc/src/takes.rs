@@ -222,15 +222,32 @@ impl<'a> Compiler<'a> {
         self.expr(func, &ast::Expr::Call(call("__kind", vec![ident(VALUE, DUMMY_SP)])))?;
         // A function with fields can also be one that was given them as an
         // `any`.
-        let called = self.field(c, super::objects::CALL).is_some();
+        let called = self.field(c, super::objects::CALL).is_some() || self.is_generic_fn(Ty::Obj(c));
         if called {
             func.emit("drop");
         } else {
             func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend"));
         }
+        // Those that the type does not name, for whoever reads the object as an
+        // `any` again. The next compile has a place for them.
+        let more = super::grown::MORE;
+        let shown = !self.is_tuple(c) && !called && !self.in_javascript && !self.of_library(&self.classes[c].name);
+        if shown && self.field(c, more).is_none() && self.decls.contains_key("__extras") && self.is_in_unknown(c) {
+            let table = self.record(DUMMY_SP, self.unknown())?;
+            let key = self.ty_key(self.optional(table));
+            self.spec.more_fields.entry(self.classes[c].name.clone()).or_default().insert(more.into(), key);
+        }
         func.emit(&format!("i32.const {c}"));
         for (i, (name, ty)) in self.classes[c].fields.clone().into_iter().enumerate() {
-            if name == super::objects::CALL {
+            // For each way in which a generic function is called, too.
+            if name == more {
+                let names: String = self.classes[c].fields.iter().filter(|f| f.0 != more).map(|f| format!(",{}", f.0)).collect();
+                let own = self.classes[c].fields.iter().filter(|f| f.0 != more);
+                let always = if own.clone().any(|f| self.takes_undefined(f.1)) { 0 } else { own.count() };
+                self.call(func, &call("__extras", vec![ident(VALUE, DUMMY_SP), text(&(names + ","), DUMMY_SP), super::library::number(always as f64, DUMMY_SP)]))?;
+                continue;
+            }
+            if self.method_base(&name) == super::objects::CALL {
                 func.emit("local.get $p_v\ncall $is_fn\nif (result eqref)\nlocal.get $p_v\nelse");
                 self.views = true;
                 self.call(func, &call("__property", vec![ident(VALUE, DUMMY_SP), text(&name, DUMMY_SP)]))?;

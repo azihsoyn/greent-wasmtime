@@ -106,6 +106,17 @@ pub(super) fn without_methods(without: bool) -> bool {
     })
 }
 
+/// Whether TypeScript goes without what such a look-up needs.
+pub(super) fn goes_without() -> bool {
+    METHODS.with(|m| m.0.get())
+}
+
+/// Notes that there is something of that kind: without it, the program may
+/// compile where it does not now.
+pub(super) fn note_methods() {
+    METHODS.with(|m| m.1.set(true));
+}
+
 /// Whether the library's `__methodNamed` is needed in TypeScript.
 pub(super) fn finds_methods(body: &[ast::ModuleItem]) -> bool {
     METHODS.with(|m| {
@@ -133,6 +144,13 @@ fn reads_any(body: &[ast::ModuleItem]) -> bool {
         fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
             if i.type_ann.as_ref().is_some_and(|t| is_any(&t.type_ann)) {
                 self.any.insert(i.id.sym.to_string());
+            }
+        }
+        // `name in x`
+        fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+            b.visit_children_with(self);
+            if let (ast::BinaryOp::In, false, ast::Expr::Ident(i)) = (b.op, matches!(super::strip(&b.left), ast::Expr::Lit(_)), super::strip(&b.right)) {
+                self.of.insert(i.sym.to_string());
             }
         }
         fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
@@ -250,6 +268,28 @@ pub(super) fn methods(class: &str, on_prototype: bool) -> &'static [&'static str
         ("Symbol", false) => &["for", "iterator", "asyncIterator", "keyFor", "toPrimitive", "toStringTag"],
         ("Reflect", false) => &["apply", "construct", "defineProperty", "get", "getPrototypeOf", "has", "ownKeys", "set"],
         _ => &[],
+    }
+}
+
+/// Whether the language gives texts, numbers or booleans a member `name`, also
+/// one that is not supported.
+pub(super) fn of_primitive(name: &str) -> bool {
+    const MORE: [&str; 17] = [
+        "anchor", "big", "blink", "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup", "isWellFormed", "toWellFormed", "hasOwnProperty", "propertyIsEnumerable",
+    ];
+    has_method(name) || MORE.contains(&name) || name == "isPrototypeOf" || name.starts_with("__")
+}
+
+/// `a.b.c` as it is written.
+pub(super) fn shown(e: &ast::Expr) -> Option<String> {
+    match super::strip(e) {
+        ast::Expr::Ident(i) => Some(i.sym.split(['%', '$']).next().filter(|n| !n.is_empty())?.to_string()),
+        ast::Expr::This(_) => Some("this".into()),
+        ast::Expr::Member(m) => match &m.prop {
+            ast::MemberProp::Ident(p) => Some(format!("{}.{}", shown(&m.obj)?, p.sym)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

@@ -307,7 +307,7 @@ impl<'a> Compiler<'a> {
         if tables.iter().any(|t| t.is_some()) {
             out.push_str(id);
             Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match tables[c] {
-                Some(i) => format!("(return ({} (ref.cast (ref ${}) (local.get $v))))", self.get_field(c, i), self.cname(c)),
+                Some(i) => format!("(return (struct.get ${} {i} (ref.cast (ref ${}) (local.get $v))))", self.cname(c), self.cname(c)),
                 None => String::new(),
             });
         }

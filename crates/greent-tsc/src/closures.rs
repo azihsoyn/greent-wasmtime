@@ -1326,8 +1326,9 @@ impl<'a> Compiler<'a> {
         if let (false, Some((last, before))) = (self.in_javascript, args.split_last()) {
             // Those before a rest parameter, which takes what is left.
             let plain = sig.params.len() - usize::from(sig.rest);
-            let ident = matches!(super::strip(&last.expr), ast::Expr::Ident(_));
-            if last.spread.is_some() && ident && (if sig.rest { before.len() < plain } else { before.len() <= plain }) && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, &last.expr)?, Ty::Arr(_)) {
+            let ident = matches!(super::desugar::uncast(&last.expr), ast::Expr::Ident(_));
+            if last.spread.is_some() && ident && (if sig.rest { before.len() < plain } else { before.len() <= plain }) && before.iter().all(|a| a.spread.is_none()) && matches!(self.type_aside(func, super::desugar::uncast(&last.expr))?, Ty::Arr(_)) {
+                let last = &ast::ExprOrSpread { spread: last.spread, expr: Box::new(super::desugar::uncast(&last.expr).clone()) };
                 let mut env = self.env();
                 let mut all = before.to_vec();
                 for (i, ty) in sig.params.iter().enumerate().take(plain).skip(before.len()) {

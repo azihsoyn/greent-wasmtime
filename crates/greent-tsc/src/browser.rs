@@ -198,6 +198,14 @@ impl VisitMut for Folds {
             p.computed = false;
         }
     }
+    // `[Symbol.observable](): T`
+    fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
+        m.visit_mut_children_with(self);
+        if let (true, Some(ast::Lit::Null(n))) = (m.computed, known(&m.key)) {
+            *m.key = ident("@@observable", n.span);
+            m.computed = false;
+        }
+    }
     fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
         v.visit_mut_children_with(self);
         for d in v.decls.iter_mut().filter(|_| v.kind == ast::VarDeclKind::Const) {

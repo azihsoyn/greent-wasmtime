@@ -3784,6 +3784,11 @@ function __keysOf(x: unknown): string[] {
 function __within(x: unknown, key: string): boolean {
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
 }
+// The same with a `key` that is computed: also the methods of classes.
+function __inAny(x: unknown, key: string): boolean {
+  //%p if (x instanceof __Proxy) return __hasIn(x, key);
+  return __within(x, key) || (__kind(x) === 7 && !__isRecord(x) && __methodNamed(x, key) !== undefined);
+}
 function __everyItem(xs: unknown, fits: (x: unknown) => boolean): boolean {
   const items = xs as unknown[];
   for (let i = 0; i < items.length; i++) if (!fits(items[i])) return false;
@@ -4087,6 +4092,14 @@ function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
 }
 function __any_map(x: unknown, a: unknown[]): unknown { return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
 function __any_filter(x: unknown, a: unknown[]): unknown { return __listOf(x, "filter").filter((v, i) => __truthy(__call(a[0], [v, i, x]))); }
+function __any_toHex(x: unknown, a: unknown[]): unknown {
+  if (x instanceof Uint8Array) return __u8_toHex(x);
+  return __otherMethod(x, "toHex", a);
+}
+function __any_toBase64(x: unknown, a: unknown[]): unknown {
+  if (x instanceof Uint8Array) return __u8_toBase64(x, a.length > 0 && a[0] !== undefined ? { alphabet: __property(a[0], "alphabet") as string | undefined, omitPadding: __property(a[0], "omitPadding") as boolean | undefined } : undefined);
+  return __otherMethod(x, "toBase64", a);
+}
 function __any_find(x: unknown, a: unknown[]): unknown { return __listOf(x, "find").find((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_findIndex(x: unknown, a: unknown[]): unknown { return __listOf(x, "findIndex").findIndex((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_findLast(x: unknown, a: unknown[]): unknown { return __listOf(x, "findLast").findLast((v, i) => __truthy(__call(a[0], [v, i, x]))); }
@@ -4261,6 +4274,19 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w function __protoTable(name: string): Record<string, unknown> { let t = __protos.get(name); if (t === undefined) { t = {}; __protos.set(name, t); } return t; }
 //%w function __protoPut(name: string, key: unknown, v: any): any { __protoTable(name).__put(__keyText(key), v); return v; }
 //%w function __moreOn(name: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoTable(name); return t; }
+//%g // What `x` has besides the properties `names`, for an object of a type with
+//%g // these that is made from it.
+//%g function __extras(x: unknown, names: string, n: number): Record<string, unknown> | undefined {
+//%g   // `n` properties that are always there, and no others.
+//%g   if (n > 0 && __typeName(x) === "__Record" && __valueAt(x, 2) === null && __size(__valueAt(x, 0)) === n) return undefined;
+//%g   let out: Record<string, unknown> | undefined = undefined;
+//%g   for (const k of __keysOf(x)) {
+//%g     if (names.includes("," + k + ",")) continue;
+//%g     if (out === undefined) out = {};
+//%g     out.__put(k, __property(x, k));
+//%g   }
+//%g   return out;
+//%g }
 //%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
 //%g // A method of an object that a program replaces in some.
 //%g function __methodNow(x: unknown, key: string): unknown { return __tableGet(__moreOf(x), key); }

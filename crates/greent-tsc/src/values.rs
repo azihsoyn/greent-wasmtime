@@ -286,7 +286,7 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         // `{}` is not taken as what `p` is too: its properties are read later.
-        let bare = beside.is_some_and(|b| b == r && b != left && matches!(b, Ty::Obj(c) if self.classes[c].fields.is_empty()));
+        let bare = beside.is_some_and(|b| b == r && b != left && matches!(b, Ty::Obj(c) if self.named(c).next().is_none()));
         let ty = one.unwrap_or_else(|| if bare { self.union_of(vec![left, r]) } else { self.joined_of(left, r) });
         // The left side of `a && b` is only a result if it is `false`.
         let parts = [(left, &*b.left), (r, &*b.right)];

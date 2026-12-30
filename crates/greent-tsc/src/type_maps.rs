@@ -959,6 +959,26 @@ impl<'a> Compiler<'a> {
         Ok(if out.is_empty() { Ty::Void } else { self.union_of(out) })
     }
 
+    /// The same for a part of a type. One of type `any` fits everything, and
+    /// so do the types in it.
+    fn part_extends(&self, ty: Ty, want: &ast::TsType, found: &mut Found) -> R<bool> {
+        if self.is_unknown(ty) && infers(want) {
+            struct Names(Vec<String>);
+            impl Visit for Names {
+                fn visit_ts_infer_type(&mut self, i: &ast::TsInferType) {
+                    self.0.push(i.type_param.name.sym.to_string());
+                }
+            }
+            let mut names = Names(Vec::new());
+            want.visit_with(&mut names);
+            for n in names.0 {
+                found.types.entry(n).or_insert(ty);
+            }
+            return Ok(true);
+        }
+        self.extends(ty, &[], want, found)
+    }
+
     /// Whether `ty`, or one of these literals, is a `want`, and what the
     /// `infer`s in this stand for.
     fn extends(&self, ty: Ty, literals: &[String], want: &ast::TsType, found: &mut Found) -> R<bool> {
@@ -971,7 +991,7 @@ impl<'a> Compiler<'a> {
         let elem = |e: &ast::TsType, found: &mut Found| match ty {
             Ty::Arr(k) => self.extends(self.elem(k), &[], e, found),
             Ty::Obj(c) if self.is_tuple(c) => {
-                let all = self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect());
+                let all = self.union_of(self.named(c).map(|f| f.1).collect());
                 self.extends(all, &[], e, found)
             }
             _ => Ok(false),
@@ -1010,7 +1030,7 @@ impl<'a> Compiler<'a> {
                 let item = match ty {
                     Ty::Arr(k) => Some(self.elem(k)),
                     Ty::Str => Some(Ty::Str),
-                    Ty::Obj(c) if self.is_tuple(c) => Some(self.union_of(self.classes[c].fields.iter().map(|f| f.1).collect())),
+                    Ty::Obj(c) if self.is_tuple(c) => Some(self.union_of(self.named(c).map(|f| f.1).collect())),
                     Ty::Obj(c) => match &self.classes[c].generic {
                         Some((g, args)) if g == "Set" => Some(args[0]),
                         Some((g, args)) if g == "Map" => Some(self.tuple_of(*span, args)?),
@@ -1094,7 +1114,16 @@ impl<'a> Compiler<'a> {
                     let Some(t) = t else { continue };
                     if rest {
                         if infers(&t.type_ann) {
-                            let all = self.tuple_of(f.span, &sig.params[i.min(sig.params.len())..])?;
+                            // `(f: F, ...options: any[]) => F` leaves an `any[]`.
+                            let left = &sig.params[i.min(sig.params.len())..];
+                            let all = match left.split_last() {
+                                Some((last, [])) if sig.rest => *last,
+                                Some((Ty::Arr(k), before)) if sig.rest && !self.in_javascript => {
+                                    let types = before.iter().copied().chain([self.elem(*k)]).collect();
+                                    self.array(self.union_of(types))
+                                }
+                                _ => self.tuple_of(f.span, left)?,
+                            };
                             if !self.extends(all, &[], &t.type_ann, found)? {
                                 return Ok(false);
                             }
@@ -1102,7 +1131,7 @@ impl<'a> Compiler<'a> {
                         break;
                     }
                     if let Some(p) = sig.params.get(i) {
-                        if infers(&t.type_ann) && !self.extends(*p, &[], &t.type_ann, found)? {
+                        if infers(&t.type_ann) && !self.part_extends(*p, &t.type_ann, found)? {
                             return Ok(false);
                         }
                     }
@@ -1113,7 +1142,7 @@ impl<'a> Compiler<'a> {
                         return sig.tells.map_or(Ok(false), |of| self.extends(of, &[], &t.type_ann, found));
                     }
                 }
-                return self.extends(sig.ret, &[], &f.type_ann.type_ann, found);
+                return self.part_extends(sig.ret, &f.type_ann.type_ann, found);
             }
             ast::TsType::TsTupleType(p) if infers(want) => {
                 let Ty::Obj(c) = ty else { return Ok(false) };

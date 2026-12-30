@@ -2,6 +2,18 @@
 
 Decisions about greent's direction, newest first, with their reasons and where the details are.
 
+## 2026-12-30 When greent-tsc is complete
+
+- **Decision**: greent-tsc is complete when all five of these hold:
+  1. The main npm packages give the same results as in Node.
+  2. Of 20 packages tried for the first time, 16 work without a change to the compiler.
+  3. It never gives a different result silently. What it does not support is an error.
+  4. TypeScript runs in parallel on several cores, also in practical programs.
+  5. Its speed holds up against Node.
+- **Why**: There was no end line. The number of packages that work after fixes for them does not tell how many programs that nobody has tried yet work.
+- **Not required**: All of TypeScript and JavaScript, all of test262, and features with few uses (decorators, `Intl` for languages other than English and Japanese). A JIT is built only if measurements show that it is needed.
+- **Details**: [19](19-typescript-compiler.md)
+
 ## 2026-12-23 greent-tsc makes every object shared in programs that use threads
 
 - **Decision**: A TypeScript program that uses threads gets shared types for all its structs and arrays, and runs on the shared GC heap. A program without threads keeps unshared types, as today.

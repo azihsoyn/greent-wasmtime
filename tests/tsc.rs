@@ -652,6 +652,12 @@ fn js_primitives_match_node() {
     run_file("js-primitives", "js");
 }
 
+/// Forms that the JavaScript of published packages has.
+#[test]
+fn js_packages_match_node() {
+    run_file("js-packages", "js");
+}
+
 /// Classes as values.
 #[test]
 fn js_class_values_match_node() {
@@ -2134,7 +2140,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=384 {
+    for i in 1..=385 {
         run(&format!("ts-flow-{i}"));
     }
 }

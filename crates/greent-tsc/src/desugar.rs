@@ -1045,6 +1045,7 @@ impl VisitMut for File {
                 });
             }
         }
+        super::same_types::rewrite(m);
         super::aliases::records(m);
         let mut queries = super::queries::Queries::new(m);
         m.visit_mut_with(&mut queries);
@@ -1662,6 +1663,8 @@ pub(super) struct Program {
     enums: HashMap<String, Vec<(String, ast::Expr)>>,
     /// The enums that are used as objects.
     enum_objects: HashSet<String>,
+    /// The top-level constants that are text, whose names nothing else has.
+    texts: HashMap<String, ast::Str>,
     /// The class whose static members are being visited.
     this: Option<String>,
     /// How many patterns there are.
@@ -1709,7 +1712,42 @@ impl Program {
         }
     }
 
+    /// The constants of `texts`.
+    fn find_texts(&mut self, m: &ast::Module) {
+        #[derive(Default)]
+        struct Names(HashMap<String, usize>);
+        impl Visit for Names {
+            fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+                *self.0.entry(b.id.sym.to_string()).or_default() += 1;
+            }
+        }
+        for item in &m.body {
+            let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = item else { continue };
+            for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+                let value = match d.init.as_deref().map(super::strip) {
+                    Some(ast::Expr::TsConstAssertion(a)) => Some(super::strip(&a.expr)),
+                    e => e,
+                };
+                let text = match value {
+                    Some(ast::Expr::Lit(ast::Lit::Str(s))) => Some(s.clone()).filter(|s| !s.value.is_empty()),
+                    // `export default key`
+                    Some(ast::Expr::Ident(i)) => self.texts.get(&*i.sym).cloned(),
+                    _ => None,
+                };
+                if let (ast::Pat::Ident(n), Some(s)) = (&d.name, text) {
+                    self.texts.insert(n.id.sym.to_string(), s);
+                }
+            }
+        }
+        if !self.texts.is_empty() {
+            let mut names = Names::default();
+            m.visit_with(&mut names);
+            self.texts.retain(|n, _| names.0.get(n) == Some(&1));
+        }
+    }
+
     pub(super) fn run(&mut self, m: &mut ast::Module) {
+        self.find_texts(m);
         for item in &m.body {
             let ast::ModuleItem::Stmt(ast::Stmt::Decl(d)) = item else { continue };
             match d {
@@ -2100,6 +2138,8 @@ impl VisitMut for Program {
         k.visit_mut_children_with(self);
         if let ast::PropName::Computed(c) = k {
             match super::strip(&c.expr) {
+                // `const key = "a"; ... { [key]: 1 }`, also of another file.
+                ast::Expr::Ident(i) if self.texts.contains_key(&*i.sym) => *k = ast::PropName::Str(self.texts[&*i.sym].clone()),
                 ast::Expr::Lit(ast::Lit::Str(s)) if !s.value.is_empty() => *k = ast::PropName::Str(s.clone()),
                 ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value.fract() == 0.0 => *k = ast::PropName::Num(n.clone()),
                 _ => {}

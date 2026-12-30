@@ -325,6 +325,15 @@ impl VisitMut for Global<'_> {
     fn visit_mut_ts_type_alias_decl(&mut self, a: &mut ast::TsTypeAliasDecl) {
         self.within(heads(&a.type_params), a);
     }
+    fn visit_mut_ts_mapped_type(&mut self, m: &mut ast::TsMappedType) {
+        self.within(HashSet::from([m.type_param.name.sym.to_string()]), m);
+    }
+    fn visit_mut_ts_fn_type(&mut self, f: &mut ast::TsFnType) {
+        self.within(heads(&f.type_params), f);
+    }
+    fn visit_mut_ts_constructor_type(&mut self, f: &mut ast::TsConstructorType) {
+        self.within(heads(&f.type_params), f);
+    }
     // The names of members in types are identifiers, but use nothing.
     fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
         if p.computed {
@@ -335,6 +344,9 @@ impl VisitMut for Global<'_> {
     fn visit_mut_ts_method_signature(&mut self, m: &mut ast::TsMethodSignature) {
         if m.computed {
             m.key.visit_mut_with(self);
+        }
+        if heads(&m.type_params).contains(self.0) {
+            return;
         }
         m.type_params.visit_mut_with(self);
         m.params.visit_mut_with(self);

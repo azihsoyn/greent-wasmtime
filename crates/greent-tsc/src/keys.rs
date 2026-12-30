@@ -319,7 +319,7 @@ impl super::Compiler<'_> {
         }
         let Some(from) = o.props.iter().position(|p| key(p).is_some()).filter(|_| !self.in_javascript) else { return Ok(None) };
         let (first, rest) = o.props.split_at(from);
-        let object = |this: &Self, t: Ty| matches!(t, Ty::Obj(c) if this.classes[c].object.is_some() && !this.classes[c].fields.is_empty()) && this.record_value(t).is_none();
+        let object = |this: &Self, t: Ty| matches!(t, Ty::Obj(c) if this.classes[c].object.is_some() && this.named(c).next().is_some()) && this.record_value(t).is_none();
         let ty = match (hint, first) {
             (Some(t), _) => t,
             (None, [ast::PropOrSpread::Spread(s), ..]) => {
@@ -422,7 +422,7 @@ impl super::Compiler<'_> {
 
     /// The types of the fields of class `c` that `x[prop]` can be.
     pub(super) fn keyed_fields(&self, c: usize, prop: &ast::MemberProp) -> Vec<Ty> {
-        let fields = &self.classes[c].fields;
+        let fields: Vec<&(String, Ty)> = self.named(c).collect();
         let texts = match prop {
             ast::MemberProp::Computed(p) => self.key_texts(&p.expr),
             _ => Vec::new(),

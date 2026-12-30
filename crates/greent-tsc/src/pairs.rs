@@ -299,6 +299,33 @@ pub(super) fn if_so(s: &ast::SpreadElement, test: &ast::Expr, of: &ast::Expr) ->
     ast::PropOrSpread::Spread(ast::SpreadElement { dot3_token: span, expr })
 }
 
+/// `typed_from` alone, for JavaScript.
+pub(super) struct TypedFrom;
+
+impl VisitMut for TypedFrom {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        // `Uint8Array.from("12")`: the elements are texts, which become numbers.
+        if let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] {
+            if matches!(super::strip(expr), ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Tpl(_)) && matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(i) if !i.sym.starts_with("Big")))) {
+                let span = c.span;
+                let callee = ast::Callee::Expr(Box::new(ident("Number", span)));
+                let x = ast::Ident::new_no_ctxt("$$c".into(), span);
+                let number = ast::Expr::Call(ast::CallExpr { span, callee, args: vec![super::records::arg(ast::Expr::Ident(x.clone()))], ..Default::default() });
+                let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(x.into())], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(number))), ..Default::default() };
+                c.args.push(super::records::arg(ast::Expr::Arrow(f)));
+                typed_from(c);
+                // It was no typed array.
+                if c.args.len() == 2 {
+                    c.args.pop();
+                }
+                return;
+            }
+        }
+        typed_from(c);
+    }
+}
+
 /// `Float64Array.from({ length: n }, f)` as one of an array. What `f` takes
 /// need not be a number, as in `Uint8Array.from(text, (c) => c.charCodeAt(0))`.
 fn typed_from(c: &mut ast::CallExpr) {

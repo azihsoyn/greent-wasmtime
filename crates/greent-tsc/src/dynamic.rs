@@ -787,6 +787,9 @@ impl<'a> Compiler<'a> {
                 return Ok(true);
             }
         }
+        if !self.dynamic.calls.is_empty() && !self.in_javascript {
+            self.want_any_versions();
+        }
         Ok(false)
     }
 
@@ -859,7 +862,7 @@ impl<'a> Compiler<'a> {
                     None => {}
                 },
                 // A function in a property of an object literal.
-                (None, None) if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => has.push((c, name.into())),
+                (None, None) if matches!(self.field(c, name), Some((_, t)) if matches!(t, Ty::Fn(_)) || !self.in_javascript && self.is_generic_fn(t)) => has.push((c, name.into())),
                 // One of any type can hold a function. The library has a
                 // method with this name, which is for other values.
                 (None, None) if builtin && !in_table && !super::infer::OF_ALL.contains(&name) && self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v)) => held.push(c),
@@ -944,7 +947,9 @@ impl<'a> Compiler<'a> {
                 let sig = match (self.classes[c].methods.get(&method), self.field(c, &method)) {
                     (Some(m), _) => m.0.clone(),
                     (None, Some((_, Ty::Fn(f)))) => self.sig_of(f),
-                    _ => unreachable!("it has one of them"),
+                    // A generic function: the version for values of any type.
+                    _ if n == LIST => Sig { params: vec![self.array(self.unknown())], ret: self.unknown(), rest: true, infer: false, this: false, tells: None },
+                    _ => Sig { params: vec![self.unknown(); n], ret: self.unknown(), rest: false, infer: false, this: false, tells: None },
                 };
                 let (scopes, labels, code) = (func.scopes.len(), func.labels.len(), func.code.len());
                 func.scopes.push(Default::default());
@@ -1271,9 +1276,30 @@ impl<'a> Compiler<'a> {
             }
             // An object type that can be called.
             for c in 0..self.classes.len() {
-                if let Some((i, Ty::Fn(_))) = self.field(c, super::objects::CALL) {
+                // Of the versions of a generic function, the one that takes most.
+                let call = self.field(c, super::objects::CALL).or_else(|| {
+                    let all: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| self.method_base(&f.0) == super::objects::CALL).collect();
+                    // It has the most parameters of any type. `max_by_key` gives
+                    // the last of several, so the order is turned around.
+                    let anything = |t: Ty| match t {
+                        Ty::Fn(f) => {
+                            let sig = self.sig_of(f);
+                            let list = |t: Ty| matches!(t, Ty::Arr(k) if self.is_unknown(self.elem(k)));
+                            sig.params.iter().enumerate().filter(|(i, t)| self.is_unknown(**t) || sig.rest && i + 1 == sig.params.len() && list(**t)).count()
+                        }
+                        _ => 0,
+                    };
+                    let one = all.iter().rev().max_by_key(|f| anything(f.1))?;
+                    self.field(c, &one.0)
+                });
+                if let Some((i, Ty::Fn(_))) = call {
+                    // Objects of two generic functions can look the same.
+                    let same = match self.field(c, super::objects::CALL) {
+                        Some(_) => String::new(),
+                        None => format!("(i32.eq (call $o_id (local.get $x)) (i32.const {c})) i32.and "),
+                    };
                     let c = self.cname(c);
-                    let _ = writeln!(out, "(if (ref.test (ref ${c}) (local.get $x)) (then (struct.get ${c} {i} (ref.cast (ref ${c}) (local.get $x))){pass} call $v_call_{n} return))");
+                    let _ = writeln!(out, "(ref.test (ref ${c}) (local.get $x)) {same}(if (then (struct.get ${c} {i} (ref.cast (ref ${c}) (local.get $x))){pass} call $v_call_{n} return))");
                 }
             }
             let _ = writeln!(out, "local.get $x{pass} call $v_none_{n})");

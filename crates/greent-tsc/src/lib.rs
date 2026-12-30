@@ -112,6 +112,10 @@ mod given_back;
 mod natives;
 mod peg;
 mod given;
+mod env_classes;
+mod optional_binds;
+mod given_args;
+mod same_types;
 mod js_statics;
 mod made_statics;
 mod nested;
@@ -1971,6 +1975,8 @@ impl<'a> Compiler<'a> {
                     t @ Ty::Arr(_) => Ok((b.id.sym.to_string(), Some(t))),
                     t @ Ty::Obj(c) if self.is_tuple(c) => Ok((b.id.sym.to_string(), Some(t))),
                     t if self.erases() && self.is_unknown(t) => Ok((b.id.sym.to_string(), Some(self.array(t)))),
+                    // `...rest: Drop<F>` of an `F` that is not known.
+                    t if !self.in_javascript && (self.is_unknown(t) || t == Ty::Void) => Ok((b.id.sym.to_string(), Some(self.array(self.unknown())))),
                     _ => self.err(r.span, "a rest parameter must be an array"),
                 },
                 (ast::Pat::Ident(b), None) => Ok((b.id.sym.to_string(), None)),
@@ -2347,7 +2353,7 @@ impl<'a> Compiler<'a> {
     /// with what it holds.
     fn fields_of_record(&self, func: &mut Func, span: Span, c: usize, got: Ty) -> R<()> {
         // What the record does not have, the object does not either.
-        for (name, t) in &self.classes[c].fields {
+        for (name, t) in self.named(c) {
             if self.takes_undefined(*t) && !func.name.starts_with("__") {
                 self.left_out.borrow_mut().insert((self.classes[c].name.clone(), name.clone()));
             }
@@ -2403,7 +2409,7 @@ impl<'a> Compiler<'a> {
         if let (Ty::Obj(c), Ty::Obj(_), false) = (want, got, self.in_javascript) {
             let fields = &self.classes[c].fields;
             if self.classes[c].object.is_some() && !fields.is_empty() && self.record_value(want).is_none()
-                && self.record_value(got).is_some_and(|v| fields.iter().all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
+                && self.record_value(got).is_some_and(|v| self.named(c).all(|f| self.takes_undefined(f.1) && (self.is_unknown(v) || self.assignable(f.1, v))))
             {
                 return self.fields_of_record(func, span, c, got);
             }
@@ -2780,9 +2786,9 @@ impl<'a> Compiler<'a> {
                     // `return f();`, where `f` gives nothing either.
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Call(_)) => self.effect(func, e)?,
                     // `const r = f(); return r;` where `R` is void.
-                    (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Ident(_)) => self.effect(func, e)?,
+                    (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Ident(i) if !self.in_javascript || i.sym.starts_with('%')) => self.effect(func, e)?,
                     // `return void f();`, `return ok ? f() : g();`
-                    (Some(e), Ty::Void) if !self.in_javascript && (matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef))) => self.effect(func, e)?,
+                    (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef)) => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let perhaps = matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) && self.takes_undefined(ret);
@@ -3886,7 +3892,7 @@ impl<'a> Compiler<'a> {
             E::TsAs(a) if aliases::parts(&a.type_ann).is_some() => {
                 let (record, keys) = aliases::parts(&a.type_ann).expect("just checked");
                 let of = desugar::uncast(&a.expr);
-                let itself = matches!(self.type_aside(func, of)?, t if self.is_unknown(t)) || !matches!(of, E::Call(_)) && matches!(self.type_aside(func, of)?, t @ Ty::Obj(c) if self.record_value(t).is_none() && !self.is_tuple(c) && !self.classes[c].fields.is_empty() && keys.iter().all(|k| self.field(c, k).is_some()));
+                let itself = matches!(self.type_aside(func, of)?, t if self.is_unknown(t)) || !matches!(of, E::Call(_)) && matches!(self.type_aside(func, of)?, t @ Ty::Obj(c) if self.record_value(t).is_none() && !self.is_tuple(c) && self.named(c).next().is_some() && keys.iter().all(|k| self.field(c, k).is_some()));
                 if itself {
                     return self.expr(func, of);
                 }
@@ -3924,6 +3930,14 @@ impl<'a> Compiler<'a> {
                     let ty = self.expr_hint(func, &o, Some(want));
                     self.type_env.borrow_mut().pop();
                     return self.cast(func, a.span, want, ty?);
+                }
+                // `f as unknown as <T>(x: T) => T`
+                if self.is_generic_fn(want) && !self.in_javascript && matches!(strip(&a.expr), E::TsAs(_)) {
+                    let of = desugar::uncast(&a.expr);
+                    if matches!(self.type_aside(func, of)?, Ty::Fn(_)) {
+                        let got = self.expr(func, of)?;
+                        return self.cast(func, a.span, want, got);
+                    }
                 }
                 let begins = self.begins(func, &a.expr, want);
                 let before = std::mem::replace(&mut self.beginning, begins);
@@ -4226,7 +4240,7 @@ impl<'a> Compiler<'a> {
         let fields = &self.classes[got].fields;
         let plain = matches!(self.classes[got].object, Some(objects::Object::Shape(_))) && !fields.is_empty() && self.classes[got].methods.is_empty();
         let is = |v: Ty, t: Ty| matches!((v, t), (Ty::Fn(_), Ty::Fn(_))) && self.assignable(v, t);
-        !self.in_javascript && plain && self.record_value(want).is_some_and(|v| fields.iter().all(|(name, t)| !name.contains(['.', '#', '%']) && is(v, *t)))
+        !self.in_javascript && plain && self.record_value(want).is_some_and(|v| self.named(got).all(|(name, t)| !name.contains(['.', '#', '%']) && is(v, *t)))
     }
 
     /// Whether functions of type `from` give all that those of type `to` do,
@@ -4416,7 +4430,7 @@ impl<'a> Compiler<'a> {
             }
             // `defaults as Record<string, any>` of a `{}`, which can be a
             // record or any other object.
-            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[g].object.is_some() && self.classes[g].fields.is_empty()
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !func.name.starts_with("__") && self.classes[g].object.is_some() && self.named(g).next().is_none()
                 && self.record_value(got).is_none() && self.record_value(want).is_some() =>
             {
                 let unknown = self.unknown();
@@ -4431,6 +4445,41 @@ impl<'a> Compiler<'a> {
             }
             (Ty::Obj(w), Ty::Obj(g)) if self.subclass(w, g) || self.conforms(g, w) => {
                 func.emit(&format!("ref.cast {}", self.wt(want)));
+                Ok(want)
+            }
+            // A generic function as one for values of any type.
+            (Ty::Fn(w), Ty::Obj(_)) if !self.in_javascript && self.is_generic_fn(got) && {
+                let sig = self.sig_of(w);
+                sig.params.iter().chain([&sig.ret]).all(|t| self.is_unknown(*t) || matches!(t, Ty::Arr(_) | Ty::Fn(_)))
+            } =>
+            {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
+                self.take(func, want);
+                Ok(want)
+            }
+            // `dispatch as <T extends A>(action: T) => T`: for each way in
+            // which that is called, a function that takes what this one gives.
+            (Ty::Obj(w), Ty::Fn(_)) if !self.in_javascript && self.is_generic_fn(want) && self.named(w).all(|f| self.method_base(&f.0) == objects::CALL) => {
+                let from = format!("%as{}", func.label_ids);
+                func.label_ids += 1;
+                func.scopes.push(Default::default());
+                self.bind_local(func, &from, got);
+                let mut props = Vec::new();
+                for (i, (name, ty)) in self.classes[w].fields.clone().into_iter().enumerate() {
+                    let unknown = self.unknown();
+                    self.expr(func, &records::ident(&from, span))?;
+                    self.coerce(func, span, unknown, got)?;
+                    self.take(func, ty);
+                    let one = format!("{from}.{i}");
+                    self.bind_local(func, &one, ty);
+                    let key = ast::PropName::Ident(ast::IdentName::new(name.as_str().into(), span));
+                    let value = Box::new(records::ident(&one, span));
+                    props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value }))));
+                }
+                let ty = self.object_lit(func, &ast::ObjectLit { span, props }, Some(want));
+                func.scopes.pop();
+                self.coerce(func, span, want, ty?)?;
                 Ok(want)
             }
             // `get as () => T` of a `() => T | undefined`: a function that
@@ -4464,14 +4513,16 @@ impl<'a> Compiler<'a> {
             // filled: an object with those fields.
             (Ty::Obj(c), Ty::Obj(_))
                 if self.classes[c].object.is_some()
-                    && self.record_value(got).is_some_and(|v| self.is_unknown(v) || !self.in_javascript && self.record_value(want).is_none() && self.classes[c].fields.iter().all(|f| self.assignable(f.1, v))) =>
+                    && self.record_value(got).is_some_and(|v| self.is_unknown(v) || !self.in_javascript && self.record_value(want).is_none()
+                        // Also `{ name?: string }` of a `Record<string, string | number>`: each is looked at.
+                        && self.named(c).all(|f| self.assignable(f.1, v) || self.assignable(v, self.non_nullish_undefined(f.1)))) =>
             {
                 self.fields_of_record(func, span, c, got)?;
                 Ok(want)
             }
             // `(point as Record<string, unknown>)[k]`: a record of its fields.
-            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !self.functions_for(want, g) && self.record_value(got).is_none() && !self.is_tuple(g) && !self.classes[g].fields.is_empty()
-                && self.record_value(want).is_some_and(|v| self.is_unknown(v) || self.classes[g].fields.iter().all(|f| self.assignable(v, f.1))) =>
+            (Ty::Obj(_), Ty::Obj(g)) if !self.in_javascript && !self.functions_for(want, g) && self.record_value(got).is_none() && !self.is_tuple(g) && self.named(g).next().is_some()
+                && self.record_value(want).is_some_and(|v| self.is_unknown(v) || self.named(g).all(|f| self.assignable(v, f.1))) =>
             {
                 let unknown = self.unknown();
                 self.coerce(func, span, unknown, got)?;
@@ -4485,7 +4536,7 @@ impl<'a> Compiler<'a> {
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
                 self.bind_local(func, &from, got);
-                let props = self.classes[g].fields.iter().map(|(name, _)| {
+                let props = self.named(g).map(|(name, _)| {
                     let ident = ast::IdentName::new(name.as_str().into(), span);
                     let value = ast::MemberExpr { span, obj: Box::new(records::ident(&from, span)), prop: ast::MemberProp::Ident(ident) };
                     let key = ast::PropName::Str(name.as_str().into());
@@ -4508,7 +4559,7 @@ impl<'a> Compiler<'a> {
             (Ty::Obj(c), Ty::Arr(k)) if self.is_tuple(c) => {
                 // `rows.map((r) => [...r]) as [[number, number], [number, number]]`
                 let rows = matches!(self.elem(k), Ty::Arr(_)) && std::mem::take(&mut self.made_rows);
-                let casts = !self.in_javascript && (matches!(self.elem(k), Ty::Union(_)) || rows) && self.classes[c].fields.iter().any(|f| !self.assignable(f.1, self.elem(k)));
+                let casts = !self.in_javascript && (matches!(self.elem(k), Ty::Union(_)) || rows) && self.named(c).any(|f| !self.assignable(f.1, self.elem(k)));
                 let from = format!("%list{}", func.label_ids);
                 func.label_ids += 1;
                 func.scopes.push(Default::default());
@@ -5408,7 +5459,8 @@ impl<'a> Compiler<'a> {
             if let ast::Expr::Ident(i) = &**e {
                 if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
                     let (want, wants) = self.overload(func, c, &i.sym, &all, None)?;
-                    let got = self.with_overload(c, wants, |me, c| me.call_one(func, c))?;
+                    let own = self.fns.get(&*i.sym).map(|s| s.params.clone()).unwrap_or_default();
+                    let got = self.with_overload(c, wants, &own, |me, c| me.call_one(func, c))?;
                     let of: Vec<&ast::Function> = self.decls.get(&*i.sym).copied().into_iter().collect();
                     return self.overload_result(func, c.span, &of, (want, got));
                 }

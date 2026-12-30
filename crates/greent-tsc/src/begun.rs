@@ -171,8 +171,8 @@ impl Compiler<'_> {
 
     /// Whether `a` and `b` are object types with fields of the same names.
     pub(super) fn twins(&self, a: usize, b: usize) -> bool {
-        let (a, b) = (&self.classes[a], &self.classes[b]);
-        a.object.is_some() && b.object.is_some() && a.fields.len() == b.fields.len() && a.fields.iter().all(|f| b.fields.iter().any(|g| g.0 == f.0))
+        let (x, y) = (self.named(a), self.named(b));
+        self.classes[a].object.is_some() && self.classes[b].object.is_some() && x.clone().count() == y.clone().count() && x.clone().all(|f| y.clone().any(|g| g.0 == f.0))
     }
 
     /// The type that a literal for a `t` is made as (`Spec::made_as`).

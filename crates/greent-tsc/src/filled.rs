@@ -400,7 +400,8 @@ impl Compiler<'_> {
     /// Whether `got` is `now` but for fields that are unknown there.
     fn says_more(&self, got: Ty, now: Ty) -> bool {
         let (Ty::Obj(g), Ty::Obj(n)) = (got, now) else { return false };
-        let (new, old) = (&self.classes[g].fields, &self.classes[n].fields);
+        let of = |c: usize| self.named(c).collect::<Vec<_>>();
+        let (new, old) = (of(g), of(n));
         g != n
             && new.len() == old.len()
             && old.iter().all(|(name, t)| new.iter().any(|f| f.0 == *name && (f.1 == *t || self.is_unknown(*t))))

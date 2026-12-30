@@ -592,3 +592,17 @@ pub(super) fn with_setters(text: String, files: &[Vec<ast::Stmt>]) -> (String, V
     let f = format!("function __setterNamed(x: any, key: string, v: any): boolean {{ switch (key) {{{cases} }} return false; }}\n");
     (text.replace("//%s ", "") + &f, classes)
 }
+
+/// Whether TypeScript has an `any` or an `unknown`: an object that was one can
+/// have more than the type that it is taken as.
+pub(super) fn has_any(body: &[ast::ModuleItem]) -> bool {
+    struct Any(bool);
+    impl Visit for Any {
+        fn visit_ts_keyword_type(&mut self, k: &ast::TsKeywordType) {
+            self.0 |= matches!(k.kind, ast::TsKeywordTypeKind::TsAnyKeyword | ast::TsKeywordTypeKind::TsUnknownKeyword);
+        }
+    }
+    let mut any = Any(false);
+    body.iter().for_each(|i| i.visit_with(&mut any));
+    any.0
+}

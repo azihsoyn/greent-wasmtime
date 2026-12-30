@@ -49,6 +49,12 @@ fn add_import(m: &mut ast::Module, local: &str, from: &str, script: bool) {
     m.body.insert(0, item);
 }
 
+/// `type name = any;`
+fn any_type(name: &ast::Ident, span: Span) -> ast::Stmt {
+    let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+    ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span, declare: false, id: name.clone(), type_params: None, type_ann: Box::new(any) })))
+}
+
 /// The global `crypto`, if the file uses it, as an import of `node:crypto`.
 fn global_crypto(m: &mut ast::Module) {
     let mut free = super::nested::Free::default();
@@ -688,6 +694,7 @@ impl Joiner<'_> {
                 super::array_likes::rewrite(&mut module);
                 super::uncurried::rewrite(&mut module);
                 super::this_args::rewrite(&mut module);
+                super::given_args::rewrite(&mut module);
                 super::known::typeofs(&mut module);
                 super::instantiated::rewrite(&mut module);
                 let mut typed = super::typed_proxies::Typed::default();
@@ -696,6 +703,7 @@ impl Joiner<'_> {
                     self.proxies.set(true);
                 }
                 super::lists::typed(&mut module);
+                super::env_classes::rewrite(&mut module);
                 super::globals::aliases_typed(&mut module);
                 super::templates::calls(&mut module);
                 super::generic_props::lift(&mut module);
@@ -742,6 +750,10 @@ impl Joiner<'_> {
             super::by_name::instances(&mut module);
             if javascript {
                 super::set_protos::plain(&mut module);
+                super::env_classes::rewrite(&mut module);
+                module.visit_mut_with(&mut super::pairs::TypedFrom);
+                module.visit_mut_with(&mut super::optional_binds::Binds);
+                super::frozen_classes::rewrite(&mut module);
                 super::prototypes::quoted_in(&mut module);
                 super::compiled::answered(&mut module);
                 let names = super::factories::rewrite(&mut module);
@@ -870,6 +882,16 @@ impl Joiner<'_> {
                     if d.with.is_some() || d.phase != ast::ImportPhase::Evaluation {
                         return self.err(d.span, "this kind of import is not supported yet");
                     }
+                    // Types of a package that is not installed: nothing is known
+                    // of them.
+                    let spec = d.src.value.to_string_lossy();
+                    let named = |s: &ast::ImportSpecifier| matches!(s, ast::ImportSpecifier::Named(n) if d.type_only || n.is_type_only);
+                    if !d.specifiers.is_empty() && d.specifiers.iter().all(named) && node_module(&spec).is_none() && spec != "greent:threads" && !spec.starts_with('.') && self.packages(path, &spec, false).is_empty() {
+                        for s in &d.specifiers {
+                            file.stmts.push(any_type(s.local(), s.span()));
+                        }
+                        continue;
+                    }
                     let from = self.import(path, &d.src, d.type_only, &mut file)?;
                     let maybe = made.as_ref().is_some_and(|m| m.maybe.contains(&d.span));
                     if maybe && !self.files[from].built_in && !self.files[from].quiet && !self.files[from].lazy && !self.being_read(from) {
@@ -914,9 +936,7 @@ impl Joiner<'_> {
                         if let ast::ImportSpecifier::Named(n) = &s {
                             let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
                             if !file.javascript && (d.type_only || n.is_type_only) && self.files[from].javascript && self.no_type(from, &name, s.span()) {
-                                let span = s.span();
-                                let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
-                                file.stmts.push(ast::Stmt::Decl(ast::Decl::TsTypeAlias(Box::new(ast::TsTypeAliasDecl { span, declare: false, id: n.local.clone(), type_params: None, type_ann: Box::new(any) }))));
+                                file.stmts.push(any_type(&n.local, s.span()));
                                 continue;
                             }
                         }
@@ -1700,9 +1720,15 @@ impl Joiner<'_> {
                 let none = "function __hasMethod(x: any, key: string): boolean {";
                 library_text = library_text.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
             }
-            if by_name || on_values {
+            // `x[k]` and `k in x` of an `x` that can be anything: only the
+            // methods whose names are among the strings.
+            let some = !by_name && names.computed && names.classes.iter().any(|n| names.named(n));
+            if by_name || on_values || some {
                 names.choose();
-                if !by_name {
+                if some {
+                    let named: BTreeSet<String> = names.classes.iter().filter(|n| names.named(n)).cloned().collect();
+                    names.classes = named;
+                } else if !by_name {
                     names.classes.clear();
                 }
                 if !on_values {
@@ -1856,6 +1882,9 @@ impl Joiner<'_> {
                 }
                 with_setters.extend(made.classes);
             }
+        }
+        if plain && super::grown::has_any(&body) {
+            library_text = library_text.replace("//%g ", "");
         }
         if plain && super::function_props::given_as_any(&body) {
             library_text = library_text.replace("//%q ", "");
@@ -2148,6 +2177,8 @@ pub(super) struct MethodNames {
     used: HashSet<String>,
     /// Those of the properties in `if (x.map)` and `const m = x.map`.
     read: BTreeSet<String>,
+    /// Whether there is an `x[k]` or a `k in x` with a `k` that is computed.
+    computed: bool,
 }
 
 /// Before the name of the function that stands for a method of the language.
@@ -2172,12 +2203,16 @@ impl MethodNames {
         }
     }
 
+    /// Whether `n` is one of the strings, or two of them.
+    fn named(&self, n: &str) -> bool {
+        let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
+        self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())))
+    }
+
     /// `texts` from all the strings. A name can also be two of them.
     fn choose(&mut self) {
         let tables = || OF_VALUES.iter().chain(OF_CLASSES.iter().filter(|(c, _)| self.used.contains(c.rsplit(' ').next().expect("a name"))));
-        let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
-        let is = |n: &str| self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())));
-        self.texts = tables().flat_map(|t| t.1).filter(|n| is(n)).map(|n| n.to_string()).collect();
+        self.texts = tables().flat_map(|t| t.1).filter(|n| self.named(n)).map(|n| n.to_string()).collect();
     }
 
     /// Lets the library's `__methodNamed` find these methods.
@@ -2289,6 +2324,7 @@ impl Visit for MethodNames {
             self.look(&b.left);
             self.look(&b.right);
         }
+        self.computed |= b.op == B::In && !matches!(super::strip(&b.left), ast::Expr::Lit(_));
         if b.op == ast::BinaryOp::Add {
             for e in [&b.left, &b.right] {
                 if let ast::Expr::Lit(ast::Lit::Str(s)) = &**e {
@@ -2297,6 +2333,10 @@ impl Visit for MethodNames {
             }
         }
         b.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        self.computed |= matches!(&m.prop, ast::MemberProp::Computed(k) if !matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Update(_)));
+        m.visit_children_with(self);
     }
     fn visit_tpl(&mut self, t: &ast::Tpl) {
         self.parts.extend(t.quasis.iter().map(|q| q.raw.to_string()).filter(|q| !q.is_empty()));

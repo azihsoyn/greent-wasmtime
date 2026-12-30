@@ -529,6 +529,16 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, b.left.span(), unknown, ty)?;
                 return self.library_call(func, b.span, "__isInstance", unknown, vec![super::records::arg((*b.right).clone())], None);
             }
+            // One of Node's that is missing here: a program that makes none
+            // compiles, and nothing is an instance.
+            const MISSING: [&str; 14] = [
+                "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
+            ];
+            if MISSING.contains(&&*c.sym) && !self.class_ids.contains_key(&*c.sym) {
+                self.effect(func, &b.left)?;
+                func.emit("i32.const 0");
+                return Ok(Ty::Bool);
+            }
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };
         match self.expr_raw(func, &b.left)?.0 {
