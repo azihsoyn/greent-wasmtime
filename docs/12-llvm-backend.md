@@ -1139,6 +1139,29 @@ starlingmonkey-markdown の LLVM との差（N2 で約 7.5%）はほとんど縮
 
 x86_64 には入れない。平均は計測の揺れの範囲で、EPYC 7763 の kotlin-richards が 6〜8% 遅くなった（3 台とも）。
 
+## 読み込んだ 32 ビットの値を、広げずに番地へ足す（2026-12-31）
+
+`patches/cranelift-aarch64-add-loaded.patch`、`GREENT_CRANELIFT_ADD_LOADED`（`=0` で切る）。aarch64 だけ。
+
+wasm のポインターは 32 ビットなので、ポインターをたどるたびに「読んだ値を 64 ビットに広げて、メモリの先頭の番地に足す」計算が要る。Cranelift はこれを `add x0, x20, w0, uxtw` の 1 命令にしていた。LLVM の CPU モデルでは、Neoverse N2・V3 のこの命令は 2 サイクル、広げない `add x0, x20, x0` は 1 サイクル。`ldr w`・`ldrh`・`ldrb` は上の 32 ビットを 0 にするので、直前に読み込んだ値なら広げなくてよい。レジスタ間の移動とスタックへの退避は 64 ビット全部で行う。符号付きの読み込みは対象外。
+
+starlingmonkey-markdown の LLVM との差を調べて見つけた。LLVM の機械語には、この形がほとんど無い。このプログラムでは約 10.8 万個のうち 5.4 万個が変わる。命令の数は同じなので、ほかのコードの置き場所は変わらない。読み込みの番地の中で広げる形（`ldr w0, [x20, w0, uxtw]`）は、広げない形と同じ 4 サイクルなので変えない。
+
+Sightglass の 29 本の時間の変化。
+
+| | N2（15 台） | V3（5 台） |
+| --- | --- | --- |
+| kotlin-richards | −3.3% | −4.3% |
+| richards | −3.2% | −2.4% |
+| dart-deltablue | −2.8% | −2.9% |
+| starlingmonkey-markdown | −0.7% | −0.7% |
+| rust-wasmprinter | −0.7% | −0.1% |
+| hoot-earley-boyer | −0.4% | −0.9% |
+| ocaml-raytrace | −0.5% | −0.7% |
+| 平均 | −0.43% | −0.50% |
+
+計測の揺れを超えて遅くなるものは無い。
+
 ## 小数の比較 2 つをまとめる（2026-12-26）
 
 `patches/cranelift-x64-cmp-mask.patch`、`GREENT_CRANELIFT_CMP_MASK`（`=0` で切る）。x86_64 だけ。
