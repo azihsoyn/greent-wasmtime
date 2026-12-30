@@ -1069,17 +1069,22 @@ fn precompiled_programs_run_without_compiling() {
 }
 
 /// `Options::hoist_large_constants` reaches Cranelift: other code on arm64
-/// (the same elsewhere), and the same results.
+/// (the same elsewhere), and the same results. In the outer loop, as constants
+/// of a small innermost loop are made in front of it anyway.
 #[test]
 fn hoist_large_constants_changes_only_the_code() {
     let wat = module(
         r#"
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32))
-  (func (export "mix") (param $n i32) (param $x i64) (result i64)
+  (func (export "mix") (param $n i32) (param $x i64) (result i64) (local $i i32)
     (loop $l
       (local.set $x (i64.xor
         (i64.mul (local.get $x) (i64.const 0x123456789abcdef1))
         (i64.shr_u (local.get $x) (i64.const 7))))
+      (local.set $i (local.get $n))
+      (loop $inner
+        (local.set $x (i64.add (local.get $x) (i64.extend_i32_u (local.get $i))))
+        (br_if $inner (local.tee $i (i32.shr_u (local.get $i) (i32.const 1)))))
       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (local.get $x))
 "#,
