@@ -695,6 +695,44 @@ fn file_callbacks_match_node() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), want);
 }
 
+/// Folders of `node:fs` with their entries and the folders below.
+#[test]
+fn folders_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/dirs.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-dirs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+/// A statement that does not compile ends the program where it is reached,
+/// past every `catch` and `finally`; the rest of the program runs.
+#[test]
+fn a_lenient_program_ends_where_it_cannot_go_on() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/lenient.js");
+    let source = std::fs::read_to_string(&file).unwrap();
+    let load = |path: &Path| std::fs::read_to_string(path).ok();
+    let name = file.to_str().unwrap();
+    let strict = greent_tsc::compile_with(name, &source, &load).unwrap_err();
+    assert!(strict.contains("lenient.js:4:"), "{strict}");
+    let (wasm, stops) = greent_tsc::compile_leniently(name, &source, &load).unwrap();
+    assert_eq!(stops, [strict]);
+    let path = std::env::temp_dir().join(format!("greent-tsc-lenient-{}.wasm", std::process::id()));
+    std::fs::write(&path, wasm).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg(&path).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&[]), (Some(0), "before\nfinally\nafter\n".into(), String::new()));
+    let (code, out, error) = run(&["x"]);
+    assert_eq!((code, out.as_str()), (Some(1), "before\n"));
+    assert!(error.starts_with("greent-tsc cannot compile this yet: ") && error.contains("lenient.js:4:"), "{error}");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// `node:fs`, `node:path` and `process`.
 #[test]
 fn node_modules_match_node() {
@@ -1803,6 +1841,16 @@ fn js_forms_12_match_node() {
     run_file("js-forms-12", "js");
 }
 
+#[test]
+fn js_forms_13_match_node() {
+    run_file("js-forms-13", "js");
+}
+
+#[test]
+fn js_forms_14_match_node() {
+    run_file("js-forms-14", "js");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
@@ -1810,6 +1858,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-3", "mjs");
     run_file("js-modules-4", "mjs");
     run_file("js-modules-5", "mjs");
+    run_file("js-modules-6", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2213,7 +2262,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=388 {
+    for i in 1..=389 {
         run(&format!("ts-flow-{i}"));
     }
 }

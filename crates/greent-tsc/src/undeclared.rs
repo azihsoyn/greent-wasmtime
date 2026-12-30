@@ -5,9 +5,9 @@
 use std::collections::{BTreeSet, HashSet};
 
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::{Compiler, Func};
+use super::{strip, Compiler, Func};
 
 /// The global names of Node that there are here, those of a CommonJS module,
 /// and those of the language that are no variables. JavaScript that uses
@@ -161,4 +161,47 @@ pub(super) fn of_global(module: &mut ast::Module) {
     if !own.contains("Object") && !OF_GLOBAL.iter().any(|n| own.contains(*n)) {
         swc_ecma_visit::VisitMutWith::visit_mut_with(module, &mut OfGlobal);
     }
+}
+
+/// `X` in `typeof X === "undefined"`
+fn asked_for(e: &ast::Expr) -> Option<&ast::Ident> {
+    let ast::Expr::Bin(b) = strip(e) else { return None };
+    let (ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq, ast::Expr::Unary(u), ast::Expr::Lit(ast::Lit::Str(s))) = (b.op, strip(&b.left), strip(&b.right)) else { return None };
+    match strip(&u.arg) {
+        ast::Expr::Ident(i) if u.op == ast::UnaryOp::TypeOf && s.value == *"undefined" => Some(i),
+        _ => None,
+    }
+}
+
+/// `if (typeof X === "undefined") { P.prototype = ...; }` for an `X` that
+/// nothing has, which only the page around would give: without the `if`, so
+/// that the statements say what the class is.
+struct Settled(HashSet<String>);
+
+impl VisitMut for Settled {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.visit_mut_children_with(self);
+        let stores = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(_)));
+        let fits = |s: &ast::Stmt| match s {
+            ast::Stmt::If(ast::IfStmt { test, cons, alt: None, .. }) => asked_for(test).is_some_and(|x| self.0.contains(&*x.sym)) && matches!(&**cons, ast::Stmt::Block(b) if b.stmts.iter().all(stores)),
+            _ => false,
+        };
+        if !stmts.iter().any(fits) {
+            return;
+        }
+        for s in std::mem::take(stmts) {
+            match s {
+                ast::Stmt::If(i) if fits(&ast::Stmt::If(i.clone())) => {
+                    if let ast::Stmt::Block(b) = *i.cons {
+                        stmts.extend(b.stmts);
+                    }
+                }
+                s => stmts.push(s),
+            }
+        }
+    }
+}
+
+pub(super) fn settled(module: &mut ast::Module) {
+    module.visit_mut_with(&mut Settled(names(module)));
 }

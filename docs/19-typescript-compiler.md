@@ -120,7 +120,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `any` の値として渡るジェネリック関数には、型引数を全部 `any` にした版を足す。制約のある型引数を持つ関数には足さない。足したせいでコンパイルできなくなったときは、足さずにもう一度コンパイルする（`generic_members.rs` の `want_any_versions`、`by_name.rs` の `goes_without`）
 - 型にないプロパティは、オブジェクトの隠れた表（`__more`）に入る。`Object.keys`、スプレッド、`JSON.stringify`、`any` からの変換は、この表も見る（`grown.rs`、`takes.rs`）。TypeScript では、`any` や JSON から作られうる型（`Spec::extras`）のうち、`JSON.stringify` などで `any` として見られるものと、そこへスプレッドされるものだけが表を持つ（`extras.rs`）。`const { token, ...rest } = s` や `{ ...rest, at: 1 }` でも残る。`{ limit: 1, ...options }` の `limit` は、`options` の型に無くても表にあればそちらになる。表のプロパティは、型の欄より後に並ぶ（JavaScript では書かれた順）
 - JavaScript の `P.prototype.x = null` のあとでインスタンスが `x` に代入するとき、プロトタイプの値は `%x` という名前で持ち、`o.x` は `"x" in o ? o.x : o.%x` として読む（`proto_values.rs`）。`P.prototype.constructor = Q` もここで扱う。同じ名前のメソッドやゲッターを持つクラスがあるプログラムでは使わず、コンパイルエラーになる
-- `x.m === P.prototype.m` は、`x` のクラスを調べる式になる（`same_methods.rs`）。メソッドは値としての同一性を持たないため。`["a", "b"].every((m) => this[m] === proto[m])` は、名前ごとの比較に開く
+- `x.m === P.prototype.m` は、`x` のクラスを調べる式になる（`same_methods.rs`）。メソッドの値を作らずに済む。`["a", "b"].every((m) => this[m] === proto[m])` は、名前ごとの比較に開く
 - JavaScript で、`next` を持つオブジェクトや `[Symbol.iterator]` を代入したオブジェクトは、`for...of` やスプレッドで回せる（`own_iterators.rs`）。`new Boolean(x)`・`new Number(x)`・`new String(x)` は、値を 1 つ持つオブジェクトになる（`wrappers.rs`）。kind-of が見る `[object Arguments]` はまだなく、`arguments` は配列に見える
 - `f.apply(x, args)` の `args` は、`undefined` や `null` でもよい（`apply_lists.rs`）。`f(...xs)` は、`f` が関数の中の関数でも、長さの分からないリストを渡せる
 - getter や setter を持つオブジェクトリテラルに、プログラムがほかの名前のプロパティを足すときは、隠れた表（`__more`）を持つ型にする（`grown_literals.rs`）
@@ -145,6 +145,12 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - コンストラクターの `this[k] = this[k].bind(this)` は、名前を `Object.getOwnPropertyNames(P.prototype)` から取っても、クラスのメソッドとインスタンスのものを区別する
 - `P.prototype.x = 1` があり、インスタンスも `x` を書き込むとき、別のクラスに `x` というメソッドがあってもよい。そのような `P` がブロックの中や `P` を返す関数の中にあるときと、プログラムのどこかで `x` をパターンで取り出す（`{ x } = o`）か `o.x++` で変えるときは、まだエラーになる
 - `node:fs` のよく使う 17 個の関数に、コールバックを取る形を足した。処理はその場で済ませ、結果を `setImmediate` で渡す
+- 値として読んだメソッドは、JavaScript と同じくクラスと名前ごとに 1 つの関数になる（`method_objects.rs`）。`a.m === b.m` と `a.m === A.prototype.m` は `true` で、`on("x", this.m)` で足したものを `off("x", this.m)` で外せる。`this` は呼び出しから受け取るので、`const f = a.m; f()` は `TypeError` になる。前は、読むたびに `a` に束縛した新しい関数を作っていた。`this` がそのクラスのインスタンスでない呼び出しは、そのことを書いたエラーになる。`this.m = this.m.bind(this)` のあとの `a.m` は、そのインスタンスの束縛した関数になり、`a.m()` は今までどおりメソッドを直接呼ぶ
+- JavaScript がシンボルを文字列や数値に変えようとする所（`"" + s`、`+s`、`[s].join()`）では `TypeError` を投げる。`String(s)` と `s.toString()` は使える
+- `C` を継承しないコンストラクター関数の中の `C.call(this, x)` は、`C` の本体の写しを新しいオブジェクトに対して実行する。`arguments` を使う関数は、まだこの形で借りられない
+- コンストラクターが途中の `return` より後で書き込むフィールドは、そこで戻ったときには「ない」。前は `0` や `false` になっていた
+- `String(f)` と `f.toString()` は、それを使うプログラムではソースの文字列を返す（`sources.rs`）
+- 正規表現の `v` フラグは、集合の演算と `\p{RGI_Emoji}` などの文字列のプロパティまで使える。`\q{...}` はエラーになる。`Intl.Segmenter` は書記素に分ける。単位が `word` と `sentence` のときは例外を投げる
 - `Object.freeze`・`seal`・`preventExtensions` は、まだ後からの書き込みを止めない。`isFrozen` は `true` を返す
 - `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
 - `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
@@ -286,7 +292,7 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - `undefined` は専用のオブジェクトで、union の中で `null` と区別できる。省略できる引数とフィールド、`??`、`?.`、値としての `||` と `&&` が使える
 - union の絞り込みは、テストと代入をプログラムの流れに沿って追う。フィールドも `p.next.name` のような道筋で絞り込む。TypeScript と同じく、関数呼び出しでは絞り込みを忘れない。呼び出しが実際に中身の型を変えていたら、次に読む所でトラップする（JavaScript ならそのまま進む）
 - `interface`・`type P = { … }`・オブジェクトリテラルも struct。リテラルは、置かれた場所で期待される型のインスタンスになるので、フィールドは直接読める。ほかのクラスの値がその interface として渡される所が見つかると、その型だけを「開いた型」にして、クラス番号を見る関数を通して読み書きと呼び出しをする。型の一致は、TypeScript と同じく名前でなくフィールドとメソッドで決める。`x.kind === "a"` のような比較と `switch (x.kind)` で、オブジェクトの union を絞り込む
-- 扱えない構文はその場所を示すエラーにする。プログラムは全部コンパイルできるか、QuickJS で動くかのどちらか
+- `--strict` を付けると、扱えない構文はその場所を示すエラーになる。付けなければ、`greent-tsc` コマンドは残りをコンパイルし、その場所を警告に出す（`lenient.rs`）。実行がその場所に来ると、何が足りないかを出して終了コード 1 で終わる。プログラムの側では捕まえられないので、間違った結果のまま進むことはない。公開パッケージでは、誰も呼ばない関数の中にだけそういう場所があることが多い。ライブラリの `compile` と greent 本体は、前と同じく全部コンパイルできなければエラーにする
 
 ## マイルストーン
 

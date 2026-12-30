@@ -1,0 +1,1 @@
+var E = require("events"); class A { constructor(e) { this.n = 0; this.e = e; } h() { console.log("h"); } go() { this.e.on("x", this.h); this.e.emit("x"); this.e.off("x", this.h); this.e.emit("x"); console.log(this.e.listenerCount("x")); } } new A(new E()).go();

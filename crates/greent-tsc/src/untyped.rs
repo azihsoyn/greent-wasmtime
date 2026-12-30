@@ -133,8 +133,14 @@ fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
 /// The names that a constructor stores in `this` whatever happens.
 fn surely(c: &ast::Class) -> HashSet<String> {
     #[derive(Default)]
-    struct Sure(Stored);
+    struct Sure(Stored, bool);
     impl Visit for Sure {
+        fn visit_stmt(&mut self, s: &ast::Stmt) {
+            if !self.1 {
+                s.visit_children_with(self);
+                self.1 = super::makers::ends(s);
+            }
+        }
         fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
             if a.op == ast::AssignOp::Assign {
                 self.0.visit_assign_expr(a);
@@ -151,6 +157,12 @@ fn surely(c: &ast::Class) -> HashSet<String> {
         fn visit_while_stmt(&mut self, _: &ast::WhileStmt) {}
         fn visit_cond_expr(&mut self, _: &ast::CondExpr) {}
         fn visit_bin_expr(&mut self, _: &ast::BinExpr) {}
+        fn visit_try_stmt(&mut self, t: &ast::TryStmt) {
+            if t.handler.is_none() {
+                t.block.visit_with(self);
+            }
+            t.finalizer.visit_with(self);
+        }
     }
     let mut sure = Sure::default();
     for m in &c.body {
@@ -302,6 +314,8 @@ impl VisitMut for TopThis {
 pub(super) struct Added {
     /// Where the functions start that take a `this`.
     pub(super) taken: HashSet<u32>,
+    /// Whether functions get a `this` where the program calls them.
+    pub(super) gives_this: bool,
     /// Whether the names of methods can be computed.
     pub(super) by_name: bool,
     /// Whether these can be methods of arrays, strings and numbers.
@@ -399,7 +413,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     if !super::undeclared::declared(files).contains("Object") {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut ObjectProto));
     }
-    Added { taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, on_errors, names }
+    Added { gives_this: plainer.this.any(), taken: plainer.this.at, by_name: types.infer.by_name, on_values: types.infer.on_values, reflects, in_functions: in_functions || types.infer.in_functions, on_errors, names }
 }
 
 /// `Object.prototype` where nothing else knew what to do with it.
@@ -1599,7 +1613,7 @@ fn stores_in(e: &ast::Expr, x: &ast::Expr) -> bool {
     a.op == ast::AssignOp::Assign && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if i.id.sym == x.sym)
 }
 
-fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
+pub(super) fn same_name(a: &ast::Expr, b: &ast::Expr) -> bool {
     match (a, b) {
         (ast::Expr::This(_), ast::Expr::This(_)) => true,
         (ast::Expr::Ident(a), ast::Expr::Ident(b)) => a.sym == b.sym,
@@ -1863,7 +1877,13 @@ impl Plainer {
                     let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
                     Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
                 }
-                ("Array" | "String" | "RegExp" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
+                // These only work on their own class.
+                ("String" | "Number" | "Boolean" | "Symbol", "valueOf" | "toString") | ("Map" | "Set" | "WeakMap" | "WeakSet" | "Date", _) if super::builtin_protos::branded(of, this).is_some() => {
+                    let is = super::builtin_protos::branded(of, this).expect("it was there");
+                    let obj = Box::new(super::this::call("__branded", vec![this.clone(), is, super::records::text(of, f.span), super::records::text(&member_prop(f), f.span)], f.span));
+                    Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
+                }
+                ("Array" | "String" | "RegExp" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Date" | "Number" | "Boolean" | "Promise" | "Uint8Array", _) | ("Object", "hasOwnProperty") => Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj: Box::new(this.clone()), prop: f.prop.clone() })),
                 _ => None,
             };
             if let Some(callee) = callee {
@@ -1888,6 +1908,9 @@ impl Plainer {
             ast::Expr::Member(f) => of(f) && (how != "bind" || plain(&f.obj)),
             _ => false,
         };
+        if how == "bind" && c.args.len() == 1 && matches!(&*m.obj, ast::Expr::Member(f) if of(f) && plain(&f.obj)) {
+            return Some(super::this::call(super::method_objects::BOUND, vec![(*m.obj).clone()], c.span));
+        }
         // A function that is computed, such as `(o.f ?? o.g).bind(o)`.
         let computed = !fits && how == "bind" && !matches!(&*m.obj, ast::Expr::Ident(_));
         if computed || self.this.any() && !same && self.takes(&m.obj).is_none() && !self.this.without(&m.obj) {
@@ -2155,6 +2178,13 @@ impl VisitMut for Plainer {
         // `xs.forEach(f, t)`: `f` gets `t` as its `this`.
         if let (true, ast::Callee::Expr(f), [_, _]) = (self.this.any(), &c.callee, &c.args[..]) {
             let each = |m: &ast::MemberExpr| matches!(member_prop(m), "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap") && !self.own.contains(member_prop(m));
+            // A class of the program has such a method, too: `xs.map(this.f, this)`
+            // is the same for both with a function that knows its object.
+            let named = matches!(&**f, ast::Expr::Member(m) if matches!(member_prop(m), "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "flatMap") && !each(m));
+            if named && matches!(&*c.args[0].expr, ast::Expr::Member(f) if plain(&f.obj) && same_name(&c.args[1].expr, &f.obj)) {
+                let f = &mut c.args[0].expr;
+                **f = super::this::call(super::method_objects::BOUND, vec![(**f).clone()], f.span());
+            }
             if matches!(&**f, ast::Expr::Member(m) if each(m)) && !matches!(&*c.args[0].expr, ast::Expr::Arrow(_)) {
                 let (this, span) = (*c.args.pop().expect("two").expr, c.span);
                 let f = &mut c.args[0].expr;

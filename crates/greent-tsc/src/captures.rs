@@ -1055,6 +1055,25 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
         }
         None => at,
     };
+    // A function is there from the start, and so is what stands for it.
+    let mut early = super::nested::Used::default();
+    out[..at].iter().filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_)))).for_each(|s| s.visit_with(&mut early));
+    if !typescript && statics.is_none() && early.0.contains(&bound) {
+        let declares = |s: &ast::Stmt| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().any(|d| matches!(&d.name, ast::Pat::Ident(i) if Some(&*i.id.sym) == made_by)));
+        let start = match made_by {
+            Some(_) => out.iter().position(declares).map(|i| i + 1),
+            None => Some(0),
+        };
+        if let Some(start) = start {
+            if let Some(made) = made_by {
+                let f = ast::MemberExpr { span: place(5), obj: Box::new(read(made, place(5))), prop: ast::MemberProp::Ident(ast::IdentName::new("f".into(), place(5))) };
+                out.insert(start, set(f, read(&bound, place(5))));
+            }
+            out.insert(start, after);
+            *stmts = out;
+            return Some(());
+        }
+    }
     if let Some(made) = made_by {
         let f = ast::MemberExpr { span: place(5), obj: Box::new(read(made, place(5))), prop: ast::MemberProp::Ident(ast::IdentName::new("f".into(), place(5))) };
         out.insert(at + 1, set(f, read(&bound, place(5))));

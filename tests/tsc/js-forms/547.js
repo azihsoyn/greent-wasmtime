@@ -1,0 +1,1 @@
+var s = Symbol("q"); try { "" + s; } catch (e) { console.log(e.name, e.message); } try { `${s}`; } catch (e) { console.log(e.name, e.message); } console.log(String(s), s.toString(), s.description); try { s + 1; } catch (e) { console.log(e.message); } try { [s].join(); } catch (e) { console.log(e.message); }

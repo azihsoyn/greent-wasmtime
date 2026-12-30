@@ -71,6 +71,7 @@ mod known;
 mod last_uses;
 mod empties;
 mod lazy;
+mod lenient;
 mod makers;
 mod packages;
 mod error_fields;
@@ -107,6 +108,7 @@ mod hoist;
 mod library;
 mod lists;
 mod merged;
+mod method_objects;
 mod method_slots;
 mod mixins;
 mod long_lists;
@@ -128,6 +130,7 @@ mod optional_binds;
 mod given_args;
 mod overrides;
 mod same_methods;
+mod sources;
 mod same_types;
 mod js_statics;
 mod made_statics;
@@ -322,6 +325,7 @@ pub fn compile_to_wat(filename: &str, source: &str) -> Result<String, String> {
 /// As `compile_to_wat`, with `load` reading what it imports.
 pub fn compile_to_wat_with(filename: &str, source: &str, load: Load) -> Result<String, String> {
     by_name::without_methods(false);
+    STOPS.take();
     let e = match compile_in_turn(filename, source, load) {
         // Not every method can be a value yet: without the look-up of methods
         // by names that are only known as the program runs.
@@ -373,6 +377,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     // only ever narrow, so this ends.
     let mut spec = Spec::default();
     let mut relearn = false;
+    let mut stopping = 0;
     let no_class = ast::Class::default();
     let nowhere = undeclared::names(module);
     let null_names = begun::nulls(module);
@@ -405,6 +410,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             class_ids: HashMap::new(),
             bare: BTreeSet::new(),
             bound: HashMap::new(),
+            method_objects: HashMap::new(),
+            making_method: false,
+            null_tells: false,
             made_rows: false,
             flow_sources: std::cell::OnceCell::new(),
             known_unknown: RefCell::new(None),
@@ -468,6 +476,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             unlearned: Cell::new(false),
             too_deep: RefCell::default(),
             deepest: false,
+            stops: Vec::new(),
+            probing: 0,
+            stopping,
             new_methods: RefCell::new(Vec::new()),
             consts: HashMap::new(),
             constants: HashSet::new(),
@@ -506,6 +517,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             fn_lengths: needs.functions.1.clone(),
             called: &needs.functions.2,
             fn_names: HashMap::new(),
+            sources: &needs.sources,
+            fn_sources: HashMap::new(),
             dynamic: Default::default(),
             loose: false,
             workers: 0,
@@ -537,6 +550,12 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         let out = c.module(module, &needs.unused(&spec.library));
         let out = c.postponed.take().map_or(out, Err);
         let out = c.find_types(out);
+        // With statements that did not compile, it goes on as after an error.
+        let stops = std::mem::take(&mut c.stops);
+        let (stopped, out) = match (stops.first(), out) {
+            (Some(e), Ok(text)) => (Some(text), Err(e.clone())),
+            (_, out) => (None, out),
+        };
         spec.numbers = c.spec.numbers.clone();
         let mut too_deep = c.too_deep.take();
         generics::with_users(module, &mut too_deep, &|s| at(s).starts_with("library.ts:"));
@@ -721,8 +740,15 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             spec = Spec { copies: true, shallow: spec.shallow.clone(), any_records: spec.any_records, any_instances: spec.any_instances.clone(), ..Spec::default() };
             continue;
         }
-        let out = out?;
+        // Nothing more is learned: now statements may end the program, those
+        // of functions whose types are looked for last.
+        if out.is_err() && lenient::on() && (stopped.is_none() || c.spec == spec) && stopping < 2 {
+            stopping += 1;
+            continue;
+        }
+        let out = stopped.map_or(out, Ok)?;
         if c.spec == spec {
+            STOPS.set(stops.into_iter().collect::<BTreeSet<_>>().into_iter().collect());
             return Ok(out);
         }
         spec = c.spec;
@@ -883,6 +909,20 @@ struct Spec {
 type Bound = (String, i64, i64);
 const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
 
+thread_local! {
+    /// The errors of the statements that the last compile replaced.
+    static STOPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// As `compile_with`, but a statement of JavaScript that does not compile ends
+/// the program when it gets there. Gives the errors of these, too.
+pub fn compile_leniently(filename: &str, source: &str, load: Load) -> Result<(Vec<u8>, Vec<String>), String> {
+    compile_with(filename, source, load).map(|wasm| (wasm, Vec::new())).or_else(|e| {
+        let out = lenient::with(|| compile_with(filename, source, load));
+        out.map(|wasm| (wasm, STOPS.take())).map_err(|_| e)
+    })
+}
+
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
     compile_with(filename, source, &|path| std::fs::read_to_string(path).ok())
@@ -907,7 +947,14 @@ struct Compiler<'a> {
     /// The classes with instances that no constructor made (`reflect.rs`).
     /// Methods that are read through an optional member of an interface, and
     /// the type of the closures (`bound_method`).
-    bound: HashMap<(usize, String), Ty>,
+    bound: HashMap<(usize, String), (Ty, usize)>,
+    /// The types of the methods that are values (`method_objects.rs`), and
+    /// how many functions there were once they were made.
+    method_objects: HashMap<(usize, String), (Ty, usize)>,
+    /// Whether one of these is being made.
+    making_method: bool,
+    /// Whether a `() => null` says what a type parameter is (`infer_args`).
+    null_tells: bool,
     /// Whether the array that is cast is one that a `map` has just made.
     made_rows: bool,
     /// The classes of `Spec::flows` by where they go, which stay as they are
@@ -986,6 +1033,9 @@ struct Compiler<'a> {
     /// What each call calls, for errors.
     called: &'a HashMap<(u32, u32), String>,
     fn_names: HashMap<String, (String, usize)>,
+    /// See `sources.rs`; and of the functions that are values.
+    sources: &'a HashMap<u32, String>,
+    fn_sources: HashMap<String, String>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
     /// Generic functions, the instances asked for (name and type
@@ -1147,6 +1197,14 @@ struct Compiler<'a> {
     asked_methods: RefCell<BTreeSet<(usize, String)>>,
     /// What a class lacked, if `find_types` can find it.
     late_error: Option<String>,
+    /// The errors of the statements that end the program (`lenient.rs`), and
+    /// how many expressions around are compiled only for their type.
+    stops: Vec<String>,
+    probing: usize,
+    /// 0 while errors may be ones that the next compile does not have, 1 if
+    /// statements end the program, and 2 if they do where types are looked
+    /// for, too.
+    stopping: u8,
     /// What `this` is in the interface that the next `object_members` reads,
     /// for one that extends it.
     heir: Cell<Option<Ty>>,
@@ -2592,6 +2650,7 @@ impl<'a> Compiler<'a> {
     fn enter(&mut self, span: Span) -> bool {
         let before = self.in_javascript;
         if !self.javascript.is_empty() && !span.is_dummy() {
+            let span = modules::original(span);
             self.in_javascript = self.javascript.iter().any(|f| f.contains(span));
         }
         before
@@ -2604,7 +2663,16 @@ impl<'a> Compiler<'a> {
         func.dead = false;
         // What a read in the statement before was asked for ends there.
         func.missing = records::Missing::Trap;
+        let stop = self.may_stop(func);
         let mut r = self.with_queried(func, |this, func| this.stmt_in(func, s));
+        if let Some(stop) = stop {
+            let dead = func.dead && matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
+            func.dead = false;
+            r = self.or_stop(func, s, stop, r);
+            func.dead |= dead;
+            self.in_javascript = before;
+            return r;
+        }
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
         // A function for types that nothing may ever have.
         if r.is_err() && !self.in_javascript && self.deepest {
@@ -5620,6 +5688,9 @@ impl<'a> Compiler<'a> {
         if let Some(ty) = self.promise_call(func, c, None)? {
             return Ok(ty);
         }
+        if let Some(ty) = self.method_form(func, c)? {
+            return Ok(ty);
+        }
         if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__given") {
             return self.given_object(func, c, None);
         }
@@ -5699,7 +5770,9 @@ impl<'a> Compiler<'a> {
             return self.method_call(func, c, m);
         }
         if let (ast::Expr::Member(m @ ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. }), true) = (&**callee, self.takes_this()) {
-            return self.method_call(func, c, m);
+            if self.in_javascript || self.type_aside(func, callee).is_ok_and(|t| self.is_unknown(t) || matches!(t, Ty::Fn(_))) {
+                return self.method_call(func, c, m);
+            }
         }
         if let ast::Expr::SuperProp(s) = &**callee {
             return self.super_method(func, c, s);

@@ -113,9 +113,9 @@ impl Visit for Changed {
 
 /// Everything a closure body uses, at any depth.
 #[derive(Default)]
-struct Used {
+pub(super) struct Used {
     names: HashSet<String>,
-    this: bool,
+    pub(super) this: bool,
 }
 
 impl Visit for Used {
@@ -505,7 +505,8 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (local.set $f (ref.cast (ref $CL) (struct.get $CL 2 {f}))) (br $next)))))");
         }
         if !self.given.is_empty() {
-            // The function that these capture is alone in its cell.
+            // The function that these capture is alone in its cell. It can be
+            // one with properties, which is an object.
             let f = "(ref.cast (ref $CL) (local.get $f))";
             let b = self.box_type(self.unknown());
             let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -517,7 +518,7 @@ impl<'a> Compiler<'a> {
             }
             let number = format!("(struct.get $CL 0 {f})");
             let test = ranges.iter().map(|(a, z)| format!("(i32.le_u (i32.sub {number} (i32.const {a})) (i32.const {}))", z - a)).reduce(|a, b| format!("(i32.or {a} {b})")).expect("has one");
-            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if {test} (then (local.set $f (ref.cast (ref $CL) (struct.get $B{b} 0 (ref.cast (ref $B{b}) (struct.get $CL 2 {f}))))) (br $next)))))");
+            let _ = writeln!(out, "(if (ref.test (ref $CL) (local.get $f)) (then (if {test} (then (local.set $f (struct.get $B{b} 0 (ref.cast (ref $B{b}) (struct.get $CL 2 {f})))) (br $next)))))");
         }
         out.push_str(")\nlocal.get $f)\n");
         out
@@ -688,7 +689,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if whole && !used.this && self.classes[c].object.is_none() {
-            return self.method_value(func, span, c, name);
+            return self.method_object(func, span, c, name);
         }
         func.emit("drop");
         let mut sig = self.classes[c].methods[name].0.clone();
@@ -1131,8 +1132,8 @@ impl<'a> Compiler<'a> {
             (None, Body::Block(b)) => {
                 let (mut probe, _) = build(self, Ty::Void);
                 match self.body_type(&mut probe, &b.stmts)? {
-                    Ty::Null | Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
-                    Ty::Null => return self.err(span, "the function needs a return type"),
+                    Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
+                    Ty::Null => Some(self.unknown()),
                     t => Some(t),
                 }
             }
@@ -1168,12 +1169,11 @@ impl<'a> Compiler<'a> {
                         inner.emit("f64.convert_i32_s");
                         Ty::Num
                     }
-                    None if matches!(got, Ty::Null | Ty::Undef) && self.loose_arrays(func) => {
+                    None if got == Ty::Null || (got == Ty::Undef && self.loose_arrays(func)) => {
                         let any = self.unknown();
                         self.coerce(&mut inner, x.span(), any, got)?;
                         any
                     }
-                    None if got == Ty::Null => return self.err(x.span(), "the function needs a return type"),
                     None => got,
                 };
                 inner.ret = ret;
@@ -1213,6 +1213,9 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         if let Some(own) = self.functions.get(&span.lo.0) {
             self.fn_names.insert(format!("${name}"), own.clone());
+            if let Some(text) = self.sources.get(&super::modules::original(span).lo.0) {
+                self.fn_sources.insert(format!("${name}"), text.clone());
+            }
         }
         let number = self.fn_number(format!("${name}"));
         if let (Some(class), false, true) = (this, matches!(e, ast::Expr::Arrow(_)), func.literal_this.is_some()) {
@@ -1313,6 +1316,9 @@ impl<'a> Compiler<'a> {
             // Both are kept with the name it has here, if that is another one.
             let length = self.fn_lengths.get(name).or_else(|| self.fn_lengths.get(base)).or_else(|| self.fn_lengths.get(&own)).copied().unwrap_or(sig.params.len());
             self.fn_names.insert(wrapper.clone(), (if name.starts_with("__") { String::new() } else { own }, length));
+            if let Some(text) = self.decls.get(name).or_else(|| self.decls.get(base)).and_then(|f| self.sources.get(&super::modules::original(f.span).lo.0)) {
+                self.fn_sources.insert(wrapper.clone(), text.clone());
+            }
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
             let table = if self.own_properties() { " (ref.null none)" } else { "" };

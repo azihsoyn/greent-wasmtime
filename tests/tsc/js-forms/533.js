@@ -1,0 +1,1 @@
+function C(x) { this.c = x; this.go = function () { return this.c; }; } C.prototype.q = 1; function S(x) { C.call(this, x); } S.prototype.m = function () { return 1; }; var s = new S(3); console.log(s.c, s.go(), s.q); console.log(new C(4).go());

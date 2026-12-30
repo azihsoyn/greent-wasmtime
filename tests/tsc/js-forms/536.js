@@ -1,0 +1,1 @@
+function Ev() { this.l = {}; } Ev.prototype.on = function (n, f) { this.l[n] = f; return this; }; Ev.prototype.emit = function (n) { this.l[n](); }; function S() { Ev.call(this); this.n = 1; } S.prototype.on = Ev.prototype.on; S.prototype.emit = Ev.prototype.emit; new S().on("a", function () { console.log("a!"); }).emit("a");

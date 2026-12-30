@@ -10,7 +10,7 @@ export class EventEmitter {
   #all: Map<string, Entry[]> = new Map<string, Entry[]>();
   #most: number = 10;
   #add(name: string, f: Listener, once: boolean, first: boolean): this {
-    if (typeof f !== "function") throw new TypeError("The \"listener\" argument must be of type function. Received " + __received(f));
+    if (typeof f !== "function") throw new __TypeCode("The \"listener\" argument must be of type function. Received " + __received(f));
     if (this.#all.has("newListener")) this.emit("newListener", name, f);
     const old = this.#all.get(name) ?? [], e = new Entry(f, once);
     // `emit` goes on with the array it started with.

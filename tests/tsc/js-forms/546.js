@@ -1,0 +1,1 @@
+try { isNaN(Symbol()); } catch (e) { console.log(e.name, e.message); } console.log(isNaN({ valueOf() { return 3; } }), isFinite({ valueOf() { return "7"; } }), isNaN([]), isNaN({}), isFinite(null), isNaN([5]));

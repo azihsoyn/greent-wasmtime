@@ -1,0 +1,1 @@
+class D extends Date { constructor() { super(5); this.z = 1; } } const d = new D(); console.log(Object.keys(d), { ...d }); for (const v of [new Date(0), new ArrayBuffer(3), new DataView(new ArrayBuffer(2)), new AggregateError([1], "k").errors, Symbol("q"), new WeakRef({ a: 1 })]) console.log(v, [v]);

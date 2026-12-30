@@ -1,0 +1,1 @@
+class M extends Uint8Array { z() { return this.length; } } const m = new M(3); console.log(m.z(), Object.getPrototypeOf(m) === M.prototype, Object.getPrototypeOf(M.prototype) === Uint8Array.prototype, m instanceof M);

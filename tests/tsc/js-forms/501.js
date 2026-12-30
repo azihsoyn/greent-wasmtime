@@ -1,0 +1,1 @@
+class A { x() { return 1; } } console.log(String(A), A.toString(), Function.prototype.toString.call(A)); const v = [A, class B {}, () => 0][globalThis.zz ?? 0]; console.log(v.toString(), `${v}`, "" + v);

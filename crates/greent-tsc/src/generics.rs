@@ -17,6 +17,8 @@ use swc_ecma_visit::{Visit, VisitWith};
 use super::objects::Object;
 use super::{Compiler, Func, R, Sig, Ty};
 
+const NEEDS_RETURN: &str = "the function needs a return type";
+
 /// More instances of generic classes than this are taken for a class that
 /// names ever larger instances of itself.
 pub(super) const MAX_CLASS_INSTANCES: usize = 2000;
@@ -194,8 +196,11 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn restore(&mut self, s: Snapshot) {
         self.lifted.truncate(s.lifted);
+        self.method_objects.retain(|_, m| m.1 <= s.lifted);
         self.closure_types.truncate(s.closure_types);
         self.fn_table.truncate(s.fn_table);
+        self.given.retain(|&n| n < s.fn_table);
+        self.bound.retain(|_, m| m.1 <= s.lifted);
         self.own_this.retain(|m| m.closure < s.closure_types);
     }
 
@@ -928,12 +933,19 @@ impl<'a> Compiler<'a> {
                 }
                 wide.retain(|p, t| !before.contains_key(p) && *t != Ty::Null && !self.is_unknown(*t));
                 if wide.is_empty() {
-                    let Some(open) = self.left_open(f, &before, &e) else { return Err(e) };
-                    wide = open;
+                    wide = match self.left_open(f, &before, &e) {
+                        Some(open) => open,
+                        None if e.ends_with(NEEDS_RETURN) => HashMap::new(),
+                        None => return Err(e),
+                    };
                 }
                 env = before;
                 env.extend(wide);
-                self.infer(func, &pats, &c.args, &tps, &mut env)?;
+                // Nothing says more than the `() => null` does.
+                let outer = std::mem::replace(&mut self.null_tells, e.ends_with(NEEDS_RETURN));
+                let inferred = self.infer(func, &pats, &c.args, &tps, &mut env);
+                self.null_tells = outer;
+                inferred?;
             }
             if !self.in_javascript {
                 self.widen_keys(f, &pats, &c.args, &mut env);
@@ -1599,7 +1611,12 @@ impl<'a> Compiler<'a> {
                     ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(ft)) if !self.in_javascript => super::pairs::fixed(&a.expr, &ft.type_ann.type_ann),
                     _ => None,
                 };
-                let got = self.aside_hint(func, given.as_ref().unwrap_or(&a.expr), hint);
+                // `() => null` tells less than what is expected of the call.
+                let null = !self.in_javascript && !self.null_tells && matches!(super::strip(&a.expr), ast::Expr::Arrow(a) if a.return_type.is_none() && matches!(&*a.body, ast::ArrowFunctionBody::Expr(e) if matches!(super::strip(e), ast::Expr::Lit(ast::Lit::Null(_)))));
+                let got = match null {
+                    true => self.err(swc_common::Spanned::span(&a.expr), NEEDS_RETURN),
+                    false => self.aside_hint(func, given.as_ref().unwrap_or(&a.expr), hint),
+                };
                 self.hint_params_only = false;
                 match got {
                     Ok((got, _)) => {

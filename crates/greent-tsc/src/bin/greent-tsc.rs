@@ -1,5 +1,7 @@
-//! `greent-tsc <in.ts> [-o out.wasm] [--wat]`: compiles typed TypeScript to a
-//! WebAssembly module that `greent` runs.
+//! `greent-tsc <in.ts> [-o out.wasm] [--wat] [--strict]`: compiles typed
+//! TypeScript to a WebAssembly module that `greent` runs. Without `--strict`, a
+//! statement of JavaScript that cannot be compiled ends the program when it
+//! gets there.
 
 use std::process::ExitCode;
 
@@ -7,12 +9,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input = None;
     let mut output = None;
-    let mut wat = false;
+    let (mut wat, mut strict) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-o" => output = it.next().cloned(),
             "--wat" => wat = true,
+            "--strict" => strict = true,
             _ if input.is_none() => input = Some(a.clone()),
             _ => return usage(),
         }
@@ -28,7 +31,12 @@ fn main() -> ExitCode {
     let result = if wat {
         greent_tsc::compile_to_wat(&input, &source).map(String::into_bytes)
     } else {
-        greent_tsc::compile(&input, &source)
+        let load = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+        let made = if strict { greent_tsc::compile_with(&input, &source, &load).map(|b| (b, Vec::new())) } else { greent_tsc::compile_leniently(&input, &source, &load) };
+        made.map(|(bytes, stops)| {
+            stops.iter().for_each(|e| eprintln!("warning: the program ends if it gets here: {e}"));
+            bytes
+        })
     };
     let bytes = match result {
         Ok(b) => b,
@@ -49,6 +57,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: greent-tsc <in.ts> [-o out.wasm] [--wat]");
+    eprintln!("usage: greent-tsc <in.ts> [-o out.wasm] [--wat] [--strict]");
     ExitCode::FAILURE
 }

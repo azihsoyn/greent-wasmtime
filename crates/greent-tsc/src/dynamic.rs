@@ -1118,7 +1118,7 @@ impl<'a> Compiler<'a> {
             }
             for (c, p) in values {
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif\nlocal.get $p_x\nref.cast (ref ${})", self.cname(c)));
-                let ty = self.method_value(&mut func, DUMMY_SP, c, &p)?;
+                let ty = self.method_object(&mut func, DUMMY_SP, c, &p)?;
                 self.piece_return(&mut func, ty)?;
                 func.emit("end");
             }

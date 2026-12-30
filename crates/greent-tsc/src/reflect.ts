@@ -347,19 +347,48 @@ function __asPrototype(c: unknown, under: unknown, all: unknown[][]): any {
   const own: Record<string, unknown> = {};
   for (const m of [["constructor", c] as unknown[]].concat(all)) {
     const get = m.length > 2 ? m[2] : undefined, set = m.length > 3 ? m[3] : undefined;
-    own.__define(m[0] as string, new __Defined(m[1], get, set, false, get === undefined && set === undefined && m[0] !== "length", m[0] !== "length"));
+    own.__define(m[0] as string, new __Defined(m[1], get, set, m.length > 4, get === undefined && set === undefined && m[0] !== "length", m[0] !== "length"));
   }
   own.__closed = true;
   const p = under === undefined ? own : new __Proxy(own, under, true);
-  __prototypes.set(c, p);
+  __prototypes.set(__isNative(c) ? "of " + __functionName(c) : c, p);
   return p;
 }
+// The prototype of a class of the language is kept by its name, as there may be
+// no value for the class.
 function __prototype(c: unknown): unknown {
-  const old = __prototypes.get(c);
-  if (old !== undefined) return old;
+  const key = __isNative(c) ? "of " + __functionName(c) : c, old = __prototypes.get(key);
+  if (old !== undefined) {
+    if (key !== c && old instanceof __Prototype && (typeof old.__of === "string" || __classNumber(old.__of) < 0)) old.__of = c;
+    return old;
+  }
   const p = new __Prototype(c);
-  __prototypes.set(c, p);
+  if (c === "of Object") p.__plain = true;
+  __prototypes.set(key, p);
   return p;
+}
+// That of the class of the language with this name.
+function __protoNamed(name: string): unknown { return __prototype("of " + name); }
+function __isNative(c: unknown): boolean {
+  if (__kind(c) !== 5) return false;
+  const n = __classNumber(c);
+  if (n >= 0) return __classMember(n, "%extends") === "%";
+  for (const k of __natives) if (k[1] === c) return true;
+  return false;
+}
+// The prototype of the prototype of `c`: a class, or "of" and the name of one
+// that the program does not name.
+function __protoAbove(c: unknown): unknown {
+  const n = typeof c === "string" ? -1 : __classNumber(c), up: unknown = n < 0 ? undefined : __classMember(n, "%parent");
+  if (up !== undefined) return __prototype(up);
+  const above: unknown = n < 0 ? undefined : __classMember(n, "%extends");
+  if (typeof above === "string" && above !== "%") return __prototype("above" + above);
+  const name = typeof c === "string" ? c.slice(3) : __functionName(c);
+  if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
+  if (name === "Buffer") return __protoNamed("Uint8Array");
+  if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
+  if (name.endsWith("Error") && name.length > 5 && __isNative(c)) return __protoNamed("Error");
+  return __protoNamed("Object");
 }
 function __protoOf(x: unknown, c: unknown): unknown {
   x = __asProxy(x);
@@ -369,7 +398,13 @@ function __protoOf(x: unknown, c: unknown): unknown {
   // `Object.prototype`
   if (__isRecord(x) && (x as Record<string, unknown>).__closed) return null;
   //%z if (__underOf(x) !== undefined) return __underOf(x);
-  if (x instanceof __Prototype || __kind(x) === 5) throw new TypeError("Object.getPrototypeOf of a class or a prototype is not supported yet");
+  if (x instanceof __Prototype) return __protoAbove(x.__of);
+  if (__kind(x) === 5) {
+    const n = __classNumber(x), up: unknown = n < 0 ? undefined : __classMember(n, "%parent"), above: unknown = n < 0 ? undefined : __classMember(n, "%extends");
+    if (up !== undefined) return up;
+    if (typeof above === "string" && above !== "%") throw new TypeError("Object.getPrototypeOf of a class that extends one that is not a value is not supported yet");
+    return __protoNamed("Function");
+  }
   // The program names `Object`, but not the class of `x`.
   const name = __typeName(x), plain = __kind(x) === 7 && (name === "" || name === "Object" || name === "__Record");
   const p = __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);

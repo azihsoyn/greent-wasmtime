@@ -361,7 +361,7 @@ impl<'a> Compiler<'a> {
             }
             // Of a function of JavaScript.
             ast::TsType::TsTypeQuery(ast::TsTypeQuery { expr_name: ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(x)), type_args: None, .. })
-                if self.decls.get(&*x.sym).or_else(|| self.generics.get(&*x.sym)).is_some_and(|f| self.javascript.iter().any(|j| j.contains(f.span))) =>
+                if self.decls.get(&*x.sym).or_else(|| self.generics.get(&*x.sym)).is_some_and(|f| self.javascript.iter().any(|j| j.contains(super::modules::original(f.span)))) =>
             {
                 Ok(self.unknown())
             }
@@ -2460,7 +2460,7 @@ impl<'a> Compiler<'a> {
                 return Ok(Self::number(func, self.classes[c].fields.len() as f64));
             }
             if self.loose_arrays(func) && self.classes[c].methods.contains_key(&name) {
-                let ty = self.method_value(func, m.span, c, &name)?;
+                let ty = self.method_object(func, m.span, c, &name)?;
                 let unknown = self.unknown();
                 self.coerce(func, m.span, unknown, ty)?;
                 return Ok(unknown);
@@ -2999,6 +2999,15 @@ local.set $x
     ) -> R<Ty> {
         let ast::MemberProp::Ident(p) = &m.prop else {
             // `o["name"](x)` and `fs[i](x)`: what is there is a function.
+            let any = self.takes_this() && !super::untyped::plain(&m.obj) && !matches!(&*m.obj, ast::Expr::SuperProp(_) | ast::Expr::This(_));
+            if any && self.type_aside(func, &m.obj).is_ok_and(|t| self.is_unknown(t)) {
+                // `f()[k](x)`: the object is also the `this`.
+                let of = self.expr(func, &m.obj)?;
+                return self.with_value(func, c.span, of, |me, func, x| {
+                    let m = ast::MemberExpr { obj: Box::new(x), ..m.clone() };
+                    me.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(ast::Expr::Member(m))), ..c.clone() })
+                });
+            }
             if self.takes_this() && super::untyped::plain(&m.obj) {
                 func.receiver = super::opt::receiver(&m.obj);
                 let ty = self.expr(func, &m.obj)?;

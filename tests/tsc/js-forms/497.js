@@ -1,0 +1,1 @@
+const q = (v) => { const p = Object.getPrototypeOf(v); return p === null ? "null" : p === Object.prototype ? "O" : Object.getPrototypeOf(p) === null ? "nn" : "deep"; }; class A {} class B extends A {} console.log(q(new A()), q(new B()));

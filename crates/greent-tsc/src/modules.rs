@@ -270,6 +270,8 @@ pub(super) struct Needs {
     pub(super) own: HashMap<String, String>,
     /// See `names.rs`.
     pub(super) functions: super::names::Functions,
+    /// See `sources.rs`.
+    pub(super) sources: HashMap<u32, String>,
     /// Where `Object.create(null)`, which is a `{}` now, was.
     pub(super) bare: HashSet<u32>,
     pub(super) long_lists: super::long_lists::Lists,
@@ -302,7 +304,7 @@ struct Bare<'c>(&'c SourceMap, HashSet<u32>);
 impl Visit for Bare<'_> {
     fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
         use swc_common::SourceMapper;
-        if o.props.is_empty() && self.0.span_to_snippet(o.span).is_ok_and(|s| s.starts_with("Object.create(")) {
+        if o.props.is_empty() && self.0.span_to_snippet(original(o.span)).is_ok_and(|s| s.starts_with("Object.create(")) {
             self.1.insert(o.span.lo.0);
         }
         o.visit_children_with(self);
@@ -452,7 +454,17 @@ impl Runs {
     }
 }
 
+/// The names that Node's module `name` has, functions with `()`.
+fn node_names(name: &str) -> Option<&'static str> {
+    include_str!("node/names.txt").lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+}
+
 /// The source of one of the modules in `node/`.
+/// Whether it is a module of Node that there is here.
+pub(super) fn of_node(spec: &str) -> bool {
+    node_module(spec).is_some()
+}
+
 fn node_module(spec: &str) -> Option<&'static str> {
     Some(match spec.strip_prefix("node:").unwrap_or(spec) {
         "fs" => include_str!("node/fs.ts"),
@@ -514,6 +526,7 @@ struct Joiner<'a> {
     /// Names that JavaScript stores in what can be an error.
     on_errors: std::cell::RefCell<Vec<String>>,
     functions: std::cell::RefCell<super::names::Functions>,
+    sources: std::cell::RefCell<super::sources::Sources>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
     /// The files of CommonJS whose exports are used as one value, and those
@@ -544,8 +557,44 @@ pub(super) const WORKER: &str = "__worker$";
 /// its own.
 pub(super) const OWN: &str = "$w";
 
+/// How far after its source a copy of some code is: functions and variables are
+/// known by their places.
+const COPY: u32 = u32::MAX / 2 + 50_000_000;
+
+/// Gives a copy of some code its places.
+pub(super) struct Copied(u32);
+
+/// How far the places of one copy are from those of the next.
+const APART: u32 = 20_000_000;
+const COPIES: u32 = 95;
+
+impl Copied {
+    /// The copy with number `n`.
+    pub(super) fn new(n: u32) -> Option<Copied> {
+        (n < COPIES).then_some(Copied(COPY + n * APART))
+    }
+}
+
+impl VisitMut for Copied {
+    fn visit_mut_span(&mut self, s: &mut Span) {
+        if !s.is_dummy() && s.hi.0 < APART {
+            *s = Span::new(s.lo + swc_common::BytePos(self.0), s.hi + swc_common::BytePos(self.0));
+        }
+    }
+}
+
+/// `span`, or what it is a copy of.
+pub(super) fn original(span: Span) -> Span {
+    let back = swc_common::BytePos(match span.lo.0.checked_sub(COPY).map(|n| n / APART) {
+        Some(n) if n < COPIES => COPY + n * APART,
+        _ => 0,
+    });
+    Span::new(span.lo - back, span.hi - back)
+}
+
 /// Where `span` starts, as `file:line:column`.
 pub(super) fn position(cm: &SourceMap, span: Span) -> String {
+    let span = original(span);
     // What a pass makes may have a place after all source.
     if span.is_dummy() || span.lo.0 > u32::MAX / 2 {
         return "the generated code".into();
@@ -585,7 +634,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>)) -> R<Joined> {
-    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -661,6 +710,9 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        if name != "library.ts" && !name.starts_with("node:") {
+            self.sources.borrow_mut().file(&module, &fm.src);
+        }
         if javascript {
             // First, as it goes by the places of the names.
             super::early::rewrite(&mut module);
@@ -685,11 +737,15 @@ impl Joiner<'_> {
             super::natives::rewrite(&mut module, &own);
             super::kinds::in_javascript(&mut module, &own);
             super::undeclared::of_global(&mut module);
+            super::undeclared::settled(&mut module);
+            super::commonjs::converted(&mut module);
+            super::commonjs::buffers(&mut module);
+            super::commonjs::split(&mut module);
             super::quoted::fields(&mut module);
             super::inherited::rewrite(&mut module);
         }
         if source_requires {
-            super::create_require::rewrite(&mut module);
+            super::create_require::rewrite(&mut module, &|spec| self.file_of(Path::new(name), spec));
         }
         if !javascript {
             // `declare global { ... }` only says what is there.
@@ -863,6 +919,7 @@ impl Joiner<'_> {
             if common {
                 made = super::commonjs::to_modules(&mut module, path, entry, &super::commonjs::About {
                     there: &|spec| self.found(path, spec).is_some(),
+                    file: &|spec| self.file_of(path, spec),
                     lazy: &|spec| matches!(self.found(path, spec), Some(Some(p)) if self.lazy.contains(&p)),
                     whole: self.whole.contains(path),
                     own_lazy: self.lazy.contains(path),
@@ -1200,7 +1257,8 @@ impl Joiner<'_> {
     /// One of the modules in `node/`.
     fn built_in(&mut self, spec: &str) -> R<Option<usize>> {
         let name = spec.strip_prefix("node:").unwrap_or(spec);
-        let Some(mut source) = node_module(spec) else { return Ok(None) };
+        let names = node_names(name).filter(|_| super::lenient::on());
+        let Some(mut source) = node_module(spec).or(names.map(|_| "")) else { return Ok(None) };
         if name == "async_hooks" {
             self.contexts.set(true);
         }
@@ -1217,7 +1275,27 @@ impl Joiner<'_> {
         if let Some(id) = self.ids.get(&(self.of, path.clone())) {
             return Ok(Some(*id));
         }
-        self.add(&path, &format!("node:{name}"), source.to_string()).map(Some)
+        let id = self.add(&path, &format!("node:{name}"), source.to_string())?;
+        self.add_missing(id, name, names.unwrap_or_default())?;
+        Ok(Some(id))
+    }
+
+    /// The functions of Node's module `module` that it does not have here yet:
+    /// each says so when it is called. `names` are those of Node.
+    fn add_missing(&mut self, id: usize, module: &str, names: &str) -> R<()> {
+        let missing: Vec<&str> = names.split(' ').filter_map(|n| n.strip_suffix("()")).filter(|n| matches!(self.exported(id, n, Span::default(), &mut HashSet::new()), Ok(None))).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let text: String = missing.iter().map(|n| format!("const __lacks_{n}: any = __lacks(\"node:{module}.{n}\");\n")).collect();
+        let made = self.parse(&format!("node:{module}"), text)?;
+        let file = &mut self.files[id];
+        file.stmts.extend(made.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }));
+        for n in missing {
+            file.decls.insert(format!("__lacks_{n}"));
+            file.exports.insert(n.into(), Source { from: From::Local(format!("__lacks_{n}")), span: Span::default() });
+        }
+        Ok(())
     }
 
     /// The paths that `spec` can stand for in the file at `path`, which is
@@ -1332,6 +1410,14 @@ impl Joiner<'_> {
         paths.into_iter().find(|p| (self.load)(p).is_some()).map(Some)
     }
 
+    /// What `require.resolve(spec)` gives in the file at `path`.
+    fn file_of(&self, path: &Path, spec: &str) -> Option<String> {
+        Some(match self.found(path, spec)? {
+            Some(p) => std::path::absolute(&p).unwrap_or(p).to_string_lossy().into_owned(),
+            None => spec.into(),
+        })
+    }
+
     /// The file that `src` names in the file at `path`.
     fn import(&mut self, path: &Path, src: &ast::Str, type_only: bool, file: &mut File) -> R<usize> {
         let spec = src.value.to_string_lossy().into_owned();
@@ -1439,7 +1525,8 @@ impl Joiner<'_> {
                     continue;
                 }
             };
-            if constants[f].contains(&own) {
+            let of_library = self.files[f].built_in && !self.files[f].decls.contains(&own) && own == "Buffer";
+            if constants[f].contains(&own) || of_library {
                 out.push((name, Entity::Decl(f, own)));
             } else if !constants[f].contains(&format!("type {own}")) {
                 return None;
@@ -1469,6 +1556,16 @@ impl Joiner<'_> {
         }
     }
 
+    /// The name for a `name` that Node's module `f` does not have here: that
+    /// of a variable that is not declared, or `undefined` if Node has none.
+    fn not_there(&self, f: usize, name: &str) -> String {
+        let module = self.ids.iter().find(|(_, i)| **i == f).map_or(String::new(), |((_, p), _)| p.to_string_lossy().into_owned());
+        match node_names(module.trim_start_matches("node:")) {
+            Some(names) if name != DEFAULT && !names.split(' ').any(|n| n.trim_end_matches("()") == name) => "undefined".into(),
+            _ => format!("{module}.{name}"),
+        }
+    }
+
     /// What `source` stands for in file `id`.
     fn entity(&self, id: usize, source: &Source, seen: &mut HashSet<(usize, String)>) -> R<Entity> {
         let span = source.span;
@@ -1477,6 +1574,8 @@ impl Joiner<'_> {
             From::Decl(f, name) => Ok(Entity::Decl(*f, name.clone())),
             From::Name(f, name) => match self.exported(*f, name, span, seen)? {
                 Some(e) => Ok(e),
+                // The statements that use it end the program (`lenient.rs`).
+                None if super::lenient::on() && self.files[id].javascript && self.files[*f].built_in => Ok(Entity::Decl(*f, self.not_there(*f, name))),
                 None => {
                     self.needs_whole(*f);
                     self.err(span, format!("the imported file has no export `{name}`"))
@@ -1545,7 +1644,7 @@ impl Joiner<'_> {
             };
             methods = super::builtin_protos::rewrite(scripts, &old, &mut parse);
         };
-        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside, &mut prototypes);
+        let super::untyped::Added { taken, gives_this, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside, &mut prototypes);
         if let Some(e) = wrong {
             return Err(e);
         }
@@ -1581,7 +1680,10 @@ impl Joiner<'_> {
             for at in taken {
                 functions.0.entry(at).or_default().1 |= super::this::TAKES;
             }
-            functions.0.insert(super::this::AROUND.lo.0, (String::new(), super::this::TAKES));
+        }
+        self.functions.borrow_mut().0.insert(super::this::AROUND.lo.0, (String::new(), super::this::TAKES));
+        if !gives_this {
+            self.functions.borrow_mut().0.insert(super::this::NOT_GIVEN, Default::default());
         }
         let shown = |c: &str| {
             // A class can get a new name more than once.
@@ -1591,7 +1693,7 @@ impl Joiner<'_> {
             }
             at.to_string()
         };
-        let found = super::class_values::replace(scripts, shown, reflects);
+        let found = super::class_values::replace(scripts, shown, reflects, &|s| self.sources.borrow().text(self.cm, original(s).lo.0));
         let values = found.is_some();
         if let Some(found) = found {
             let mut module = self.parse("classes.js", found.text)?;
@@ -1657,10 +1759,12 @@ impl Joiner<'_> {
                 let taken = |other: usize| {
                     other != id && used[other].contains(name) && meanings[other].get(name) != Some(&entity)
                 };
-                if file.of == 0 && name != DEFAULT && !hides.contains(name) && !(0..self.files.len()).any(taken) {
+                // The compiler knows its own functions by this.
+                let like_own = name.starts_with("__") && !file.built_in;
+                if file.of == 0 && name != DEFAULT && !like_own && !hides.contains(name) && !(0..self.files.len()).any(taken) {
                     continue;
                 }
-                let mut new = format!("{name}{}{id}", if file.of == 0 { "$m" } else { OWN });
+                let mut new = format!("{}{name}{}{id}", if like_own { "_$" } else { "" }, if file.of == 0 { "$m" } else { OWN });
                 while all.contains(&new) {
                     new.push('_');
                 }
@@ -1711,7 +1815,7 @@ impl Joiner<'_> {
                 body.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt { span: Span::default(), expr: Box::new(name) })));
             }
             // The objects for the namespaces that this file uses as values.
-            let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].commonjs {
+            let spaces: HashMap<usize, Vec<(String, Entity)>> = match self.files[id].commonjs && !super::lenient::on() {
                 true => HashMap::new(),
                 false => {
                     let mut all = HashMap::new();
@@ -2069,7 +2173,7 @@ impl Joiner<'_> {
             library_text = library_text.replace("//%u ", "") + include_str!("url.ts");
         }
         if ["EventTarget", "Event", "CustomEvent", "AbortController", "AbortSignal"].iter().any(|n| wanted.contains(*n)) {
-            library_text += include_str!("events.ts");
+            library_text = library_text.replace("//%F ", "") + include_str!("events.ts");
         }
         if wanted.contains("CustomEvent") {
             library_text += CUSTOM_EVENT;
@@ -2146,6 +2250,12 @@ impl Joiner<'_> {
         let mut properties = super::unicode::Properties::default();
         body.iter().for_each(|i| i.visit_with(&mut properties));
         library_text.push_str(&properties.table());
+        if properties.sets() {
+            library_text = library_text.replace("//%D ", "");
+        }
+        if wanted.contains("__Intl_Segmenter") {
+            library_text.push_str(&super::unicode::clusters());
+        }
         for item in self.parse("library.ts", format!("{library_text}{}{}{}{}", super::typed::library(&wanted), super::big_typed::library(&wanted), case_tables(), if props.0.contains("normalize") { normal_tables() } else { String::new() }))?.body {
             let mut item = item;
             if !with_setters.is_empty() {
@@ -2214,7 +2324,8 @@ impl Joiner<'_> {
                 declared(d, &mut own);
             }
         }
-        let mut needs = Needs { javascript: self.javascript.take(), functions: self.functions.take(), own: renamed.iter().cloned().collect(), bare: bare.1, long_lists, ..Needs::default() };
+        let javascript = self.javascript.take();
+        let mut needs = Needs { javascript, functions: self.functions.take(), sources: self.sources.borrow().all(self.cm), own: renamed.iter().cloned().collect(), bare: bare.1, long_lists, ..Needs::default() };
         if promises {
             needs.start.insert("__promiseMade".into());
         }

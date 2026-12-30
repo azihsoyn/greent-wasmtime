@@ -1,0 +1,1 @@
+function copy(o) { return {}; } function C(c) { r.call(this, c); function r(c) { var d = copy(c); d.n = 1; this.c = d; } } function S(c) { C.call(this, c); } S.prototype.m = 1; console.log(new S({ a: 1 }).c, new C({}).c);

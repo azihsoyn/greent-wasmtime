@@ -184,10 +184,46 @@ export function existsSync(path: string): boolean {
   }
 }
 
-export function readdirSync(path: string): string[] {
+export class Dirent {
+  name: string;
+  parentPath: string;
+  #kind: number;
+  constructor(name: string, parentPath: string, kind: number) { this.name = name; this.parentPath = parentPath; this.#kind = kind; }
+  isDirectory(): boolean { return this.#kind === 3; }
+  isFile(): boolean { return this.#kind === 4; }
+  isSymbolicLink(): boolean { return this.#kind === 7; }
+  isBlockDevice(): boolean { return this.#kind === 1; }
+  isCharacterDevice(): boolean { return this.#kind === 2; }
+  isSocket(): boolean { return this.#kind === 5 || this.#kind === 6; }
+  isFIFO(): boolean { return false; }
+}
+type Listing = { withFileTypes?: false; recursive?: boolean; encoding?: string | null };
+type Typed = { withFileTypes: true; recursive?: boolean; encoding?: string | null };
+function under(path: string, name: string): string { return path === "" ? name : path.endsWith("/") ? path + name : path + "/" + name; }
+export function readdirSync(path: string): string[];
+export function readdirSync(path: string, options: Typed): Dirent[];
+export function readdirSync(path: string, options: string | null | Listing): string[];
+export function readdirSync(path: any, options?: any): any { return listing(path, options); }
+function listing(path: string, options: any): any {
+  if (typeof options === "object" && options !== null) {
+    if (options.withFileTypes) return entries(path, !!options.recursive);
+    if (options.recursive) return entries(path, true).map((e) => (e.parentPath === path ? "" : e.parentPath.slice(path.length + (path.endsWith("/") ? 0 : 1)) + "/") + e.name);
+  }
+  if (options === "buffer" || options?.encoding === "buffer") throw new Error("`readdir` cannot give names as buffers yet");
+  return listed(path).map((e) => e.name);
+}
+function entries(path: string, recursive: boolean): Dirent[] {
+  const all = listed(path);
+  if (recursive) for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    if (e.isDirectory()) for (const inner of listed(under(e.parentPath, e.name))) all.push(inner);
+  }
+  return all;
+}
+function listed(path: string): Dirent[] {
   __enter();
   try {
-    const out: string[] = [];
+    const out: Dirent[] = [];
     const p = new Place(path, "scandir", PATH);
     const e = __wasi_path_open(p.fd, 1, p.at, p.size, 2, READ, 0, 0, BASE);
     if (e !== 0) throw new SystemError(e, "scandir", path);
@@ -207,14 +243,14 @@ export function readdirSync(path: string): string[] {
         if (at + 24 + n > end) break;
         cookie = __load64(at);
         const name = textAt(at + 24, n);
-        if (name !== "." && name !== "..") out.push(name);
+        if (name !== "." && name !== "..") out.push(new Dirent(name, path, __load8(at + 20)));
         at += 24 + n;
         any = true;
       }
       if (used < size || !any) break;
     }
     __wasi_fd_close(fd);
-    return out.sort();
+    return out.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   } finally {
     __leave();
   }
@@ -279,9 +315,13 @@ export function renameSync(from: string, to: string): void {
     __leave();
   }
 }
-export function copyFileSync(from: string, to: string): void { writeFileSync(to, readFileSync(from)); }
+export function copyFileSync(from: string, to: string, mode: number = 0): void {
+  const data = readFileSync(from);
+  if ((mode & 1) !== 0 && existsSync(to)) throw new SystemError(20, "copyfile", from + "' -> '" + to);
+  writeFileSync(to, data);
+}
 
-class Constants { F_OK: number = 0; R_OK: number = 4; W_OK: number = 2; X_OK: number = 1; }
+class Constants { F_OK: number = 0; R_OK: number = 4; W_OK: number = 2; X_OK: number = 1; COPYFILE_EXCL: number = 1; COPYFILE_FICLONE: number = 2; COPYFILE_FICLONE_FORCE: number = 4; }
 export const constants = new Constants();
 // WASI does not tell who may do what: this only asks whether the file exists.
 export function accessSync(path: string, mode?: number): void { look(path, 1, "access"); }
@@ -305,7 +345,7 @@ export function mkdtempSync(prefix: string): string {
 type Failure = Error | null;
 type After = (error: Failure) => void;
 function later<T>(done: any, work: () => T): void {
-  if (typeof done !== "function") throw new TypeError("The \"cb\" argument must be of type function. Received " + (done === undefined ? "undefined" : typeof done));
+  if (typeof done !== "function") throw new __TypeCode("The \"cb\" argument must be of type function. Received " + (done === undefined ? "undefined" : typeof done));
   let error: any = null;
   let got: any = undefined;
   try { got = work(); } catch (e) { error = e; }
@@ -333,14 +373,37 @@ export function rm(path: any, options: any, done?: any): void { later(done === u
 export function access(path: string, done: After): void;
 export function access(path: string, mode: number, done: After): void;
 export function access(path: any, mode: any, done?: any): void { later(done === undefined ? mode : done, () => accessSync(path)); }
-export function stat(path: string, done: (error: Failure, stats: Stats) => void): void { later(done, () => statSync(path)); }
-export function lstat(path: string, done: (error: Failure, stats: Stats) => void): void { later(done, () => lstatSync(path)); }
-export function readdir(path: string, done: (error: Failure, files: string[]) => void): void { later(done, () => readdirSync(path)); }
-export function realpath(path: string, done: (error: Failure, path: string) => void): void { later(done, () => realpathSync(path)); }
-export function readlink(path: string, done: (error: Failure, path: string) => void): void { later(done, () => readlinkSync(path)); }
-export function mkdtemp(prefix: string, done: (error: Failure, path: string) => void): void { later(done, () => mkdtempSync(prefix)); }
+// The options can be left out.
+function last(options: any, done: any): any { return done === undefined ? options : done; }
+function given(options: any, done: any): any { return done === undefined ? undefined : options; }
+type Looks = (error: Failure, stats: Stats) => void;
+type Names = (error: Failure, files: string[]) => void;
+type Text = (error: Failure, path: string) => void;
+export function stat(path: string, done: Looks): void;
+export function stat(path: string, options: { throwIfNoEntry?: boolean }, done: Looks): void;
+export function stat(path: any, options: any, done?: any): void { later(last(options, done), () => done === undefined ? statSync(path) : statSync(path, options)); }
+export function lstat(path: string, done: Looks): void;
+export function lstat(path: string, options: { throwIfNoEntry?: boolean }, done: Looks): void;
+export function lstat(path: any, options: any, done?: any): void { later(last(options, done), () => done === undefined ? lstatSync(path) : lstatSync(path, options)); }
+export function readdir(path: string, done: Names): void;
+export function readdir(path: string, options: Typed, done: (error: Failure, files: Dirent[]) => void): void;
+export function readdir(path: string, options: string | null | Listing, done: Names): void;
+export function readdir(path: any, options: any, done?: any): void { later(last(options, done), (): any => listing(path, given(options, done))); }
+export function realpath(path: string, done: Text): void;
+export function realpath(path: string, options: string | null | { encoding?: string | null }, done: Text): void;
+export function realpath(path: any, options: any, done?: any): void { later(last(options, done), () => realpathSync(path)); }
+export function readlink(path: string, done: Text): void;
+export function readlink(path: string, options: string | null | { encoding?: string | null }, done: Text): void;
+export function readlink(path: any, options: any, done?: any): void { later(last(options, done), () => readlinkSync(path)); }
+export function mkdtemp(prefix: string, done: Text): void;
+export function mkdtemp(prefix: string, options: string | null | { encoding?: string | null }, done: Text): void;
+export function mkdtemp(prefix: any, options: any, done?: any): void { later(last(options, done), () => mkdtempSync(prefix)); }
 export function unlink(path: string, done: After): void { later(done, () => unlinkSync(path)); }
-export function rmdir(path: string, done: After): void { later(done, () => rmdirSync(path)); }
+export function rmdir(path: string, done: After): void;
+export function rmdir(path: string, options: {}, done: After): void;
+export function rmdir(path: any, options: any, done?: any): void { later(last(options, done), () => rmdirSync(path)); }
 export function rename(from: string, to: string, done: After): void { later(done, () => renameSync(from, to)); }
-export function copyFile(from: string, to: string, done: After): void { later(done, () => copyFileSync(from, to)); }
+export function copyFile(from: string, to: string, done: After): void;
+export function copyFile(from: string, to: string, mode: number, done: After): void;
+export function copyFile(from: any, to: any, mode: any, done?: any): void { later(last(mode, done), () => copyFileSync(from, to, given(mode, done))); }
 export function exists(path: string, done: (is: boolean) => void): void { const is = existsSync(path); setImmediate(() => done(is)); }

@@ -32,7 +32,7 @@ const MEMBERS: [(&str, &str); 12] = [
     ("Symbol", "for keyFor iterator asyncIterator toPrimitive toStringTag hasInstance prototype"),
     ("Date", "now parse UTC prototype"),
     ("Promise", "resolve reject all allSettled race any withResolvers prototype"),
-    ("Buffer", "from alloc allocUnsafe concat isBuffer byteLength"),
+    ("Buffer", "from alloc allocUnsafe allocUnsafeSlow concat isBuffer isEncoding byteLength compare"),
     ("Math", "imul clz32 fround trunc sign cbrt log2 log10 hypot"),
     ("JSON", "parse stringify"),
 ];

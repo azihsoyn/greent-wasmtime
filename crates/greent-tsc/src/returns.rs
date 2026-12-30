@@ -120,11 +120,14 @@ impl<'a> Compiler<'a> {
         }
         self.inferring.push(key.clone());
         let before = self.snapshot();
-        let skipped = self.skipped;
+        let (skipped, stops) = (self.skipped, self.stops.len());
         let ty = self.body_type(func, stmts);
         self.restore(before);
         self.inferring.pop();
         let mut ty = ty?;
+        if ty == Ty::Void && self.stops.len() > stops {
+            ty = self.unknown();
+        }
         // The statement that returns something may be one of them.
         if ty == Ty::Void && self.skipped > skipped {
             return self.err(span, "the function needs a return type");
@@ -132,8 +135,9 @@ impl<'a> Compiler<'a> {
         if self.circular.remove(&key) && !matches!(ty, Ty::Num | Ty::Int | Ty::Str | Ty::Bool | Ty::Void) {
             ty = self.unknown();
         }
+        // One that only gives `null`.
         if ty == Ty::Null {
-            return self.err(span, "the function needs a return type");
+            ty = self.unknown();
         }
         self.spec.returns.insert(key, self.ty_key(ty));
         Ok(ty)
@@ -427,6 +431,11 @@ impl<'a> Compiler<'a> {
                     }
                     ("String", [a]) if a.spread.is_none() => {
                         let ty = self.expr(func, &a.expr)?;
+                        if self.has_symbols() && (self.is_symbol(ty) || self.is_unknown(ty)) {
+                            let unknown = self.unknown();
+                            self.coerce(func, a.span(), unknown, ty)?;
+                            return self.library_call(func, c.span, "__textOfAny", unknown, Vec::new(), None).map(Some);
+                        }
                         self.to_string(func, a.span(), ty)?;
                         return Ok(Some(Ty::Str));
                     }
@@ -645,7 +654,7 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, unknown, ty)?;
                 return self.to_number(func, span, unknown);
             }
-            t if self.is_bigint(t) => {
+            t if self.is_bigint(t) || self.is_symbol(t) => {
                 self.library_call(func, span, "__valueToNumber", t, Vec::new(), None)?;
             }
             t if self.loose_arrays(func) && t != Ty::Void => {

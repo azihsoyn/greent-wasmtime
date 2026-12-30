@@ -54,8 +54,80 @@ impl Visit for Grows {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The names that are stored in `this`, and the functions that are called with
+/// it: `init.call(this)`.
+#[derive(Default)]
+struct OnThis {
+    names: HashSet<String>,
+    calls: HashSet<String>,
+}
+
+/// Also after `this::take`.
+fn is_this(e: &ast::Expr) -> bool {
+    e.is_this() || matches!(e, ast::Expr::Ident(i) if &*i.sym == super::this::NAME)
+}
+
+impl Visit for OnThis {
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = t {
+            if is_this(obj) {
+                self.names.insert(p.sym.to_string());
+            }
+        }
+        t.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let (ast::Callee::Expr(f), Some(this)) = (&c.callee, c.args.first()) {
+            if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(how), .. }) = &**f {
+                if let (ast::Expr::Ident(f), "call" | "apply", true) = (super::strip(obj), &*how.sym, is_this(&this.expr)) {
+                    self.calls.insert(f.sym.to_string());
+                }
+            }
+        }
+        if let (ast::Callee::Expr(call), [f, this, ..]) = (&c.callee, &c.args[..]) {
+            if let (ast::Expr::Ident(call), ast::Expr::Ident(f), true) = (&**call, super::strip(&f.expr), is_this(&this.expr)) {
+                if &*call.sym == "__callThis" {
+                    self.calls.insert(f.sym.to_string());
+                }
+            }
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// What the functions that are declared anywhere store in their `this`.
+#[derive(Default)]
+struct Stores(HashMap<String, HashSet<String>>);
+
+impl Stores {
+    fn function(&mut self, name: &str, f: &ast::Function) {
+        let mut on = OnThis::default();
+        f.body.visit_with(&mut on);
+        if !on.names.is_empty() {
+            self.0.entry(name.to_string()).or_default().extend(on.names);
+        }
+    }
+}
+
+impl Visit for Stores {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.function(&f.ident.sym, &f.function);
+        f.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Fn(f))) = (&d.name, d.init.as_deref().map(super::strip)) {
+            self.function(&i.id.sym, &f.function);
+        }
+        d.visit_children_with(self);
+    }
+}
+
 #[derive(Default)]
 struct Found {
+    /// See `Stores`.
+    stores: HashMap<String, HashSet<String>>,
     grown: HashSet<String>,
     parents: HashMap<String, String>,
     /// The classes of which a variable holds an instance.
@@ -199,7 +271,17 @@ impl Visit for Found {
             self.parents.insert(name.clone(), p.sym.to_string());
         }
         let mut grows = Grows(false);
+        let mut on = OnThis::default();
         for m in &c.class.body {
+            match m {
+                ast::ClassMember::Constructor(k) => k.body.visit_with(&mut on),
+                ast::ClassMember::Method(m) if !m.is_static => {
+                    m.function.body.visit_with(&mut on);
+                    on.names.extend(super::objects::prop_name(&m.key));
+                }
+                ast::ClassMember::ClassProp(p) if !p.is_static => on.names.extend(super::objects::prop_name(&p.key)),
+                _ => {}
+            }
             match m {
                 ast::ClassMember::Constructor(k) => k.body.visit_with(&mut grows),
                 ast::ClassMember::Method(m) if !m.is_static => m.function.body.visit_with(&mut grows),
@@ -208,7 +290,9 @@ impl Visit for Found {
                 _ => {}
             }
         }
-        if grows.0 {
+        // A function that the constructor calls with `this` can store more.
+        let more = on.calls.iter().filter_map(|f| self.stores.get(f)).flatten().any(|n| !on.names.contains(n));
+        if grows.0 || more {
             self.grown.insert(name);
         }
         c.visit_children_with(self);
@@ -276,7 +360,9 @@ pub(super) struct Grown {
 
 /// `given` are more classes with such instances, which the inference found.
 pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown {
-    let mut found = Found::default();
+    let mut stores = Stores::default();
+    files.iter().for_each(|f| f.visit_with(&mut stores));
+    let mut found = Found { stores: stores.0, ..Default::default() };
     files.iter().for_each(|f| f.visit_with(&mut found));
     for (f, at, x) in std::mem::take(&mut found.given) {
         if found.puts.contains(&(f, at)) {

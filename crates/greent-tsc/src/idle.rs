@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 
-use swc_common::Spanned;
+use swc_common::{EqIgnoreSpan, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -172,6 +172,24 @@ fn of_buffer(e: &ast::Expr) -> Option<&ast::Expr> {
     }
 }
 
+/// The `x` of `x?.constructor?.isBuffer?.(x)`.
+fn optional_buffer(o: &ast::OptChainExpr) -> Option<&ast::Expr> {
+    fn on<'e>(e: &'e ast::Expr, name: &str) -> Option<&'e ast::Expr> {
+        let m = match strip(e) {
+            ast::Expr::Member(m) => m,
+            ast::Expr::OptChain(o) => match &*o.base {
+                ast::OptChainBase::Member(m) => m,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *name).then_some(&*m.obj)
+    }
+    let ast::OptChainBase::Call(c) = &*o.base else { return None };
+    let ([ast::ExprOrSpread { spread: None, expr }], x) = (&c.args[..], strip(on(on(&c.callee, "isBuffer")?, "constructor")?)) else { return None };
+    (x.is_ident() && strip(expr).eq_ignore_span(x)).then_some(x)
+}
+
 fn is_buffer(x: &ast::Expr, span: swc_common::Span) -> ast::Expr {
     let buffer = ast::Expr::Ident(ast::Ident::new_no_ctxt("Buffer".into(), span));
     let f = ast::MemberExpr { span, obj: Box::new(buffer), prop: ast::MemberProp::Ident(ast::IdentName::new("isBuffer".into(), span)) };
@@ -275,6 +293,13 @@ impl VisitMut for Easier<'_> {
                 _ => None,
             },
             ast::Expr::Call(c) => self.set(c).or_else(|| async_iterator_prototype(c)),
+            ast::Expr::OptChain(o) => optional_buffer(o).map(|x| {
+                let span = o.span;
+                let undefined = ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span));
+                let yes = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
+                let c = ast::CondExpr { span, test: Box::new(is_buffer(x, span)), cons: Box::new(yes), alt: Box::new(undefined) };
+                ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Cond(c)) })
+            }),
             ast::Expr::Object(o) => with_prototype(o),
             ast::Expr::Unary(u) => type_of(u),
             ast::Expr::Member(m) => dotted(m),

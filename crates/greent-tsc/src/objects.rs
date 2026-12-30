@@ -2046,7 +2046,7 @@ impl<'a> Compiler<'a> {
     /// `$bound_<C>_<m>`, which gives method `name` of an instance of class `c`
     /// as a function that calls it on this instance.
     fn bound_method(&mut self, c: usize, name: &str) -> R<Ty> {
-        if let Some(&ty) = self.bound.get(&(c, name.to_string())) {
+        if let Some(&(ty, _)) = self.bound.get(&(c, name.to_string())) {
             return Ok(ty);
         }
         self.infer_method(c, name)?;
@@ -2058,7 +2058,7 @@ impl<'a> Compiler<'a> {
         func.ret = ty;
         let code = self.render("", &own[1..], &[("$o".to_string(), Ty::Obj(c))], &func);
         self.lifted.push(code);
-        self.bound.insert((c, name.to_string()), ty);
+        self.bound.insert((c, name.to_string()), (ty, self.lifted.len()));
         let decl = self.classes[c].methods.get(name).and_then(|(_, d)| self.method_decl(*d, name));
         if let (Ty::Fn(f), Some(d)) = (ty, decl) {
             self.note_value(d, f);
@@ -2282,6 +2282,10 @@ impl<'a> Compiler<'a> {
                 let mut s = format!("local.get $o\nref.cast (ref ${})\n", self.cname(d));
                 for (i, t) in sig.params.iter().enumerate() {
                     let Some(got) = params.get(i) else {
+                        if !self.takes_undefined(*t) && self.wt(*t) != "eqref" {
+                            // A class that only looks like the interface.
+                            return Ok("unreachable\n".into());
+                        }
                         s.push_str(self.undefined_of(*t));
                         s.push('\n');
                         continue;

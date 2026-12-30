@@ -1,0 +1,1 @@
+const f = (v) => v?.constructor?.isBuffer?.(v) ?? false; console.log(f(Buffer.from("a")), f(new Uint8Array(1)), f({}), f(null)); console.log(Buffer.from("a").constructor.name, Buffer.from("a").constructor === Buffer);

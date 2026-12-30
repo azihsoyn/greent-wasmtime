@@ -1,0 +1,1 @@
+function C(c) { r.call(this, c); function r(c) { this.c = c.a; } } function S(c) { c = c || {}; C.call(this, c); } S.prototype.m = 1; function N(c) { c = c || {}; if (!c.n) c.n = 5; C.call(this, c); } N.prototype = Object.create(C.prototype); console.log(new S({ a: 1 }).c, new N().c);

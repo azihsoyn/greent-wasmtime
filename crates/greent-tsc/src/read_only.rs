@@ -861,7 +861,7 @@ impl Compiler<'_> {
     /// are records or arrays which `f` may change or keep.
     pub(super) fn note_changes(&mut self, f: &ast::Function, types: &[Ty]) {
         // One that the compiler made around another: that is looked at itself.
-        if f.span.is_dummy() {
+        if f.span.is_dummy() || self.making_method {
             return;
         }
         for (i, ty) in types.iter().enumerate() {
@@ -907,7 +907,7 @@ impl Compiler<'_> {
     /// have too, it cannot do with copies (`plain_function`).
     pub(super) fn note_value(&mut self, f: &ast::Function, ty: usize) {
         // One that the compiler made around another: that is looked at itself.
-        if f.span.is_dummy() {
+        if f.span.is_dummy() || self.making_method {
             return;
         }
         let sig = self.sig_of(ty);

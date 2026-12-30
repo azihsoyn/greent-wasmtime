@@ -4,7 +4,7 @@
 function __encodingOf(name: unknown): string {
   if (typeof name !== "string") {
     if (name === undefined || name === null) return "utf8";
-    throw new TypeError("The \"encoding\" argument must be of type string");
+    throw new __TypeCode("The \"encoding\" argument must be of type string");
   }
   // Without the tables of `toLowerCase`.
   let e = "";
@@ -13,7 +13,7 @@ function __encodingOf(name: unknown): string {
   if (e === "latin1" || e === "binary") return "latin1";
   if (e === "ucs2" || e === "ucs-2" || e === "utf16le" || e === "utf-16le") return "utf16le";
   if (e === "hex" || e === "base64" || e === "base64url" || e === "ascii") return e;
-  throw new TypeError("Unknown encoding: " + name);
+  throw new __TypeCode("Unknown encoding: " + name, "ERR_UNKNOWN_ENCODING");
 }
 const __BASE64: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function __toBase64(b: Uint8Array, from: number, to: number, url: boolean): string {
@@ -86,6 +86,12 @@ function __textToBuffer(s: string, encoding: string): Buffer {
 }
 
 class Buffer extends Uint8Array {
+  // `new Buffer(x)` of what JavaScript gives.
+  static __new(x: any, y?: any, z?: any): Buffer {
+    if (typeof x === "number") return Buffer.alloc(x);
+    if (x === undefined || x === null || typeof x === "boolean") throw new __TypeCode("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + (typeof x === "boolean" ? "type boolean (" + x + ")" : String(x)));
+    return Buffer.from(x, y, z);
+  }
   // A view of the same bytes.
   __part(from: number, to: number): Buffer { return new Buffer(this.buffer, this.byteOffset + from, to - from); }
   subarray(start?: number, end?: number): Buffer {
@@ -127,7 +133,7 @@ class Buffer extends Uint8Array {
   write(text: string, a?: unknown, b?: unknown, c?: unknown): number {
     const at = typeof a === "number" ? a : 0, most = typeof b === "number" ? b : this.length - at;
     const e = __encodingOf(typeof a === "string" ? a : typeof b === "string" ? b : c);
-    if (at < 0 || at > this.length) throw new RangeError("The value of \"offset\" is out of range. It must be >= 0 && <= " + this.length + ". Received " + at);
+    if (at < 0 || at > this.length) throw new __RangeCode("The value of \"offset\" is out of range. It must be >= 0 && <= " + this.length + ". Received " + at);
     const from = __textToBuffer(text, e);
     let n = Math.min(from.length, most, this.length - at);
     // No half of a character.
@@ -164,9 +170,9 @@ class Buffer extends Uint8Array {
   }
   includes(x: unknown, from?: unknown, encoding?: unknown): boolean { return this.indexOf(x, from, encoding) >= 0; }
   __check(at: number, size: number): void {
-    if (Math.floor(at) !== at) throw new RangeError("The value of \"offset\" is out of range. It must be an integer. Received " + at);
-    if (this.length < size) throw new RangeError("Attempt to access memory outside buffer bounds");
-    if (at < 0 || at + size > this.length) throw new RangeError("The value of \"offset\" is out of range. It must be >= 0 and <= " + (this.length - size) + ". Received " + at);
+    if (Math.floor(at) !== at) throw new __RangeCode("The value of \"offset\" is out of range. It must be an integer. Received " + at);
+    if (this.length < size) throw new __RangeCode("Attempt to access memory outside buffer bounds", "ERR_BUFFER_OUT_OF_BOUNDS");
+    if (at < 0 || at + size > this.length) throw new __RangeCode("The value of \"offset\" is out of range. It must be >= 0 and <= " + (this.length - size) + ". Received " + at);
   }
   // The number in the `size` bytes from `at`.
   __read(at: number, size: number, little: boolean): number {
@@ -181,7 +187,7 @@ class Buffer extends Uint8Array {
   }
   __write(v: number, at: number, size: number, little: boolean, signed: boolean): number {
     const all = Math.pow(2, size * 8), least = signed ? -all / 2 : 0, most = signed ? all / 2 - 1 : all - 1;
-    if (v < least || v > most) throw new RangeError("The value of \"value\" is out of range. It must be >= " + least + " and <= " + most + ". Received " + v);
+    if (v < least || v > most) throw new __RangeCode("The value of \"value\" is out of range. It must be >= " + least + " and <= " + most + ". Received " + v);
     this.__check(at, size);
     let left = Math.trunc(v);
     if (left !== left) left = 0;
@@ -231,13 +237,13 @@ class Buffer extends Uint8Array {
     if (typeof x === "string") return __textToBuffer(x, __encodingOf(a));
     if (x instanceof ArrayBuffer) return typeof b === "number" ? new Buffer(x, __offsetOr(a, 0), b) : new Buffer(x, __offsetOr(a, 0));
     if (x instanceof Uint8Array) { const out = new Buffer(x.length); out.set(x); return out; }
-    if (__kind(x) !== 6 && __kind(x) !== 7) throw new TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + (x === undefined || x === null ? __text(x) : "type " + typeof x + " (" + __text(x) + ")"));
+    if (__kind(x) !== 6 && __kind(x) !== 7) throw new __TypeCode("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + (x === undefined || x === null ? __text(x) : "type " + typeof x + " (" + __text(x) + ")"));
     const all = __itemsOf(x), out = new Buffer(all.length);
     for (let i = 0; i < all.length; i++) out[i] = __asNumber(all[i]);
     return out;
   }
   static alloc(n: number, fill?: unknown, encoding?: unknown): Buffer {
-    if (!(n >= 0 && n <= 2147483640)) throw new RangeError("The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received " + n);
+    if (!(n >= 0 && n <= 2147483640)) throw new __RangeCode("The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received " + n);
     const out = new Buffer(n);
     if (typeof fill === "number") for (let i = 0; i < n; i++) out[i] = fill;
     else if (fill !== undefined) {
@@ -247,6 +253,7 @@ class Buffer extends Uint8Array {
     return out;
   }
   static allocUnsafe(n: number): Buffer { return Buffer.alloc(n); }
+  static allocUnsafeSlow(n: number): Buffer { return Buffer.alloc(n); }
   static isBuffer(x: unknown): boolean { return x instanceof Buffer; }
   static isEncoding(x: unknown): boolean {
     if (typeof x !== "string" || x === "") return false;
@@ -264,7 +271,7 @@ class Buffer extends Uint8Array {
   static concat(given: unknown, length?: number): Buffer {
     const list: Uint8Array[] = [];
     for (const b of __itemsOf(given)) {
-      if (!(b instanceof Uint8Array)) throw new TypeError("The \"list\" argument must be an array of Buffer or Uint8Array");
+      if (!(b instanceof Uint8Array)) throw new __TypeCode("The \"list\" argument must be an array of Buffer or Uint8Array");
       list.push(b);
     }
     let n = 0;

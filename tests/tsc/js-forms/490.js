@@ -1,0 +1,1 @@
+const has = (v, f) => { try { f.call(v); return true; } catch { return false; } }; for (const v of [new Date(1), {}, new Map(), new Set(), /a/]) console.log(has(v, Date.prototype.getTime), has(v, Map.prototype.keys), has(v, Set.prototype.values), has(v, RegExp.prototype.toString), has(v, Date.prototype.getDay));

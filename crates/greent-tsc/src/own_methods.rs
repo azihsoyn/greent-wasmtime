@@ -49,6 +49,8 @@ fn binds(e: &ast::Expr, name: &str) -> bool {
 /// What the program has.
 #[derive(Default)]
 struct Found {
+    /// Whether some `this.m = this.m.bind(this)` is there.
+    binds: bool,
     classes: HashMap<String, Class>,
     /// The classes of which a variable holds an instance.
     held: HashMap<String, HashSet<String>>,
@@ -111,6 +113,7 @@ impl Visit for Found {
         d.visit_children_with(self);
     }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.binds |= target(a).is_some_and(|t| binds(&a.right, t.1));
         if let Some((x, name)) = target(a).filter(|t| !binds(&a.right, t.1)) {
             match (x, &self.this) {
                 (ast::Expr::This(_), Some(c)) => drop(self.in_this.insert((c.clone(), name.to_string()))),
@@ -289,7 +292,10 @@ impl VisitMut for Change {
         }
     }
     fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
-        let kept = target(a).is_some_and(|t| binds(&a.right, t.1));
+        // `this.m = this.m.bind(this)`: calls still go to the method, and a
+        // field has the function for where it is a value.
+        let changed = |name: &str| self.class.as_ref().is_some_and(|c| self.changed(c, name));
+        let kept = target(a).is_some_and(|t| matches!(t.0, ast::Expr::This(_)) && binds(&a.right, t.1) && !changed(t.1) && self.class.as_ref().is_some_and(|c| self.found.first(c, t.1).is_some()));
         let stores = match target(a) {
             Some((ast::Expr::This(_), name)) if !kept => self.class.as_ref().is_some_and(|c| self.changed(c, name)),
             Some((ast::Expr::Ident(i), name)) => self.found.held.get(&*i.sym).is_some_and(|all| all.iter().any(|c| self.changed(c, name))),
@@ -304,7 +310,10 @@ impl VisitMut for Change {
             }
         }
         if !kept {
-            a.visit_mut_children_with(self);
+            return a.visit_mut_children_with(self);
+        }
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })) = &mut a.left {
+            p.sym = format!("{}{}", p.sym, super::heirs::STORED).into();
         }
     }
     fn visit_mut_update_expr(&mut self, u: &mut ast::UpdateExpr) {
@@ -384,7 +393,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         }
     }
     let methods: HashSet<_> = stored.into_iter().filter_map(|(c, m)| Some((found.first(&c, &m)?, m))).collect();
-    if methods.is_empty() {
+    if methods.is_empty() && !found.binds {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();

@@ -161,6 +161,12 @@ fn ident(name: &str, span: Span) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
 }
 
+/// `new Buffer(x)` and `Buffer(x)`.
+fn new_buffer(of: &ast::Expr, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::Expr {
+    let f = ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new("__new".into(), span)) };
+    ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() })
+}
+
 impl VisitMut for Values {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         match e {
@@ -214,10 +220,18 @@ impl VisitMut for Values {
                     f => f.visit_mut_with(self),
                 }
                 c.args.visit_mut_with(self);
+                if let ast::Callee::Expr(f) = &c.callee {
+                    if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Buffer") && !self.declared.contains("Buffer") {
+                        *e = new_buffer(f, std::mem::take(&mut c.args), c.span);
+                    }
+                }
                 return;
             }
             ast::Expr::New(n) if matches!(&*n.callee, ast::Expr::Ident(_)) => {
                 n.args.visit_mut_with(self);
+                if matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Buffer") && !self.declared.contains("Buffer") {
+                    *e = new_buffer(&n.callee, n.args.take().unwrap_or_default(), n.span);
+                }
                 return;
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && matches!(&*u.arg, ast::Expr::Ident(i) if !self.stored.contains(&*i.sym)) => return,
@@ -238,7 +252,8 @@ impl VisitMut for Values {
                         return;
                     }
                     ast::MemberProp::Ident(_) => {
-                        if self.stored.contains(&*o.sym) {
+                        // `queueMicrotask.bind(x)`
+                        if self.stored.contains(&*o.sym) || is_function(&o.sym) {
                             m.obj.visit_mut_with(self);
                         }
                         return;
@@ -369,6 +384,18 @@ const STATICS: [(&str, &str, &str, &str); 48] = [
     ("Reflect", "ownKeys", "x", "Reflect.ownKeys(x)"),
     ("Reflect", "set", "x, k, v", "Reflect.set(x, k, v)"),
 ];
+/// Those of `Buffer`, where it is a value.
+const OF_BUFFER: [(&str, &str, &str, &str); 9] = [
+    ("Buffer", "from", "x, y, z", "Buffer.from(x, y, z)"),
+    ("Buffer", "alloc", "n, x, y", "Buffer.alloc(n, x, y)"),
+    ("Buffer", "allocUnsafe", "n", "Buffer.allocUnsafe(n)"),
+    ("Buffer", "allocUnsafeSlow", "n", "Buffer.allocUnsafe(n)"),
+    ("Buffer", "concat", "x, n", "Buffer.concat(x, n)"),
+    ("Buffer", "isBuffer", "x", "Buffer.isBuffer(x)"),
+    ("Buffer", "byteLength", "x, y", "Buffer.byteLength(x, y)"),
+    ("Buffer", "compare", "x, y", "Buffer.compare(x, y)"),
+    ("Buffer", "isEncoding", "x", "Buffer.isEncoding(x)"),
+];
 const PLAIN: usize = 14;
 const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
 
@@ -378,7 +405,7 @@ pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>], reflects: bool) -> 
     let mut said = Said::default();
     files.iter().for_each(|f| f.visit_with(&mut said));
     let mut out = String::new();
-    for &(_, name, params, body) in STATICS.iter().filter(|s| s.0 == class && said.names.contains(s.1)) {
+    for &(_, name, params, body) in STATICS.iter().chain(&OF_BUFFER).filter(|s| s.0 == class && said.names.contains(s.1)) {
         let body = match name {
             "create" | "getPrototypeOf" | "defineProperty" if !reflects => continue,
             "create" => "__create(x, p)",

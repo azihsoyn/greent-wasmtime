@@ -258,7 +258,8 @@ pub(super) fn methods(class: &str, on_prototype: bool) -> &'static [&'static str
         ],
         ("Array", false) => &["from", "isArray", "of"],
         ("ArrayBuffer", false) => &["isView"],
-        ("Symbol", true) => &["toString", "valueOf"],
+        ("Symbol" | "Boolean", true) => &["toString", "valueOf"],
+        ("Number", true) => &["toExponential", "toFixed", "toLocaleString", "toPrecision", "toString", "valueOf"],
         ("RegExp", true) => &["exec", "test", "toString"],
         ("Number", false) => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
         ("String", false) => &["fromCharCode", "fromCodePoint", "raw"],
@@ -381,6 +382,15 @@ pub(super) fn asks_iterators(body: &[ast::ModuleItem]) -> bool {
     let mut asks = Asks(false);
     body.iter().for_each(|i| i.visit_with(&mut asks));
     asks.0
+}
+
+/// Whether `e` can be written twice.
+fn repeats(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Array(a) => a.elems.is_empty(),
+        ast::Expr::Lit(ast::Lit::Str(_)) => true,
+        e => super::untyped::plain(e),
+    }
 }
 
 /// `own`, which is `x[Symbol.iterator]`, or the one of an array or string.
@@ -632,6 +642,18 @@ impl VisitMut for Looked<'_> {
             *e = ident("globalThis", e.span());
             return;
         }
+        // `x[Symbol.iterator]()`
+        if let ast::Expr::Call(c) = e {
+            if let (ast::Callee::Expr(f), []) = (&mut c.callee, &c.args[..]) {
+                if let ast::Expr::Member(m) = &mut **f {
+                    if iterator_of(m).is_some_and(repeats) {
+                        m.obj.visit_mut_with(self);
+                        *e = super::this::call("__iterateOnce", vec![(*m.obj).clone()], c.span);
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(args) = made_function(e).filter(|_| !self.own.contains("Function")) {
             let args = args.iter().map(|a| (*a.expr).clone()).collect();
             *e = super::this::call("__noFunction", args, e.span());
@@ -712,13 +734,21 @@ impl VisitMut for Looked<'_> {
             }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => settle(&mut u.arg, &there),
             // `x[Symbol.iterator]`, which arrays and strings have too.
-            ast::Expr::Member(m) if iterator_of(m).is_some_and(super::untyped::plain) => {
+            ast::Expr::OptChain(ast::OptChainExpr { base, .. }) if matches!(&**base, ast::OptChainBase::Member(m) if iterator_of(m).is_some_and(super::untyped::plain)) => {
+                let ast::OptChainBase::Member(m) = &**base else { unreachable!("just checked") };
+                let none = ast::BinExpr { span, op: ast::BinaryOp::EqEq, left: m.obj.clone(), right: Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span }))) };
+                let own = iterator((*m.obj).clone(), ast::Expr::Member(m.clone()), span);
+                let c = ast::CondExpr { span, test: Box::new(ast::Expr::Bin(none)), cons: Box::new(ident("undefined", span)), alt: Box::new(own) };
+                *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Cond(c)) });
+                return;
+            }
+            ast::Expr::Member(m) if iterator_of(m).is_some_and(repeats) => {
                 let x = (*m.obj).clone();
                 *e = iterator(x, std::mem::replace(e, ident("undefined", span)), span);
                 return;
             }
             // `Symbol.iterator in x` and `Symbol.iterator in Object(x)`
-            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && is_iterator(&b.left) && super::untyped::plain(self.made_object(&b.right).unwrap_or(&b.right)) => {
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && is_iterator(&b.left) && repeats(self.made_object(&b.right).unwrap_or(&b.right)) => {
                 let made = self.made_object(&b.right).cloned();
                 let any = made.is_some();
                 let x = made.unwrap_or_else(|| (*b.right).clone());

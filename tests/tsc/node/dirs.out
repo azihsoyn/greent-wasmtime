@@ -1,0 +1,16 @@
+[ 'a.txt', 'in' ] [ 'a.txt', 'in' ]
+[ 'a.txt', 'in', 'in/b.txt', 'in/deep', 'in/deep/c.txt' ]
+a.txt false true false top
+in true false false top
+[
+  'top/a.txt',
+  'top/in',
+  'top/in/b.txt',
+  'top/in/deep',
+  'top/in/deep/c.txt'
+]
+[ 'in' ] [ 'b.txt', 'deep' ]
+EEXIST
+one
+null [ 'a.txt', 'copy.txt', 'in' ]
+null 4 true

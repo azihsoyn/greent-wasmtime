@@ -1725,6 +1725,11 @@ impl Infer {
                 self.scopes.pop();
                 set
             }
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == super::method_objects::BOUND)) => {
+                let v = self.eval(&c.args[0].expr);
+                self.escape(&v);
+                just(ANY)
+            }
             ast::Expr::Call(c) => {
                 let v = self.call(&c.callee, &c.args);
                 if let Some(at) = texts_at(c).filter(|_| v.bits & ANY != 0) {
@@ -2471,7 +2476,7 @@ impl Visit for Collect<'_> {
                     k.constructor = Some(f.span.lo.0);
                     if let Some(b) = &f.body {
                         b.visit_with(&mut stored);
-                        let mut first = First { set: std::mem::take(&mut k.set), clean: true };
+                        let mut first = First { set: std::mem::take(&mut k.set), clean: true, ended: false };
                         b.stmts.iter().for_each(|s| first.stmt(s));
                         (k.set, k.clean) = (first.set, first.clean);
                     }
@@ -2539,6 +2544,8 @@ impl Visit for Collect<'_> {
 struct First {
     set: HashSet<String>,
     clean: bool,
+    /// Whether the constructor may be over.
+    ended: bool,
 }
 
 impl First {
@@ -2548,7 +2555,10 @@ impl First {
         }
         match s {
             ast::Stmt::Expr(e) => self.expr(&e.expr),
-            s => self.check(s),
+            s => {
+                self.check(s);
+                self.ended |= super::makers::ends(s);
+            }
         }
     }
 
@@ -2558,6 +2568,7 @@ impl First {
                 self.expr(&a.right);
                 match &a.left {
                     ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if self.clean => match (&*m.obj, &m.prop) {
+                        (ast::Expr::This(_), ast::MemberProp::Ident(_)) if self.ended => {}
                         (ast::Expr::This(_), ast::MemberProp::Ident(p)) => drop(self.set.insert(p.sym.to_string())),
                         _ => self.check(m),
                     },

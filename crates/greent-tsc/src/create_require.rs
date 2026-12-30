@@ -13,29 +13,45 @@ fn of_module(i: &ast::ImportDecl) -> bool {
     matches!(i.src.value.as_str(), Some("module" | "node:module"))
 }
 
-struct Calls {
+struct Calls<'t> {
+    /// The file of the module of this name, if there is one.
+    file: &'t dyn Fn(&str) -> Option<String>,
     makers: HashSet<String>,
     requires: HashSet<String>,
     imports: Vec<ast::ModuleItem>,
     names: Vec<String>,
 }
 
-impl Calls {
+impl Calls<'_> {
     /// `createRequire(import.meta.url)`
     fn makes(&self, e: &ast::Expr) -> bool {
         matches!(strip(e), ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) if f.as_ident().is_some_and(|i| self.makers.contains(&*i.sym)))
     }
 }
 
-impl VisitMut for Calls {
+impl VisitMut for Calls<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Call(c) = &*e else { return };
         let ast::Callee::Expr(f) = &c.callee else { return };
-        let (true, [a]) = (strip(f).as_ident().is_some_and(|i| self.requires.contains(&*i.sym)) || self.makes(f), &c.args[..]) else { return };
+        let requires = |f: &ast::Expr| strip(f).as_ident().is_some_and(|i| self.requires.contains(&*i.sym)) || self.makes(f);
+        // `require.resolve("name")`
+        let resolve = matches!(strip(f), ast::Expr::Member(m) if requires(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "resolve"));
+        let [a] = &c.args[..] else { return };
         let ast::Expr::Lit(ast::Lit::Str(s)) = strip(&a.expr) else { return };
+        if !resolve && !requires(f) {
+            return;
+        }
         let span: Span = c.span;
         let of = s.value.to_string_lossy().into_owned();
+        let Some(file) = (self.file)(&of) else {
+            *e = super::this::call("__noModule", vec![super::records::text(&of, span)], span);
+            return;
+        };
+        if resolve {
+            *e = super::records::text(&file, span);
+            return;
+        }
         let at = self.names.iter().position(|n| *n == of).unwrap_or_else(|| {
             let local = ast::Ident::new_no_ctxt(format!("%required{}", self.names.len()).into(), span);
             let specifiers = vec![ast::ImportSpecifier::Default(ast::ImportDefaultSpecifier { span, local })];
@@ -48,7 +64,7 @@ impl VisitMut for Calls {
     }
 }
 
-pub(super) fn rewrite(m: &mut ast::Module) {
+pub(super) fn rewrite(m: &mut ast::Module, file: &dyn Fn(&str) -> Option<String>) {
     let mut makers = HashSet::new();
     for i in &m.body {
         let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i else { continue };
@@ -64,7 +80,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
     if makers.is_empty() {
         return;
     }
-    let mut calls = Calls { makers, requires: HashSet::new(), imports: Vec::new(), names: Vec::new() };
+    let mut calls = Calls { file, makers, requires: HashSet::new(), imports: Vec::new(), names: Vec::new() };
     for i in &mut m.body {
         let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
         v.decls.retain(|d| {

@@ -1271,7 +1271,9 @@ impl<'a> Compiler<'a> {
     /// The type of `e`, which is compiled again later.
     pub(super) fn type_aside(&mut self, func: &mut Func, e: &ast::Expr) -> R<Ty> {
         let s = self.snapshot();
+        self.probing += 1;
         let r = self.aside(func, e);
+        self.probing -= 1;
         self.restore(s);
         Ok(r?.0)
     }
@@ -1717,6 +1719,22 @@ impl<'a> Compiler<'a> {
         iterator || is("RegExp", "pattern") || is("__Awaited", "waits") || is("Promise", "waits")
     }
 
+    /// Whether a class of the language that `c` is or extends has the field
+    /// `name` for its own use: `Object.keys(new Date())` is empty.
+    fn kept_inside(&self, c: usize, name: &str) -> bool {
+        const CLASSES: [&str; 12] = ["Date", "ArrayBuffer", "SharedArrayBuffer", "DataView", "TextEncoder", "TextDecoder", "EventTarget", "AbortSignal", "AbortController", "AggregateError", "WeakRef", "__Symbol"];
+        let mut at = Some(c);
+        while let Some(c) = at {
+            let k = &self.classes[c];
+            let of = k.generic.as_ref().map_or(&*k.name, |g| &*g.0);
+            if k.object.is_none() && (CLASSES.contains(&of) || of.starts_with("__Intl_")) && (self.at)(k.decl.span).starts_with("library.ts:") {
+                return k.fields.iter().any(|f| f.0 == name);
+            }
+            at = k.parent;
+        }
+        false
+    }
+
     /// Whether field `name` of class `c` is one that an error has and does not
     /// list. A class that stores a `name` itself has it listed. So are the
     /// marked ones.
@@ -1728,7 +1746,7 @@ impl<'a> Compiler<'a> {
         if name == "__stack" || name == super::grown::MORE || self.version(c, name).is_some_and(|(base, first)| base == super::objects::CALL || !first) || name == super::objects::CALL {
             return true;
         }
-        if self.marked(c, name) || self.inner(c, name) {
+        if self.marked(c, name) || self.inner(c, name) || self.kept_inside(c, name) {
             return true;
         }
         if !matches!(name, "name" | "message" | "cause") {

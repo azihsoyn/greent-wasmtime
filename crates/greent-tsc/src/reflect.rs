@@ -60,7 +60,7 @@ impl Visit for Uses {
         n.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-        self.any |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__asPrototype"));
+        self.any |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__asPrototype") || f.is_ident_ref_to("__prototype"));
         match on_object(c) {
             Some("create") => {
                 let first = c.args.first().map(|a| super::strip(&a.expr));

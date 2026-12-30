@@ -223,6 +223,22 @@ impl VisitMut for Names<'_> {
     }
 }
 
+/// Whether `x` is one of what the methods of `class` work on. `None` if `x`
+/// cannot be asked twice.
+pub(super) fn branded(class: &str, x: &ast::Expr) -> Option<ast::Expr> {
+    if !matches!(strip(x), ast::Expr::Ident(_) | ast::Expr::This(_)) {
+        return None;
+    }
+    let span = x.span();
+    Some(match class {
+        "String" | "Number" | "Boolean" | "Symbol" => super::this::call("__isPrimitive", vec![x.clone(), super::records::text(&class.to_lowercase(), span)], span),
+        _ => {
+            let right = Box::new(super::records::ident(class, span));
+            ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: Box::new(x.clone()), right })
+        }
+    })
+}
+
 /// The text of those functions.
 fn functions(methods: &BTreeSet<(String, String)>) -> String {
     let mut out = String::new();
@@ -233,6 +249,8 @@ fn functions(methods: &BTreeSet<(String, String)>) -> String {
             ("Object", _) => ("a", format!("Object.prototype.{n}.call(this, a)")),
             // `untyped.rs` knows which of these take any object with a length.
             ("Array", _) => ("...a", format!("Array.prototype.{n}.apply(this, a)")),
+            ("String" | "Number" | "Boolean" | "Symbol", "valueOf" | "toString") => ("...a", format!("__branded(this, __isPrimitive(this, \"{}\"), \"{class}\", \"{n}\").{n}(...a)", class.to_lowercase())),
+            ("Map" | "Set" | "WeakMap" | "WeakSet" | "Date", _) => ("...a", format!("__branded(this, this instanceof {class}, \"{class}\", \"{n}\").{n}(...a)")),
             _ => ("...a", format!("this.{n}(...a)")),
         };
         let _ = writeln!(out, "function {}({params}) {{ return {body}; }}", function(class, n));
@@ -400,6 +418,26 @@ impl VisitMut for OfAll {
     }
 }
 
+/// Those whose prototypes are only told apart (`__Prototype` in
+/// `reflect.ts`).
+const OTHERS: [&str; 25] = [
+    "Buffer", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigInt64Array", "BigUint64Array",
+    "ArrayBuffer", "SharedArrayBuffer", "DataView", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "WeakRef", "Iterator",
+];
+
+struct Named<'n>(&'n HashSet<String>);
+
+impl VisitMut for Named<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let Some(c) = prototype(e).filter(|c| OTHERS.contains(c) && !self.0.contains(*c)) {
+            let (name, span) = (c.to_string(), e.span());
+            *e = super::this::call("__prototype", vec![super::records::ident(&name, span)], span);
+            return;
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
 /// Puts such objects in all files, and gives the methods that have functions.
 /// `old` is the name that a file has for a name, and `parse` reads a text.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], old: &dyn Fn(&str) -> String, parse: &mut dyn FnMut(&str, String) -> Vec<ast::Stmt>) -> BTreeSet<(String, String)> {
@@ -420,6 +458,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], old: &dyn Fn(&str) -> String
         files[0].splice(0..0, stmts);
     }
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut OfAll));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Named(&declared)));
     let methods = join(files, old);
     if !methods.is_empty() {
         let stmts = parse("methods.js", functions(&methods));
@@ -478,10 +517,13 @@ fn of_classes(files: &mut [Vec<ast::Stmt>]) -> Vec<(usize, usize, String)> {
                 left.push(p.sym.to_string());
                 stands(&p.sym)
             }
-            Some(ast::Expr::Ident(p)) => format!("{}.prototype", p.sym),
+            Some(ast::Expr::Ident(p)) if super::undeclared::of_node(&p.sym) => format!("{}.prototype", p.sym),
+            // One of a module of Node.
+            Some(ast::Expr::Ident(_)) => "Object.prototype".into(),
             Some(_) => continue,
         };
         let mut members: Vec<(String, [Option<String>; 3])> = Vec::new();
+        let mut enumerable = HashSet::new();
         for m in &c.class.body {
             let ast::ClassMember::Method(m) = m else { continue };
             let Some(key) = super::objects::prop_name(&m.key).filter(|_| !m.is_static) else { continue };
@@ -496,13 +538,17 @@ fn of_classes(files: &mut [Vec<ast::Stmt>]) -> Vec<(usize, usize, String)> {
                 members.push((key.clone(), [None, None, None]));
                 members.len() - 1
             });
+            if m.is_override {
+                enumerable.insert(members[at].0.clone());
+            }
             members[at].1[i] = Some(text);
         }
         let members: Vec<String> = members
             .into_iter()
             .map(|(key, parts)| {
                 let [value, get, set] = parts.map(|p| p.unwrap_or("undefined".into()));
-                format!("[{}, {value}, {get}, {set}]", quoted(&key))
+                let shown = if enumerable.contains(&key) { ", true" } else { "" };
+                format!("[{}, {value}, {get}, {set}{shown}]", quoted(&key))
             })
             .collect();
         let text = format!("const {} = __asPrototype({name}, {under}, [{}]);\n", stands(&name), members.join(", "));

@@ -1460,6 +1460,7 @@ function __valueToNumber(x: unknown): number {
   //%n if (x instanceof __BigInt) throw new TypeError("Cannot convert a BigInt value to a number");
   //% const p = __primitive(x, "number"); if (__kind(x) === 7 && p !== x) return __valueToNumber(p);
   if (__typeName(x) === "Date") return __valueToNumber(__valueAt(x, 0));
+  if (__typeName(x) === "__Symbol") throw new TypeError("Cannot convert a Symbol value to a number");
   return __toNumber(__text(x));
 }
 
@@ -1468,7 +1469,11 @@ function __plus(a: unknown, b: unknown): unknown {
   if (typeof a === "string" && typeof b === "string") return a + b;
   //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __plus(p, q);
   //%n if (a instanceof __BigInt || b instanceof __BigInt) return typeof a === "string" || typeof b === "string" || __joins(a) || __joins(b) ? __text(a) + __text(b) : __bigBinary(a, b, 0);
-  if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) return __text(a) + __text(b);
+  if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) {
+    const mark = "__Symbol", s = __typeName(a) === mark ? a : __typeName(b) === mark ? b : null;
+    if (s !== null && typeof a !== "string" && typeof b !== "string" && (__kind(a) < 5 || __kind(b) < 5)) return __valueToNumber(s);
+    return __text(a) + __text(b);
+  }
   return __valueToNumber(a) + __valueToNumber(b);
 }
 
@@ -1490,6 +1495,7 @@ function __compared(a: unknown, b: unknown, op: number): boolean {
 function __looseEqual(a: unknown, b: unknown): boolean {
   const k = __kind(a), l = __kind(b);
   if (k < 2 || l < 2) return k < 2 && l < 2;
+  if (k === 7 && __typeName(a) === "__Symbol" || l === 7 && __typeName(b) === "__Symbol") return a === b;
   //%n if (a instanceof __BigInt) return __bigAgainst(a, b) === 0;
   //%n if (b instanceof __BigInt) return __bigAgainst(b, a) === 0;
   if (k === l || (k >= 5 && l >= 5)) return a === b;
@@ -1687,7 +1693,14 @@ function __takeThis(): any {
 }
 function __giveThis(f: unknown, t: unknown): void {
   //%p if (__isFnProxy(f)) { __this = t; return; }
-  if ((__fnKind(f) & 262144) !== 0) __this = t;
+  if (__kind(f) === 5 && (__fnKind(f) & 262144) !== 0) __this = t;
+}
+// Method `name`, which reads `this[key]`, is called with a `this` of no such class.
+// A proxy stands for its target there.
+function __otherThis(t: unknown, name: string, key: string): unknown {
+  //%p if (t instanceof __Proxy) return t.__t;
+  if (t === undefined || t === null) throw new TypeError("Cannot read properties of " + t + " (reading '" + key + "')");
+  throw new TypeError("calling the method `" + name + "` with another `this` is not supported yet");
 }
 function __callThis(f: unknown, t: unknown, a: unknown[]): any {
   __giveThis(f, t);
@@ -2768,6 +2781,12 @@ function __subnormal(z: number, n: number): number {
 // `__kind(x)` is 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
 // 5 a function, 6 an array or a tuple, 7 another object.
 
+// `String(x)`, which also takes symbols.
+function __textOfAny(x: unknown): string {
+  if (__typeName(x) !== "__Symbol") return __text(x);
+  const text = __valueAt(x, 1);
+  return "Symbol(" + (text === undefined ? "" : __text(text)) + ")";
+}
 function __text(x: unknown): string {
   if (typeof x === "string") return x;
   if (typeof x === "number") return "" + x;
@@ -2777,7 +2796,7 @@ function __text(x: unknown): string {
   //%n if (x instanceof __BigInt) return __bigText(x, 10);
   //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
   //%q if (kind === 5) { const own = __ownOf(x), to: any = own !== null && own.__has("toString") ? own.__get("toString") : undefined; if (typeof to === "function") return __text(to()); }
-  if (kind === 5) return "function " + __functionName(x) + "() { [native code] }";
+  if (kind === 5) return __sourceOf(x);
   if (kind === 6) {
     let s = "";
     const n = __size(x);
@@ -2790,7 +2809,9 @@ function __text(x: unknown): string {
   }
   //% const p = __primitive(x, "string"); if (__kind(x) === 7 && p !== x) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
-  const own = __ownText(x), name = __typeName(x);
+  const name = __typeName(x);
+  if (name === "__Symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+  const own = __ownText(x);
   return typeof own === "string" ? own : own !== null ? __text(own) : __collection(x) !== "" ? "[object " + __collection(x) + "]" : name === "Generator" || name === "AsyncGenerator" || name === "Promise" || name === "WeakMap" || name === "WeakSet" ? "[object " + name + "]" : "[object Object]";
 }
 
@@ -2884,7 +2905,7 @@ class __Inspector {
     //%y if (kind >= 5) { const of = __targets.get(x as object); if (of !== undefined) return "Proxy(" + this.value(of, level) + ")"; }
     if (kind === 0) return "null";
     if (kind === 1) return "undefined";
-    if (kind === 7 && __typeName(x) === "__Symbol") return __text(x);
+    if (kind === 7 && __typeName(x) === "__Symbol") return __textOfAny(x);
     //%n if (x instanceof __BigInt) return __bigText(x, 10) + "n";
     const extended = kind === 5 && __classNumber(x) >= 0 ? __classMember(__classNumber(x), "%extends") : "%";
     if (extended !== "%") {
@@ -2899,6 +2920,8 @@ class __Inspector {
       //%q if (own !== null && own.__keys().length > 0) return shown + " " + this.value(own, level);
       return shown;
     }
+    //%F if (x instanceof AbortController) return "AbortController { signal: " + this.value(x.signal, level + 1) + " }";
+    //%F if (x instanceof AbortSignal) return "AbortSignal { aborted: " + x.aborted + " }";
     if (this.seen.includes(x)) {
       let i = this.circular.indexOf(x);
       if (i < 0) i = this.circular.push(x) - 1;
@@ -2979,8 +3002,17 @@ class __Inspector {
     }
     //%k if (kind === 7) { const own = __ownInspect(x, level); if (own !== null) return own; }
     if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
+    if (name === "__ArrayValues") return "Object [Array Iterator] {}";
+    if (name === "__Letters") return "Object [String Iterator] {}";
     if (name === "Generator") return "Object [Generator] {}";
     if (name === "AsyncGenerator") return "Object [AsyncGenerator] {}";
+    if (name === "DataView") {
+      if (level > this.most) return "[DataView]";
+      this.indent += 2;
+      out.push("[byteLength]: " + __text(__fieldOf(x, "byteLength")), "[byteOffset]: " + __text(__fieldOf(x, "byteOffset")), "[buffer]: " + this.value(__fieldOf(x, "buffer"), level + 1));
+      this.indent -= 2;
+      return this.joined(out, 3, name, "{", "}", level);
+    }
     if (name === "Promise") {
       const state = __valueAt(x, 0);
       if (state === 0) return "Promise { <pending> }";
@@ -3208,7 +3240,7 @@ function __numberOf(x: unknown): number {
   if (typeof x === "string") return __toNumber(x);
   if (typeof x === "boolean") return x ? 1 : 0;
   const kind = __kind(x);
-  return kind === 0 ? 0 : kind === 1 ? NaN : __toNumber(__text(x));
+  return kind === 0 ? 0 : kind === 1 ? NaN : __typeName(x) === "__Symbol" ? __valueToNumber(x) : __toNumber(__text(x));
 }
 
 // `%j`. `modules.rs` adds the rest if the program has one.
@@ -3845,9 +3877,11 @@ function __pairs(x: unknown): [string, unknown][] {
   return first;
 }
 
-// `Function.prototype.toString.call(x)`. The text of a function is not known.
+// `Function.prototype.toString.call(x)`.
 function __sourceOf(x: unknown): string {
   if (__kind(x) !== 5) throw new TypeError("Function.prototype.toString requires that 'this' be a Function");
+  const n = __classNumber(x), text: any = n < 0 ? __fnSource(x) : __classMember(n, "%source");
+  if (typeof text === "string" && text !== "") return text;
   return "function " + __functionName(x) + "() { [native code] }";
 }
 // `for (k in x)`
@@ -4018,6 +4052,15 @@ function __wrapped(v: unknown): any {
   //%W if (true) return new __Wrapped(v);
   return v;
 }
+function __isPrimitive(x: unknown, kind: string): boolean { return typeof x === kind || __isWrapped(x, kind); }
+// `C.prototype.name.call(x)`, where `is` says whether `x` is a `C`.
+function __branded(x: any, is: boolean, of: string, name: string): any {
+  if (is) return x;
+  if (of === "Date") throw new TypeError("this is not a Date object.");
+  if (of === "String" || of === "Number" || of === "Boolean") throw new TypeError(of + ".prototype." + name + " requires that 'this' be a " + of);
+  if (of === "Symbol") throw new TypeError(__text(x) + " is not a symbol");
+  throw new TypeError("Method " + of + ".prototype." + name + " called on incompatible receiver " + (typeof x === "string" ? x : typeof x === "object" && x !== null && !Array.isArray(x) ? __tag(x) : __text(x)));
+}
 function __isWrapped(x: unknown, kind: string): boolean {
   //%W if (x instanceof __Wrapped) return typeof x.__v === kind;
   return false;
@@ -4039,9 +4082,13 @@ function __objectProto(): any {
 }
 // `x[Symbol.iterator]` for an array or a string.
 function __listIterator(x: unknown): unknown {
-  if (typeof x === "string") return () => __array_values<string>([...x]);
+  if (typeof x === "string") return () => __str_values(x);
   if (__kind(x) === 6) return () => __array_values<unknown>(__itemsOf(x));
   return undefined;
+}
+function __iterateOnce(x: any): any {
+  const own = __listIterator(x);
+  return typeof own === "function" ? own() : x[Symbol.iterator]();
 }
 // The iterator that an `any` that is no array gives.
 function __iteratorOf(x: any): any {
@@ -4690,7 +4737,8 @@ function __property(x: unknown, key: string): unknown {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
-  //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + __functionName(x.__of) + "` is not supported yet");
+  //%p if (x instanceof __Prototype && !x.__plain && key === "isPrototypeOf" && typeof x.__of !== "string") { const f: any = x.__of; return (v: any) => typeof v === "object" && v !== null && __isInstance(v, f); }
+  //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + (key.startsWith("@") && key.endsWith("terator") ? "Symbol(Symbol." + key.slice(1) + ")" : key) + "')");
   if (key === "length") {
@@ -4707,7 +4755,7 @@ function __property(x: unknown, key: string): unknown {
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);
   if (name !== "__Record") {
-    if (key === "length" || __isIndex(key)) {
+    if ((key === "length" || __isIndex(key)) && name !== "ArrayBuffer") {
       // A match, or a typed array.
       const items = name === "RegExpMatchArray" || name === "RegExpIndicesArray" ? __fieldOf(x, "items") : __ownItems(x);
       if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
@@ -6640,11 +6688,13 @@ class __Pattern {
   // A character that is in every match, or -1.
   must: number = -1;
   deep: number = 0;
+  shown: string;
   ignoreCase: boolean;
   multiline: boolean;
   dotAll: boolean;
   unicode: boolean;
   //%i places: boolean;
+  //%D sets: boolean;
   at: number = 0;
   back: boolean = false;
   total: number = 1;
@@ -6659,12 +6709,14 @@ class __Pattern {
 
   constructor(source: string, flags: string) {
     this.source = source;
+    this.shown = flags;
     //%4 this.flags = flags;
     this.ignoreCase = flags.includes("i");
     this.multiline = flags.includes("m");
     this.dotAll = flags.includes("s");
     this.unicode = flags.includes("u") || flags.includes("v");
     //%i this.places = flags.includes("d");
+    //%D this.sets = flags.includes("v");
     this.count();
     const out = this.either();
     if (this.at < source.length) this.fail(source.charAt(this.at) === ")" ? "Unmatched ')'" : "Unexpected character");
@@ -6685,7 +6737,7 @@ class __Pattern {
     if (this.starts(0, first, 0)) this.first = first;
   }
   fail(why: string): void {
-    throw new SyntaxError("Invalid regular expression: /" + this.source + "/" + (this.unicode ? "u" : "") + ": " + why);
+    throw new SyntaxError("Invalid regular expression: /" + this.source + "/" + this.shown + ": " + why);
   }
   // The number of groups, and their names.
   count(): void {
@@ -6826,6 +6878,7 @@ class __Pattern {
     if (c === 36) return [11];
     if (c === 40) return this.group();
     if (c === 46) return this.set(this.dotAll ? [0, 0x10ffff] : [0, 9, 11, 12, 14, 0x2027, 0x202a, 0x10ffff]);
+    //%D if (c === 91 && this.sets) return this.set(this.sets_());
     if (c === 91) return this.set(this.brackets());
     if (c === 92) return this.escape();
     if (c === 42 || c === 43 || c === 63) this.fail("Nothing to repeat");
@@ -6898,6 +6951,7 @@ class __Pattern {
       this.at = end + 1;
       return [this.back ? 15 : 14, this.nameOf[i]];
     }
+    //%D if (c === "p" && this.sets) { const p = this.strings(); if (p.length > 0) return p; }
     const kind = this.kind();
     if (kind.length > 0) return this.set(kind);
     return this.char(this.escaped());
@@ -6914,12 +6968,23 @@ class __Pattern {
     this.at++;
     return c === "D" || c === "W" || c === "S" ? __inverted(out) : out;
   }
+  //%D // The pattern of a property of strings, or nothing.
+  //%D strings(): number[] {
+    //%D const end = this.source.indexOf("}", this.at), table = end < 0 ? "" : __propertyTable(this.source.slice(this.at + 2, end));
+    //%D if (!table.startsWith("(")) return [];
+    //%D const source = this.source;
+    //%D this.source = table; this.at = 0;
+    //%D const out = this.term();
+    //%D this.source = source; this.at = end + 1;
+    //%D return out;
+  //%D }
   // The ranges of `\p{...}`.
   property(): number[] {
     const not = this.source.charAt(this.at++) === "P", end = this.source.indexOf("}", this.at);
     if (this.peek() !== "{" || end < 0) this.fail("Invalid property name");
     const name = this.source.slice(this.at + 1, end), table = __propertyTable(name);
     if (table === "?" || name === "") this.fail("Invalid property name");
+    //%D if (table.startsWith("(")) this.fail("Invalid property name");
     if (table === "") this.fail("the property " + name + " is only known if a string or a regular expression of the program contains \\p{" + name + "}");
     this.at = end + 1;
     let out: number[] = [], at = 0, n = 0;
@@ -7010,6 +7075,59 @@ class __Pattern {
     let ranges = this.ignoreCase ? __withCases(out) : __ranges(out);
     return not ? __inverted(ranges) : ranges;
   }
+  //%D // `[...]` with the flag `v`: sets in sets, `--` and `&&`.
+  //%D sets_(): number[] {
+    //%D const not = this.eat("^");
+    //%D let all: number[] = [], op = "", first = true;
+    //%D while (!this.eat("]")) {
+      //%D if (this.at >= this.source.length) this.fail("Unterminated character class");
+      //%D const next = this.eat("--") ? "-" : this.eat("&&") ? "&" : "";
+      //%D if (!first && (op === "" ? next !== "" && op !== next && this.many : next !== op)) this.fail("Invalid set operation in character class");
+      //%D if (first && next !== "") this.fail("Invalid set operation in character class");
+      //%D const one = this.operand(next === "");
+      //%D if (first) { all = one; this.many = false; }
+      //%D else if (next === "") { all = __ranges(all.concat(one)); this.many = true; }
+      //%D else all = __inverted(__ranges(__inverted(all).concat(next === "-" ? one : __inverted(one))));
+      //%D op = next;
+      //%D first = false;
+    //%D }
+    //%D this.many = false;
+    //%D return not ? __inverted(all) : all;
+  //%D }
+  //%D many: boolean = false;
+  //%D operand(range: boolean): number[] {
+    //%D let out: number[] = [];
+    //%D if (this.eat("[")) {
+      //%D const many = this.many;
+      //%D out = this.sets_();
+      //%D this.many = many;
+      //%D return out;
+    //%D }
+    //%D if (this.eat("\\q{")) this.fail("strings in a set are not supported yet");
+    //%D let from = this.single(out);
+    //%D if (from >= 0) {
+      //%D let to = from;
+      //%D if (range && this.peek() === "-" && this.source.charAt(this.at + 1) !== "-") {
+        //%D this.at++;
+        //%D to = this.single(out);
+        //%D if (to < 0) this.fail("Invalid character class");
+        //%D if (from > to) this.fail("Range out of order in character class");
+      //%D }
+      //%D out.push(from, to);
+    //%D }
+    //%D return this.ignoreCase ? __withCases(out) : __ranges(out);
+  //%D }
+  //%D single(out: number[]): number {
+    //%D const c = this.peek();
+    //%D if (c === "\\") {
+      //%D const d = this.source.charAt(this.at + 1);
+      //%D if (d !== "" && "&-!#%,:;<=>@`~".includes(d)) { this.at += 2; return d.charCodeAt(0); }
+      //%D return this.member(out);
+    //%D }
+    //%D if ("()[]{}/-|".includes(c)) this.fail("Invalid character in character class");
+    //%D if ("&!#$%*+,.:;<=>?@^`~".includes(c) && this.source.charAt(this.at + 1) === c) this.fail("Invalid set operation in character class");
+    //%D return this.point();
+  //%D }
   // A character of `[...]`, or -1 after adding a set such as `\d` to `out`.
   member(out: number[]): number {
     if (!this.eat("\\")) return this.point();
@@ -7626,6 +7744,7 @@ class RegExp {
   get multiline(): boolean { return this.flags.includes("m"); }
   get dotAll(): boolean { return this.flags.includes("s"); }
   get unicode(): boolean { return this.flags.includes("u"); }
+  get unicodeSets(): boolean { return this.flags.includes("v"); }
   get hasIndices(): boolean { return this.flags.includes("d"); }
   toString(): string { return "/" + this.source + "/" + this.flags; }
   __find(s: string): boolean {
@@ -8037,6 +8156,25 @@ function __raw(from: Uint8Array): __I8 {
   const whole = from.direct === from.length ? from : new Uint8Array(from), out = __I8((whole.length + 7) & ~7);
   __copy(out, 0, whole.data, whole.start, whole.length);
   return out;
+}
+
+// `this.name = v` in a function that is called without `this`.
+function __noThis(name: string, v: any): any { throw new TypeError("Cannot set properties of undefined (setting '" + name + "')"); }
+
+// Ends the program where it gets to a statement that could not be compiled.
+function __unsupported(why: string): void {
+  console.error("greent-tsc cannot compile this yet: " + why);
+  __wasi_proc_exit(1);
+}
+
+// Errors of Node, which have a code.
+class __RangeCode extends RangeError {
+  code: string;
+  constructor(message: string, code: string = "ERR_OUT_OF_RANGE") { super(message); this.code = code; }
+}
+class __TypeCode extends TypeError {
+  code: string;
+  constructor(message: string, code: string = "ERR_INVALID_ARG_TYPE") { super(message); this.code = code; }
 }
 
 // Ends the program for an exception that nothing caught.

@@ -1,0 +1,1 @@
+const q = (v) => { const p = Object.getPrototypeOf(v); return p === null ? "null" : p === Object.prototype ? "O" : Object.getPrototypeOf(p) === null ? "nn" : "deep"; }; console.log(q([]), q(new Map()));

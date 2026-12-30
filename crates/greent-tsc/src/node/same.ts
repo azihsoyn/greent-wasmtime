@@ -38,6 +38,14 @@ function parts(a: unknown, b: unknown, strict: boolean, left: unknown[], right: 
     }
     return true;
   }
+  if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
+    const x = new Uint8Array(a), y = new Uint8Array(b);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  }
+  if (a instanceof DataView && b instanceof DataView) {
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength), y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  }
   const x = __entriesOf(a), y = __entriesOf(b);
   if (x.length !== y.length) return false;
   for (const [k, v] of x) {

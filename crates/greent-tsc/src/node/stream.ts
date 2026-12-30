@@ -108,7 +108,42 @@ export type ReadableOptions = Common & {
   destroy?(this: Readable, error: Error | null, callback: (error?: Error | null) => void): void;
 };
 
-export class Readable extends EventEmitter {
+// What streams were before there was a `Readable`: `util.inherits(X, Stream)`
+// gives a class that emits "data" itself.
+export class Stream extends EventEmitter {
+  pipe<T>(to: T, options?: { end?: boolean }): T {
+    passes(this, to, options?.end ?? true);
+    return to;
+  }
+}
+
+function passes(source: any, dest: any, ends: boolean): void {
+  let ended = false;
+  const data = (chunk: any) => { if (dest.writable && dest.write(chunk) === false && typeof source.pause === "function") source.pause(); };
+  const drain = () => { if (source.readable && typeof source.resume === "function") source.resume(); };
+  const end = () => { if (!ended) { ended = true; dest.end(); } };
+  const close = () => { if (!ended) { ended = true; if (typeof dest.destroy === "function") dest.destroy(); } };
+  const failed = (of: any) => (error: any) => { clean(); if (of.listenerCount("error") === 0) of.emit("error", error); };
+  const onSource = failed(source), onDest = failed(dest);
+  const clean = () => {
+    for (const [name, f] of [["data", data], ["end", end], ["close", close], ["error", onSource], ["end", clean], ["close", clean]] as [string, any][]) source.off(name, f);
+    for (const [name, f] of [["drain", drain], ["error", onDest], ["close", clean]] as [string, any][]) dest.off(name, f);
+  };
+  source.on("data", data);
+  dest.on("drain", drain);
+  if (ends) {
+    source.on("end", end);
+    source.on("close", close);
+  }
+  source.prependListener("error", onSource);
+  dest.prependListener("error", onDest);
+  source.on("end", clean);
+  source.on("close", clean);
+  dest.on("close", clean);
+  dest.emit("pipe", source);
+}
+
+export class Readable extends Stream {
   _r: ReadState | null = null;
   _w: WriteState | null = null;
   destroyed: boolean = false;
@@ -945,6 +980,10 @@ class Pipe {
   start(): void {
     const { from, to } = this;
     if (!(to instanceof Writable)) {
+      if (to instanceof Stream || (typeof to.on === "function" && to.fd === undefined)) {
+        passes(from, to, this.#ends);
+        return;
+      }
       // `process.stdout`, which is written at once.
       this.#listen(from, "data", (part) => { to.write(part); });
       return;
@@ -1078,4 +1117,4 @@ export const promises = {
   }),
 };
 
-export { Readable as Stream };
+export default Stream;

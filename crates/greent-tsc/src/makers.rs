@@ -22,6 +22,34 @@ fn back(span: Span) -> ast::MemberExpr {
     ast::MemberExpr { span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span })), prop: ast::MemberProp::PrivateName(ast::PrivateName { span, name: BACK.into() }) }
 }
 
+/// Whether `e` keeps the object that a constructor gives.
+fn keeps(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Assign(ast::AssignExpr { left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) if matches!(&m.prop, ast::MemberProp::PrivateName(p) if &*p.name == BACK))
+}
+
+/// Whether a statement can end a constructor. One that then gives another
+/// object does not count: nobody sees this one.
+pub(super) fn ends(s: &ast::Stmt) -> bool {
+    #[derive(Default)]
+    struct Ends(bool);
+    impl Visit for Ends {
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+            if !matches!(&b.stmts[..], [ast::Stmt::Expr(e), ast::Stmt::Return(_)] if keeps(&e.expr)) {
+                b.visit_children_with(self);
+            }
+        }
+        fn visit_return_stmt(&mut self, _: &ast::ReturnStmt) {
+            self.0 = true;
+        }
+    }
+    let mut ends = Ends::default();
+    s.visit_with(&mut ends);
+    ends.0
+}
+
 /// Whether `return e` gives the instance itself.
 fn itself(e: &ast::Expr) -> bool {
     match super::strip(e) {

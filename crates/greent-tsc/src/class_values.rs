@@ -17,8 +17,8 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 41] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView", "Symbol", "Proxy",
-    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "Function"];
+const KNOWN: [&str; 50] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView", "Symbol", "Proxy",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "Function", "Buffer", "WeakRef", "FinalizationRegistry", "BigInt", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer", "AggregateError", "Iterator"];
 
 /// The static members of each class of `files`, and what it extends.
 struct Statics {
@@ -738,6 +738,7 @@ impl VisitMut for Values {
         match &m.prop {
             // It can be one of those with computed names.
             ast::MemberProp::Ident(p) if !super::function_props::OF_ALL.contains(&&*p.sym) && self.class(&m.obj).and_then(|c| self.open.get(&c)).is_some_and(|s| !s.contains(&*p.sym)) => m.obj.visit_mut_with(self),
+            ast::MemberProp::Ident(p) if &*p.sym == "toString" && self.class(&m.obj).is_some_and(|c| self.open.get(&c).is_none_or(|s| !s.contains("toString"))) => m.obj.visit_mut_with(self),
             // What a class has as a value is asked of the value.
             ast::MemberProp::Ident(p) if !matches!(&*p.sym, "name" | "length") => self.named(&mut m.obj),
             ast::MemberProp::PrivateName(_) => self.named(&mut m.obj),
@@ -852,7 +853,7 @@ impl VisitMut for Named<'_> {
 /// Replaces the classes that are used as values in `files`, whose types have
 /// been added. `shown` gives the name that a class was declared with.
 /// `reflects`: whether the program has the code of `reflect.ts`.
-pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> String, reflects: bool) -> Option<Found> {
+pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> String, reflects: bool, source: &dyn Fn(Span) -> Option<String>) -> Option<Found> {
     let mut declared = Declared::default();
     files.iter().for_each(|f| f.visit_with(&mut declared));
     let all: Vec<ast::ClassDecl> = classes(files).cloned().collect();
@@ -932,7 +933,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
             match foreign.as_deref() {
                 None => {}
                 Some("Map" | "WeakMap" | "Set" | "WeakSet" | "Symbol") => params = 1,
-                Some("Proxy") => (params, length) = (2, 2),
+                Some("Proxy" | "AggregateError") => (params, length) = (2, 2),
                 Some("Date") => (params, length) = (7, 7),
                 Some("AbortController" | "AbortSignal" | "EventTarget" | "TextEncoder") => {}
                 Some("URLSearchParams" | "TextDecoder") => params = 1,
@@ -942,7 +943,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         }
         let types = match &**name {
             "Map" | "WeakMap" if line.is_empty() => "<any, any>",
-            "Set" | "WeakSet" if line.is_empty() => "<any>",
+            "Set" | "WeakSet" | "WeakRef" | "FinalizationRegistry" if line.is_empty() => "<any>",
             _ => "",
         };
         let mut takes: Vec<String> = (0..params).map(|i| format!("a{i}?: any")).collect();
@@ -954,6 +955,9 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         let (make, test) = match &**name {
             "String" | "Number" | "Boolean" if line.is_empty() => (format!("{name}(a0)"), "false"),
             "Symbol" if line.is_empty() => ("Symbol(a0)".into(), "false"),
+            "BigInt" if line.is_empty() => ("BigInt(a0)".into(), "false"),
+            "Buffer" if line.is_empty() => ("Buffer.__new(a0, a1)".into(), ""),
+            "Iterator" if line.is_empty() => ("__noFunctionMade()".into(), "x instanceof Iterator"),
             "Proxy" if line.is_empty() => ("__proxy(a0, a1)".into(), "false"),
             "Function" if line.is_empty() => ("__noFunctionMade()".into(), "typeof x === \"function\""),
             "Object" if line.is_empty() => ("a0 === undefined || a0 === null ? __plainObject() : a0".into(), "typeof x === \"function\" || (typeof x === \"object\" && x !== null)"),
@@ -991,7 +995,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
             continue;
         }
         let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);
-        let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p))) + &prototype;
+        let parent = from.as_ref().and_then(|p| used.iter().position(|u| u == p)).map_or(String::new(), |k| format!(" case \"%parent\": return __class{k};"));
+        let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p))) + &parent + &prototype;
+        if let Some(s) = line.first().and_then(|c| source(c.class.span)) {
+            let _ = write!(keys, " case \"%source\": return {s:?};");
+        }
         let mut seen = HashSet::new();
         let mut fields = String::new();
         // The fields that a class may have of its own as the program runs.
@@ -1061,7 +1069,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         None => String::new(),
     };
     let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Symbol", "typeof x === \"symbol\"") + &known("Array", "Array.isArray(x)");
-    let mut last: String = KNOWN[6..].iter().filter(|k| !matches!(**k, "Symbol" | "Proxy")).map(|k| known(k, &format!("x instanceof {k}"))).collect();
+    let mut last: String = KNOWN[6..].iter().filter(|k| !matches!(**k, "Symbol" | "Proxy")).map(|k| match *k {
+        // A `Buffer` is one, too.
+        "Uint8Array" => known(k, "x instanceof Uint8Array && __typeName(x) !== \"Buffer\""),
+        k => known(k, &format!("x instanceof {k}")),
+    }).collect();
     // One of the language that the program does not name is not `Error`.
     let others = "[\"TypeError\", \"RangeError\", \"SyntaxError\", \"ReferenceError\", \"URIError\", \"EvalError\", \"AggregateError\", \"DOMException\"]";
     last += &known("Error", &format!("x instanceof Error && !{others}.includes(__className(x))"));

@@ -77,6 +77,8 @@ impl<'a> Compiler<'a> {
             "__kind" => ("$v_kind", Ty::Int),
             // Of a function.
             "__fnName" => ("$v_fname", Ty::Str),
+            // Its text, or "" if that is not known (`sources.rs`).
+            "__fnSource" => ("$v_fsource", Ty::Str),
             "__fnLength" => ("$v_flength", Ty::Int),
             // 65,536 times its kind is added to its length; see `names.rs`.
             "__fnKind" => ("$v_fkind", Ty::Int),
@@ -252,7 +254,7 @@ impl<'a> Compiler<'a> {
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then\n");
             if self.wraps_given() {
                 // Also behind the functions that make an `any` one of a type.
-                out.push_str("(local.set $v (call $fn_own (local.get $v)))\n");
+                out.push_str("(local.set $v (call $fn_own (local.get $v)))\n(if (i32.eqz (ref.test (ref $CL) (local.get $v))) (then (return (call $v_fn (local.get $v)))))\n");
             } else if let Some(first) = self.first_adapter() {
                 let _ = writeln!(out, "(if (i32.ge_u (struct.get $CL 0 {f}) (i32.const {first})) (then (return (call $v_fn (struct.get $CL 2 {f})))))");
             }
@@ -271,6 +273,12 @@ impl<'a> Compiler<'a> {
         let empty = self.lit_index(Vec::new());
         out.push_str("(func $v_fname (param $v eqref) (result (ref null $S))\n");
         Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (call $lit{}))", shown[f]));
+        let _ = writeln!(out, "(call $lit{empty}))");
+        let texts: Vec<Option<usize>> = self.fn_table.iter().map(|f| self.fn_sources.get(f).map(|t| t.encode_utf16().collect())).collect::<Vec<_>>().into_iter().map(|t| t.map(|t| self.lit_index(t))).collect();
+        out.push_str("(func $v_fsource (param $v eqref) (result (ref null $S))\n");
+        if texts.iter().any(|t| t.is_some()) {
+            Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| texts[f].map_or(String::new(), |t| format!("(return (call $lit{t}))")));
+        }
         let _ = writeln!(out, "(call $lit{empty}))");
         out.push_str("(func $v_flength (param $v eqref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
         out.push_str("(func $v_fkind (param $v eqref) (result i32)\n");

@@ -195,7 +195,7 @@ impl Compiler<'_> {
     pub(super) fn primitive(&mut self, func: &mut Func, span: Span, ty: Ty, how: &str) -> R<Option<Ty>> {
         let Ty::Obj(c) = ty else { return Ok(None) };
         // Dates and bigints have their own ways.
-        if self.is_bigint(ty) || self.library_class(ty, "Date").is_some() {
+        if self.is_bigint(ty) || self.is_symbol(ty) || self.library_class(ty, "Date").is_some() {
             return Ok(None);
         }
         let method = |name: &str| match self.classes[c].methods.get(name) {
@@ -254,6 +254,12 @@ impl Compiler<'_> {
             }
             Ty::Union(u) if self.members(u).contains(&Ty::Any) => {
                 self.library_call(func, span, "__text", ty, Vec::new(), None)?;
+            }
+            // It throws.
+            Ty::Obj(_) if self.is_symbol(ty) => {
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, ty)?;
+                self.library_call(func, span, "__text", unknown, Vec::new(), None)?;
             }
             Ty::Union(u) => self.union_to_string(func, span, u)?,
             Ty::Obj(c) if self.classes[c].methods.contains_key("toString") => {
