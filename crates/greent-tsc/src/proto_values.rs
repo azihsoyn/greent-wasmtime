@@ -2,7 +2,7 @@
 //! The value of the prototype gets the name `%x`, which no program can write,
 //! and `o.x` reads that one where `o` has no `x`:
 //! `"x" in o ? o.x : o.%x`.
-use super::{objects::prop_name, prototypes::values, strip};
+use super::{objects::prop_name, prototypes::{prototype, values}, strip};
 use std::collections::HashSet;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -11,30 +11,64 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 /// Names that values that are no instances have, too.
 const COMMON: [&str; 7] = ["constructor", "length", "message", "name", "prototype", "size", "stack"];
 
+/// The constants that hold no function.
+pub(super) fn constants<'s>(stmts: impl Iterator<Item = &'s ast::Stmt>) -> HashSet<String> {
+    fn is_value(e: &ast::Expr) -> bool {
+        match strip(e) {
+            ast::Expr::Lit(_) | ast::Expr::Array(_) | ast::Expr::Object(_) | ast::Expr::New(_) | ast::Expr::Unary(_) | ast::Expr::Tpl(_) | ast::Expr::Bin(_) => true,
+            ast::Expr::Call(c) => matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if matches!(&*i.sym, "BigInt" | "__bigFrom" | "Number" | "String" | "Symbol"))),
+            _ => false,
+        }
+    }
+    let mut out = HashSet::new();
+    for s in stmts {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+        for d in v.decls.iter().filter(|_| v.kind == ast::VarDeclKind::Const) {
+            let (Some(name), Some(init)) = (d.name.as_ident(), d.init.as_deref()) else { continue };
+            // One can also hold another.
+            // Those that `protos.rs` makes hold what is given to several.
+            if is_value(init) || name.id.sym.starts_with("%proto") || matches!(strip(init), ast::Expr::Ident(i) if out.contains(&*i.sym)) {
+                out.insert(name.id.sym.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
-    let mut names: HashSet<String> = HashSet::new();
-    for s in files.iter().flatten() {
-        names.extend(values(s).map(|(_, x)| x.to_string()).filter(|x| !COMMON.contains(&&**x)));
-    }
-    if names.is_empty() {
-        return;
-    }
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Dotted(&names)));
-    let mut stores = Stores::default();
-    files.iter().flatten().filter(|s| values(s).is_none()).for_each(|s| s.visit_with(&mut stores));
-    names.retain(|x| stores.stored.contains(x) && !stores.others.contains(x));
-    if names.is_empty() {
-        return;
+    let constants = constants(files.iter().flatten());
+    // `P.prototype.x = C;` with such a constant.
+    let of_constant = |s: &ast::Stmt| -> Option<(String, ast::MemberExpr, ast::Expr)> {
+        let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = &*s.as_expr()?.expr else { return None };
+        prototype(&m.obj)?;
+        let x = m.prop.as_ident()?;
+        right.as_ident().filter(|i| constants.contains(&*i.sym))?;
+        Some((x.sym.to_string(), m.clone(), (**right).clone()))
+    };
+    let named = |s: &ast::Stmt| values(s).map(|(_, x)| x.to_string()).or_else(|| of_constant(s).map(|c| c.0));
+    let mut names: HashSet<String> = files.iter().flatten().filter_map(named).filter(|x| !COMMON.contains(&&**x)).collect();
+    let mut methods = HashSet::new();
+    if !names.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Dotted(&names)));
+        let mut stores = Stores::default();
+        files.iter().flatten().filter(|s| named(s).is_none()).for_each(|s| s.visit_with(&mut stores));
+        names.retain(|x| stores.stored.contains(x) && !stores.others.contains(x));
+        methods = stores.methods;
     }
     for s in files.iter_mut().flatten() {
-        match values(s).map(|(_, x)| hidden(x)).filter(|x| names.contains(&x[1..])) {
-            Some(x) => {
-                let ast::Stmt::Expr(e) = s else { continue };
-                let ast::Expr::Assign(a) = &mut *e.expr else { continue };
-                let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &mut a.left else { continue };
+        let hidden = named(s).filter(|x| names.contains(x)).map(|x| hidden(&x));
+        if let Some((_, mut m, value)) = of_constant(s) {
+            if let Some(x) = hidden {
                 m.prop = ast::MemberProp::Ident(ast::IdentName::new(x.into(), m.span));
             }
-            None => s.visit_mut_with(&mut Reads { names: &names }),
+            *s = super::protos::getter(&ast::Expr::Member(m), value, s.span());
+        } else if let Some(x) = hidden {
+            let ast::Stmt::Expr(e) = s else { continue };
+            let ast::Expr::Assign(a) = &mut *e.expr else { continue };
+            let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &mut a.left else { continue };
+            m.prop = ast::MemberProp::Ident(ast::IdentName::new(x.into(), m.span));
+        } else if !names.is_empty() {
+            s.visit_mut_with(&mut Reads { names: &names, methods: &methods });
         }
     }
 }
@@ -63,6 +97,8 @@ fn hidden(x: &str) -> String {
 struct Stores {
     stored: HashSet<String>,
     others: HashSet<String>,
+    /// Names of methods and getters, too.
+    methods: HashSet<String>,
 }
 
 /// Whether reading `e` twice does nothing else.
@@ -117,23 +153,24 @@ impl Visit for Stores {
         }
         o.visit_children_with(self);
     }
-    // A method or a getter of that name, which `in` does not find in any value.
+    // `in` does not find these in any value.
     fn visit_method_prop(&mut self, m: &ast::MethodProp) {
-        self.others.extend(prop_name(&m.key));
+        self.methods.extend(prop_name(&m.key));
         m.visit_children_with(self);
     }
     fn visit_getter_prop(&mut self, g: &ast::GetterProp) {
-        self.others.extend(prop_name(&g.key));
+        self.methods.extend(prop_name(&g.key));
         g.visit_children_with(self);
     }
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
-        self.others.extend(prop_name(&m.key));
+        self.methods.extend(prop_name(&m.key));
         m.visit_children_with(self);
     }
 }
 
 struct Reads<'n> {
     names: &'n HashSet<String>,
+    methods: &'n HashSet<String>,
 }
 
 fn has(x: &str, of: &ast::Expr, span: Span) -> ast::Expr {
@@ -184,7 +221,12 @@ impl VisitMut for Reads<'_> {
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if self.names.contains(&*p.sym) => {
                 // `f().x` as `((%o) => ...)(f())`
                 let once = (!plain(obj)).then(|| std::mem::replace(obj, Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("%o".into(), span)))));
-                let (own, all) = (has(&p.sym, obj, span), member(obj, &hidden(&p.sym)));
+                let (mut own, all) = (has(&p.sym, obj, span), member(obj, &hidden(&p.sym)));
+                // What has a method of that name has no value on a prototype.
+                if self.methods.contains(&*p.sym) {
+                    let arg = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(has(&hidden(&p.sym), obj, span)) }));
+                    own = bin(ast::BinaryOp::LogicalOr, own, ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg }));
+                }
                 // What is no object reads as before.
                 let own = if matches!(&**obj, ast::Expr::This(_)) {
                     own

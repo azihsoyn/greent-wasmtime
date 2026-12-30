@@ -1,0 +1,1 @@
+class A { m() { return "a"; } } class B extends A { m(x) { return super.m(x) + x; } } const f = (o) => o.m(4); console.log(f(new B()), f(new A())); const l = [new A(), new B()]; for (const o of l) console.log(o.m("z"));

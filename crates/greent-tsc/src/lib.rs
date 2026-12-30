@@ -98,6 +98,7 @@ mod pairs;
 mod peeks;
 mod guards;
 mod heirs;
+mod builtin_protos;
 mod early;
 mod inherited;
 mod create_require;
@@ -125,6 +126,7 @@ mod given_globals;
 mod idle;
 mod optional_binds;
 mod given_args;
+mod overrides;
 mod same_methods;
 mod same_types;
 mod js_statics;
@@ -502,6 +504,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             bare_literals: &needs.bare,
             functions: needs.functions.0.clone(),
             fn_lengths: needs.functions.1.clone(),
+            called: &needs.functions.2,
             fn_names: HashMap::new(),
             dynamic: Default::default(),
             loose: false,
@@ -980,6 +983,8 @@ struct Compiler<'a> {
     functions: HashMap<u32, (String, usize)>,
     /// By the names of declared functions.
     fn_lengths: HashMap<String, usize>,
+    /// What each call calls, for errors.
+    called: &'a HashMap<(u32, u32), String>,
     fn_names: HashMap<String, (String, usize)>,
     /// Each union type's members (`unions.rs`).
     unions: RefCell<Vec<Vec<Ty>>>,
@@ -3350,6 +3355,15 @@ impl<'a> Compiler<'a> {
             return self.super_accessor(func, s, "set.", vec![ast::ExprOrSpread { spread: None, expr: a.right.clone() }]);
         }
         if let ast::Expr::Member(m) = assign_target(a) {
+            // `promise.off = f`, for what the class does not have.
+            if let (ast::MemberProp::Ident(p), true) = (&m.prop, self.loose_arrays(func)) {
+                if matches!(self.type_aside(func, &m.obj), Ok(Ty::Obj(c)) if self.is_opaque(c) && self.field(c, &p.sym).is_none() && !self.has_accessor(c, &format!("set.{}", p.sym))) {
+                    let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                    let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));
+                    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, ..m }));
+                    return self.assign(func, &ast::AssignExpr { left, ..a.clone() }, keep);
+                }
+            }
             if let Some(classes) = self.union_target(func, &m)? {
                 return match a.op.to_update() {
                     None => self.union_store(func, a, &m, &classes, keep),
@@ -5779,7 +5793,9 @@ impl<'a> Compiler<'a> {
             self.coerce(func, c.span, unknown, ty)?;
             return self.any_call(func, c.span, &c.args);
         }
-        if args.len() < least || args.len() > params.len() {
+        // In JavaScript the functions of the language take anything.
+        let anything = callee.starts_with("__") && !func.name.starts_with("__") && self.loose_arrays(func);
+        if args.len() < least && !anything || args.len() > params.len() {
             let n = if least == params.len() { format!("{least}") } else { format!("{least} to {}", params.len()) };
             return self.err(c.span, format!("`{}` takes {n} arguments", name.sym));
         }
@@ -5799,6 +5815,12 @@ impl<'a> Compiler<'a> {
                 Some(a) => &a.expr,
                 None => match defaults[i] {
                     Some(value) => value,
+                    None if anything && !self.takes_undefined(want) => {
+                        func.emit("global.get $undef");
+                        let unknown = self.unknown();
+                        self.for_language(func, c.span, &callee, want, unknown)?;
+                        continue;
+                    }
                     None => {
                         func.emit(self.undefined_of(want));
                         continue;
@@ -5844,9 +5866,14 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let copied = !callee.starts_with("__") && !(sig.rest && i + 1 == args.len()) && self.wide_copy_of(func, a.span(), (&name.sym, i), (want, got))?;
-            if !copied {
+            if !copied && anything {
+                self.for_language(func, a.span(), &callee, want, got)?;
+            } else if !copied {
                 self.pass(func, a.span(), want, got)?;
             }
+        }
+        if callee == "__construct" {
+            self.site(func, c.span);
         }
         if int {
             func.emit(&format!("call $i_{callee}"));

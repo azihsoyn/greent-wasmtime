@@ -1,0 +1,1 @@
+class A { un() { return "a"; } } class B extends A { un() { return "b" + super.un(); } } class C extends B { un() { return "c" + super.un(); } } const g = (K) => K.prototype; console.log(typeof g(B).un, g(B).un.call(new C()), Object.getPrototypeOf(new C()).un.call(new B()), Object.getOwnPropertyNames(g(C)));

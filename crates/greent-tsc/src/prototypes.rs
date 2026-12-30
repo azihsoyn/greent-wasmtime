@@ -81,7 +81,7 @@ fn name(e: &ast::Expr) -> Option<&str> {
 }
 
 /// `P` in `P.prototype`.
-fn prototype(e: &ast::Expr) -> Option<&str> {
+pub(super) fn prototype(e: &ast::Expr) -> Option<&str> {
     member(e).filter(|(_, p)| *p == "prototype").and_then(|(of, _)| name(of))
 }
 

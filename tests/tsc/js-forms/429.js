@@ -1,0 +1,1 @@
+class A { m(a, b) { return a + b; } go(...x) { return this.m(...x); } } class B extends A { m(...x) { return super.m(...x) * 2; } } class C extends A { m(a, ...x) { var a = a; return a + x.length; } } console.log(new B().go(1, 2), new C().go(1, 2, 3), new A().m(3, 4), new B().m(3, 4));

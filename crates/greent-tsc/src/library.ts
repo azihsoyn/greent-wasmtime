@@ -1458,7 +1458,7 @@ function __valueToNumber(x: unknown): number {
   const kind = __kind(x);
   if (kind < 5) return kind === 0 ? 0 : NaN;
   //%n if (x instanceof __BigInt) throw new TypeError("Cannot convert a BigInt value to a number");
-  //% const p = __primitive(x, "number"); if (__kind(p) !== __kind(x)) return __valueToNumber(p);
+  //% const p = __primitive(x, "number"); if (__kind(x) === 7 && p !== x) return __valueToNumber(p);
   if (__typeName(x) === "Date") return __valueToNumber(__valueAt(x, 0));
   return __toNumber(__text(x));
 }
@@ -1466,7 +1466,7 @@ function __valueToNumber(x: unknown): number {
 function __plus(a: unknown, b: unknown): unknown {
   if (typeof a === "number" && typeof b === "number") return a + b;
   if (typeof a === "string" && typeof b === "string") return a + b;
-  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __plus(p, q);
+  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __plus(p, q);
   //%n if (a instanceof __BigInt || b instanceof __BigInt) return typeof a === "string" || typeof b === "string" || __joins(a) || __joins(b) ? __text(a) + __text(b) : __bigBinary(a, b, 0);
   if (typeof a === "string" || typeof b === "string" || __kind(a) >= 5 || __kind(b) >= 5) return __text(a) + __text(b);
   return __valueToNumber(a) + __valueToNumber(b);
@@ -1475,7 +1475,7 @@ function __plus(a: unknown, b: unknown): unknown {
 // `op`: 0 `<`, 1 `<=`, 2 `>`, 3 `>=`.
 function __compared(a: unknown, b: unknown, op: number): boolean {
   if (typeof a !== "number" || typeof b !== "number") {
-    //% const p = __primitive(a, "number"), q = __primitive(b, "number"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __compared(p, q, op);
+    //% const p = __primitive(a, "number"), q = __primitive(b, "number"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __compared(p, q, op);
     //%n if (a instanceof __BigInt || b instanceof __BigInt) return __bigCompared(a, b, op);
     const text = (x: unknown): boolean => typeof x === "string" || (__kind(x) >= 5 && __typeName(x) !== "Date");
     if (text(a) && text(b)) {
@@ -1493,7 +1493,7 @@ function __looseEqual(a: unknown, b: unknown): boolean {
   //%n if (a instanceof __BigInt) return __bigAgainst(a, b) === 0;
   //%n if (b instanceof __BigInt) return __bigAgainst(b, a) === 0;
   if (k === l || (k >= 5 && l >= 5)) return a === b;
-  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(p) !== __kind(a) || __kind(q) !== __kind(b)) return __looseEqual(p, q);
+  //% const p = __primitive(a, "default"), q = __primitive(b, "default"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __looseEqual(p, q);
   if (k >= 5) return __looseEqual(__text(a), b);
   if (l >= 5) return __looseEqual(a, __text(b));
   return __valueToNumber(a) === __valueToNumber(b);
@@ -1592,6 +1592,7 @@ function __str_codePointAt(s: string, i: number = 0): number | undefined {
 }
 
 function __functionName(f: unknown): string {
+  //%p f = __behind(f);
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("name")) return __text(own.__get("name"));
   for (const n of __natives) if (n[1] === f) return n[0];
@@ -1609,9 +1610,12 @@ function __classMember(n: number, key: string): any { return undefined; }
 function __classOf(x: any): any { return undefined; }
 function __classStore(n: number, key: string, v: any): boolean { return false; }
 function __construct(f: unknown, a: unknown[]): any {
-  if (__kind(f) !== 5) throw new TypeError(__show(f) + " is not a constructor");
+  //%p const p = __asProxy(f);
+  //%p if (p instanceof __Proxy) return __constructFor(p, a, f);
+  if (__kind(f) !== 5) throw new TypeError((__siteText() || __show(f)) + " is not a constructor");
   return __call(f, a);
 }
+function __plainObject(): unknown { const o: Record<string, unknown> = {}; return o; }
 function __isInstance(x: unknown, f: unknown): boolean {
   const n = __classNumber(f);
   if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
@@ -1681,7 +1685,10 @@ function __takeThis(): any {
   __this = undefined;
   return t;
 }
-function __giveThis(f: unknown, t: unknown): void { if ((__fnKind(f) & 262144) !== 0) __this = t; }
+function __giveThis(f: unknown, t: unknown): void {
+  //%p if (__isFnProxy(f)) { __this = t; return; }
+  if ((__fnKind(f) & 262144) !== 0) __this = t;
+}
 function __callThis(f: unknown, t: unknown, a: unknown[]): any {
   __giveThis(f, t);
   return __call(f, a);
@@ -2781,7 +2788,7 @@ function __text(x: unknown): string {
     }
     return s;
   }
-  //% const p = __primitive(x, "string"); if (__kind(p) !== __kind(x)) return __text(p);
+  //% const p = __primitive(x, "string"); if (__kind(x) === 7 && p !== x) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
   const own = __ownText(x), name = __typeName(x);
   return typeof own === "string" ? own : own !== null ? __text(own) : __collection(x) !== "" ? "[object " + __collection(x) + "]" : name === "Generator" || name === "AsyncGenerator" || name === "Promise" || name === "WeakMap" || name === "WeakSet" ? "[object " + name + "]" : "[object Object]";
@@ -3344,7 +3351,10 @@ interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
 // --- The own properties of an object, for typed code.
+function __ownNames(x: any): string[] { return __Object_getOwnPropertyNames(x); }
 function __Object_getOwnPropertyNames(x: unknown): string[] {
+  //%p if (x instanceof __Proxy && x.__made) return __Object_getOwnPropertyNames(x.__t);
+  //%p if (__isRecord(x)) return (x as Record<string, unknown>).__every();
   const out = __namesOf(x);
   if (__kind(x) === 6) out.push("length");
   return out;
@@ -3603,6 +3613,8 @@ class __Record<V> {
   //%b __bare: boolean = false;
   // Whether there are properties of `Object.defineProperty` (`reflect.ts`).
   //%p __special: boolean = false;
+  // Stands for the prototype of a class, which cannot get anything new.
+  //%p __closed: boolean = false;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
@@ -3615,6 +3627,7 @@ class __Record<V> {
   //%p }
   //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
   //%p __define(key: string, d: __Defined): void {
+  //%p   if (this.__closed) __noNew(key);
   //%z   const under = this.__under;
   //%z   this.__under = undefined;
   //%p   this.__special = false;
@@ -3684,6 +3697,7 @@ class __Record<V> {
     return true;
   }
   __put(key: string, value: V): V {
+    //%p if (this.__closed) __noNew(key);
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
     //%z if (this.__under !== undefined && !this.__has(key) && __inheritedSet(this.__under, key, this, value)) return value;
@@ -3709,6 +3723,7 @@ class __Record<V> {
     return map !== null ? map.has(key) : this.__at(key) >= 0;
   }
   __remove(key: string): boolean {
+    //%p if (this.__closed) __noNew(key);
     //%p const d = this.__defined(key);
     //%p if (d !== null && !d.__again) throw new TypeError("Cannot delete property '" + key + "' of #<Object>");
     const map = this.__map;
@@ -3835,12 +3850,15 @@ function __sourceOf(x: unknown): string {
   if (__kind(x) !== 5) throw new TypeError("Function.prototype.toString requires that 'this' be a Function");
   return "function " + __functionName(x) + "() { [native code] }";
 }
+// `for (k in x)`
+function __namesIn(x: unknown): string[] { return __kind(x) < 2 ? [] : __namesOf(x); }
 // `Object.keys(x)`
 function __namesOf(x: unknown): string[] {
   if (__kind(x) < 2) throw new TypeError("Cannot convert undefined or null to object");
   return typeof x === "string" ? __keysOfText(x) : typeof x === "number" ? [] : __keysOf(x);
 }
 function __keysOf(x: unknown): string[] {
+  //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__keys();
   //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
   if (__kind(x) === 5) {
@@ -3873,6 +3891,8 @@ function __holder(x: unknown, key: string): unknown {
 }
 // `key in x`
 function __within(x: unknown, key: string): boolean {
+  //%p x = __asProxy(x);
+  //%p if (x instanceof __Proxy) return __hasIn(x, key);
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
 }
 // The same with a `key` that is computed: also the methods of classes.
@@ -3886,6 +3906,7 @@ function __everyItem(xs: unknown, fits: (x: unknown) => boolean): boolean {
   return true;
 }
 function __hasKey(x: unknown, key: string): boolean {
+  //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
@@ -4083,7 +4104,7 @@ function __endOf(x: any): any {
   __ended = undefined;
   return v;
 }
-function __return(it: any): void { if (typeof it.return === "function") it.return(); }
+function __return(it: any): void { if (it instanceof __Iterator) { it.__close(); return; } if (typeof it.return === "function") it.return(); }
 
 // What `for (const v of x)` goes through for an `any`.
 class __Each extends __Iterator<unknown> {
@@ -4225,11 +4246,36 @@ function __noObject(x: unknown, name: string, sets: boolean): void {
 function __notIterable(x: unknown, name: string, _: boolean): void {
   throw new TypeError((name === "" ? __text(x) : name) + " is not iterable");
 }
-function __notCalled(x: unknown): unknown { throw new TypeError((__kind(x) < 5 ? __text(x) : __typeText(x)) + " is not a function"); }
+function __notCalled(x: unknown): unknown {
+  const text = __siteText();
+  throw new TypeError((text !== "" ? text : __callSite(x)) + " is not a function");
+}
+function __callSite(x: unknown): string {
+  const kind = __kind(x);
+  return kind === 1 ? "undefined" : typeof x === "string" ? "string \"" + x + "\"" : typeof x + (kind < 5 && typeof x !== "symbol" && typeof x !== "bigint" ? " " + __text(x) : "");
+}
+// What JavaScript gives to functions of the language.
+function __asCallback(x: unknown): unknown {
+  if (__kind(x) !== 5) throw new TypeError(__callSite(x) + " is not a function");
+  return x;
+}
+function __asReviver(x: unknown): unknown { return __kind(x) === 5 ? x : undefined; }
+function __asOrder(x: unknown): unknown {
+  if (x !== undefined && __kind(x) !== 5) throw new TypeError("The comparison function must be either a function or undefined: " + __text(x));
+  return x;
+}
+function __asText(x: unknown): string { return __text(x); }
+function __asSomeNumber(x: unknown): number | undefined { return x === undefined ? undefined : __valueToNumber(x); }
+function __asReplacement(x: unknown): unknown { return __kind(x) === 5 ? x : __text(x); }
+// `name`, or the whole of what was called.
+function __siteOf(name: string): string {
+  const text = __siteText();
+  return text.endsWith("." + name) ? text : name;
+}
 // An iterator has some of the methods of arrays, too.
 function __iteratorIn(x: unknown): __Each | null { return __kind(x) === 7 && x instanceof __Iterator ? new __Each(x) : null; }
 function __listOf(x: unknown, name: string): unknown[] {
-  if (__kind(x) !== 6) throw new TypeError(name + " is not a function");
+  if (__kind(x) !== 6) throw new TypeError(__siteOf(name) + " is not a function");
   return x as unknown[];
 }
 // What the methods of arrays see in `x`: `Array.prototype.map.call(x, f)`.
@@ -4248,7 +4294,7 @@ function __arrayLikeOf(x: unknown): any {
   return out;
 }
 function __stringOf(x: unknown, name: string): string {
-  if (typeof x !== "string") throw new TypeError(name + " is not a function");
+  if (typeof x !== "string") throw new TypeError(__siteOf(name) + " is not a function");
   return x;
 }
 function __flatten(list: unknown[], depth: number): unknown[] {
@@ -4263,7 +4309,7 @@ function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')");
   const f = __property(x, name);
-  if (__kind(f) !== 5) throw new TypeError(name + " is not a function");
+  if (__kind(f) !== 5) throw new TypeError(__siteOf(name) + " is not a function");
   return __callThis(f, x, a);
 }
 function __any_map(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_map(it, (v, i) => __call(a[0], [v, i])); return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
@@ -4392,16 +4438,18 @@ function __any_matchAll(x: unknown, a: unknown[]): unknown {
   for (const m of __re_matchAll(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of), "g"))) out.push(m);
   return __iterate(out);
 }
-function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toFixed is not a function"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
-function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toPrecision is not a function"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
-function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError("toExponential is not a function"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
+function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toFixed") + " is not a function"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
+function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toPrecision") + " is not a function"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
+function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toExponential") + " is not a function"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
 function __any_toString(x: unknown, a: unknown[]): unknown { if (typeof x === "number" && a.length > 0) return x.toString(__asNumber(a[0])); return __text(x); }
 function __any_valueOf(x: unknown, a: unknown[]): unknown { return x; }
 function __any_hasOwnProperty(x: unknown, a: unknown[]): unknown { return __hasKey(x, __textAt(a, 0)); }
-function __any_call(x: unknown, a: unknown[]): unknown { return __callThis(x, a[0], a.slice(1)); }
-function __any_apply(x: unknown, a: unknown[]): unknown { return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
+function __any_call(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("call") + " is not a function"); return __callThis(x, a[0], a.slice(1)); }
+function __any_bind(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("bind") + " is not a function"); return __bindThis(x, a[0], a.slice(1)); }
+function __any_apply(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("apply") + " is not a function"); return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
 // `a` is the key and the value.
 function __any___put(x: unknown, a: unknown[]): unknown {
+  //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) { x.__write(__keyText(a[0]), a[1]); return undefined; }
   const kind = __kind(x), k = a[0], v = a[1];
   if (kind < 2) throw new TypeError("Cannot set properties of " + (kind === 0 ? "null" : "undefined") + " (setting '" + __text(k) + "')");
@@ -4442,12 +4490,14 @@ function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __
 //%d // `x[i]` for an `i` below 0, which programs can store in.
 //%d function __belowList(x: unknown, i: number): unknown { return __onList(x, __text(i)); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
+  //%p x = __asProxy(x);
   //%r if (__kind(x) === 6) { __putOnList(x, key, a[0]); return undefined; }
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
   //%z if (__kind(x) === 5 && __inheritedSet(x, key, x, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
+  //%B if (key === "stack" && x instanceof Error) { x.stack = __text(a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
     //%g let table = -1;
@@ -4508,6 +4558,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%g   return true;
 //%g }
 function __any___remove(x: unknown, a: unknown[]): unknown {
+  //%p x = __asProxy(x);
   const key = __keyText(a[0]);
   //%p if (x instanceof __Proxy) return x.__remove(key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
@@ -4623,14 +4674,23 @@ function __propertyOrMethod(x: unknown, key: string, method: unknown): unknown {
   const v = __property(x, key);
   return v === undefined && __hasMethod(x, key) ? method : v;
 }
+// `x.hasOwnProperty` as a value, where `v` is what `x` has of its own.
+function __orOfObject(x: unknown, v: unknown, f: unknown): any {
+  if (v !== undefined || __kind(x) < 2) return v;
+  //%b if (__isRecord(x) && (x as Record<string, unknown>).__bare) return v;
+  return f;
+}
+function __ownOrOfObject(x: unknown, key: string, f: unknown): any { return __orOfObject(x, __property(x, key), f); }
 // `modules.rs` adds the names.
 function __hasMethod(x: any, key: string): boolean {
   return false;
 }
 function __refused(text: string): void { throw new TypeError(text); }
 function __property(x: unknown, key: string): unknown {
+  //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__read(key, x);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
+  //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + __functionName(x.__of) + "` is not supported yet");
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + (key.startsWith("@") && key.endsWith("terator") ? "Symbol(Symbol." + key.slice(1) + ")" : key) + "')");
   if (key === "length") {

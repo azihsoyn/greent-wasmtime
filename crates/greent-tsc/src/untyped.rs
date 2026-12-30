@@ -62,6 +62,29 @@ pub(super) fn deleted(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
     found.0
 }
 
+/// `P` in `Object.create(P.prototype)`.
+fn created_by(c: &ast::CallExpr) -> Option<String> {
+    let a = c.args.first().filter(|_| super::is_member(&c.callee, "Object", "create"))?;
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(&a.expr) else { return None };
+    obj.as_ident().filter(|_| &*p.sym == "prototype").map(|i| i.sym.to_string())
+}
+
+/// All of these: no constructor stores the fields of
+/// such an instance.
+pub(super) fn created(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    #[derive(Default)]
+    struct Created(HashSet<String>);
+    impl Visit for Created {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0.extend(created_by(c));
+            c.visit_children_with(self);
+        }
+    }
+    let mut found = Created::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
 /// What is stored in instances of classes from outside, as in
 /// `const p = new P(); p.x = 1`, by the names of the classes.
 fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
@@ -71,9 +94,11 @@ fn on_instances(files: &[Vec<ast::Stmt>]) -> HashMap<String, Vec<String>> {
         stored: Vec<(String, String)>,
     }
     fn made(e: &ast::Expr) -> Option<String> {
-        let ast::Expr::New(n) = e else { return None };
-        let ast::Expr::Ident(i) = &*n.callee else { return None };
-        Some(i.sym.to_string())
+        match e {
+            ast::Expr::New(n) => n.callee.as_ident().map(|i| i.sym.to_string()),
+            ast::Expr::Call(c) => created_by(c),
+            _ => None,
+        }
     }
     impl Visit for Instances {
         fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
@@ -162,6 +187,11 @@ struct Errors {
 /// `new Error(...)`, or that of a class with such a name.
 fn makes_error(e: &ast::Expr) -> bool {
     let f = match e {
+        // `Object.create(TypeError.prototype)`
+        ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") => match c.args.first().map(|a| super::strip(&a.expr)) {
+            Some(ast::Expr::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") => &m.obj,
+            _ => return false,
+        },
         ast::Expr::New(n) => &n.callee,
         ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), .. }) => f,
         _ => return false,
@@ -288,7 +318,7 @@ pub(super) struct Added {
 
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
-pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Added {
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, prototypes: &mut dyn FnMut(&mut [Vec<ast::Stmt>])) -> Added {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
@@ -300,11 +330,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
     super::same_methods::rewrite(files);
+    super::overrides::rewrite(files);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
+    prototypes(files);
     let reflects = super::reflect::rewrite(files, super::set_protos::any(files));
     super::mixins::forward(files);
     super::templates::keep_raw(files);
@@ -352,7 +384,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         }
     }
     onto.retain(|c, _| !grown.all.contains(c));
-    let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), grown };
+    let mut types = Types { infer, top, classes: classes.0, onto, deleted: deleted(files), created: created(files), grown };
     let shapes = types.shapes();
     for f in files.iter_mut() {
         types.vars(&[], f);
@@ -803,6 +835,8 @@ struct Types {
     onto: HashMap<String, Vec<String>>,
     /// The names of the properties that are deleted.
     deleted: HashSet<String>,
+    /// The classes that have instances without their fields.
+    created: HashSet<String>,
     /// The classes whose instances get other properties while the program runs.
     grown: super::grown::Grown,
 }
@@ -1182,10 +1216,11 @@ impl Types {
             stored = self.classes[n].2.clone();
         }
         let classes = Classes(self.classes.clone());
+        let bare = name.is_some_and(|n| self.created.iter().any(|c| c == n || classes.extends(c, n)));
         for m in &mut c.body {
             if let ast::ClassMember::ClassProp(p) = m {
                 // It is not there after `delete x.p`.
-                p.declare |= !p.is_static && member_name(&p.key).is_some_and(|n| self.deleted.contains(&n));
+                p.declare |= !p.is_static && (bare || member_name(&p.key).is_some_and(|n| self.deleted.contains(&n)));
             }
         }
         let mut fields = Vec::new();
@@ -1201,7 +1236,7 @@ impl Types {
             }
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
-                declare: !sure.contains(&x) || self.deleted.contains(&x),
+                declare: bare || !sure.contains(&x) || self.deleted.contains(&x),
                 type_ann: field(&x, c.span),
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
                 ..Default::default()
@@ -1590,7 +1625,7 @@ impl VisitMut for Arguments {
 }
 
 /// `function f(a) { arguments }` as `function f(...args) { var a = args[0]; }`.
-fn with_arguments<'p>(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
+pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
     let mut found = Arguments(false);
     let Some(body) = body else { return Err(params) };
     if params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
@@ -2140,10 +2175,8 @@ impl VisitMut for Plainer {
             }
         }
         let ast::Callee::Expr(f) = &mut c.callee else { return };
-        if let ast::Expr::Member(m) = &mut **f {
-            if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == "Object") && member_prop(m) == "getOwnPropertyNames" {
-                m.prop = ast::MemberProp::Ident(ast::IdentName::new("keys".into(), m.span));
-            }
+        if super::is_member(&ast::Callee::Expr(f.clone()), "Object", "getOwnPropertyNames") {
+            **f = ast::Expr::Ident(ast::Ident::new_no_ctxt("__ownNames".into(), f.span()));
         }
         // `Array.from({ length: n })` as `new Array(n).fill(undefined)`.
         if let (true, [ast::ExprOrSpread { spread: None, expr }]) = (super::is_member(&c.callee, "Array", "from"), &c.args[..]) {

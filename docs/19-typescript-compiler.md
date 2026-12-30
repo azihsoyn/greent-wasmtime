@@ -137,6 +137,15 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 渡された prototype にメソッドを足す関数（`define(Rgb, rgb, extend(Color, { ... }))`）は、同じファイルにあれば、呼び出しの場所に展開する（`proto_helpers.rs`）
 - `Math.pow` の最後の段に 2 つ目の表を使う。よくある 7,016 組のうち、Node と桁が違うのは 661 組から 13 組に減った。速さも上がった（500 万回で 130 ms から 94 ms、Node は 27 ms）
 - 名前が決まっている `createRequire(import.meta.url)` は import になる（`create_require.rs`）。`fs.Stats` に日付が入り、`node:fs` から `promises` を import できる
+- 組み込みクラスの `X.prototype` を値として読むと、メソッドを「`this` を取る関数」として持つオブジェクトになる（`builtin_protos.rs`、44 個の名前）。`Object.getPrototypeOf([])` も同じオブジェクトで、`const { hasOwnProperty } = Object.prototype` も動く
+- よく出るエラーの文面は V8 と同じにした。呼び出しや読み取りの式も入る（`Cannot read properties of undefined (reading 'x')`）。型の分からない値を使う前に、その場所を記録する
+- 型の分からない値に入った `BigInt` は、プリミティブとして扱う。前は、2 つを `a + b` で足すと、エラーなしに文字列になった
+- JavaScript で互いに上書きするメソッドは、引数の数をいちばん多いものに揃え、どれかが値を返すなら全部が値を返す（`overrides.rs`）。前は、親のクラスを通した呼び出しで、引数や結果がエラーなしに消えた。足した引数は `length` にも数えられる
+- エラー・Promise・Map・Set・Date・正規表現は、型にないプロパティも持てる（`e.code = 1`、`promise.cancel = f`）。プログラムがその名前で書き込む場合に限る
+- コンストラクターの `this[k] = this[k].bind(this)` は、名前を `Object.getOwnPropertyNames(P.prototype)` から取っても、クラスのメソッドとインスタンスのものを区別する
+- `P.prototype.x = 1` があり、インスタンスも `x` を書き込むとき、別のクラスに `x` というメソッドがあってもよい。そのような `P` がブロックの中や `P` を返す関数の中にあるときと、プログラムのどこかで `x` をパターンで取り出す（`{ x } = o`）か `o.x++` で変えるときは、まだエラーになる
+- `node:fs` のよく使う 17 個の関数に、コールバックを取る形を足した。処理はその場で済ませ、結果を `setImmediate` で渡す
+- `Object.freeze`・`seal`・`preventExtensions` は、まだ後からの書き込みを止めない。`isFrozen` は `true` を返す
 - `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
 - `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
 - `f.length` と、`this` を取るかどうかは、ファイルごとに名前を付け直したあとの名前で持つ。別のファイルに同じ名前の関数があってもよい

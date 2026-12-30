@@ -1,0 +1,14 @@
+first
+ENOENT: no such file or directory, open 'none' true
+null
+null
+hi!
+null 3
+null true 3
+null
+null [ 'e' ]
+null
+null
+ENOENT
+hi!
+null

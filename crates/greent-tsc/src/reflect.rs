@@ -33,7 +33,6 @@ fn call(f: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args: args.into_iter().map(arg).collect(), ..Default::default() })
 }
 
-#[derive(Default)]
 struct Uses {
     any: bool,
     creates: bool,
@@ -44,11 +43,24 @@ impl Visit for Uses {
         self.any |= a.op == ast::AssignOp::Assign && is_prototype(&a.right);
         a.visit_children_with(self);
     }
+    // `Proxy` as a value.
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        match e {
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && u.arg.is_ident() => {}
+            ast::Expr::Ident(i) => self.any |= &*i.sym == "Proxy",
+            e => e.visit_children_with(self),
+        }
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        self.any |= matches!(p, ast::Prop::Shorthand(i) if &*i.sym == "Proxy");
+        p.visit_children_with(self);
+    }
     fn visit_new_expr(&mut self, n: &ast::NewExpr) {
         self.any |= matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Proxy");
         n.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.any |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__asPrototype"));
         match on_object(c) {
             Some("create") => {
                 let first = c.args.first().map(|a| super::strip(&a.expr));
@@ -414,6 +426,10 @@ impl Compiler<'_> {
         if self.classes[id].decl.is_abstract || self.classes[id].object.is_some() {
             return Ok(None);
         }
+        if self.loose_arrays(func) && super::prototypes::is_error(&of.sym) {
+            // It inherits its name and an empty message.
+            return self.expr(func, &ast::Expr::New(ast::NewExpr { span: c.span, callee: m.obj.clone(), args: Some(Vec::new()), ..Default::default() })).map(Some);
+        }
         self.bare.insert(id);
         func.emit(&format!("call $bare_{}", self.classes[id].name));
         Ok(Some(Ty::Obj(id)))
@@ -476,6 +492,18 @@ impl Compiler<'_> {
         let (true, Some([t, h])) = (self.has_proxies() && self.loose_arrays(func), n.args.as_deref()) else { return Ok(None) };
         let ast::Expr::Call(made) = call("__proxy", vec![(*t.expr).clone(), (*h.expr).clone()], n.span) else { unreachable!() };
         self.call(func, &made).map(Some)
+    }
+
+    /// Before `$p_x.name` for the same: that of a function that is a proxy.
+    pub(super) fn proxy_read(&mut self, func: &mut Func, name: &str) -> R<()> {
+        let span = Span::default();
+        func.emit("local.get $p_x\ncall $is_fn\nif");
+        let ast::Expr::Call(c) = call("__proxyRead", vec![ident("%x", span), super::records::text(name, span)], span) else { unreachable!() };
+        self.call(func, &c)?;
+        func.emit("if");
+        self.expr(func, &ident("__proxyResult", span))?;
+        func.emit("return\nend\nend");
+        Ok(())
     }
 
     /// Before `$p_x.name(...)` for the `$p_x` of any type of a function that

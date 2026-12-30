@@ -16,7 +16,7 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::this::call;
 
 /// What the name of the method of the class ends with.
-const OWN: &str = "%own";
+pub(super) const OWN: &str = "%own";
 
 #[derive(Default)]
 struct Class {
@@ -238,6 +238,22 @@ impl Change {
 }
 
 impl VisitMut for Change {
+    /// `function $$m$go(...a) { return this.go(...a); }`, what `x[k]` gives for
+    /// a method, calls that of the class: an instance can store what it gave.
+    fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
+        let name = f.ident.sym.strip_prefix(super::modules::METHOD).map(str::to_string);
+        let name = name.filter(|n| self.names.contains(n));
+        let last = f.function.body.as_mut().and_then(|b| b.stmts.last_mut());
+        if let (Some(name), Some(ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. }))) = (name, last) {
+            let ast::Expr::Call(plain) = &**e else { return };
+            let (span, own) = (plain.span, member(ast::Expr::This(ast::ThisExpr { span: plain.span }), &format!("{name}{OWN}"), plain.span));
+            let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(own.clone()), right: Box::new(ident("undefined", span)) }));
+            let alt = Box::new(ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(Box::new(own)), ..plain.clone() }));
+            **e = ast::Expr::Cond(ast::CondExpr { span, test, cons: e.clone(), alt });
+            return;
+        }
+        f.visit_mut_children_with(self);
+    }
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
         let before = self.class.replace(c.ident.sym.to_string());
         c.class.visit_mut_children_with(self);

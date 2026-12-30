@@ -226,6 +226,15 @@ export class Place {
       rest = p.slice(length);
       while (rest.startsWith("/")) rest = rest.slice(1);
     }
+    if (fd < 0 && p.startsWith("/")) {
+      // By its full name, in the working directory.
+      const here = dirs().find((d) => d.name === "."), cwd = clean(strings(true).find((s) => s.startsWith("PWD="))?.slice(4) ?? "/");
+      if (here !== undefined && (p === cwd || p.startsWith(cwd === "/" ? "/" : cwd + "/"))) {
+        fd = here.fd;
+        rest = p.slice(cwd.length);
+        while (rest.startsWith("/")) rest = rest.slice(1);
+      }
+    }
     if (fd < 0) throw new SystemError(path === "" ? 44 : 76, syscall, path);
     const text = __bytes(rest === "" ? "." : rest);
     const n = __size8(rest === "" ? "." : rest);

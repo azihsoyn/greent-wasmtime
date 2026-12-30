@@ -1,0 +1,1 @@
+const o = { valueOf() { return BigInt(7); } }; console.log(o % BigInt(4), BigInt(9) - o, -o, ~o, o * o, o + BigInt(1), o > BigInt(3)); let x = BigInt(3), y = JSON.parse("[1]").length ? x : 0; console.log(x + y, y + y, `${y}`, "a" + y);

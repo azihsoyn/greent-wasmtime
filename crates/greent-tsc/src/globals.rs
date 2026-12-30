@@ -51,7 +51,7 @@ const CONSTANTS: &str = "random: () => Math.random(), E: 2.718281828459045, LN10
     PI: 3.141592653589793, SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951";
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "warn", "error"];
 /// The classes that can be values (`class_values.rs`).
-const CLASSES: [&str; 17] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
+const CLASSES: [&str; 19] = ["Symbol", "Proxy", "String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
 
 /// The name that JavaScript gives the function in such a variable.
 pub(super) fn shown(name: &str) -> String {
@@ -143,7 +143,7 @@ impl Values {
         let known = if is_global(name) {
             "globalThis"
         } else {
-            let all = ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
+            let all = ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
             all.into_iter().find(|n| *n == name)?
         };
         self.used.insert(known);
@@ -283,7 +283,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     }
     let mut members = Vec::new();
     if values.used.contains("globalThis") {
-        for n in ["Math", "JSON", "console", "performance"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
+        for n in ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
             if said.names.contains(n) {
                 values.used.insert(n);
                 members.push(format!("{n}: {}", value(n)));
@@ -303,8 +303,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     for &i in &values.statics {
         let _ = writeln!(out, "const {} = ({}) => {};", static_name(i), STATICS[i].2, STATICS[i].3);
     }
+    let reflect = || STATICS.iter().filter(|s| s.0 == "Reflect" && said.names.contains(s.1)).map(|s| format!("{}: ({}) => {}", s.1, s.2, s.3)).collect::<Vec<_>>().join(", ");
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
-    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into())] {
+    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into()), ("Reflect", reflect())] {
         if values.used.contains(name) {
             let _ = writeln!(out, "const {} = {{ {members} }};", value(name));
         }
@@ -318,7 +319,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 36] = [
+const STATICS: [(&str, &str, &str, &str); 48] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -355,6 +356,18 @@ const STATICS: [(&str, &str, &str, &str); 36] = [
     ("Object", "getOwnPropertySymbols", "x", "Object.getOwnPropertySymbols(x)"),
     ("Math", "random", "", "Math.random()"),
     ("performance", "now", "", "performance.now()"),
+    ("Symbol", "for", "x", "Symbol.for(String(x))"),
+    ("Symbol", "keyFor", "x", "Symbol.keyFor(x)"),
+    ("Reflect", "apply", "f, x, a", "Reflect.apply(f, x, a)"),
+    ("Reflect", "construct", "f, a", "Reflect.construct(f, a)"),
+    ("Reflect", "defineProperty", "x, k, p", "Reflect.defineProperty(x, k, p)"),
+    ("Reflect", "deleteProperty", "x, k", "Reflect.deleteProperty(x, k)"),
+    ("Reflect", "get", "x, k", "Reflect.get(x, k)"),
+    ("Reflect", "getOwnPropertyDescriptor", "x, k", "Reflect.getOwnPropertyDescriptor(x, k)"),
+    ("Reflect", "getPrototypeOf", "x", "Reflect.getPrototypeOf(x)"),
+    ("Reflect", "has", "x, k", "Reflect.has(x, k)"),
+    ("Reflect", "ownKeys", "x", "Reflect.ownKeys(x)"),
+    ("Reflect", "set", "x, k, v", "Reflect.set(x, k, v)"),
 ];
 const PLAIN: usize = 14;
 const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
@@ -379,6 +392,11 @@ pub(super) fn members(class: &str, files: &[Vec<ast::Stmt>], reflects: bool) -> 
             None => format!("{p}?: any"),
         }).collect();
         let _ = write!(out, " case \"{name}\": return ({}): any => {body};", typed.join(", "));
+    }
+    if class == "Symbol" {
+        for n in ["iterator", "asyncIterator", "toPrimitive", "toStringTag"].into_iter().filter(|n| said.names.contains(*n)) {
+            let _ = write!(out, " case \"{n}\": return Symbol.{n};");
+        }
     }
     if class == "Number" {
         for n in NUMBERS.iter().filter(|n| said.names.contains(**n)) {
@@ -566,6 +584,7 @@ impl VisitMut for Direct {
             }
         }
         e.visit_mut_children_with(self);
+        undeclared::plain_object(e);
     }
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
         if let ast::Prop::Shorthand(i) = p {

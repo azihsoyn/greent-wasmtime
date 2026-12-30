@@ -201,6 +201,17 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
             i.slots.entry(Slot::Field(c, x.clone())).or_default().bits |= UNDEF;
         }
     }
+    // Nor are those of an instance that `Object.create` made.
+    for class in super::untyped::created(files) {
+        let mut at = i.class_named.get(&class).copied();
+        for _ in 0..=i.classes.len() {
+            let Some(c) = at else { break };
+            for x in i.classes[c].fields.clone() {
+                i.slots.entry(Slot::Field(c, x)).or_default().bits |= UNDEF;
+            }
+            at = i.classes[c].parent.as_ref().and_then(|p| i.class_named.get(p)).copied();
+        }
+    }
     for name in super::typed::names().filter(|n| !i.class_named.contains_key(*n)).collect::<Vec<_>>() {
         i.typed.insert(name.into(), i.classes.len());
         i.classes.push(Class { name: name.into(), foreign: true, ..Class::default() });

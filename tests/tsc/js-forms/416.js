@@ -1,0 +1,1 @@
+class T { constructor() { this.a = 1; } } const p = Object.assign(new T(), { push(x) { this.a += x; return this; }, slice() { return "mine"; } }); console.log(p.push(3).a, p.slice(), p.hasOwnProperty("push"), Object.keys(p)); try { p.map(1); } catch (e) { console.log(e.message); }

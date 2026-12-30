@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__bare" | "__behind" | "__under"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__under"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1657,7 +1657,7 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.tee {x}"));
                 self.test_any(func, &ids);
                 func.emit(&format!("if (result i32)\ni32.const 1\nelse\nlocal.get {x}"));
-                self.library_call(func, b.span, "__hasKey", unknown, vec![arg(text(&name, b.span))], None)?;
+                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
                 func.emit("end");
                 return Ok(Ty::Bool);
             }
@@ -2008,7 +2008,11 @@ impl<'a> Compiler<'a> {
         // The items of a typed array are not its fields.
         let typed = self.has_elements(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {
-            return self.library_call(func, c.span, if self.is_unknown(ty) { "__namesOf" } else { "__keysOf" }, ty, Vec::new(), None).map(Some);
+            // `for (k in undefined)` does nothing. `desugar.rs` gives the name
+            // the span of the whole.
+            let loops = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if m.prop.span() == c.span));
+            let names = if loops { "__namesIn" } else { "__namesOf" };
+            return self.library_call(func, c.span, if self.is_unknown(ty) { names } else { "__keysOf" }, ty, Vec::new(), None).map(Some);
         }
         if typed || self.is_unknown(ty) || matches!(ty, Ty::Fn(_)) {
             return self.library_call(func, c.span, &format!("__{what}Of"), ty, Vec::new(), None).map(Some);

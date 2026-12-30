@@ -59,6 +59,11 @@ impl<'a> Compiler<'a> {
             func.emit("struct.set $CL 3");
             return Ok(Some(Ty::Void));
         }
+        if name == "__siteText" {
+            self.views = true;
+            func.emit("call $v_site");
+            return Ok(Some(Ty::Str));
+        }
         if name == "__fnTable" {
             let unknown = self.unknown();
             let ty = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
@@ -207,6 +212,7 @@ impl<'a> Compiler<'a> {
         let Ty::Arr(any) = self.array(self.unknown()) else { unreachable!() };
         arrays.sort_by_key(|a| a.0 != any);
         let of = |a: usize, grows: bool| if grows { format!("$V{a}") } else { format!("$A{a}") };
+        out.push_str(&self.site_text());
         // The class's number, of an object that is in `$v`; -1 for others.
         let id = "(local.set $id (call $o_id (local.get $v)))\n";
         let count = self.classes.len();

@@ -40,6 +40,21 @@ fn member(key: &mut ast::PropName, span: swc_common::Span) -> Option<String> {
     Some(name)
 }
 
+/// `"a"` as a plain name.
+fn unquoted_name(s: &ast::Str) -> Option<ast::IdentName> {
+    let name = s.value.to_string_lossy();
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$')) && !name.starts_with(|c: char| c.is_ascii_digit());
+    (plain && !name.is_empty() && !name.starts_with("__")).then(|| ast::IdentName::new((&*name).into(), s.span))
+}
+
+/// `{ "a": 1 }` as `{ a: 1 }`.
+fn unquoted(key: &mut ast::PropName) {
+    let ast::PropName::Str(s) = key else { return };
+    if let Some(name) = unquoted_name(s) {
+        *key = ast::PropName::Ident(name);
+    }
+}
+
 impl VisitMut for Names {
     fn visit_mut_ts_property_signature(&mut self, p: &mut ast::TsPropertySignature) {
         signature(&mut p.key, p.computed, p.span);
@@ -122,6 +137,27 @@ pub(super) fn fields(m: &mut ast::Module) {
     impl VisitMut for Fields {
         fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
             member(&mut p.key, p.span);
+            p.visit_mut_children_with(self);
+        }
+        // `x["a"]` as `x.a`.
+        fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+            m.visit_mut_children_with(self);
+            // Of these, only the names that are there can be read as `x.a`.
+            if matches!(&*m.obj, ast::Expr::Ident(i) if ["JSON", "Math", "Reflect", "console", "performance"].contains(&&*i.sym)) {
+                return;
+            }
+            if let ast::MemberProp::Computed(c) = &m.prop {
+                if let Some(name) = c.expr.as_lit().and_then(|l| if let ast::Lit::Str(s) = l { unquoted_name(s) } else { None }) {
+                    m.prop = ast::MemberProp::Ident(name);
+                }
+            }
+        }
+        fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+            match p {
+                ast::Prop::KeyValue(kv) => unquoted(&mut kv.key),
+                ast::Prop::Method(m) => unquoted(&mut m.key),
+                _ => {}
+            }
             p.visit_mut_children_with(self);
         }
     }

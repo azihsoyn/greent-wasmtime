@@ -73,7 +73,7 @@ pub(super) fn typed(mut text: String, body: &[ast::ModuleItem]) -> String {
     found.0.remove("toString");
     if !found.0.is_empty() && !text.contains("function __primitive(") {
         text = text.replace("//% ", "")
-            + "function __primitive(x: unknown, how: string): unknown { return __kind(x) !== 7 ? x : __ownPrimitive(x, how === \"string\" ? 1 : how === \"number\" ? 2 : 0); }\n\
+            + "function __primitive(x: unknown, how: string): unknown { return __kind(x) !== 7 || __typeName(x) === \"__BigInt\" ? x : __ownPrimitive(x, how === \"string\" ? 1 : how === \"number\" ? 2 : 0); }\n\
                function __textOf(x: unknown): string { return __text(__primitive(x, \"default\")); }\n";
     }
     let mut tags = Tags(TAG, false);
@@ -147,14 +147,14 @@ pub(super) fn library(text: &str, defined: &BTreeSet<String>, named: &str) -> St
         }
         out.push('\n');
     }
-    let given = |f: &str, how: &str| format!(" {{ const f: any = of.{f}; if (typeof f === \"function\") {{ const p: any = __callThis(f, x, [{how}]); if (__kind(p) < 5) return p; }} }}");
+    let given = |f: &str, how: &str| format!(" {{ const f: any = of.{f}; if (typeof f === \"function\") {{ const p: any = __callThis(f, x, [{how}]); if (__kind(p) < 5 || __typeName(p) === \"__BigInt\") return p; }} }}");
     let first = if defined.contains(TO_PRIMITIVE) { given(named, "how") } else { String::new() };
     let (value, text) = (given("valueOf", ""), given("toString", ""));
     out.push_str(&format!(
         "function {PRIMITIVE}(x: unknown, how: string): unknown {{\n\
          if (__kind(x) !== 7) return x;\n\
          const name = __typeName(x);\n\
-         if (name === \"Date\" || name === \"__Symbol\" || name === \"RegExp\") return x;\n\
+         if (name === \"Date\" || name === \"__Symbol\" || name === \"__BigInt\" || name === \"RegExp\") return x;\n\
          const of: any = x;{first}\n\
          if (how === \"string\") {{{text} }} else {{{value}{text} }}\n\
          return x;\n}}\n\

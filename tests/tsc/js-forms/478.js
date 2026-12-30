@@ -1,0 +1,1 @@
+function g(a, b) { return [this.q, a, b]; } console.log(g.call({ q: 4 }, 1), g.apply({ q: 5 }, [2])); const h = { call(t) { return "own"; }, apply() { return 1; } }; console.log(h.call(1), h.apply());

@@ -476,6 +476,11 @@ impl Compiler<'_> {
                     self.library_call(func, a.expr_span(), "__valueToNumber", t, Vec::new(), None)?;
                     func.emit("call $rt_toint32");
                 }
+                t if self.loose_arrays(func) => {
+                    if self.to_number(func, a.expr_span(), t)? == Ty::Num {
+                        func.emit("call $rt_toint32");
+                    }
+                }
                 t => return self.err(a.expr_span(), format!("a code unit must be a number, not {}", self.tn(t))),
             }
             func.emit("i32.const 65535\ni32.and");

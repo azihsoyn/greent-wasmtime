@@ -1,0 +1,1 @@
+const Z = BigInt(0), T = BigInt(2), O = BigInt(1); function len(n, d) { for (; d % T === Z; d /= T) {} return d; } function F() {} F.prototype = { d: O, str: function () { return len(1, this["d"]); } }; console.log(new F().str());

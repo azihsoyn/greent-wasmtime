@@ -497,8 +497,22 @@ impl Looked<'_> {
         }
     }
     fn is_there(&self, e: &ast::Expr) -> bool {
-        member_of(e).is_some_and(|(class, name, on)| !self.own.contains(class) && methods(class, on).contains(&name))
+        member_of(e).is_some_and(|(class, name, on)| !self.own.contains(class) && (methods(class, on).contains(&name) || on && super::modules::methods_of(class).contains(&name)))
     }
+}
+
+/// `typeof x === "string"`
+pub(super) fn type_is(x: ast::Expr, name: &str) -> ast::Expr {
+    let span = Span::default();
+    let kind = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::TypeOf, arg: Box::new(x) });
+    ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text(name, span)) })
+}
+
+/// `__kind(x) === 6`
+pub(super) fn kind_is(x: ast::Expr, kind: f64) -> ast::Expr {
+    let span = Span::default();
+    let right = Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: kind, raw: None })));
+    ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(super::this::call("__kind", vec![x], span)), right })
 }
 
 /// What `e` is, if it only has `true` and `false` in it.
@@ -596,7 +610,7 @@ impl VisitMut for Looked<'_> {
         // `Array.prototype.concat(x)` is called on an empty array.
         if let (ast::Callee::Expr(f), false) = (&mut c.callee, self.own.contains("Array")) {
             if let ast::Expr::Member(m) = &mut **f {
-                if matches!(&*m.obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if &*c.sym == "Array")) {
+                if !matches!(&m.prop, ast::MemberProp::Ident(p) if super::builtin_protos::of_all(&p.sym)) && matches!(&*m.obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if &*c.sym == "Array")) {
                     *m.obj = ast::Expr::Array(ast::ArrayLit { span: m.obj.span(), elems: Vec::new() });
                 }
             }
@@ -753,7 +767,7 @@ impl VisitMut for Looked<'_> {
             }
             ast::Expr::Member(_) if there(e) => {
                 if let Some((class, name, true)) = member_of(e) {
-                    let f = format!("{name}%{class}");
+                    let f = super::builtin_protos::function(class, name);
                     self.made.insert(f.clone(), (class.to_string(), name.to_string()));
                     *e = ident(&f, span);
                 }

@@ -221,6 +221,7 @@ impl Spread {
                 plain.then(|| (f.ident.sym.to_string(), f.function.params.len()))
             })
             .collect();
+        let constants = super::proto_values::constants(stmts.iter());
         let mut reads = None;
         // The functions that are there already.
         let mut known: HashMap<(String, String), ast::Expr> = HashMap::new();
@@ -268,12 +269,20 @@ impl Spread {
                 let more = targets.iter().any(|t| reads.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
                 let is_value = matches!(value, ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Tpl(_) | ast::Expr::Bin(_) | ast::Expr::Unary(_))
                     || !more && targets.iter().all(|t| reads.plain.contains(&name_of(t)) && !reads.called.contains(&name_of(t)) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym)));
-                if is_value && more {
-                    // Instances get their own: an error later.
-                    out.push(s.clone());
+                let span = e.span;
+                if more && (is_value || matches!(&value, ast::Expr::Ident(i) if constants.contains(&*i.sym))) {
+                    // Instances get their own; see `proto_values.rs`.
+                    let new = self.name();
+                    let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(new.as_str().into(), span).into());
+                    let decls = vec![ast::VarDeclarator { span, name, init: Some(Box::new(value)), definite: false }];
+                    out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls, ..Default::default() }))));
+                    for t in targets.iter().rev() {
+                        let ast::Expr::Member(to) = t.clone() else { unreachable!("it is one") };
+                        let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to));
+                        out.push(statement(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(ident(&new, span)) })));
+                    }
                     continue;
                 }
-                let span = e.span;
                 let from = match &value {
                     ast::Expr::Ident(i) if functions.contains(&*i.sym) => value.clone(),
                     _ => {
@@ -684,7 +693,7 @@ fn function(params: Vec<ast::Param>, value: ast::Expr, span: Span) -> ast::Expr 
 }
 
 /// `Object.defineProperty(P.prototype, "x", { get: function () { return v; } })`
-fn getter(t: &ast::Expr, v: ast::Expr, span: Span) -> ast::Stmt {
+pub(super) fn getter(t: &ast::Expr, v: ast::Expr, span: Span) -> ast::Stmt {
     let (of, name) = member(t).expect("it is one");
     let get = ast::Prop::KeyValue(ast::KeyValueProp { key: ast::PropName::Ident(ast::IdentName::new("get".into(), span)), value: Box::new(function(Vec::new(), v, span)) });
     let about = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(get))] });

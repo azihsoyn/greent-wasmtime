@@ -1,0 +1,1 @@
+const h = { bind(t) { return "own" + t; }, call() { return "c"; } }; const b = (o, t) => o.bind(t); console.log(b(h, 1), b(function (x) { return [this.q, x]; }, { q: 4 })(2), h.call()); try { b({}, 1); } catch (e) { console.log(e.message); }

@@ -120,3 +120,45 @@ impl Compiler<'_> {
         self.loose_arrays(func) && self.nowhere.contains(name) && self.is_unknown_name(func, name)
     }
 }
+
+/// `hasOwnProperty.call(x, k)`: the global object inherits these from
+/// `Object.prototype`. Also `new Object()`.
+struct OfGlobal;
+
+impl swc_ecma_visit::VisitMut for OfGlobal {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(e, self);
+        plain_object(e);
+    }
+    fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
+        swc_ecma_visit::VisitMutWith::visit_mut_children_with(m, self);
+        let ast::Expr::Ident(i) = &*m.obj else { return };
+        let calls = matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "call" | "apply" | "bind"));
+        if calls && OF_GLOBAL.contains(&&*i.sym) {
+            let part = |obj: ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: i.span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), i.span)) });
+            m.obj = Box::new(part(part(super::records::ident("Object", i.span), "prototype"), &i.sym));
+        }
+    }
+}
+
+/// `new Object()` as `{}`, and `new Object(x)` as `Object(x)`.
+pub(super) fn plain_object(e: &mut ast::Expr) {
+    let ast::Expr::New(n) = e else { return };
+    if !matches!(&*n.callee, ast::Expr::Ident(i) if &*i.sym == "Object") {
+        return;
+    }
+    let args = n.args.take().unwrap_or_default();
+    *e = match args.is_empty() {
+        true => ast::Expr::Object(ast::ObjectLit { span: n.span, props: Vec::new() }),
+        false => ast::Expr::Call(ast::CallExpr { span: n.span, callee: ast::Callee::Expr(n.callee.clone()), args, ..Default::default() }),
+    };
+}
+
+const OF_GLOBAL: [&str; 3] = ["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"];
+
+pub(super) fn of_global(module: &mut ast::Module) {
+    let own = declared_in(module);
+    if !own.contains("Object") && !OF_GLOBAL.iter().any(|n| own.contains(*n)) {
+        swc_ecma_visit::VisitMutWith::visit_mut_with(module, &mut OfGlobal);
+    }
+}

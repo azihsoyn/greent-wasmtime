@@ -380,6 +380,7 @@ fn closed(e: &ast::Expr) -> bool {
     match plain(e) {
         ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Regex(_)) => true,
         ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date")),
+        ast::Expr::Call(c) => ["resolve", "reject", "all", "race", "any", "allSettled"].iter().any(|n| super::is_member(&c.callee, "Promise", n)),
         _ => false,
     }
 }
@@ -388,6 +389,10 @@ impl Visit for Lists {
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
             self.assigned |= closed(&to.expr);
+        }
+        // `const { promise } = Promise.withResolvers()`
+        if super::is_member(&c.callee, "Promise", "withResolvers") {
+            self.arrays.insert("promise".into());
         }
         c.visit_children_with(self);
     }
@@ -398,6 +403,15 @@ impl Visit for Lists {
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
             self.given(Some(i.id.sym.to_string()), init);
+        }
+        if let ast::Pat::Object(o) = &d.name {
+            for p in &o.props {
+                if let ast::ObjectPatProp::KeyValue(kv) = p {
+                    if super::objects::prop_name(&kv.key).as_deref() == Some("promise") {
+                        self.arrays.extend(kv.value.as_ident().map(|i| i.id.sym.to_string()));
+                    }
+                }
+            }
         }
         d.visit_children_with(self);
     }
@@ -614,4 +628,33 @@ pub(super) fn has_any(body: &[ast::ModuleItem]) -> bool {
     let mut any = Any(false);
     body.iter().for_each(|i| i.visit_with(&mut any));
     any.0
+}
+
+/// Whether errors may be given names that are only known at run time: files
+/// that make some, and that store such names in what is not `this` or an
+/// object literal.
+pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> bool {
+    #[derive(Default)]
+    struct Finds {
+        makes: bool,
+        stores: bool,
+    }
+    impl Visit for Finds {
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            self.stores |= matches!(target(e), Some(t) if !matches!(t, ast::Expr::This(_) | ast::Expr::Object(_) | ast::Expr::Fn(_) | ast::Expr::Arrow(_)));
+            let of = match e {
+                ast::Expr::New(n) => Some(super::strip(&n.callee)),
+                ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") => match c.args.first().map(|a| super::strip(&a.expr)) {
+                    Some(ast::Expr::Member(m)) => Some(super::strip(&m.obj)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.makes |= matches!(of, Some(ast::Expr::Ident(i)) if super::prototypes::is_error(&i.sym));
+            e.visit_children_with(self);
+        }
+    }
+    let mut found = Finds::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.makes && found.stores
 }

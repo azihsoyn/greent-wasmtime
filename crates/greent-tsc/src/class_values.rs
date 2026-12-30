@@ -17,7 +17,7 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-const KNOWN: [&str; 39] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView",
+const KNOWN: [&str; 41] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView", "Symbol", "Proxy",
     "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "Function"];
 
 /// The static members of each class of `files`, and what it extends.
@@ -466,6 +466,62 @@ impl Visit for Bound {
     }
 }
 
+impl Methods<'_> {
+    /// Whether a class that extends `class` has another method `name`.
+    fn overridden(&self, class: &str, name: &str) -> bool {
+        let parent = |c: &ast::ClassDecl| c.class.super_class.as_deref().and_then(|p| p.as_ident()).map(|i| i.sym.to_string());
+        self.classes.values().filter(|c| &*c.ident.sym != class && c.class.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if !m.is_static && prop_name(&m.key).as_deref() == Some(name)))).any(|c| {
+            let mut at = parent(c);
+            for _ in 0..1000 {
+                match at {
+                    Some(p) if p == class => return true,
+                    Some(p) => at = self.classes.get(&p).and_then(parent),
+                    None => return false,
+                }
+            }
+            false
+        })
+    }
+}
+
+/// `super.m(x)` as `P.prototype.m.call(this, x)`.
+struct NoSuper<'p>(&'p ast::Ident);
+
+impl VisitMut for NoSuper<'_> {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        let ast::Expr::SuperProp(ast::SuperPropExpr { prop: ast::SuperProp::Ident(name), .. }) = &**f else { return };
+        let span = c.span;
+        let of = |obj: ast::Expr, name: ast::IdentName| ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(name) });
+        let named = |n: &str| ast::IdentName::new(n.into(), span);
+        let method = of(of(ast::Expr::Ident(self.0.clone()), named("prototype")), name.clone());
+        **f = of(method, named("call"));
+        c.args.insert(0, ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::This(ast::ThisExpr { span })) });
+    }
+}
+
+/// `function (...a) { return this.name(...a); }`, for a method that a function
+/// outside of its class cannot be. It is that of the class of the instance.
+///
+/// The inference knows functions and variables by where they are: this is the
+/// `n`th that is made, after all source.
+fn calls(name: &str, n: usize) -> Box<ast::Function> {
+    let place = |k: usize| {
+        let at = swc_common::BytePos(u32::MAX / 2 + 100 + (n * 2 + k) as u32);
+        swc_common::Span::new(at, at)
+    };
+    let span = place(0);
+    let this = Box::new(ast::Expr::This(ast::ThisExpr { span }));
+    let f = ast::MemberExpr { span, obj: this, prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+    let args = vec![ast::ExprOrSpread { spread: Some(span), expr: Box::new(ident("a", span)) }];
+    let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() });
+    let rest = ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(ast::Ident::new_no_ctxt("a".into(), place(1)).into())), type_ann: None };
+    let params = vec![ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Rest(rest) }];
+    let stmts = vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(call)) })];
+    Box::new(ast::Function { span, params, body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() })
+}
+
 impl VisitMut for Methods<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
@@ -482,13 +538,25 @@ impl VisitMut for Methods<'_> {
             if let Some(method) = method {
                 let mut bound = Bound::default();
                 method.function.visit_with(&mut bound);
+                let mut free = None;
                 if bound.0 {
-                    return;
+                    let mut function = method.function.clone();
+                    if let Some(parent) = c.class.super_class.as_deref().and_then(|p| p.as_ident()) {
+                        function.visit_mut_with(&mut NoSuper(parent));
+                    }
+                    let mut bound = Bound::default();
+                    function.visit_with(&mut bound);
+                    if !bound.0 {
+                        free = Some(function);
+                    } else if self.overridden(&c.ident.sym, &name.sym) {
+                        // `this.m()` would call the other one.
+                        return;
+                    }
                 }
                 let new = format!("{}%{}", name.sym, c.ident.sym);
                 let ident = ast::Ident::new_no_ctxt(new.as_str().into(), m.span);
                 if !self.found.contains_key(&new) {
-                    let function = method.function.clone();
+                    let function = if let Some(f) = free { f } else if bound.0 { calls(&name.sym, self.found.len()) } else { method.function.clone() };
                     self.found.insert(new.clone(), ast::FnDecl { ident: ident.clone(), declare: false, function: function.clone() });
                     // It can use others.
                     let mut function = function;
@@ -849,6 +917,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     };
     let mut names = used.clone();
     let (mut text, mut is, mut member, mut store_in, mut numbers) = (String::new(), String::new(), String::new(), String::new(), Vec::new());
+    let prototypes = super::builtin_protos::read(files);
     for (n, name) in used.iter().enumerate() {
         let (line, foreign) = line(name);
         // The constructor that it has, or has from another class.
@@ -862,7 +931,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         } else {
             match foreign.as_deref() {
                 None => {}
-                Some("Map" | "WeakMap" | "Set" | "WeakSet") => params = 1,
+                Some("Map" | "WeakMap" | "Set" | "WeakSet" | "Symbol") => params = 1,
+                Some("Proxy") => (params, length) = (2, 2),
                 Some("Date") => (params, length) = (7, 7),
                 Some("AbortController" | "AbortSignal" | "EventTarget" | "TextEncoder") => {}
                 Some("URLSearchParams" | "TextDecoder") => params = 1,
@@ -883,8 +953,10 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         }
         let (make, test) = match &**name {
             "String" | "Number" | "Boolean" if line.is_empty() => (format!("{name}(a0)"), "false"),
+            "Symbol" if line.is_empty() => ("Symbol(a0)".into(), "false"),
+            "Proxy" if line.is_empty() => ("__proxy(a0, a1)".into(), "false"),
             "Function" if line.is_empty() => ("__noFunctionMade()".into(), "typeof x === \"function\""),
-            "Object" if line.is_empty() => ("a0 === undefined || a0 === null ? {} : a0".into(), "typeof x === \"function\" || (typeof x === \"object\" && x !== null)"),
+            "Object" if line.is_empty() => ("a0 === undefined || a0 === null ? __plainObject() : a0".into(), "typeof x === \"function\" || (typeof x === \"object\" && x !== null)"),
             "Array" if line.is_empty() => {
                 takes = vec!["...r: any[]".into()];
                 ("r.length === 1 && typeof r[0] === \"number\" ? new Array<any>(r[0]) : r".into(), "Array.isArray(x)")
@@ -912,13 +984,14 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         let _ = writeln!(text, "const __class{n}: any = ({}): any => ({make});", takes.join(", "));
         let _ = writeln!(is, "case {n}: return {test};");
         numbers.push((shown(name), length + FIRST * (n + 1)));
+        let prototype = if reflects && prototypes { format!(" case \"prototype\": return __prototype(__class{n});") } else { String::new() };
         if line.is_empty() {
             // It is shown as a function.
-            let _ = writeln!(member, "case {n}: switch (key) {{ case \"%extends\": return \"%\";{} }} break;", super::globals::members(name, files, reflects));
+            let _ = writeln!(member, "case {n}: switch (key) {{ case \"%extends\": return \"%\";{prototype}{} }} break;", super::globals::members(name, files, reflects));
             continue;
         }
         let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);
-        let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p)));
+        let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p))) + &prototype;
         let mut seen = HashSet::new();
         let mut fields = String::new();
         // The fields that a class may have of its own as the program runs.
@@ -987,8 +1060,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         Some(n) => format!("if ({test}) return __class{n};\n"),
         None => String::new(),
     };
-    let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Array", "Array.isArray(x)");
-    let mut last: String = KNOWN[6..].iter().map(|k| known(k, &format!("x instanceof {k}"))).collect();
+    let first = known("String", "typeof x === \"string\"") + &known("Number", "typeof x === \"number\"") + &known("Boolean", "typeof x === \"boolean\"") + &known("Symbol", "typeof x === \"symbol\"") + &known("Array", "Array.isArray(x)");
+    let mut last: String = KNOWN[6..].iter().filter(|k| !matches!(**k, "Symbol" | "Proxy")).map(|k| known(k, &format!("x instanceof {k}"))).collect();
     // One of the language that the program does not name is not `Error`.
     let others = "[\"TypeError\", \"RangeError\", \"SyntaxError\", \"ReferenceError\", \"URIError\", \"EvalError\", \"AggregateError\", \"DOMException\"]";
     last += &known("Error", &format!("x instanceof Error && !{others}.includes(__className(x))"));

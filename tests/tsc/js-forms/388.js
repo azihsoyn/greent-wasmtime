@@ -1,0 +1,1 @@
+const log = []; const s = new Proxy(() => 1, { set(t, k, v) { log.push(k); t[k] = v; return true; }, has(t, k) { return k === "q"; } }); s.a = 1; s["b"] = 2; console.log(log, s.a, "q" in s, "a" in s, s());

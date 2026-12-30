@@ -1,0 +1,1 @@
+const o = { ac() { return 3; } }; function F() {} F.prototype.ac = 1; F.prototype.put = function (v) { this.ac = v; return this.ac; }; const f = new F(); console.log(f.ac, f.put(4), f.ac, o.ac(), typeof o.ac, new F().ac);

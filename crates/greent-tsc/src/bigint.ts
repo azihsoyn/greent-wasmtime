@@ -320,6 +320,7 @@ function __bigBinary(a: unknown, b: unknown, op: number): unknown {
       : op === 5 ? __bigPow(a, b) : op === 6 ? __bigAnd(a, b) : op === 7 ? __bigOr(a, b) : op === 8 ? __bigXor(a, b) : op === 9 ? __bigShl(a, b)
       : op === 10 ? __bigShr(a, b) : __bigUShr(a, b);
   }
+  //% const p = __primitive(a, "number"), q = __primitive(b, "number"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __bigBinary(p, q, op);
   if (a instanceof __BigInt || b instanceof __BigInt) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions");
   const x = __valueToNumber(a), y = __valueToNumber(b);
   return op === 0 ? x + y : op === 1 ? x - y : op === 2 ? x * y : op === 3 ? x / y : op === 4 ? x % y : op === 5 ? __Math_pow(x, y) : op === 6 ? x & y
@@ -327,6 +328,7 @@ function __bigBinary(a: unknown, b: unknown, op: number): unknown {
 }
 function __bigUnary(a: unknown, not: boolean): unknown {
   if (a instanceof __BigInt) return not ? __bigNot(a) : __bigNeg(a);
+  //% const p = __primitive(a, "number"); if (__kind(a) === 7 && p !== a) return __bigUnary(p, not);
   return not ? ~__valueToNumber(a) : -__valueToNumber(a);
 }
 // Whether `+` takes `x` as a string: an object that is no BigInt.

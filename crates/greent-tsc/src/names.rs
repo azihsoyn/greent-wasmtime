@@ -10,8 +10,60 @@ use swc_ecma_visit::{Visit, VisitWith};
 /// the first with a default value, by where the function starts; and the
 /// latter by the names of declared functions. 65,536 times the kind is added
 /// to the number: 1 for an async function, 2 for a generator, 3 for both.
+///
+/// And what each call calls, as errors say it, by where the call is.
 #[derive(Default)]
-pub(super) struct Functions(pub(super) HashMap<u32, (String, usize)>, pub(super) HashMap<String, usize>);
+pub(super) struct Functions(pub(super) HashMap<u32, (String, usize)>, pub(super) HashMap<String, usize>, pub(super) HashMap<(u32, u32), String>);
+
+/// `f` in "f is not a function", as V8 writes it.
+fn called(e: &ast::Expr) -> Option<String> {
+    let inner = || "(intermediate value)".to_string();
+    Some(match super::strip(e) {
+        ast::Expr::Ident(i) => i.sym.to_string(),
+        ast::Expr::This(_) => "this".into(),
+        ast::Expr::Lit(ast::Lit::Num(n)) => n.value.to_string(),
+        ast::Expr::Lit(ast::Lit::Str(s)) => format!("\"{}\"", s.value.to_string_lossy()),
+        ast::Expr::Array(a) if a.elems.is_empty() => "[]".into(),
+        ast::Expr::Member(m) => {
+            let of = called(&m.obj)?;
+            match &m.prop {
+                ast::MemberProp::Ident(p) => format!("{of}.{}", p.sym),
+                ast::MemberProp::PrivateName(p) => format!("{of}[#{}]", p.name),
+                ast::MemberProp::Computed(k) => match super::strip(&k.expr) {
+                    ast::Expr::Lit(ast::Lit::Str(s)) => format!("{of}.{}", s.value.to_string_lossy()),
+                    k @ (ast::Expr::Lit(ast::Lit::Num(_)) | ast::Expr::Ident(_) | ast::Expr::Member(_) | ast::Expr::Unary(_) | ast::Expr::Bin(_)) => format!("{of}[{}]", called(k)?),
+                    _ => return None,
+                },
+            }
+        }
+        ast::Expr::SuperProp(p) => match &p.prop {
+            ast::SuperProp::Ident(p) => format!("(intermediate value).{}", p.sym),
+            _ => return None,
+        },
+        ast::Expr::Call(c) => match &c.callee {
+            ast::Callee::Expr(f) => format!("{}(...)", called(f)?),
+            _ => return None,
+        },
+        ast::Expr::Lit(ast::Lit::Regex(r)) => format!("/{}/{}", r.exp, r.flags),
+        ast::Expr::Object(o) if o.props.is_empty() => "{}".into(),
+        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus && matches!(&*u.arg, ast::Expr::Lit(ast::Lit::Num(_))) => format!("-{}", called(&u.arg)?),
+        ast::Expr::Bin(b) => format!("({} {} {})", called(&b.left)?, b.op.as_str(), called(&b.right)?),
+        ast::Expr::Seq(s) => format!("({})", s.exprs.iter().map(|e| called(e)).collect::<Option<Vec<_>>>()?.join(" , ")),
+        ast::Expr::OptChain(o) => match &*o.base {
+            ast::OptChainBase::Member(m) => {
+                let text = called(&ast::Expr::Member(m.clone()))?;
+                match &m.prop {
+                    ast::MemberProp::Ident(p) if o.optional => format!("{}?.{}", text.strip_suffix(&format!(".{}", p.sym))?, p.sym),
+                    _ if o.optional => return None,
+                    _ => text,
+                }
+            }
+            ast::OptChainBase::Call(_) => return None,
+        },
+        ast::Expr::New(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Class(_) => inner(),
+        _ => return None,
+    })
+}
 
 fn count<'p>(params: impl Iterator<Item = &'p ast::Pat>) -> usize {
     params.take_while(|p| !matches!(p, ast::Pat::Assign(_) | ast::Pat::Rest(_))).count()
@@ -48,7 +100,31 @@ impl Functions {
     }
 }
 
+impl Functions {
+    /// Notes that the call at `span` calls `f`.
+    fn calls(&mut self, f: &ast::Expr, span: swc_common::Span) {
+        // The compiler makes other names than those of the program.
+        if let Some(text) = called(f).filter(|t| !t.contains(['%', '@']) && !t.contains("__") && !t.contains("$$")) {
+            self.2.insert((span.lo.0, span.hi.0), text);
+        }
+    }
+}
+
 impl Visit for Functions {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            self.calls(f, c.span);
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_opt_call(&mut self, c: &ast::OptCall) {
+        self.calls(&c.callee, c.span);
+        c.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        self.calls(&n.callee, n.span);
+        n.visit_children_with(self);
+    }
     fn visit_expr(&mut self, e: &ast::Expr) {
         // Those that are stored nowhere come here first.
         e.visit_children_with(self);

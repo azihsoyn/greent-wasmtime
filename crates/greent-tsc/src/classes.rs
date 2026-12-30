@@ -43,6 +43,14 @@ fn set_at_once(class: &ast::Class, name: &str) -> bool {
 }
 
 impl<'a> Compiler<'a> {
+    /// Whether class `c` of the language has instances whose other properties
+    /// the library keeps apart: `__opaque` there.
+    pub(super) fn is_opaque(&self, c: usize) -> bool {
+        let class = &self.classes[c];
+        let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp")
+    }
+
     pub(super) fn wt(&self, ty: Ty) -> String {
         match ty {
             Ty::Int | Ty::Bool => "i32".into(),
@@ -2464,6 +2472,18 @@ impl<'a> Compiler<'a> {
             if self.iterator_end(c, m).is_some() {
                 return self.accessor(func, m.span, obj, "__ends", Vec::new());
             }
+            // `x.m`, where `x` is of a class of the language and a class of the
+            // program has such a method.
+            if self.in_javascript && name.ends_with(super::own_methods::OWN) {
+                func.emit("drop\nglobal.get $undef");
+                return Ok(Ty::Undef);
+            }
+            // What the program gave a promise, a map, …
+            if self.loose_arrays(func) && self.is_opaque(c) {
+                let unknown = self.unknown();
+                self.coerce(func, m.span, unknown, obj)?;
+                return self.any_member(func, m.span, &m.prop, unknown);
+            }
             // What a type parameter stands for may lack an optional field of
             // the type that the parameter extends.
             if matches!(self.classes[c].object, Some(super::objects::Object::Shape(_))) && !self.in_javascript && (!self.env().is_empty() || self.named(c).next().is_none()) && !self.is_tuple(c) {
@@ -2936,7 +2956,8 @@ local.set $x
     /// Whether something of type `ty` can be one of several functions, or
     /// something else in JavaScript.
     pub(super) fn either_fn(&self, func: &Func, ty: Ty) -> bool {
-        self.loose_arrays(func) && matches!(ty, Ty::Union(_)) || self.given_by_any(func, ty).is_some()
+        let none = matches!(ty, Ty::Union(_) | Ty::Num | Ty::Int | Ty::Opt | Ty::Bool | Ty::Str | Ty::Lit(_) | Ty::Arr(_) | Ty::Null | Ty::Undef) || matches!(ty, Ty::Obj(_)) && self.call_type(ty).is_none();
+        self.loose_arrays(func) && none || self.given_by_any(func, ty).is_some()
     }
 
     /// What one of the functions of the union `ty` gives, in TypeScript.
@@ -3123,7 +3144,7 @@ local.set $x
             return self.primitive_method(func, c, p, obj);
         }
         // `untyped.rs` leaves these if the program has methods of that name.
-        let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply");
+        let calls = matches!(obj, Ty::Fn(_)) && matches!(&*p.sym, "call" | "apply" | "bind");
         if self.is_unknown(obj) || ((matches!(obj, Ty::Union(_)) || calls || obj.nullish()) && self.loose_arrays(func)) {
             let unknown = self.unknown();
             self.coerce(func, m.span, unknown, obj)?;
@@ -3295,6 +3316,14 @@ local.set $x
             if let Some(of) = of.filter(|of| self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}"))) {
                 let p = if of == "iter" && name == "reduce" && c.args.len() == 1 { &one } else { p };
                 return self.library_method(func, c, p, of, obj);
+            }
+            // `promise.off()`, for what the program gave one.
+            if self.loose_arrays(func) && self.is_opaque(cid) {
+                func.code.truncate(start);
+                let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+                let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { obj, ..m.clone() })));
+                return self.call(func, &ast::CallExpr { callee, ..c.clone() });
             }
             return self.err(
                 p.span,

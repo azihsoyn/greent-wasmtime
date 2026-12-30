@@ -1,0 +1,1 @@
+class V { constructor(v) { this.v = v; } valueOf() { return this.v; } } console.log(new V(BigInt(3)) * BigInt(2), new V(2) * 3, new V(BigInt(2)) < BigInt(5)); const u = [BigInt(1), BigInt(2)].reduce((a, c) => a + c); console.log(u);

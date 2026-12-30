@@ -1,0 +1,1 @@
+const o = { a: 1 }; console.log(hasOwnProperty.call(o, "a"), hasOwnProperty.call(o, "b"), propertyIsEnumerable.call(o, "a")); const f = (d, k) => hasOwnProperty.call(d, k); console.log(f({ x: 1 }, "x"), f(Object.create(null), "x"));

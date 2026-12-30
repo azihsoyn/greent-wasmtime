@@ -1,0 +1,1 @@
+const m = new Map(); m.tag = 1; console.log(m.tag, m.other, m.size); const s = new Set([1]); s.name = "n"; console.log(s.name); const d = new Date(0); d.zone = "u"; console.log(d.zone, d.none); const r = /a/; r.kind = "k"; console.log(r.kind, r.source);

@@ -682,6 +682,19 @@ fn import_names_match_node() {
     run("import-names");
 }
 
+/// The functions of `node:fs` that take a callback.
+#[test]
+fn file_callbacks_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/callbacks.ts");
+    let dir = std::env::temp_dir().join(format!("greent-node-callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
 /// `node:fs`, `node:path` and `process`.
 #[test]
 fn node_modules_match_node() {
@@ -1780,12 +1793,23 @@ fn js_forms_10_match_node() {
     run_file("js-forms-10", "js");
 }
 
+#[test]
+fn js_forms_11_match_node() {
+    run_file("js-forms-11", "js");
+}
+
+#[test]
+fn js_forms_12_match_node() {
+    run_file("js-forms-12", "js");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
     run_file("js-modules-2", "mjs");
     run_file("js-modules-3", "mjs");
     run_file("js-modules-4", "mjs");
+    run_file("js-modules-5", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2189,7 +2213,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=387 {
+    for i in 1..=388 {
         run(&format!("ts-flow-{i}"));
     }
 }

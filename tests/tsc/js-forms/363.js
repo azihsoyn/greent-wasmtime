@@ -1,0 +1,1 @@
+class A { a() { return "a"; } } class B extends A { b() {} } const show = (p) => { const out = []; for (let o = p; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) out.push(...Object.getOwnPropertyNames(o)); return out; }; console.log(show(B.prototype), show(new B()));

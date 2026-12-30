@@ -1,0 +1,1 @@
+class E { constructor() { for (const k of ["emit"]) this[k] = this[k].bind(this); } emit(...r) { return r.length; } } console.log(new E().emit(1, 2, 3)); const { emit } = new E(); console.log(emit(1, 2));

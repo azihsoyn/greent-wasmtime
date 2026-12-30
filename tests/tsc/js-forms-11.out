@@ -1,0 +1,78 @@
+object function true [ 2, 4 ]
+true function map 1
+true true
+true true true
+[
+  'Map',     'Set',
+  'WeakMap', 'JSON',
+  'Math',    'Reflect',
+  'Proxy'
+] function 2 function
+true true function
+[ 'map', 'at' ] [] true true [ 'map', 'at' ] function
+true [] true true
+function function
+true true
+slice 2 [ 2, 3 ]
+Symbol object
+function [ 'a' ] true
+function
+true map
+function function undefined undefined
+function function [ 2 ]
+[ 'object', 'object' ] true true
+true true function
+[ 'constructor', 'm', 'g' ]
+[ 'constructor', 'b', 'constructor', 'a' ] [ 'constructor', 'b', 'constructor', 'a' ]
+5
+[ 'constructor', 'extra' ] true function
+true true true function true
+function function
+[ 'function', 'function', true, true, false ]
+true {}
+[] true {}
+true
+true true true
+ba a
+true true function function
+fn is not a function fn is not a function fn is not a function fn is not a function
+{ a: 3, b: 2 } { a: 1 }
+b b bc 00abc abab ab
+a3b anullb undefinedXundefined a2a
+number 5 is not a function
+undefined is not a function
+NaN NaN false true 5 A
+true x is not a function
+s.t is not a function
+list is not a function
+d is not a function
+10 5 1.7976931348623157e+308 a1 {"a":1.5}
+7 [ 2, 3 ] { a: 1 }
+7 [ 1, 3 ] 1.00
+8 0 4 true
+7 3 function
+6
+8 true
+3
+[ 'a', 'b' ] 1 true false 1
+user.list.get(1,2) a(3)
+[ [ 1, 2 ], [ 3, 4 ] ] 2
+[ 2, 3 ]
+2
+2
+true [] 1 false
+5 [ 'a' ] F { a: 5 }
+false [] undefined
+F {}
+F { a: 3 } {"a":3}
+1n
+1n
+1n
+2 3 3
+3
+3
+{ a: 1 } { a: 2 } -1 5 [ 1 ] [ 'opts', 'k' ] true
+3n 2n -7n -8n 49n 8n true
+6n 6n 3 a3
+6n 6 true
+3n

@@ -1,0 +1,1 @@
+class A { un() { return "a" + this.k; } } class B extends A { un(x) { return "b" + x + super.un(); } } class C extends B { un(x) { return "c" + super.un(x); } } const f = B.prototype.un; const c = new C(); c.k = 1; console.log(f.call(c, 2), c.un(3), new B().un(4), C.prototype.un.call(c, 5));

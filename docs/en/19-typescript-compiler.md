@@ -137,6 +137,15 @@ greent-tsc is written in Rust and parses with swc, so it can be built into green
 - Functions that fill the prototype they are given (`define(Rgb, rgb, extend(Color, { ... }))`) are put in the place of their calls (`proto_helpers.rs`), if they are in the same file
 - `Math.pow` has a second table for its last step, so it gives the same digits as Node for all but 13 of 7,016 usual pairs; before, 661 differed. It is also faster (130 to 94 ms for 5 million calls; Node 27 ms)
 - `createRequire(import.meta.url)` with known names becomes imports (`create_require.rs`). `fs.Stats` has its dates, and `node:fs` has `promises` as an import
+- `X.prototype` of the language's own classes, read as a value, is an object with the methods as functions of their `this` (`builtin_protos.rs`), for 44 names. `Object.getPrototypeOf([])` is the same object, and `const { hasOwnProperty } = Object.prototype` works
+- The messages of the most usual errors are those of V8, with the text of the call or the read (`Cannot read properties of undefined (reading 'x')`). The place is stored before a value of unknown type is used
+- A `BigInt` in a value of unknown type is a primitive value. Before, `a + b` gave a string for two of them, without an error
+- In JavaScript, methods that override each other all get as many parameters as the one with the most, and all give a value if one does (`overrides.rs`). Before, a call through the parent lost arguments and results, without an error. Their `length` counts the added parameters
+- Errors, promises, maps, sets, dates and regular expressions take properties that no type names (`e.code = 1`, `promise.cancel = f`), if the program stores such a name
+- `this[k] = this[k].bind(this)` in a constructor, with names from `Object.getOwnPropertyNames(P.prototype)`, keeps the class's method apart from the instance's
+- `P.prototype.x = 1` with instances that store an `x` works beside other classes with a method `x`. It is still an error if such a `P` is in a block or in a function that gives it back, or if the program takes an `x` out of objects with a pattern (`{ x } = o`) or changes one with `o.x++`
+- `node:fs` has the versions with a callback of the 17 usual functions. The result comes with `setImmediate`, after the work was done at once
+- `Object.freeze`, `seal` and `preventExtensions` do not stop later stores yet, although `isFrozen` answers `true`
 - Questions whether `globalThis` has a `Buffer`, a `URL` and the like (`"Buffer" in globalThis`, `const { Buffer: B } = globalThis`) are answered by the compiler (`given_globals.rs`). `idle.rs` removes branches that such answers rule out, and the fixed forms that esbuild and Babel write
 - `x.constructor` of a class that the program does not name is a function, the same one for all of that class. `name` and `===` work, and a call is a `TypeError` (`__nativeClass`)
 - `f.length`, and whether a function takes a `this`, are kept by the names after those of each file were made unique, so several files can have functions with the same name

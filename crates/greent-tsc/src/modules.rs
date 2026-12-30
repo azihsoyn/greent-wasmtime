@@ -285,6 +285,17 @@ impl Visit for StoresStack {
     }
 }
 
+/// Whether JavaScript has a `stack` in an object literal, which
+/// `Object.assign(error, …)` stores.
+struct GivesStack(bool);
+
+impl Visit for GivesStack {
+    fn visit_prop_name(&mut self, p: &ast::PropName) {
+        self.0 |= matches!(p, ast::PropName::Ident(k) if matches!(&*k.sym, "stack" | "get.stack"));
+        p.visit_children_with(self);
+    }
+}
+
 /// Finds those.
 struct Bare<'c>(&'c SourceMap, HashSet<u32>);
 
@@ -408,7 +419,8 @@ impl File {
 
 /// Names of the language that the library uses. A program that declares one
 /// gets another name for its own.
-const LANGUAGE: [&str; 28] = [
+const LANGUAGE: [&str; 44] = [
+    "Array", "BigInt", "Boolean", "Float64Array", "Function", "Int32Array", "JSON", "Math", "Number", "Object", "Reflect", "String", "Symbol", "Uint8Array", "console", "globalThis",
     "AggregateError", "ArrayBuffer", "Date", "Error", "Generator", "Iterable", "IterableIterator", "Iterator", "IteratorResult", "Map", "Partial", "Pick", "Promise", "PromiseLike", "PromiseWithResolvers", "Proxy", "RangeError", "Readonly", "Record",
     "ReferenceError", "RegExp", "Set", "SyntaxError", "TypeError", "WeakMap", "WeakRef", "WeakSet", "DataView",
 ];
@@ -672,6 +684,7 @@ impl Joiner<'_> {
             let own = super::undeclared::declared_in(&module);
             super::natives::rewrite(&mut module, &own);
             super::kinds::in_javascript(&mut module, &own);
+            super::undeclared::of_global(&mut module);
             super::quoted::fields(&mut module);
             super::inherited::rewrite(&mut module);
         }
@@ -1518,9 +1531,39 @@ impl Joiner<'_> {
             let stmts = module.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None });
             scripts[0].splice(0..0, stmts);
         }
-        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside);
+        // What `builtin_protos.rs` adds.
+        let mut methods = BTreeSet::new();
+        let mut wrong = None;
+        let mut prototypes = |scripts: &mut [Vec<ast::Stmt>]| {
+            let old = |n: &str| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone());
+            let mut parse = |name: &str, text: String| match self.parse(name, text) {
+                Ok(m) => m.body.into_iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }).collect(),
+                Err(e) => {
+                    wrong = Some(e);
+                    Vec::new()
+                }
+            };
+            methods = super::builtin_protos::rewrite(scripts, &old, &mut parse);
+        };
+        let super::untyped::Added { taken, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside, &mut prototypes);
+        if let Some(e) = wrong {
+            return Err(e);
+        }
         self.on_errors.replace(on_errors);
         names.extend(looked.read.iter().map(|n| (format!("{METHOD}{n}"), n.clone())));
+        names.extend(methods.iter().map(|(c, n)| (super::builtin_protos::function(c, n), n.clone())));
+        // They take any number of arguments.
+        for s in &scripts[0] {
+            let ast::Stmt::Decl(ast::Decl::Fn(f)) = s else { continue };
+            let name = f.ident.sym.strip_prefix(METHOD).or_else(|| super::builtin_protos::method(&f.ident.sym).map(|m| m.1));
+            if let Some(n) = name {
+                let mut functions = self.functions.borrow_mut();
+                let about = functions.0.entry(f.function.span.lo.0).or_default();
+                about.1 = about.1 & !0xffff | super::builtin_protos::length(n);
+                let length = about.1;
+                functions.1.insert(f.ident.sym.to_string(), length);
+            }
+        }
         if !taken.is_empty() {
             let mut functions = self.functions.borrow_mut();
             let mut names = Vec::new();
@@ -1734,6 +1777,11 @@ impl Joiner<'_> {
         }
         let mut methods: Vec<String> = Vec::new();
         let mut on_errors = super::untyped::on_errors(&scripts);
+        let loose_errors = super::grown::on_errors(&scripts);
+        let mut gives_stack = GivesStack(false);
+        if loose_errors {
+            scripts.iter().for_each(|f| f.visit_with(&mut gives_stack));
+        }
         let mut replaced: &[&str] = &[];
         let mut with_setters = Vec::new();
         let mut script_values = false;
@@ -1768,6 +1816,13 @@ impl Joiner<'_> {
                 let cases: String = names.read.iter().map(|n| (n, names.of_value(n))).filter(|n| !n.1.is_empty()).map(|(n, is)| format!(" case \"{n}\": return {is};")).collect();
                 let none = "function __hasMethod(x: any, key: string): boolean {";
                 library_text = library_text.replacen(none, &format!("{none} switch (key) {{{cases} }}"), 1);
+            }
+            // Those of the classes that the language's modules give.
+            if names.computed {
+                let mut others = MethodNames::default();
+                body.iter().filter(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(_))))).for_each(|i| i.visit_with(&mut others));
+                let named: Vec<String> = others.classes.into_iter().filter(|n| !n.starts_with(['_', '#', '@']) && names.named(n)).collect();
+                names.classes.extend(named);
             }
             // `x[k]` and `k in x` of an `x` that can be anything: only the
             // methods whose names are among the strings.
@@ -1946,10 +2001,14 @@ impl Joiner<'_> {
                 on_errors.push(x);
             }
         }
+        if loose_errors {
+            // The same for names that are only known at run time.
+            library_text = library_text.replace("//%g ", "").replacen("  cause?: unknown;\n", "  cause?: unknown; declare __more?: Record<string, unknown>;\n", 1);
+        }
         if !on_errors.is_empty() {
             super::untyped::from_error(&mut body, &mut on_errors);
             let fields: String = on_errors.iter().map(|n| format!(" declare {n}?: any;")).collect();
-            library_text = library_text.replacen("  cause?: unknown;\n", &format!("  cause?: unknown;{fields}\n"), 1);
+            library_text = library_text.replacen("  cause?: unknown;", &format!("  cause?: unknown;{fields}"), 1);
         }
         let long_lists = super::long_lists::rewrite(&mut body);
         let mut parents = Parents(false);
@@ -1998,7 +2057,7 @@ impl Joiner<'_> {
         // `err.stack = ...`
         let mut stores = StoresStack(false);
         body.iter().for_each(|i| i.visit_with(&mut stores));
-        if stores.0 {
+        if stores.0 || gives_stack.0 {
             library_text = library_text.replace("  get stack(): string { return this.toString()", "  __ownStack(): string { return this.toString()").replace("//%B ", "");
         }
         let mut bare = Bare(self.cm, HashSet::new());
@@ -2224,7 +2283,7 @@ pub(super) struct MethodNames {
     parts: BTreeSet<String>,
     /// The names that are used, such as `Map`.
     used: HashSet<String>,
-    /// Those of the properties in `if (x.map)` and `const m = x.map`.
+    /// Those of the properties that are read, as in `const m = x.map`.
     read: BTreeSet<String>,
     /// Whether there is an `x[k]` or a `k in x` with a `k` that is computed.
     computed: bool,
@@ -2238,11 +2297,21 @@ pub(super) fn is_method(name: &str) -> bool {
     OF_VALUES.iter().chain(&OF_CLASSES).any(|t| t.1.contains(&name))
 }
 
+/// The methods of the values of a class of the language.
+pub(super) fn methods_of(class: &str) -> Vec<&'static str> {
+    let test = match class {
+        "Array" => "__kind(x) === 6".to_string(),
+        "String" | "Number" => format!("typeof x === \"{}\"", class.to_lowercase()),
+        c => format!("x instanceof {c}"),
+    };
+    OF_VALUES.iter().chain(&OF_CLASSES).filter(|t| t.0 == test).flat_map(|t| t.1.iter().copied()).collect()
+}
+
 impl MethodNames {
     /// `e` is only looked at.
     fn look(&mut self, e: &ast::Expr) {
-        if let ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
-            if is_method(&p.sym) {
+        if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) {
+            if is_method(&p.sym) && !matches!(&**obj, ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype") {
                 self.read.insert(p.sym.to_string());
                 if matches!(&*p.sym, "catch" | "finally" | "then") {
                     // Async functions make them without the name.
@@ -2252,8 +2321,14 @@ impl MethodNames {
         }
     }
 
+    fn member(&mut self, m: &ast::MemberExpr) {
+        self.computed |= matches!(&m.prop, ast::MemberProp::Computed(k) if !matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Update(_)));
+        m.visit_children_with(self);
+    }
+
     /// Whether `n` is one of the strings, or two of them.
     fn named(&self, n: &str) -> bool {
+        let n = n.strip_suffix(super::own_methods::OWN).unwrap_or(n);
         let known = |rest: Option<&str>| rest.is_some_and(|r| self.all.contains(r) || self.parts.contains(r));
         self.all.contains(n) || self.parts.iter().any(|p| known(n.strip_prefix(p.as_str())) || known(n.strip_suffix(p.as_str())))
     }
@@ -2275,7 +2350,12 @@ impl MethodNames {
                 _ => String::new(),
             };
             let value = self.texts.contains(n).then(|| format!(" if ({}) return (...a: any[]): any => {few}of.{NAMED}{i}(...a);", self.of_value(n)));
-            let of_class = self.classes.contains(n).then(|| format!(" return x.{NAMED}{i};"));
+            let of_class = self.classes.contains(n).then(|| {
+                // That of the class, which is not what the object got instead.
+                let own = methods.iter().position(|m| m.strip_suffix(super::own_methods::OWN) == Some(n));
+                let own = own.map_or(String::new(), |o| format!(" {{ const own: unknown = x.{NAMED}{o}; if (own !== undefined) return own; }}"));
+                format!("{own} return x.{NAMED}{i};")
+            });
             format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
         };
         // By their lengths first, which takes one comparison.
@@ -2348,32 +2428,8 @@ impl Visit for MethodNames {
         }
         n.visit_children_with(self);
     }
-    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
-        if matches!(u.op, ast::UnaryOp::TypeOf | ast::UnaryOp::Bang) {
-            self.look(&u.arg);
-        }
-        u.visit_children_with(self);
-    }
-    fn visit_if_stmt(&mut self, i: &ast::IfStmt) {
-        self.look(&i.test);
-        i.visit_children_with(self);
-    }
-    fn visit_cond_expr(&mut self, c: &ast::CondExpr) {
-        self.look(&c.test);
-        c.visit_children_with(self);
-    }
-    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
-        if let Some(e) = &d.init {
-            self.look(e);
-        }
-        d.visit_children_with(self);
-    }
     fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
         use ast::BinaryOp as B;
-        if matches!(b.op, B::LogicalAnd | B::LogicalOr | B::NullishCoalescing | B::EqEq | B::EqEqEq | B::NotEq | B::NotEqEq) {
-            self.look(&b.left);
-            self.look(&b.right);
-        }
         self.computed |= b.op == B::In && !matches!(super::strip(&b.left), ast::Expr::Lit(_));
         if b.op == ast::BinaryOp::Add {
             for e in [&b.left, &b.right] {
@@ -2384,9 +2440,28 @@ impl Visit for MethodNames {
         }
         b.visit_children_with(self);
     }
+    // What is called or stored in is not read.
+    fn visit_callee(&mut self, c: &ast::Callee) {
+        match c {
+            ast::Callee::Expr(e) => match &**e {
+                ast::Expr::Member(m) => self.member(m),
+                e => e.visit_with(self),
+            },
+            c => c.visit_children_with(self),
+        }
+    }
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        match t {
+            ast::SimpleAssignTarget::Member(m) => self.member(m),
+            t => t.visit_children_with(self),
+        }
+    }
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        self.look(e);
+        e.visit_children_with(self);
+    }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
-        self.computed |= matches!(&m.prop, ast::MemberProp::Computed(k) if !matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Update(_)));
-        m.visit_children_with(self);
+        self.member(m);
     }
     fn visit_tpl(&mut self, t: &ast::Tpl) {
         self.parts.extend(t.quasis.iter().map(|q| q.raw.to_string()).filter(|q| !q.is_empty()));

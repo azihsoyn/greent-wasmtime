@@ -27,6 +27,9 @@ pub(super) struct Dynamic {
     /// The number of arguments of the function that is being made.
     given: usize,
     puts: bool,
+    /// What is called with a number in `$site`, for errors.
+    sites: Vec<String>,
+    site_ids: std::collections::HashMap<String, usize>,
     classes_put: usize,
     arrays_put: usize,
 }
@@ -116,6 +119,36 @@ impl<'a> Compiler<'a> {
         Ok(args.len())
     }
 
+    /// Notes what the call at `span` calls, in case it is no function.
+    pub(super) fn site(&mut self, func: &mut Func, span: Span) {
+        if self.javascript.is_empty() {
+            return;
+        }
+        let n = match self.called.get(&(span.lo.0, span.hi.0)) {
+            None => 0,
+            Some(text) => {
+                let next = self.dynamic.sites.len() + 1;
+                let n = *self.dynamic.site_ids.entry(text.clone()).or_insert(next);
+                if n == next {
+                    self.dynamic.sites.push(text.clone());
+                }
+                n
+            }
+        };
+        func.emit(&format!("i32.const {n}\nglobal.set $site"));
+    }
+
+    /// The global `$site`, and the text for its number.
+    pub(super) fn site_text(&mut self) -> String {
+        let sites = std::mem::take(&mut self.dynamic.sites);
+        let shown: Vec<usize> = sites.iter().map(|t| self.lit_index(t.encode_utf16().collect())).collect();
+        let empty = self.lit_index(Vec::new());
+        let mut out = String::from("(global $site (mut i32) (i32.const 0))\n(func $v_site (result (ref null $S))\n");
+        Self::by_number(&mut out, shown.len(), "(i32.sub (global.get $site) (i32.const 1))", &mut |f| format!("(return (call $lit{}))", shown[f]));
+        let _ = writeln!(out, "(call $lit{empty}))");
+        out
+    }
+
     /// `x.name(args)` with `x`, of any type, on the stack.
     pub(super) fn any_method(&mut self, func: &mut Func, span: Span, name: &str, args: &[ast::ExprOrSpread]) -> R<Ty> {
         self.impure(func);
@@ -126,6 +159,7 @@ impl<'a> Compiler<'a> {
         let n = self.any_args(func, span, args)?;
         self.dynamic.members.insert((name.to_string(), n));
         self.views = true;
+        self.site(func, span);
         func.emit(&format!("call $dm_{name}_{n}"));
         Ok(self.unknown())
     }
@@ -174,6 +208,7 @@ impl<'a> Compiler<'a> {
         }
         self.dynamic.calls.insert(n);
         self.views = true;
+        self.site(func, span);
         func.emit(&format!("call $v_call_{n}"));
         Ok(self.unknown())
     }
@@ -539,12 +574,45 @@ impl<'a> Compiler<'a> {
     /// JavaScript a function of any type can be given.
     pub(super) fn pass(&mut self, func: &mut Func, span: Span, want: Ty, got: Ty) -> R<()> {
         match want {
-            Ty::Fn(f) if self.is_unknown(got) && self.loose_arrays(func) => {
+            Ty::Fn(f) if self.loose_arrays(func) && got != Ty::Void && (self.is_unknown(got) || !matches!(got, Ty::Fn(_)) && !self.assignable(want, got)) => {
                 self.views = true;
+                let unknown = self.unknown();
+                self.coerce(func, span, unknown, got)?;
                 self.give_function(func, f)
             }
             _ => self.coerce(func, span, want, got),
         }
+    }
+
+    /// The `got` on the stack as a `want` for `callee`, a function of the
+    /// language, which JavaScript can give anything.
+    pub(super) fn for_language(&mut self, func: &mut Func, span: Span, callee: &str, want: Ty, got: Ty) -> R<()> {
+        let unknown = self.unknown();
+        let either = |me: &Self| matches!(want, Ty::Union(u) if matches!(me.members(u)[..], [Ty::Str, Ty::Fn(_)] | [Ty::Fn(_), Ty::Str]));
+        // `null` can be in a variable of most types, but these are not among them.
+        let has_null = got == Ty::Null || matches!(got, Ty::Union(u) if self.members(u).contains(&Ty::Null));
+        let null = !matches!(want, Ty::Fn(_) | Ty::Str | Ty::Num | Ty::Int | Ty::Opt) && !either(self) || !has_null;
+        let some = matches!(want, Ty::Union(u) if matches!(self.members(u)[..], [Ty::Undef, Ty::Fn(_)] | [Ty::Fn(_), Ty::Undef]));
+        let how = match want {
+            _ if got == Ty::Void || self.assignable(want, got) && !self.is_unknown(got) && null => None,
+            Ty::Fn(_) if callee.contains("ort") => Some("__asOrder"),
+            Ty::Fn(_) => Some("__asCallback"),
+            Ty::Str => Some("__asText"),
+            Ty::Num | Ty::Int => Some("__valueToNumber"),
+            Ty::Opt => Some("__asSomeNumber"),
+            _ if either(self) => Some("__asReplacement"),
+            _ if some && callee.contains("ort") => Some("__asOrder"),
+            _ if some && callee.contains("JSON") => Some("__asReviver"),
+            _ => None,
+        };
+        let Some(how) = how else { return self.pass(func, span, want, got) };
+        self.views = true;
+        self.coerce(func, span, unknown, got)?;
+        let got = self.library_call(func, span, how, unknown, Vec::new(), None)?;
+        if let (true, Ty::Union(_)) = (self.is_unknown(got), want) {
+            return self.give(func, want);
+        }
+        self.pass(func, span, want, got)
     }
 
     /// The function on the stack as one of type `f`.
@@ -639,6 +707,7 @@ impl<'a> Compiler<'a> {
                 }
             };
             self.dynamic.calls.insert(n);
+            self.site(func, DUMMY_SP);
             func.emit(&format!("call $v_call_{n}"));
             return Ok(Some(unknown));
         }
@@ -823,6 +892,9 @@ impl<'a> Compiler<'a> {
             self.piece_list(&mut func, 0)?;
             self.proxy_method(&mut func, name)?;
         }
+        if let (Some(p), true) = (name.strip_prefix("get."), self.has_proxies() && n == 0) {
+            self.proxy_read(&mut func, p)?;
+        }
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
         }
@@ -875,8 +947,15 @@ impl<'a> Compiler<'a> {
                 // method with this name, which is for other values.
                 (None, None) if builtin && !in_table && !super::infer::OF_ALL.contains(&name) && self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v)) => held.push(c),
                 (None, None) if builtin && matches!(self.field(c, name), Some((_, t)) if self.is_unknown(t)) => held.push(c),
-                // `P.prototype[k] = f` can have given it one.
-                (None, None) if builtin && self.field(c, super::grown::MORE).is_some() && self.decls.contains_key("__protoPut") => held.push(c),
+                // `P.prototype[k] = f` or `Object.assign(x, …)` can have given
+                // it one.
+                (None, None)
+                    if builtin
+                        && self.field(c, super::grown::MORE).is_some()
+                        && (self.decls.contains_key("__protoPut") || !self.is_list(Ty::Obj(c)) && !super::infer::OF_ALL.contains(&name)) =>
+                {
+                    held.push(c)
+                }
                 _ => {}
             }
         }
@@ -1086,7 +1165,19 @@ impl<'a> Compiler<'a> {
         let last = if let Some(p) = name.strip_prefix("get.") {
             let method = format!("{}{p}", super::modules::METHOD);
             match self.decls.contains_key(&method) {
-                true => call(ident("__propertyOrMethod"), vec![arg(ident("%x")), text(p), arg(ident(&method))]),
+                true => {
+                    let mut value = ident(&method);
+                    for (class, own) in super::builtin_protos::CLASSES.iter().map(|c| (c, super::builtin_protos::function(c, p))).filter(|f| self.decls.contains_key(&f.1)) {
+                        let is = match *class {
+                            "Array" => super::by_name::kind_is(ident("%x"), 6.0),
+                            "String" | "Number" | "Boolean" | "Symbol" => super::by_name::type_is(ident("%x"), &class.to_lowercase()),
+                            "Object" | "Function" => continue,
+                            _ => ast::Expr::Bin(ast::BinExpr { span: DUMMY_SP, op: ast::BinaryOp::InstanceOf, left: Box::new(ident("%x")), right: Box::new(ident(class)) }),
+                        };
+                        value = ast::Expr::Cond(ast::CondExpr { span: DUMMY_SP, test: Box::new(is), cons: Box::new(ident(&own)), alt: Box::new(value) });
+                    }
+                    call(ident("__propertyOrMethod"), vec![arg(ident("%x")), text(p), arg(value)])
+                }
                 false => call(ident("__property"), vec![arg(ident("%x")), text(p)]),
             }
         } else if let Some(p) = name.strip_prefix("set.") {

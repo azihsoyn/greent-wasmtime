@@ -1,0 +1,1 @@
+class A { m() {} go(x) { x = x.slice(0); this.m(x); return x; } } class B extends A { c(x) { for (const [i, v] of x.entries()) return v; } m(x) { console.log(this.c(x)); } } console.log(new B().go([1, 2]));

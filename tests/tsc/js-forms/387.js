@@ -1,0 +1,1 @@
+class P { constructor(x) { this.x = x; } } const Q = new Proxy(P, { construct(t, a) { return new t(a[0] * 2); } }); const q = new Q(4); console.log(q.x, q instanceof P); const Z = new Proxy(P, {}); console.log(new Z(3).x);
