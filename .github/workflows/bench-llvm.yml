@@ -150,8 +150,10 @@ jobs:
           - { os: ubuntu-24.04, shard: 12 }
           - { os: ubuntu-24.04, shard: 13 }
           - { os: ubuntu-24.04, shard: 14 }
-          - { os: ubuntu-24.04, shard: 15 }
-          - { os: ubuntu-24.04, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 15 }
+          - { os: ubuntu-24.04-arm, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -211,10 +213,7 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          ONLY=heapsort ROUNDS=40 taskset -c 1 python3 exp/wasmer/switches.py off= again= llvm=SG_LLVM=1 tight=GREENT_CRANELIFT_FIT_LOOPS=0,GREENT_CRANELIFT_SHORT_JUMPS=0 FIT_LOOPS=GREENT_CRANELIFT_FIT_LOOPS=0 SHORT_JUMPS=GREENT_CRANELIFT_SHORT_JUMPS=0 LOOP_ROTATE=GREENT_CRANELIFT_LOOP_ROTATE=0 ARRAY_ADDR=GREENT_CRANELIFT_ARRAY_ADDR=0 BRANCH_VALUES=GREENT_CRANELIFT_BRANCH_VALUES=0 EDGE_SINK=GREENT_CRANELIFT_EDGE_SINK=0 EARLY_RELOAD=GREENT_CRANELIFT_EARLY_RELOAD=0 RENAME_MOVES=GREENT_CRANELIFT_RENAME_MOVES=0 RELOAD_COPY=GREENT_CRANELIFT_RELOAD_COPY=0 OR_SUM=GREENT_CRANELIFT_OR_SUM=0 LOOP_ADDRESS=GREENT_CRANELIFT_LOOP_ADDRESS=0 LOOP_BOUND=GREENT_CRANELIFT_LOOP_BOUND=0 LOOP_EXIT=GREENT_CRANELIFT_LOOP_EXIT=0 JUMP_THREADING=GREENT_CRANELIFT_JUMP_THREADING=0 THREAD_SELECT=GREENT_CRANELIFT_THREAD_SELECT=0 SHARE_ADDEND=GREENT_CRANELIFT_SHARE_ADDEND=0 SHORT_ADD=GREENT_CRANELIFT_SHORT_ADD=0 MUL_LEA=GREENT_CRANELIFT_MUL_LEA=0 | tee "$RUNNER_TEMP/prof/suite.log"
-          if [ "$(uname -m)" != x86_64 ]; then exit; fi
-          python3 exp/wasmer/probe.py
-          taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
+          SHARD=${{ matrix.shard }} taskset -c 1 python3 exp/wasmer/forms.py "$PWD/exp/wasmer/heapsort" | tee "$RUNNER_TEMP/prof/suite.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
