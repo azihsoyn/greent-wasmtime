@@ -1,0 +1,1 @@
+const EE = require("events"); const e = new EE(); e.on("x", function () { console.log(this === e, this.listenerCount("x")); const f = () => this === e; console.log(f()); }); e.on("x", () => console.log(typeof this)); e.emit("x"); function L() { this.n = (this.n || 0) + 1; } const k = Object.assign(new EE(), { n: 5 }); k.on("a", L); k.emit("a"); console.log(k.n);

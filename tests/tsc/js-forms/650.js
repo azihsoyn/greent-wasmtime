@@ -1,0 +1,1 @@
+const { Writable } = require("stream"); const s = new Writable({ write(c, e, n) { console.log("own"); n(); } }); const k = "_write"; const old = s[k].bind(s); s[k] = function (c, e, n) { console.log("w", String(c)); return old(c, e, n); }; s.write("a");

@@ -190,8 +190,10 @@ mod usings;
 mod defaults;
 mod deletes;
 mod dynamic;
+mod dynamic_imports;
 mod unicode;
 mod unions;
+mod import_meta;
 mod import_types;
 mod infer;
 mod js_enums;
@@ -204,6 +206,8 @@ mod opt;
 mod phantom;
 mod linked;
 mod own_name;
+mod own_statics;
+mod error_options;
 mod known_keys;
 mod taken_out;
 mod untyped;
@@ -2936,7 +2940,13 @@ impl<'a> Compiler<'a> {
                 let before = func.narrow.clone();
                 func.bounds.extend(yes);
                 func.narrow_to(narrow_yes);
+                // Each branch can call `super`.
+                let before_cons = func.inits_done;
                 self.stmt(func, &i.cons)?;
+                let made = func.inits_done;
+                if i.alt.is_some() || func.leaves(&i.cons) {
+                    func.inits_done = before_cons;
+                }
                 func.bounds.truncate(bounds);
                 let after_cons = std::mem::replace(&mut func.narrow, before);
                 func.narrow_to(narrow_no);
@@ -2946,6 +2956,7 @@ impl<'a> Compiler<'a> {
                     self.stmt(func, alt)?;
                     func.bounds.truncate(bounds);
                 }
+                func.inits_done |= made && i.alt.is_some();
                 if !func.leaves(&i.cons) {
                     func.narrow = match &i.alt {
                         Some(alt) if func.leaves(alt) => after_cons,
@@ -5671,6 +5682,10 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // No function of the program reads it.
+        if matches!(&**callee, ast::Expr::Ident(i) if &*i.sym == "__giveThis") && !self.takes_this() {
+            return Ok(Ty::Void);
+        }
         if let Some(ty) = self.surely_free(func, c)? {
             return Ok(ty);
         }
@@ -6337,7 +6352,8 @@ mod tests {
             ("import { own } from './a';", "main.ts:1:10: the imported file has no export `own`"),
             ("import a from './a';", "no export `default`"),
             ("import * as a from './a'; console.log(a.own);", "`a` has no export `own`"),
-            ("import * as a from './a'; const b = a;", "`a` is a namespace"),
+            // A copy would not follow a variable that changes.
+            ("import * as a from './count'; const b = a;", "`a` is a namespace"),
             ("import * as a from './a'; a.x = 2;", "cannot assign to the import `a`"),
             ("import * as a from './a'; a.x++;", "cannot assign to the import `a`"),
             ("import { x } from './a'; x = 2;", "cannot assign to the import `x`"),
@@ -6352,7 +6368,7 @@ mod tests {
             ("import { C } from './b'; class D { y: number = 1; } const f = 1; const c: C = new D();", "D"),
         ] {
             let b = ("b.ts", "export function f(): number { return 2; }\nclass D {}\nexport class C extends D {}");
-            match compile_files(&[("main.ts", main), a, b, ("both.ts", "export * from './a'; export * from './b';"), ("runs.ts", "export let x = Date.now();")]) {
+            match compile_files(&[("main.ts", main), a, b, ("both.ts", "export * from './a'; export * from './b';"), ("runs.ts", "export let x = Date.now();"), ("count.ts", "export let x = 1; export function up(): void { x++; }")]) {
                 Ok(_) => panic!("compiled: {main}"),
                 Err(e) => {
                     println!("{e}");
@@ -6365,6 +6381,8 @@ mod tests {
             "import { x, x as y } from './a'; function g(x: number): number { return x + y; } console.log(g(x));",
             "import * as a from './a'; import { x } from './a'; function g(x: number): number { return x + a.x; } console.log(g(x));",
             "import * as a from './a'; function g(a: number): number { return a; } console.log(g(a.x));",
+            // All that it exports is constant.
+            "import * as a from './a'; const b = a; console.log(b.x);",
         ] {
             compile_files(&[("main.ts", main), ("a.ts", "export const x = 1;")]).unwrap_or_else(|e| panic!("{main}: {e}"));
         }

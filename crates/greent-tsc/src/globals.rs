@@ -122,7 +122,9 @@ impl Visit for Said {
     }
 }
 
-struct Values {
+struct Values<'e> {
+    /// What the files of TypeScript declare.
+    elsewhere: &'e HashSet<String>,
     declared: HashSet<String>,
     stored: HashSet<String>,
     used: BTreeSet<&'static str>,
@@ -134,7 +136,7 @@ fn static_name(i: usize) -> String {
     format!("$${}_{}", STATICS[i].0, STATICS[i].1)
 }
 
-impl Values {
+impl Values<'_> {
     /// The name of the object or function that stands for `name`.
     fn stands(&mut self, name: &str) -> Option<String> {
         if self.declared.contains(name) {
@@ -167,11 +169,11 @@ fn new_buffer(of: &ast::Expr, args: Vec<ast::ExprOrSpread>, span: Span) -> ast::
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() })
 }
 
-impl VisitMut for Values {
+impl VisitMut for Values<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         match e {
             ast::Expr::Ident(i) => {
-                if self.stored.contains(&*i.sym) && !self.declared.contains(&*i.sym) {
+                if self.stored.contains(&*i.sym) && !self.declared.contains(&*i.sym) && !self.elsewhere.contains(&*i.sym) {
                     *e = self.of_global(&i.sym.clone(), i.span);
                 } else if let Some(n) = self.stands(&i.sym) {
                     i.sym = n.into();
@@ -281,7 +283,8 @@ impl VisitMut for Values {
 
 /// Replaces those values in all files of JavaScript, and gives the text of
 /// what stands for them.
-pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>) -> Option<String> {
+/// `elsewhere` has what the other files declare.
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, elsewhere: &HashSet<String>) -> Option<String> {
     aliases(files, outside);
     let mut said = Said::default();
     files.iter().for_each(|f| f.visit_with(&mut said));
@@ -290,7 +293,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
         // It can have any other name, such as `root`.
         said.stored.extend(std::mem::take(&mut said.everywhere));
     }
-    let mut values = Values { declared, stored: said.stored, used: BTreeSet::new(), statics: BTreeSet::new() };
+    let mut values = Values { elsewhere, declared, stored: said.stored, used: BTreeSet::new(), statics: BTreeSet::new() };
     values.stored.retain(|n| !undeclared::of_node(n));
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     if values.used.is_empty() && values.statics.is_empty() {

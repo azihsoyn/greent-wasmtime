@@ -1,0 +1,1 @@
+const o = { cause: 3 }; const e = new Error("x", o); console.log(e.cause, new RangeError("q", null).cause); const f = (m, c) => new Error(m, c); console.log(f("a", "b").cause, f("a", { cause: "z" }).cause); try { throw new Error("k", { cause: 1 }); } catch (e) { console.log(e.cause); }

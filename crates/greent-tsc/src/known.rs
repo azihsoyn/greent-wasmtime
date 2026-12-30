@@ -370,6 +370,10 @@ impl Known<'_> {
             ast::OptChainBase::Call(c) if !o.optional && !c.callee.is_opt_chain() => {
                 Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(c.callee.clone()), args: c.args.clone(), type_args: c.type_args.clone() }))
             }
+            // `Object.hasOwn?.(x, k)`
+            ast::OptChainBase::Call(c) if member(&c.callee, &|n| (self.declared)(n)).is_some() => {
+                Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(c.callee.clone()), args: c.args.clone(), type_args: c.type_args.clone() }))
+            }
             _ => None,
         }
     }

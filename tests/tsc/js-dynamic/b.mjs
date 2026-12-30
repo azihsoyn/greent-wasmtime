@@ -1,0 +1,1 @@
+import { z } from "./z.mjs"; console.log("b runs", z); export const x = [1, 2].map((v) => v * z); export let count = 0; export function inc() { count++; } export const f = (n) => n + x[1]; export default "dflt"; const { a: aa, ...rest } = { a: 1, b: 2 }; console.log(aa, rest);

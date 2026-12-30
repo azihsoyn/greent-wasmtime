@@ -332,12 +332,13 @@ pub(super) struct Added {
 
 /// Adds the types to the statements of all files of JavaScript. For
 /// `outside`, see `infer`.
-pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, prototypes: &mut dyn FnMut(&mut [Vec<ast::Stmt>])) -> Added {
+pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<String>>, of_node: &super::own_methods::OfNode, prototypes: &mut dyn FnMut(&mut [Vec<ast::Stmt>])) -> Added {
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     super::apply_lists::rewrite(files);
+    super::error_options::rewrite(files);
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
@@ -347,7 +348,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::overrides::rewrite(files);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
-    super::own_methods::rewrite(files);
+    super::own_methods::rewrite(files, of_node);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
     prototypes(files);

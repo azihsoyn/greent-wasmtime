@@ -1,0 +1,1 @@
+const v = new Int16Array([3, 4]).subarray(1); console.log(v.byteOffset, v.buffer.byteLength, new Int16Array(v.buffer, v.byteOffset, v.length)); const f = (v) => [v.byteOffset, v.buffer.byteLength, v.length]; console.log(f(v)); const g = (C, v) => new C(v.buffer, v.byteOffset, v.length); console.log(g(Int16Array, v), g(Uint8Array, v));

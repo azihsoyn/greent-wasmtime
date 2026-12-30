@@ -1,0 +1,1 @@
+const EE = require("events"); class A extends EE { hi() { return "hi"; } } const a = new A(); a.on("x", function (v) { console.log(this.hi(), this === a, v); }); a.emit("x", 1); const f = (e) => { e.once("y", function () { console.log(this.hi()); }); e.emit("y"); }; f(a);

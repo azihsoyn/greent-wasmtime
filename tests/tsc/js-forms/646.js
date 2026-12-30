@@ -1,0 +1,1 @@
+class J extends Error { name = "J"; #m; constructor(m) { if (typeof m === "string") { super(); this.#m = m; } else { super(undefined, { cause: m.c }); this.#m = "o"; } } get message() { return this.#m; } set message(x) { this.#m = x; } } try { throw new J({ c: 1 }); } catch (e) { console.log(e.name, e.message, e.cause, e instanceof J); }

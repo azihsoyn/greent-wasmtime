@@ -1858,6 +1858,21 @@ fn js_forms_15_match_node() {
     run_file("js-forms-15", "js");
 }
 
+/// Methods that an instance of one of Node's classes gets in place of its own,
+/// `super` in branches, functions that name themselves, and what is exported
+/// in other ways.
+#[test]
+fn js_forms_16_match_node() {
+    run_file("js-forms-16", "js");
+}
+
+/// `import(...)` of files that run late, once or never, and `import.meta`.
+#[test]
+fn dynamic_imports_match_node() {
+    run_file("js-dynamic", "mjs");
+    run_file("ts-dynamic", "ts");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {

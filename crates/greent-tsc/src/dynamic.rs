@@ -467,6 +467,8 @@ impl<'a> Compiler<'a> {
         let rest = self.non_nullish(obj);
         let absent = absent || matches!((rest, &m.prop), (Ty::Arr(_), ast::MemberProp::Ident(p)) if &*p.sym != "length");
         let absent = absent || matches!(rest, Ty::Fn(_)) || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
+        // `s._write = f`: the function goes to the table of `s`.
+        let absent = absent || matches!((rest, field(&m.prop)), (Ty::Obj(c), Some(n)) if self.field(c, super::grown::MORE).is_some() && self.field(c, &n).is_none() && self.classes[c].methods.contains_key(&n));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }

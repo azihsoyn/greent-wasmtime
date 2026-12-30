@@ -614,6 +614,22 @@ impl Visit for Declared {
     }
 }
 
+/// The classes of typed arrays, maps and so on that the program makes
+/// instances of.
+#[derive(Default)]
+struct Made(HashSet<String>);
+
+impl Visit for Made {
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        if let ast::Expr::Ident(i) = strip(&n.callee) {
+            if i.sym.ends_with("Array") || matches!(&*i.sym, "Map" | "Set" | "Date" | "RegExp" | "ArrayBuffer") {
+                self.0.insert(i.sym.to_string());
+            }
+        }
+        n.visit_children_with(self);
+    }
+}
+
 /// What the names of classes end with while their uses are looked at.
 const MARK: &str = "%class";
 
@@ -625,6 +641,8 @@ struct Values {
     used: Vec<String>,
     /// Whether there is an `x.constructor`.
     constructor: bool,
+    /// Whether there is a `new x.constructor(...)`.
+    makes: bool,
     /// The static members that each class has, if all that it extends is
     /// known. Others are asked of its value: they can have been stored with a
     /// computed name, or are `undefined`.
@@ -761,6 +779,7 @@ impl VisitMut for Values {
             ast::Expr::New(n) if self.computed(&n.callee) || self.spreads(n) => {
                 // `new x.constructor(3)` for an array or a plain object.
                 if matches!(strip(&n.callee), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") && !m.obj.is_this()) {
+                    self.makes = true;
                     for c in ["Array", "Object"] {
                         if !self.declared.contains(c) && !self.used.iter().any(|u| u == c) {
                             self.used.push(c.into());
@@ -880,9 +899,15 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let mut bound = Makers::default();
     files.iter().for_each(|f| f.visit_with(&mut bound));
     let open = members_of(&all);
-    let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false };
+    let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false, makes: false };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
+    if values.makes {
+        // Other arrays that the program has.
+        let mut made = Made::default();
+        files.iter().for_each(|f| f.visit_with(&mut made));
+        used.extend(KNOWN.iter().filter(|c| made.0.contains(**c) && !values.declared.contains(**c)).map(|c| c.to_string()).filter(|c| !used.contains(c)).collect::<Vec<_>>());
+    }
     if values.constructor {
         for c in &all {
             if !used.iter().any(|u| *u == *c.ident.sym) {
@@ -966,7 +991,8 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
                 ("r.length === 1 && typeof r[0] === \"number\" ? new Array<any>(r[0]) : r".into(), "Array.isArray(x)")
             }
             "Uint8Array" | "Uint16Array" | "Uint32Array" | "Int8Array" | "Int16Array" | "Int32Array" | "Float32Array" | "Float64Array" | "Uint8ClampedArray" if line.is_empty() => {
-                (format!("a0 instanceof ArrayBuffer ? new {name}(a0) : new {name}(typeof a0 === \"object\" ? Array.from(a0 as any).map((v: any): number => Number(v)) : a0 === undefined ? 0 : Number(a0))"), "")
+                takes.push("a2?: any".into());
+                (format!("a0 instanceof ArrayBuffer ? new {name}(a0, a1 === undefined ? undefined : Number(a1), a2 === undefined ? undefined : Number(a2)) : new {name}(typeof a0 === \"object\" ? Array.from(a0 as any).map((v: any): number => Number(v)) : a0 === undefined ? 0 : Number(a0))"), "")
             }
             "RegExp" if line.is_empty() => ("a0 instanceof RegExp ? new RegExp(a0.source, a1 === undefined ? a0.flags : String(a1)) : new RegExp(a0 === undefined ? \"(?:)\" : String(a0), a1 === undefined ? \"\" : String(a1))".into(), "x instanceof RegExp"),
             "ArrayBuffer" if line.is_empty() => ("new ArrayBuffer(Number(a0))".into(), ""),

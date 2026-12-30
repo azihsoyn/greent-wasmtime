@@ -1,0 +1,91 @@
+Uint8Array(2) [ 1, 2 ] Float64Array(1) [ 1.5 ] Int16Array(1) [ 4 ]
+3 Uint8Array(2) [ 0, 0 ] 0
+undefined 2
+ab 3
+2 4 Int16Array(1) [ 4 ]
+[ 2, 4, 1 ]
+Int16Array(1) [ 4 ] Uint8Array(1) [ 4 ]
+Missing a
+N a
+Missing x undefined
+hi true 1
+hi
+true 1 function true
+hi
+hi
+true x
+true 2
+true
+object
+6
+6
+6
+7
+7
+5
+5
+undefined string undefined
+false false undefined false
+false undefined
+object object 1
+J o 1 true
+J x
+J
+w a
+w a
+own
+f
+6 true undefined
+5
+1 200 undefined
+t t
+7
+8
+6
+7
+true true false true true
+undefined
+6
+6
+9
+function
+own
+done
+function
+own
+done
+3
+4
+e x
+5
+own
+A x
+1
+A x
+b
+abc
+de
+saw q
+end
+6
+5
+6
+6
+6
+true M Missing a a undefined
+false N N b undefined b
+a undefined
+undefined b
+3 undefined
+undefined z
+1
+undefined "1,2\n3\n"
+<0>
+<1>
+<2>
+d bad true
+fin
+3
+end
+E bad
+a1a2 true true

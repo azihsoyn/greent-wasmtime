@@ -8991,6 +8991,19 @@ class __NoModule extends Error {
 }
 // A function of one of Node's modules that is not there yet.
 function __lacks(name: string): any { return (...a: any[]): any => { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }; }
+// What `import()` gives for a file of CommonJS or a module of Node.
+function __asModule(x: any): any {
+  const all: Record<string, unknown> = {};
+  if (typeof x === "object" && x !== null || typeof x === "function") for (const k of Object.keys(x)) all[k] = x[k];
+  all["default"] = x;
+  return all;
+}
+class __NoImport extends Error {
+  code: string = "ERR_MODULE_NOT_FOUND";
+}
+// The options of an error, which can be anything in JavaScript.
+function __causeOf(o: unknown): { cause?: unknown } | undefined { const of: any = o; return __kind(o) === 7 && "cause" in of ? { cause: of.cause } : undefined; }
+function __noImport(name: string): any { throw new __NoImport("Cannot find " + (name.startsWith(".") || name.startsWith("/") ? "module" : "package") + " '" + name + "'"); }
 function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
 
 // What a `for...in` of JavaScript goes through (`shown.rs`).

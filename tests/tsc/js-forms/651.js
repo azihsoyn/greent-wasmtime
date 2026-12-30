@@ -1,0 +1,1 @@
+const { Readable, Transform, Writable } = require("stream"); const r = new Readable(); let i = 0; r._read = function (n) { this.push(i < 3 ? String(i++) : null); }; const t = new Transform(); t._transform = function (c, e, cb) { this.push("<" + c + ">"); cb(); }; t._flush = (cb) => cb(null, "end"); r.pipe(t).on("data", (d) => console.log(String(d)));

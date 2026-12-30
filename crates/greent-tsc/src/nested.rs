@@ -1040,18 +1040,27 @@ fn extended(stmts: &[ast::Stmt], p: &str) -> bool {
     })
 }
 
+/// Whether it is `function f() { ... f ... }`, which can run again with other
+/// arguments.
+pub(super) fn names_itself(f: &ast::FnExpr) -> bool {
+    let mut names = Used::default();
+    f.function.body.visit_with(&mut names);
+    f.ident.as_ref().is_some_and(|i| names.0.contains(&*i.sym))
+}
+
 /// `(function (a) { ... })(b)` with `b` in the place of `a`, so that a class in
 /// it can extend `b`.
 fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
     let Some((ast::Expr::Call(c), _)) = on_the_spot(s) else { return };
     let ast::Callee::Expr(f) = &mut c.callee else { return };
     let ast::Expr::Fn(f) = open(f) else { return };
+    let itself = names_itself(f);
     let Some(body) = &mut f.function.body else { return };
     let mut names = Used::default();
     body.visit_with(&mut names);
     let mut own = Arguments::default();
     body.visit_with(&mut own);
-    if own.0 || c.args.iter().any(|a| a.spread.is_some()) {
+    if own.0 || c.args.iter().any(|a| a.spread.is_some()) || itself {
         return;
     }
     let mut at = 0;

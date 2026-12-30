@@ -1,0 +1,1 @@
+console.log(process.versions.bun, typeof process.versions.node, process.versions.electron); console.log(!!globalThis.process?.versions?.bun, !!globalThis.Bun, globalThis.Deno?.env, globalThis.navigator?.userAgent === "x");

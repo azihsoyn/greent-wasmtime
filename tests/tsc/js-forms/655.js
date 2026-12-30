@@ -1,0 +1,1 @@
+const { PassThrough } = require("stream"); const s = new PassThrough(); s.headers = { a: 1 }; s.statusCode = 200; console.log(s.headers.a, s.statusCode, s.nothing); function f(x) { x.tag = "t"; return x.tag; } console.log(f(s), f({}));

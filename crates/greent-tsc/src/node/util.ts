@@ -18,6 +18,14 @@ export function inspect(x: unknown, options?: any): string {
   return to.value(x, 0);
 }
 export function format(...args: unknown[]): string { return __format(...args); }
+export function formatWithOptions(options: any, ...args: unknown[]): string {
+  if (args.length > 1 && typeof args[0] === "string" && args[0].includes("%")) {
+    // It throws for the options that are not supported.
+    inspect(undefined, options);
+    return __format(...args);
+  }
+  return args.map((x) => (typeof x === "string" ? x : inspect(x, options))).join(" ");
+}
 export function isDeepStrictEqual(a: unknown, b: unknown): boolean { return same(a, b, true); }
 
 // A function whose last argument is called with an error or a value.

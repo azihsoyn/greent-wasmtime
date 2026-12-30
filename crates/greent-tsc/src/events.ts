@@ -52,7 +52,9 @@ class EventTarget {
     for (const h of this.__target_handlers.slice()) {
       if (h.gone || h.type !== event.type) continue;
       if (h.once) this.removeEventListener(h.type, h.f);
-      h.f(event);
+      const f = h.f;
+      __giveThis(f, this);
+      f(event);
       if (event.__event_stopped) break;
     }
     return !event.defaultPrevented;

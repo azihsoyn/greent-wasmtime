@@ -52,7 +52,10 @@ export class EventEmitter {
     }
     for (const e of all) {
       if (e.once) this.removeListener(name, e.f);
-      e.f(...args);
+      // Not as a method of `e`.
+      const f = e.f;
+      __giveThis(f, this);
+      f(...args);
     }
     return true;
   }

@@ -1,0 +1,15 @@
+z runs
+b runs 10
+1 { b: 2 }
+[ 10, 20 ] 22 dflt count,default,f,inc,x
+function 1
+c runs
+7 true
+ERR_MODULE_NOT_FOUND true
+ERR_MODULE_NOT_FOUND true
+a/b
+x/y
+1 3
+true undefined undefined true
+js-dynamic.mjs tsc js-dynamic.mjs
+started by itself

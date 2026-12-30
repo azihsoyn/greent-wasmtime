@@ -1,0 +1,1 @@
+var nc = function (a) { return a + 1; }; try { module.exports = nc; } catch (e) { String.nc = nc; } console.log(String.alphabet, nc(1)); String.alphabet = "ab"; console.log(String.alphabet, String(3));

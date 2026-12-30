@@ -1,0 +1,1 @@
+const { Writable } = require("stream"); function wrap(st, name, f) { const old = st[name]; st[name] = function (...a) { f(a[0]); return old.apply(this, a); }; } const s = new Writable({ write(c, e, n) { n(); } }); wrap(s, "write", (c) => console.log("saw", String(c))); wrap(s, "end", () => console.log("end")); s.write("q"); s.end();

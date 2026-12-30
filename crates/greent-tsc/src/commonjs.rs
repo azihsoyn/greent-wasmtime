@@ -187,7 +187,7 @@ fn about_exports(e: &ast::Expr) -> bool {
     star || super::is_member(&c.callee, "Object", "defineProperty") && c.args.first().is_some_and(|a| all_exports(&a.expr))
 }
 
-fn quiet_stmt(s: &ast::Stmt) -> bool {
+pub(super) fn quiet_stmt(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::Expr(e) if about_exports(&e.expr) => true,
         ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().all(|d| d.init.as_deref().is_none_or(quiet)),
@@ -277,6 +277,8 @@ struct File<'p> {
     /// The exports that are given after everything else.
     last: Vec<(Span, String, Box<ast::Expr>)>,
     fail: Option<Fail>,
+    /// Whether the exports are an object already (`exports.rs`).
+    last_try: bool,
 }
 
 impl File<'_> {
@@ -714,7 +716,8 @@ impl VisitMut for File<'_> {
             match &*i.sym {
                 "__filename" => *e = super::records::text(&whole.to_string_lossy(), span),
                 "__dirname" => *e = super::records::text(&whole.parent().unwrap_or(&whole).to_string_lossy(), span),
-                "require" | "module" | "exports" if super::lenient::on() => {}
+                // `exports.rs` gets a try at the others first.
+                "require" | "module" | "exports" if super::lenient::on() && (self.last_try || &*i.sym == "require") => {}
                 "require" | "module" | "exports" => self.error(span, "this use of `require`, `module` or `exports` is not supported yet"),
                 _ => {}
             }
@@ -1174,6 +1177,7 @@ fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry:
         in_try: false,
         last: Vec::new(),
         fail: None,
+        last_try: !exports.is_empty(),
     };
     stmts.into_iter().for_each(|s| f.stmt(s));
     for (span, name, value) in std::mem::take(&mut f.last) {

@@ -613,6 +613,10 @@ fn without_effect(s: &ast::Stmt) -> bool {
         ast::Stmt::Block(b) => return !b.stmts.is_empty() && b.stmts.iter().all(without_effect),
         _ => return false,
     };
+    // `Error.captureStackTrace?.(this)`
+    if let ast::Expr::OptChain(o) = e {
+        return matches!(&*o.base, ast::OptChainBase::Call(c) if super::is_member(&ast::Callee::Expr(c.callee.clone()), "Error", "captureStackTrace"));
+    }
     let ast::Expr::Call(c) = e else { return false };
     if super::is_member(&c.callee, "Error", "captureStackTrace") {
         return true;
@@ -822,6 +826,29 @@ fn inherits(m: &mut ast::Module) {
     m.visit_with(&mut parents);
     let mut calls = Calls { functions: HashSet::new(), objects: HashSet::new(), parents: parents.0 };
     for i in &m.body {
+        // `import { inherits } from "node:util"`
+        if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i {
+            let of_util = match i.src.value.as_str() {
+                Some("util" | "node:util") => true,
+                Some("inherits") => false,
+                _ => continue,
+            };
+            for s in &i.specifiers {
+                match s {
+                    ast::ImportSpecifier::Named(n) => {
+                        let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |x| match x {
+                            ast::ModuleExportName::Ident(i) => i.sym.to_string(),
+                            ast::ModuleExportName::Str(s) => s.value.to_string_lossy().into_owned(),
+                        });
+                        if of_util && name == "inherits" {
+                            calls.functions.insert(n.local.sym.to_string());
+                        }
+                    }
+                    ast::ImportSpecifier::Default(d) => drop(if of_util { calls.objects.insert(d.local.sym.to_string()) } else { calls.functions.insert(d.local.sym.to_string()) }),
+                    ast::ImportSpecifier::Namespace(n) => drop(of_util && calls.objects.insert(n.local.sym.to_string())),
+                }
+            }
+        }
         let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
         for d in &v.decls {
             let Some(what) = d.init.as_deref().and_then(gives_inherits) else { continue };
@@ -913,20 +940,17 @@ pub(super) fn error_fields(c: &mut ast::Class, errors: &HashSet<String>) {
         return;
     }
     let span = c.span;
-    let is_super = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))));
     let made = c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None });
     let mut hidden = HashSet::new();
-    let after = match made {
-        Some(k) => {
-            // Its parameters and variables can hide what the values use.
-            k.visit_with(&mut Bound(&mut hidden));
-            match k.body.as_ref().and_then(|b| b.stmts.iter().position(is_super)) {
-                Some(n) => n + 1,
-                None => return,
-            }
+    if let Some(k) = made {
+        // Its parameters and variables can hide what the values use.
+        k.visit_with(&mut Bound(&mut hidden));
+        let mut supers = Supers::default();
+        k.body.visit_with(&mut supers);
+        if supers.all == 0 || supers.all != supers.stmts {
+            return;
         }
-        None => 1,
-    };
+    }
     let made = made.is_some();
     let field = |m: &ast::ClassMember| match m {
         ast::ClassMember::ClassProp(p) if !p.is_static => {
@@ -962,9 +986,65 @@ pub(super) fn error_fields(c: &mut ast::Class, errors: &HashSet<String>) {
     }
     for m in &mut c.body {
         if let ast::ClassMember::Constructor(k) = m {
-            k.body.as_mut().expect("it has one").stmts.splice(after..after, sets.clone());
+            k.body.visit_mut_with(&mut AfterSuper(&sets));
         }
     }
+}
+
+fn is_super(s: &ast::Stmt) -> bool {
+    matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))))
+}
+
+/// How many calls of `super` there are, and how many of these are statements.
+#[derive(Default)]
+struct Supers {
+    all: usize,
+    stmts: usize,
+}
+
+impl Visit for Supers {
+    fn visit_super(&mut self, _: &ast::Super) {
+        self.all += 1;
+    }
+    fn visit_super_prop_expr(&mut self, p: &ast::SuperPropExpr) {
+        p.prop.visit_with(self);
+    }
+    fn visit_stmt(&mut self, s: &ast::Stmt) {
+        self.stmts += usize::from(is_super(s));
+        s.visit_children_with(self);
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+/// Puts statements after each `super(...);`.
+struct AfterSuper<'s>(&'s [ast::Stmt]);
+
+impl VisitMut for AfterSuper<'_> {
+    fn visit_mut_stmts(&mut self, all: &mut Vec<ast::Stmt>) {
+        for mut s in std::mem::take(all) {
+            let after = is_super(&s);
+            if !after {
+                s.visit_mut_with(self);
+            }
+            all.push(s);
+            if after {
+                all.extend(self.0.iter().cloned());
+            }
+        }
+    }
+    // `if (x) super(1);`
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        if is_super(s) {
+            let mut stmts = vec![s.clone()];
+            stmts.extend(self.0.iter().cloned());
+            *s = ast::Stmt::Block(ast::BlockStmt { stmts, ..Default::default() });
+            return;
+        }
+        s.visit_mut_children_with(self);
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
 }
 
 /// The names that are declared.
@@ -1012,6 +1092,9 @@ impl VisitMut for Plain {
         c.visit_mut_children_with(self);
         let ast::Callee::Expr(f) = &mut c.callee else { return };
         let ast::Expr::Fn(f) = unwrap(f) else { return };
+        if super::nested::names_itself(f) {
+            return;
+        }
         let f = &mut *f.function;
         let mut own = super::nested::Arguments::default();
         f.body.iter().for_each(|b| b.visit_with(&mut own));

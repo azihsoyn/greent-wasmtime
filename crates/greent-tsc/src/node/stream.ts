@@ -682,7 +682,8 @@ export class Writable extends Readable {
     else this.#final(callback);
   }
 
-  write(chunk: any, encoding?: any, callback?: Callback): boolean {
+  write(chunk: any, encoding?: any, callback?: Callback): boolean { return this.#put(chunk, encoding, callback); }
+  #put(chunk: any, encoding?: any, callback?: Callback): boolean {
     const w = this._w!;
     const done: Callback = typeof encoding === "function" ? encoding as Callback : callback ?? (() => {});
     let named: string = typeof encoding === "string" ? encoding : w.encoding;
@@ -786,7 +787,7 @@ export class Writable extends Readable {
     let why: any = null;
     if (part !== undefined && part !== null) {
       if (w.ending) why = ended();
-      this.write(part, typeof encoding === "string" ? encoding : undefined);
+      this.#put(part, typeof encoding === "string" ? encoding : undefined);
     }
     if (w.corked > 0) { w.corked = 1; this.uncork(); }
     if (why === null) {

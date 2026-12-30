@@ -32,6 +32,10 @@ impl Visit for Uses {
                 _ => f,
             };
             self.called.extend(name(f).map(str::to_string));
+            // These call what they are given.
+            if matches!(member(f), Some((_, "on" | "once" | "addListener" | "prependListener" | "addEventListener" | "forEach" | "map" | "filter" | "then"))) {
+                self.called.extend(c.args.iter().filter_map(|a| name(&a.expr)).map(str::to_string));
+            }
         }
         c.visit_children_with(self);
     }

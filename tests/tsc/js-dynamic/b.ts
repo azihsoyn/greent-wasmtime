@@ -1,0 +1,1 @@
+import { z } from "./z.ts"; console.log("b runs", z); export const x = [1, 2].map((v) => v * z); export let count = 0; export function inc() { count++; } export const f = (n: number) => n + x[1]; export default "dflt"; 

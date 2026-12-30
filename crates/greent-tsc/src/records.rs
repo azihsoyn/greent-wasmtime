@@ -1589,6 +1589,11 @@ impl<'a> Compiler<'a> {
 
     fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let mut ty = self.expr(func, &b.right)?;
+        if matches!(ty, Ty::Obj(c) if self.field(c, super::grown::MORE).is_some()) && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, b.span, unknown, ty)?;
+            ty = unknown;
+        }
         // Only objects have properties to ask for.
         if self.is_unknown(ty) && !func.name.starts_with("__") && matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Ident(_)) {
             ty = self.library_call(func, b.span, "__holder", ty, vec![arg(as_text((*b.left).clone(), b.span))], None)?;
