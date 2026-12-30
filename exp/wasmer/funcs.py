@@ -9,15 +9,15 @@ run, funcs, sizes = {}, {}, {}
 # Without counters in the virtual machine: time, so "kcycles" are microseconds.
 EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
 print("event", EVENT)
-for v, on in {"off": {}, "one": {"GREENT_CRANELIFT_FIT_LOOPS": "0", "GREENT_CRANELIFT_SHORT_JUMPS": "0"}, "ollvm": {"SG_LLVM": "1"}}.items():
+for v, on in {"off": {}, "ollvm": {"SG_LLVM": "1"}}.items():
     code = f"{T}/{v}.cwasm"
-    env = {**on, "SG_DENSE": "1"}
+    env = {**on, "SG_DENSE": "1", **({"SG_CPU": "neoverse_n2"} if "Neoverse-N2" in out("lscpu") else {})}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
     addr, off, size = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
     marks = [(int(a, 16) - addr + off, short(n)) for a, n in re.findall(r"^([0-9a-f]+) <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M)]
     sizes[v] = off + size
     run[v], funcs[v] = ([E["SGBIN"], W], {**env, "CWASM": code, "SG_BASE": "1"}), marks
-for v in ("volatile", "default"):
+for v in ("volatile", "default") if "WASMER_TOO" in E else ():
     dump = f"{T}/{v}.text"
     run[v], funcs[v] = ([E["WASMER"] + "/run", W, f"{T}/{v}.wasmu"], {"TEXT_DUMP": dump}), None
 hits = {v: collections.Counter() for v in run}
@@ -78,10 +78,12 @@ for v in run:
 cpu = re.search(r"Model name:\s*(.*)", out("lscpu"))[1]
 print("RAW", json.dumps({"cpu": cpu, "k": {v: dict(res[v].most_common(24)) for v in res}}))
 print(f"{'':34}", *(f"{v:>9}" for v in run))
-for n, _ in (res["off"] + res["default"]).most_common(22):
+for n, _ in (res["off"] + res.get("default", res["ollvm"])).most_common(22):
     print(f"{n[:34]:34}", *(f"{res[v][n]:9.1f}" for v in run))
 # Where the hottest functions spend theirs, per instruction.
-for v, code in {"off": f"{T}/off.cwasm", "one": f"{T}/one.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default": None, "volatile": None}.items():
+for v, code in {"off": f"{T}/off.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default": None, "volatile": None}.items():
+    if v not in res:
+        continue
     for f, _ in res[v].most_common(8):
         if code:
             sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f]

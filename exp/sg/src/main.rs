@@ -11,8 +11,8 @@ fn component(e: &Engine, bytes: &[u8], mut b: WasiCtxBuilder, cwasm: Option<&str
     let mut l = component::Linker::<Ctx>::new(e);
     p2::add_to_linker_sync(&mut l)?;
     let mut i = l.instance("bench")?;
-    i.func_wrap("start", |_, ()| Ok(T[0].store(insns(), SeqCst)))?;
-    i.func_wrap("end", |_, ()| Ok(T[1].store(insns(), SeqCst)))?;
+    i.func_wrap("start", |_, ()| { usage(); perf("enable\n"); Ok(T[0].store(insns(), SeqCst)) })?;
+    i.func_wrap("end", |_, ()| { T[1].store(insns(), SeqCst); perf("disable\n"); Ok(usage()) })?;
     let mut s = Store::new(e, Ctx { ctx: b.build(), table: ResourceTable::new() });
     let cmd = p2::bindings::sync::Command::instantiate(&mut s, &c, &l)?;
     let _ = cmd.wasi_cli_run().call_run(&mut s)?;

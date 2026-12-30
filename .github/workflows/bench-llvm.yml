@@ -213,7 +213,13 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          SHARD=${{ matrix.shard }} taskset -c 1 python3 exp/wasmer/switches.py off= again= llvm=SG_LLVM=1 | tee "$RUNNER_TEMP/prof/suite.log"
+          for p in rust-json/benchmark.wasm starlingmonkey/starlingmonkey-markdown.wasm; do
+            mkdir -p "$RUNNER_TEMP/prof"
+            taskset -c 1 python3 exp/wasmer/count.py $p | tee "$RUNNER_TEMP/prof/count.log"
+            PROGRAM=$p RUNS=200 taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
+            mv "$RUNNER_TEMP/prof" "$RUNNER_TEMP/prof-$(dirname $p)"
+          done
+          mkdir "$RUNNER_TEMP/prof"; mv "$RUNNER_TEMP"/prof-* "$RUNNER_TEMP/prof/"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
