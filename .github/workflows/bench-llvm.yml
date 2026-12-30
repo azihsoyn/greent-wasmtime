@@ -97,8 +97,8 @@ jobs:
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
           TUNED="$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
           X="env GREENT_X_BATCH_TICKS"
-          python3 exp/mem/cost.py "$T/spin.wasm" "main=$T/b-main serve" "x2=$X=2 $T/b-x serve" "x4=$X=4 $T/b-x serve" "nopre=env GREENT_SERVE_PREEMPT=false $T/b-main serve" "tuned=$TUNED"
-          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "x2=$X=2 $T/b-x serve" "x4=$X=4 $T/b-x serve" "tuned=$TUNED"
+          SECS=10 ROUNDS=3 python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "x2=$X=2 $T/b-x serve" "f2=env GREENT_X_FRESH=1 GREENT_X_BATCH_TICKS=2 $T/b-x serve" "f4=env GREENT_X_FRESH=1 GREENT_X_BATCH_TICKS=4 $T/b-x serve" "tuned=$TUNED"
+          LOADS="four sixteen mixed mixed1" ROUNDS=9 python3 exp/mem/serve.py "$T/spin.wasm" "again=$T/b-main serve" "main=$T/b-main serve" "f2=env GREENT_X_FRESH=1 GREENT_X_BATCH_TICKS=2 $T/b-x serve" "f4=env GREENT_X_FRESH=1 GREENT_X_BATCH_TICKS=4 $T/b-x serve"
 
   probe:
     if: inputs.mode == 'profile'

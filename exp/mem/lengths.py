@@ -29,7 +29,8 @@ for _ in range(int(os.environ.get("ROUNDS", 2))):
         time.sleep(1)
         for n in (25, 26, 27, 28, 30):
             for conns in (64, 500):
-                rows.setdefault((n, conns, name), []).append(wrk(f"/fib/{n}", conns, 5))
+                rows.setdefault((n, conns, name), []).append(wrk(f"/fib/{n}", conns, int(os.environ.get("SECS", 5))))
+                time.sleep(1)  # What the last run left is computed or dropped.
         # A short request now and then beside many of one length.
         for n in (25, 27, 28):
             long = subprocess.Popen(["taskset", "-c", "3", "wrk", "-t1", "-c64", "-d7s", "--timeout", "20s", f"http://127.0.0.1:{port}/fib/{n}"], stdout=subprocess.DEVNULL)
