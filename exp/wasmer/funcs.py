@@ -1,13 +1,17 @@
 """Kilocycles of each function of a program, on greent and on Wasmer's LLVM code (after probe.py)."""
 import collections, glob, json, os, random, re, statistics as st, subprocess
 E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/benchmarks/" + os.environ["PROGRAM"]
-RUNS, PERIOD, B, data = int(E.get("RUNS", "300")), 400009, "/usr/lib/llvm-23/bin/", T + "/perf.data"
+RUNS, B, data = int(E.get("RUNS", "300")), "/usr/lib/llvm-23/bin/", T + "/perf.data"
 out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
-short = lambda n: re.sub(r"\.o$", "", re.sub(r"[( ].*", "", re.sub(r".*::", "", n)))
+# Go names have dots, stars and parentheses, and Wasmer changes some in its file names.
+short = lambda n: re.sub(r"[^A-Za-z0-9]", "", re.sub(r"\.o$", "", re.sub(r".*::", "", n)))
 run, funcs, sizes = {}, {}, {}
-for v, on in {"off": "0", "on": "1"}.items():
+# Without counters in the virtual machine: time, so "kcycles" are microseconds.
+EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
+print("event", EVENT)
+for v, on in {"off": {}, "ollvm": {"SG_LLVM": "1"}}.items():
     code = f"{T}/{v}.cwasm"
-    env = {"GREENT_CRANELIFT_LEAF_FRAME": on, "SG_DENSE": "1"}
+    env = {**on, "SG_DENSE": "1"}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
     addr, off, size = (int(x, 16) for x in re.search(r" \.text\s+PROGBITS\s+(\w+) (\w+) (\w+)", out(B + "llvm-readelf", "-SW", code)).groups())
     marks = [(int(a, 16) - addr + off, short(n)) for a, n in re.findall(r"^([0-9a-f]+) <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M)]
@@ -42,7 +46,7 @@ def marks(v):
 for i in range(RUNS):
     for v in random.sample(list(run), len(run)):
         cmd, env = run[v]
-        p = subprocess.run(["perf", "record", "-q", "-c", str(PERIOD), "-e", "cycles:u", "-o", data, *cmd], env={**E, **env}, capture_output=True, text=True)
+        p = subprocess.run(["perf", "record", "-q", "-c", str(PERIOD), "-e", EVENT, "-o", data, *cmd], env={**E, **env}, capture_output=True, text=True)
         if p.returncode:
             raise SystemExit(f"{v}: {p.stdout[-500:]} {p.stderr[-1500:]}")
         times[v].append(int(p.stdout.split()[1 if "o" == v[0] else 0]))
@@ -73,12 +77,12 @@ for v in run:
     print(v, f"{st.median(times[v]) / 1e6:.3f} ms, {sum(c.values()):.0f} kcycles")
 cpu = re.search(r"Model name:\s*(.*)", out("lscpu"))[1]
 print("RAW", json.dumps({"cpu": cpu, "k": {v: dict(res[v].most_common(24)) for v in res}}))
-print(f"{'':14}", *(f"{v:>9}" for v in run))
-for n, _ in (res["on"] + res["default"]).most_common(22):
-    print(f"{n[:14]:14}", *(f"{res[v][n]:9.1f}" for v in run))
+print(f"{'':34}", *(f"{v:>9}" for v in run))
+for n, _ in (res["off"] + res["default"]).most_common(22):
+    print(f"{n[:34]:34}", *(f"{res[v][n]:9.1f}" for v in run))
 # Where the hottest functions spend theirs, per instruction.
-for v, code in {"on": f"{T}/on.cwasm", "default": None, "volatile": None}.items():
-    for f, _ in res[v].most_common(3):
+for v, code in {"off": f"{T}/off.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default": None, "volatile": None}.items():
+    for f, _ in res[v].most_common(8):
         if code:
             sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f]
             if not sym:
