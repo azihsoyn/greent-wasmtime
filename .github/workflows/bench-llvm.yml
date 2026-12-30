@@ -225,6 +225,6 @@ jobs:
         with:
           name: prof-${{ matrix.shard }}
           path: |
-            ${{ runner.temp }}/prof/*.txt
-            ${{ runner.temp }}/prof/*.log
+            ${{ runner.temp }}/prof/**/*.txt
+            ${{ runner.temp }}/prof/**/*.log
           retention-days: 7
