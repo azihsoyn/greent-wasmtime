@@ -68,6 +68,10 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
+          git apply ../exp/serve-batch-slice.patch
+          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
+          cp "$T/lto/release/greent" "$T/b-x"
+          git apply -R ../exp/serve-batch-slice.patch
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
@@ -91,7 +95,10 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          python3 exp/mem/steady.py "$T/spin.wasm" "main=$T/b-main serve" "nopre=env GREENT_SERVE_PREEMPT=false $T/b-main serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
+          TUNED="$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
+          X="env GREENT_X_BATCH_TICKS"
+          python3 exp/mem/cost.py "$T/spin.wasm" "main=$T/b-main serve" "x2=$X=2 $T/b-x serve" "x4=$X=4 $T/b-x serve" "nopre=env GREENT_SERVE_PREEMPT=false $T/b-main serve" "tuned=$TUNED"
+          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "x2=$X=2 $T/b-x serve" "x4=$X=4 $T/b-x serve" "tuned=$TUNED"
 
   probe:
     if: inputs.mode == 'profile'

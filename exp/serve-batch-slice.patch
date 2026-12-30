@@ -1,0 +1,23 @@
+diff --git a/src/executor.rs b/src/executor.rs
+index a99122e5..6c4557b7 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -1361,12 +1361,18 @@ impl Executor {
+     pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
+         let s = &*self.shared;
+         slices.0.resize(s.threads.len(), (0, 0));
++        static BATCH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++        let batch = *BATCH.get_or_init(|| {
++            std::env::var("GREENT_X_BATCH_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++        });
+         s.preempted_short.tick(&mut slices.1[0]);
+         s.preempted.tick(&mut slices.1[1]);
+         let queued = s.has_visible_work();
+         for id in 0..s.threads.len() {
+             let ran = slices.ticks(id, s.stats[id].runs.load(Ordering::Relaxed));
+             let thread = s.threads[id].load(Ordering::Relaxed);
++            let stopped_before = s.batch_since[id].load(Ordering::Relaxed) != 0;
++            let ticks = if stopped_before { ticks.max(batch) } else { ticks };
+             if ran >= ticks
+                 && thread != 0
+                 && s.polling[id].load(Ordering::Relaxed)
