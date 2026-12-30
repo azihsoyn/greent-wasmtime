@@ -394,4 +394,11 @@ apply . cranelift-aarch64-loop-const.patch
 # x86_64: a 32-bit value that was loaded or zero-extended is used as a 64-bit
 # one without a copy (GREENT_CRANELIFT_ZEXT_LOAD=0 turns it off).
 apply . cranelift-x64-zext-load.patch
+# aarch64: `table[i & 63]` shifts the index in the address
+# (GREENT_CRANELIFT_WIDE_SHL=0 turns it off).
+apply . cranelift-aarch64-wide-shift.patch
+# aarch64: a value that a register still holds isn't reloaded in a later block
+# (GREENT_CRANELIFT_RELOAD_ACROSS=0, or GREENT_CRANELIFT_RELOAD_MERGE=0 for
+# blocks that several lead to, turns it off).
+apply . cranelift-aarch64-reload-across.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

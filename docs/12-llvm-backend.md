@@ -1112,6 +1112,33 @@ Sightglass の 29 本の平均（括弧は台数）。
 
 8・16 ビットの読み込みだけに限ると、平均はほとんど変わらなかった。
 
+## 次のブロックでもレジスタに残っている値を読み直さない（2026-12-30）
+
+`patches/cranelift-aarch64-reload-across.patch` と `patches/cranelift-aarch64-wide-shift.patch`。aarch64 だけ。
+
+調べ始めたのは、starlingmonkey-markdown の正規表現を 1 命令ずつ実行する関数。Cranelift は読んだ命令の値を分岐のたびにスタックに書き、分岐の先で同じレジスタに読み直していた。レジスタに残っているスタックの値を覚える処理（`GREENT_CRANELIFT_RELOAD_COPY`）が、ブロックの頭で毎回忘れていたため。変更は 3 つ。
+
+- **1 本道**（`GREENT_CRANELIFT_RELOAD_ACROSS`）: 先行するブロックが 1 つだけなら、その終わりで覚えていた内容を引き継ぐ。
+- **合流**（`GREENT_CRANELIFT_RELOAD_MERGE`）: 合流するブロックへ来る道の 4 分の 3 以上で、値が同じレジスタに入っていて、その先で同じレジスタに読み直すなら、残りの道にだけ移動か読み直しを足す。そのレジスタの古い値が合流の先で要らないことは、割り付け後のコードから計算する。
+- **番地の中のシフト**（`GREENT_CRANELIFT_WIDE_SHL`）: `表[i & 63]` のように番号の上限が分かるとき、×4 を読み込みの番地に含める。
+
+Sightglass の 29 本で、3 つとも入れた時間の変化。
+
+| | N2（7 台） | V3（9 台） |
+| --- | --- | --- |
+| tinygo-regex | −2.8% | −0.2% |
+| cm-online-stats | −2.3% | −0.7% |
+| starlingmonkey-markdown | −0.6% | −0.3% |
+| kotlin-richards | −0.5% | −0.2% |
+| dotnet-raytracer | −0.4% | +0.4% |
+| 平均 | −0.22% | −0.03% |
+
+遅くなるのは、V3 の hashset が 1.2%、V3 の dotnet-raytracer が 0.4%、N2 の libsodium-hash3 が 0.3%。hashset は、計測する関数から重複した読み込みが 1 つ消えて、後ろが 4 バイトずれただけなので、置き場所の影響。大きいモジュールのコンパイルの CPU 時間は約 2% 増える。
+
+starlingmonkey-markdown の LLVM との差（N2 で約 7.5%）はほとんど縮まらなかった。読み直しは主な原因ではない。
+
+x86_64 には入れない。平均は計測の揺れの範囲で、EPYC 7763 の kotlin-richards が 6〜8% 遅くなった（3 台とも）。
+
 ## 小数の比較 2 つをまとめる（2026-12-26）
 
 `patches/cranelift-x64-cmp-mask.patch`、`GREENT_CRANELIFT_CMP_MASK`（`=0` で切る）。x86_64 だけ。
