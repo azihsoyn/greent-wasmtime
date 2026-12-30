@@ -146,12 +146,16 @@ jobs:
           - { os: ubuntu-24.04, shard: 8 }
           - { os: ubuntu-24.04, shard: 9 }
           - { os: ubuntu-24.04, shard: 10 }
-          - { os: ubuntu-24.04, shard: 11 }
-          - { os: ubuntu-24.04, shard: 12 }
-          - { os: ubuntu-24.04, shard: 13 }
-          - { os: ubuntu-24.04, shard: 14 }
-          - { os: ubuntu-24.04, shard: 15 }
-          - { os: ubuntu-24.04, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 11 }
+          - { os: ubuntu-24.04-arm, shard: 12 }
+          - { os: ubuntu-24.04-arm, shard: 13 }
+          - { os: ubuntu-24.04-arm, shard: 14 }
+          - { os: ubuntu-24.04-arm, shard: 15 }
+          - { os: ubuntu-24.04-arm, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
+          - { os: ubuntu-24.04-arm, shard: 19 }
+          - { os: ubuntu-24.04-arm, shard: 20 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -190,21 +194,14 @@ jobs:
       - name: Build the runners
         if: steps.cpu.outputs.v3 == 'true'
         run: |
-          # greent main, then the same patches on Wasmtime of 2026-12-24.
-          git -C vendor/wasmtime-src fetch -q --depth 1 origin db64fc7419b9aae26997c0784a4ab3ebbaa24e6f d5861be10983eeb35e412b1ced3a85acce98a76d
-          git -C vendor/wasmtime-src checkout -q db64fc7419b9aae26997c0784a4ab3ebbaa24e6f
-          (cd exp/sg && CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
-          cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-old"
-          git -C vendor/wasmtime-src checkout -q d5861be10983eeb35e412b1ced3a85acce98a76d
+          # The vendored code on greent main.
+          git -C vendor/wasmtime-src fetch -q --depth 1 origin d0516f39587f82e4572474771987f739cd04bee7
+          git -C vendor/wasmtime-src checkout -q d0516f39587f82e4572474771987f739cd04bee7
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
-          (cd exp/sg && CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
-          cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-new"
-          for v in imm8 imm8sel imm8selext; do
-            git -C vendor/wasmtime-src apply "$PWD/exp/x64-$v.patch"
-            (cd exp/sg && CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked)
-            cp exp/sg/target/release/sgup "$RUNNER_TEMP/sg-$v"
-            git -C vendor/wasmtime-src apply -R "$PWD/exp/x64-$v.patch"
-          done
+          (cd exp/sg && cargo build --release --locked)
+
+      - name: Wasmer
+        run: bash exp/wasmer/setup.sh
 
       - name: Measure Sightglass
         if: steps.cpu.outputs.v3 == 'true'
@@ -213,4 +210,4 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
           git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
-          SGBIN="$RUNNER_TEMP/sg-old" SGNEW="$RUNNER_TEMP/sg-new" SIGHTGLASS="$RUNNER_TEMP/sightglass" MORE="imm8=$RUNNER_TEMP/sg-imm8 imm8sel=$RUNNER_TEMP/sg-imm8sel imm8selext=$RUNNER_TEMP/sg-imm8selext" ROUNDS=60 taskset -c 1 python3 exp/wasmer/base.py | tee -a "$GITHUB_STEP_SUMMARY"
+          SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" ROUNDS=60 taskset -c 1 python3 exp/wasmer/compare.py | tee -a "$GITHUB_STEP_SUMMARY"
