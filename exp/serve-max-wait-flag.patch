@@ -1,0 +1,314 @@
+diff --git a/README.md b/README.md
+index 13f60954..a831a410 100644
+--- a/README.md
++++ b/README.md
+@@ -207,7 +207,7 @@ ctrl-c or SIGTERM (and `--shutdown-addr`) shut down gracefully, as in `wasmtime
+ 
+ Timeouts are checked when the guest yields. With signal preemption, a guest running while no other task waits gets no signal, so with a timeout set every worker running wasm also gets one every 50 ms (or at the smallest timeout if shorter). Not supported yet: `--idle-process-timeout`, inherited sockets (systemd), `--profile`, core dumps, the debugger, and the wasi-config and wasi-keyvalue interfaces.
+ 
+-The difference is the scheduling. The connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice, and every 1 ms the workers running wasm while other tasks wait get a signal that makes the wasm yield, as for modules ([docs/en/10](docs/en/10-async-preemption-design.md)): the compiled code has no epoch checks. On Linux, while a single worker is awake and runs only tasks shorter than that, the thread sending the signals sleeps on instead of waking every 1 ms and disturbing it. When a request arrives while every worker is busy and few others wait, a worker running a request that already used up a time slice gets the signal at once (after at least 50 µs). A request stopped only once or twice may be about to finish, so a worker with other work still continues one of those every 3 ms; longer ones wait until fewer requests arrive or their rare turn comes. When at least 7 of 8 recent requests computed for 0.25 to 1.5 ms and none was shorter in the last quarter of a second, a request may run for about 2 ms before it gets the signal, so that most finish in one go; a short request that comes then can wait for 10 ms or more. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /fib/34` after about 25 ms of computing (a recursive Fibonacci number) and any other path at once. 36 connections sending `/fib/34` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
++The difference is the scheduling. The connections and instances run on greent's executor, which runs tasks that I/O woke before tasks that used up their time slice, and every 1 ms the workers running wasm while other tasks wait get a signal that makes the wasm yield, as for modules ([docs/en/10](docs/en/10-async-preemption-design.md)): the compiled code has no epoch checks. On Linux, while a single worker is awake and runs only tasks shorter than that, the thread sending the signals sleeps on instead of waking every 1 ms and disturbing it. When a request arrives while every worker is busy and few others wait, a worker running a request that already used up a time slice gets the signal at once (after at least 50 µs). A request stopped only once or twice may be about to finish, so a worker with other work still continues one of those every 3 ms; longer ones wait until fewer requests arrive or their rare turn comes. One that has waited for 50 ms takes turns with the new ones, so requests that each compute for a few milliseconds do not overtake one another for seconds. When at least 7 of 8 recent requests computed for 0.25 to 1.5 ms and none was shorter in the last quarter of a second, a request may run for about 2 ms before it gets the signal, so that most finish in one go; a short request that comes then can wait for 10 ms or more. Under `wasmtime serve`, a request that computes for a while keeps its thread until it finishes (it yields only with a timeout, and then it traps), and short requests queued behind it wait. `guests/http-spin` answers `GET /fib/34` after about 25 ms of computing (a recursive Fibonacci number) and any other path at once. 36 connections sending `/fib/34` fill the 18 cores, and short requests at 1,000 per second were measured with oha (medians of 3 runs, the `wasmtime serve` built from the same vendored source):
+ 
+ | Short requests | `wasmtime serve` | `greent serve` |
+ | --- | --- | --- |
+diff --git a/src/executor.rs b/src/executor.rs
+index 9bce763e..c28766fe 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -14,6 +14,9 @@
+ //!   With `preempt_for_wakes`, tasks preempted only once or twice in a row have
+ //!   a queue of their own, which a busy worker looks at every `SHORT_EVERY`:
+ //!   otherwise hundreds of them waited for seconds under a steady load.
++//!   With `preempt_long_running`, a preempted task that has waited for
++//!   `MAX_WAIT_TICKS` takes turns with the other work: tasks of 1.5 to 4 ms,
++//!   each preempted once or more, waited for seconds behind new ones.
+ //! - Every `FAIRNESS_INTERVAL` ticks a worker looks at the global queue first and
+ //!   runs its local queue before `runnext`, so a pair of threads handing off
+ //!   through `runnext` cannot starve the rest.
+@@ -194,10 +197,10 @@ pub struct ExecStats {
+ struct Shared {
+     injector: Injector<Arc<Task>>,
+     /// Tasks that used up their time slice (`yield_to_global`).
+-    preempted: Injector<Arc<Task>>,
++    preempted: Preempted<Arc<Task>>,
+     /// With `preempt_for_wakes`, those that did so fewer than
+     /// `LONG_PREEMPTIONS` times in a row and so may be about to finish.
+-    preempted_short: Injector<Arc<Task>>,
++    preempted_short: Preempted<Arc<Task>>,
+     stealers: Vec<Stealer<Arc<Task>>>,
+     runnext: Vec<RunNext<Task>>,
+     stats: Vec<WorkerStats>,
+@@ -236,6 +239,8 @@ struct Shared {
+     prompt_after: AtomicU64,
+     /// Set by `steal_early`.
+     early: AtomicBool,
++    /// At the last tick, a preempted task had waited for `MAX_WAIT_TICKS`.
++    any_due: AtomicBool,
+     epoch: Instant,
+     io: std::sync::OnceLock<Io>,
+     #[cfg(target_os = "linux")]
+@@ -403,10 +408,82 @@ impl Alarm {
+ #[cfg(unix)]
+ const PREEMPTED_PER_WORKER: usize = 4;
+ 
+-/// Per worker: the tasks it had begun at the last tick, and how many ticks in
+-/// a row that number stayed (`Executor::preempt_long_running`).
++/// A queue of preempted tasks that tells when the first has waited for long.
++struct Preempted<T> {
++    queue: Injector<T>,
++    /// Tasks put in and taken out so far.
++    pushed: AtomicU64,
++    taken: AtomicU64,
++    /// `pushed` as it was `MAX_WAIT_TICKS` ago.
++    due: AtomicU64,
++}
++
++/// A task preempted this many ticks ago takes turns with the other work.
++/// After 20 ticks, a short task beside long ones waited longer more often.
++const MAX_WAIT_TICKS: usize = 50;
++
++impl<T> Default for Preempted<T> {
++    fn default() -> Self {
++        Self { queue: Injector::new(), pushed: AtomicU64::new(0), taken: AtomicU64::new(0), due: AtomicU64::new(0) }
++    }
++}
++
++impl<T> Preempted<T> {
++    fn push(&self, task: T) {
++        self.pushed.fetch_add(1, Ordering::Relaxed);
++        self.queue.push(task);
++    }
++
++    /// One at a time: a batch would land in the local queue, ahead of woken tasks.
++    fn take(&self) -> Option<T> {
++        loop {
++            match self.queue.steal() {
++                Steal::Success(t) => {
++                    self.taken.fetch_add(1, Ordering::Relaxed);
++                    return Some(t);
++                }
++                Steal::Empty => return None,
++                Steal::Retry => {}
++            }
++        }
++    }
++
++    /// The first task, if it was put in `MAX_WAIT_TICKS` ago or earlier.
++    fn take_due(&self) -> Option<T> {
++        if self.due.load(Ordering::Relaxed) <= self.taken.load(Ordering::Relaxed) {
++            return None;
++        }
++        self.take()
++    }
++
++    /// Whether a task was put in `MAX_WAIT_TICKS` ago or earlier and still
++    /// waits. Called every tick, with `pushed` at the ticks before.
++    #[cfg(unix)]
++    fn tick(&self, before: &mut std::collections::VecDeque<u64>) -> bool {
++        before.push_back(self.pushed.load(Ordering::Relaxed));
++        if before.len() > MAX_WAIT_TICKS
++            && let Some(due) = before.pop_front()
++        {
++            self.due.store(due, Ordering::Relaxed);
++        }
++        self.due.load(Ordering::Relaxed) > self.taken.load(Ordering::Relaxed)
++    }
++
++    fn is_empty(&self) -> bool {
++        self.queue.is_empty()
++    }
++
++    #[cfg(unix)]
++    fn len(&self) -> usize {
++        self.queue.len()
++    }
++}
++
++/// What `Executor::preempt_long_running` keeps between ticks. Per worker: the
++/// tasks it had begun at the last tick, and how many ticks in a row that number
++/// stayed. For the two queues of preempted tasks: see `Preempted::tick`.
+ #[derive(Default)]
+-pub struct Slices(Vec<(u64, u32)>);
++pub struct Slices(Vec<(u64, u32)>, [std::collections::VecDeque<u64>; 2]);
+ 
+ impl Slices {
+     /// Notes how many tasks worker `id` had begun by this tick. Returns for how
+@@ -589,6 +666,8 @@ struct WorkerCtx {
+     eager_wakes: Cell<u32>,
+     /// When this worker last looked at `preempted_short` first, in ns since `epoch`.
+     short_at: Cell<u64>,
++    /// The last task it took was one that had waited for `MAX_WAIT_TICKS`.
++    took_due: Cell<bool>,
+     /// Finished tasks nobody else holds, and the blocks of finished futures,
+     /// for the next spawns on this worker.
+     spare_tasks: RefCell<Vec<Arc<Task>>>,
+@@ -1054,8 +1133,8 @@ impl Executor {
+         let locals: Vec<Worker<Arc<Task>>> = (0..workers).map(|_| Worker::new_fifo()).collect();
+         let shared = Arc::new(Shared {
+             injector: Injector::new(),
+-            preempted: Injector::new(),
+-            preempted_short: Injector::new(),
++            preempted: Preempted::default(),
++            preempted_short: Preempted::default(),
+             stealers: locals.iter().map(Worker::stealer).collect(),
+             runnext: (0..workers).map(|_| RunNext::default()).collect(),
+             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
+@@ -1076,6 +1155,7 @@ impl Executor {
+             batch_since: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+             prompt_after: AtomicU64::new(u64::MAX),
+             early: AtomicBool::new(false),
++            any_due: AtomicBool::new(false),
+             epoch: Instant::now(),
+             io: std::sync::OnceLock::new(),
+             #[cfg(target_os = "linux")]
+@@ -1280,11 +1360,16 @@ impl Executor {
+ 
+     /// `preempt_running`, for a ticker that calls only this: stops a task only
+     /// once `ticks` of its ticks passed since the first that found it running.
+-    /// Tasks shorter than that finish in one go.
++    /// Tasks shorter than that finish in one go. Also lets preempted tasks that
++    /// have waited for `MAX_WAIT_TICKS` take turns with the other work.
+     #[cfg(unix)]
+     pub fn preempt_long_running(&self, slices: &mut Slices, ticks: u32) {
+         let s = &*self.shared;
+         slices.0.resize(s.threads.len(), (0, 0));
++        let due = s.preempted_short.tick(&mut slices.1[0]) | s.preempted.tick(&mut slices.1[1]);
++        if due != s.any_due.load(Ordering::Relaxed) {
++            s.any_due.store(due, Ordering::Relaxed);
++        }
+         let queued = s.has_visible_work();
+         for id in 0..s.threads.len() {
+             let ran = slices.ticks(id, s.stats[id].runs.load(Ordering::Relaxed));
+@@ -1517,6 +1602,13 @@ fn steal_into(ctx: &WorkerCtx, src: impl Fn(&Worker<Arc<Task>>) -> Steal<Arc<Tas
+ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+     let exec = &ctx.exec;
+     let runnext = &exec.runnext[ctx.id];
++    if exec.any_due.load(Ordering::Relaxed)
++        && !ctx.took_due.replace(false)
++        && let Some(t) = exec.preempted_short.take_due().or_else(|| exec.preempted.take_due())
++    {
++        ctx.took_due.set(true);
++        return Some(note_preempted(ctx, t));
++    }
+     if !exec.preempted_short.is_empty() {
+         let now = exec.epoch.elapsed().as_nanos() as u64;
+         if now - ctx.short_at.get() >= SHORT_EVERY {
+@@ -1576,23 +1668,17 @@ fn find_task(ctx: &WorkerCtx, tick: u32, steal: bool) -> Option<Arc<Task>> {
+ }
+ 
+ fn take_preempted(ctx: &WorkerCtx) -> Option<Arc<Task>> {
++    let t = ctx.exec.preempted_short.take().or_else(|| ctx.exec.preempted.take())?;
++    Some(note_preempted(ctx, t))
++}
++
++/// Notes that this worker continues a preempted task (`Shared::take_batch`).
++fn note_preempted(ctx: &WorkerCtx, t: Arc<Task>) -> Arc<Task> {
+     let exec = &ctx.exec;
+-    let t = steal_preempted(exec)?;
+     if exec.prompt_after.load(Ordering::Relaxed) != u64::MAX {
+         exec.batch_since[ctx.id].store(exec.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+     }
+-    Some(t)
+-}
+-
+-/// One at a time: a batch would land in the local queue, ahead of woken tasks.
+-fn steal_preempted(exec: &Shared) -> Option<Arc<Task>> {
+-    loop {
+-        match exec.preempted_short.steal().or_else(|| exec.preempted.steal()) {
+-            Steal::Success(t) => return Some(t),
+-            Steal::Empty => return None,
+-            Steal::Retry => {}
+-        }
+-    }
++    t
+ }
+ 
+ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+@@ -1620,6 +1706,7 @@ fn worker_loop(id: usize, exec: Arc<Shared>, local: Worker<Arc<Task>>) {
+         deferred_at: Cell::new(None),
+         eager_wakes: Cell::new(0),
+         short_at: Cell::new(0),
++        took_due: Cell::new(false),
+         spare_tasks: RefCell::new(Vec::new()),
+         spare_futures: RefCell::new(SpareBlocks::default()),
+     });
+@@ -1727,7 +1814,7 @@ mod tests {
+ 
+     #[test]
+     fn slices_count_the_ticks_of_one_task() {
+-        let mut s = Slices(vec![(0, 0); 2]);
++        let mut s = Slices(vec![(0, 0); 2], Default::default());
+         // The first tick that finds a task running does not count.
+         assert_eq!([s.ticks(0, 5), s.ticks(0, 5), s.ticks(0, 5)], [0, 1, 2]);
+         // Workers are apart, and the next task begins anew.
+@@ -1735,9 +1822,30 @@ mod tests {
+         assert_eq!([s.ticks(0, 6), s.ticks(0, 6)], [0, 1]);
+     }
+ 
++    #[test]
++    fn preempted_tasks_are_due_after_the_longest_wait() {
++        let (q, mut before) = (Preempted::default(), Default::default());
++        q.push(1);
++        for _ in 0..MAX_WAIT_TICKS {
++            assert!(!q.tick(&mut before));
++            assert_eq!(q.take_due(), None);
++        }
++        q.push(2);
++        assert!(q.tick(&mut before));
++        assert_eq!([q.take_due(), q.take_due()], [Some(1), None]);
++        // One taken before it was due does not make a later one due.
++        assert_eq!(q.take(), Some(2));
++        q.push(3);
++        assert!((0..MAX_WAIT_TICKS).all(|_| !q.tick(&mut before)));
++        assert_eq!(q.take_due(), None);
++        assert!(q.tick(&mut before));
++        assert_eq!(q.take_due(), Some(3));
++    }
++
+     /// Polls by tasks that never let the only worker's queue run empty until
+     /// `preempted` tasks, each preempted `times` times, have finished.
+-    fn polls_until_done(preempted: usize, times: u32) -> u32 {
++    /// `ticks`: with a tick every ms, as `preempt_long_running` has.
++    fn polls_until_done(preempted: usize, times: u32, ticks: bool) -> u32 {
+         let ex = Executor::new(1, None);
+         ex.preempt_for_wakes(Duration::from_secs(1));
+         let (left, polls) = (Arc::new(AtomicUsize::new(preempted)), Arc::new(AtomicU32::new(0)));
+@@ -1768,20 +1876,35 @@ mod tests {
+                 Poll::Pending
+             }));
+         }
+-        rx.recv_timeout(Duration::from_secs(60)).expect("the tasks did not finish");
++        let mut before = <[std::collections::VecDeque<u64>; 2]>::default();
++        let start = Instant::now();
++        while rx.recv_timeout(Duration::from_millis(1)).is_err() {
++            assert!(start.elapsed() < Duration::from_secs(60), "the tasks did not finish");
++            if ticks {
++                let due = ex.shared.preempted_short.tick(&mut before[0]) | ex.shared.preempted.tick(&mut before[1]);
++                ex.shared.any_due.store(due, Ordering::Relaxed);
++            }
++        }
+         polls.load(Ordering::Relaxed)
+     }
+ 
+     #[test]
+     fn tasks_preempted_once_do_not_wait_behind_a_steady_load() {
+         // One every 3 ms, not one every 61 polls of about 1 ms.
+-        let n = polls_until_done(20, 1);
++        let n = polls_until_done(20, 1, false);
+         assert!(n < 300, "{n} polls");
+         // A long one still gives way to the others.
+-        let n = polls_until_done(1, 8);
++        let n = polls_until_done(1, 8, false);
+         assert!(n > 200, "{n} polls");
+     }
+ 
++    #[test]
++    fn preempted_tasks_take_turns_after_the_longest_wait() {
++        // 320 waits of about 50 ms, 40 at a time, not one task every 61 polls.
++        let n = polls_until_done(40, 8, true);
++        assert!(n < 4000, "{n} polls");
++    }
++
+     /// Tasks that wait for I/O: one at a time (an idle worker takes over the
+     /// wait) and more than there are workers.
+     #[test]

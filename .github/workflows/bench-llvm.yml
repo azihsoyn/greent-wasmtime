@@ -36,11 +36,11 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         exclude:
-          - {os: ubuntu-24.04-arm, n: 6}
-          - {os: ubuntu-24.04-arm, n: 7}
-          - {os: ubuntu-24.04-arm, n: 8}
-          - {os: ubuntu-24.04-arm, n: 9}
-          - {os: ubuntu-24.04-arm, n: 10}
+          - {os: ubuntu-24.04, n: 6}
+          - {os: ubuntu-24.04, n: 7}
+          - {os: ubuntu-24.04, n: 8}
+          - {os: ubuntu-24.04, n: 9}
+          - {os: ubuntu-24.04, n: 10}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -62,11 +62,12 @@ jobs:
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
           cp "$T/lto/release/greent" "$T/b-main"
-          git apply ../exp/serve-max-wait.patch
-          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
-          cp "$T/lto/release/greent" "$T/b-new"
-          git apply -R ../exp/serve-max-wait.patch
-          cmp "$T/b-main" "$T/b-new" && exit 1
+          for v in new flag ctl; do
+            git apply "../exp/serve-max-wait-$v.patch"
+            CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --target-dir "$T/lto"
+            cp "$T/lto/release/greent" "$T/b-$v"
+            git apply -R "../exp/serve-max-wait-$v.patch"
+          done
           unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS
           ls -l "$T/b-main"
           (cd guests/http-spin && cargo build --release --locked --target wasm32-wasip2 --target-dir "$T/spin")
@@ -90,8 +91,8 @@ jobs:
         run: |
           T="$RUNNER_TEMP"
           TUNED="$T/b-wasmtime serve -Scli -Opooling-pagemap-scan=y"
-          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "new=$T/b-new serve" "tuned=$TUNED -Opooling-memory-keep-resident=65536 -Opooling-table-keep-resident=16384"
-          LOADS="four sixteen busy mixed crowd after500" ROUNDS=9 python3 exp/mem/serve.py "$T/spin.wasm" "again=$T/b-main serve" "main=$T/b-main serve" "new=$T/b-new serve" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 exp/mem/lengths.py "$T/spin.wasm" "main=$T/b-main serve" "new=$T/b-new serve" "flag=$T/b-flag serve"
+          LOADS="four sixteen" ROUNDS=25 python3 exp/mem/serve.py "$T/spin.wasm" "again=$T/b-main serve" "ctl=$T/b-ctl serve" "main=$T/b-main serve" "new=$T/b-new serve" "flag=$T/b-flag serve" | tee -a "$GITHUB_STEP_SUMMARY"
 
   probe:
     if: inputs.mode == 'profile'
