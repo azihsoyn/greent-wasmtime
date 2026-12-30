@@ -1,0 +1,151 @@
+diff --git a/cranelift/codegen/src/context.rs b/cranelift/codegen/src/context.rs
+index 3edadc82..8b17bf74 100644
+--- a/cranelift/codegen/src/context.rs
++++ b/cranelift/codegen/src/context.rs
+@@ -222,6 +222,18 @@ impl Context {
+                 );
+                 self.verify_if(isa)?;
+             }
++            // greent patch: constants in small loops (`loop_const.rs`).
++            #[cfg(feature = "x86")]
++            if arch == target_lexicon::Architecture::X86_64 {
++                crate::loop_const::do_loop_constants(
++                    &mut self.func,
++                    &self.cfg,
++                    &self.loop_analysis,
++                    |k, _| k <= 0xffff_ffff || i32::try_from(k as i64).is_ok(),
++                    false,
++                );
++                self.verify_if(isa)?;
++            }
+             // greent patch: shared addends (`share_addend.rs`).
+             if matches!(
+                 isa.triple().architecture,
+@@ -234,6 +246,7 @@ impl Context {
+                     &self.cfg,
+                     &self.loop_analysis,
+                     crate::isa::aarch64::one_instruction_constant,
++                    true,
+                 );
+                 crate::share_addend::do_share_addends(&mut self.func);
+                 // greent patch: the order within blocks (`schedule.rs`).
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index f86a9019..c1596220 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -1744,6 +1744,14 @@
+ (rule (value32_zeros_upper32 (bxor _ _ _)) true)
+ (rule (value32_zeros_upper32 (ishl _ _ _)) true)
+ (rule (value32_zeros_upper32 (ushr _ _ _)) true)
++;; greent patch (on unless `GREENT_CRANELIFT_ZEXT_LOAD=0`): loads that give an
++;; I32, and zero-extensions to it.
++(decl pure zext_load () bool)
++(extern constructor zext_load zext_load)
++(rule (value32_zeros_upper32 (load _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uload8 _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uload16 _ _ _ _)) (zext_load))
++(rule (value32_zeros_upper32 (uextend _ _)) (zext_load))
+ (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
+ (rule -1 (value32_zeros_upper32 _) false)
+ 
+diff --git a/cranelift/codegen/src/isa/x64/lower/isle.rs b/cranelift/codegen/src/isa/x64/lower/isle.rs
+index 1ace1ddd..5fbfb7c6 100644
+--- a/cranelift/codegen/src/isa/x64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/x64/lower/isle.rs
+@@ -318,6 +318,17 @@ fn cmp_mask_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn zext_load_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ZEXT_LOAD").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn zext_load_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn store_xchg_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -337,6 +348,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
+     isle_lower_prelude_methods!();
+     isle_assembler_methods!();
+ 
++    fn zext_load(&mut self) -> bool {
++        zext_load_enabled()
++    }
++
+     /// greent patch: whether an atomic store is an `xchg`.
+     fn cmp_mask(&mut self) -> bool {
+         cmp_mask_enabled()
+diff --git a/cranelift/codegen/src/lib.rs b/cranelift/codegen/src/lib.rs
+index efc70297..1517f0f7 100644
+--- a/cranelift/codegen/src/lib.rs
++++ b/cranelift/codegen/src/lib.rs
+@@ -90,7 +90,7 @@ mod egraph;
+ mod inst_predicates;
+ mod jump_thread;
+ mod loop_address;
+-#[cfg(feature = "arm64")]
++#[cfg(any(feature = "arm64", feature = "x86"))]
+ mod loop_const;
+ mod schedule;
+ mod share_addend;
+diff --git a/cranelift/codegen/src/loop_const.rs b/cranelift/codegen/src/loop_const.rs
+index a436e0ab..839ac721 100644
+--- a/cranelift/codegen/src/loop_const.rs
++++ b/cranelift/codegen/src/loop_const.rs
+@@ -26,6 +26,8 @@ const MAX_MADE: usize = 6;
+ /// Integers in use in a loop at most, with those made here. There are about 26
+ /// registers for them.
+ const MAX_LIVE: usize = 20;
++/// There are 13 on x86_64.
++const MAX_LIVE_X64: usize = 8;
+ 
+ /// `cheap`: whether a constant takes one instruction at most.
+ pub(crate) fn do_loop_constants(
+@@ -33,6 +35,7 @@ pub(crate) fn do_loop_constants(
+     cfg: &ControlFlowGraph,
+     loops: &LoopAnalysis,
+     cheap: impl Fn(u64, crate::ir::Type) -> bool,
++    aarch64: bool,
+ ) {
+     let mut changed = Vec::new();
+     let all: Vec<Loop> = loops.loops().collect();
+@@ -67,9 +70,9 @@ pub(crate) fn do_loop_constants(
+             live.extend(func.dfg.inst_values(inst).filter(|&v| outside(func, v)));
+         }
+         live.retain(|&v| func.dfg.value_type(v).is_int());
+-        let mut room = MAX_LIVE.saturating_sub(live.len()).min(MAX_MADE);
++        let mut room = (if aarch64 { MAX_LIVE } else { MAX_LIVE_X64 }).saturating_sub(live.len()).min(MAX_MADE);
+ 
+-        if table_base() {
++        if aarch64 && table_base() {
+             let mut made: FxHashMap<(Value, i64), Value> = FxHashMap::default();
+             for &inst in &insts {
+                 let Some((heap, x, c)) = table_access(func, inst) else { continue };
+@@ -101,7 +104,7 @@ pub(crate) fn do_loop_constants(
+                 }
+             }
+         }
+-        if loop_const() {
++        if if aarch64 { loop_const() } else { loop_const_x64() } {
+             // The same constant may be made in several blocks.
+             let mut made: FxHashMap<(u64, crate::ir::Type), Value> = FxHashMap::default();
+             for &inst in &insts {
+@@ -181,6 +184,12 @@ fn loop_const() -> bool {
+     *ON.get_or_init(|| on("GREENT_CRANELIFT_LOOP_CONST"))
+ }
+ 
++#[cfg(feature = "std")]
++fn loop_const_x64() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| on("GREENT_CRANELIFT_LOOP_CONST_X64"))
++}
++
+ #[cfg(not(feature = "std"))]
+ fn table_base() -> bool {
+     true
