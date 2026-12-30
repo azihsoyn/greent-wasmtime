@@ -1755,10 +1755,24 @@ fn js_forms_5_match_node() {
     run_file("js-forms-6", "js");
 }
 
+/// Iterators of the program's own, wrapper objects, `apply` without a list,
+/// objects with getters that grow, collections made from any value, `in` for
+/// methods, and numbers from what the language's functions are given.
+#[test]
+fn js_forms_7_match_node() {
+    run_file("js-forms-7", "js");
+}
+
+#[test]
+fn js_forms_8_match_node() {
+    run_file("js-forms-8", "js");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
     run_file("js-modules-2", "mjs");
+    run_file("js-modules-3", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and

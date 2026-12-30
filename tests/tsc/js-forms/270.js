@@ -1,0 +1,1 @@
+function mk() { let n = 1; const q = { push: push, get c() { return n; } }; return q; function push(x) { n += x; } } function w() { const q = mk(); const old = q.push; q.push = push; return q; function push(v) { old(v); return "w" + v; } } const q = w(); console.log(q.push(2), q.c);

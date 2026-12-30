@@ -89,7 +89,10 @@ mod node_forms;
 mod rest_overrides;
 mod globals;
 mod grown;
+mod grown_literals;
 mod grown_results;
+mod own_iterators;
+mod wrappers;
 mod own_methods;
 mod pairs;
 mod peeks;
@@ -130,6 +133,7 @@ mod narrow;
 mod numstr;
 mod objects;
 mod applied;
+mod apply_lists;
 mod decided;
 mod growing;
 mod quoted;
@@ -5759,7 +5763,7 @@ impl<'a> Compiler<'a> {
         let left_out = |i: usize| defaults[i].is_some() || self.takes_undefined(params[i]);
         let least = (0..params.len()).rposition(|i| !left_out(i)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, params.len())?[..];
-        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) && func.binding(&name.sym).is_none() {
+        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) {
             let ty = self.expr(func, &ast::Expr::Ident(name.clone()))?;
             let unknown = self.unknown();
             self.coerce(func, c.span, unknown, ty)?;
@@ -5815,6 +5819,19 @@ impl<'a> Compiler<'a> {
                     }
                     continue;
                 }
+            }
+            // In JavaScript the language makes a number of what its functions get.
+            let number = matches!(want, Ty::Num | Ty::Int) && !matches!(got, Ty::Num | Ty::Int | Ty::Void) && !(got == Ty::Undef && defaults[i].is_some());
+            if number && callee.starts_with("__") && !func.name.starts_with("__") && self.loose_arrays(func) {
+                let got = match defaults[i].filter(|_| self.takes_undefined(got) || self.is_unknown(got)) {
+                    Some(value) => {
+                        let or = ast::ExprOrSpread { spread: None, expr: Box::new(value.clone()) };
+                        self.library_call(func, a.span(), "__numberOr", got, vec![or], None)?
+                    }
+                    None => self.to_number(func, a.span(), got)?,
+                };
+                self.pass(func, a.span(), want, got)?;
+                continue;
             }
             let copied = !callee.starts_with("__") && !(sig.rest && i + 1 == args.len()) && self.wide_copy_of(func, a.span(), (&name.sym, i), (want, got))?;
             if !copied {

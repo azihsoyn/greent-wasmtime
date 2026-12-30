@@ -12,6 +12,11 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::undeclared;
 
+/// Whether `name` is a function of the language.
+pub(super) fn is_function(name: &str) -> bool {
+    FUNCTIONS.iter().any(|f| f.0 == name)
+}
+
 /// Functions, and their parameters as values.
 const FUNCTIONS: [(&str, &str); 20] = [
     ("setTimeout", "f, ms, ...a"),
@@ -313,7 +318,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 35] = [
+const STATICS: [(&str, &str, &str, &str); 36] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -349,6 +354,7 @@ const STATICS: [(&str, &str, &str, &str); 35] = [
     ("Object", "getOwnPropertyNames", "x", "Object.getOwnPropertyNames(x)"),
     ("Object", "getOwnPropertySymbols", "x", "Object.getOwnPropertySymbols(x)"),
     ("Math", "random", "", "Math.random()"),
+    ("performance", "now", "", "performance.now()"),
 ];
 const PLAIN: usize = 14;
 const NUMBERS: [&str; 7] = ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"];
@@ -1148,12 +1154,15 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
 
 fn aliases<N>(files: &mut [N], outside: Option<&HashSet<String>>)
 where
-    N: VisitWith<Counts>,
+    N: VisitWith<Counts> + VisitWith<Classes>,
     N: for<'n> VisitMutWith<Aliases<'n>> + VisitMutWith<Direct> + for<'d> VisitMutWith<super::known::Known<'d>>,
 {
     let mut counts = Counts::default();
     files.iter().for_each(|f| f.visit_with(&mut counts));
-    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new(), typed: false, classes: HashSet::new() };
+    let mut classes = Classes::default();
+    files.iter().for_each(|f| f.visit_with(&mut classes));
+    classes.0.retain(|n| counts.0.get(n) == Some(&1));
+    let mut found = Aliases { counts: counts.0, outside, of: HashMap::new(), answers: HashMap::new(), typed: false, classes: classes.0 };
     // One can say more about another.
     loop {
         let before = found.answers.len();

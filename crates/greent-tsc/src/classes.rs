@@ -2101,7 +2101,7 @@ impl<'a> Compiler<'a> {
         // `new Map(x)` and `new Set(x)` take anything that can be iterated.
         let spread;
         let mut n = n;
-        if let ("Map" | "Set", Some([a])) = (&*c.sym, n.args.as_deref()) {
+        if let ("Map" | "Set" | "WeakMap" | "WeakSet", Some([a])) = (&*c.sym, n.args.as_deref()) {
             if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
                 let mut from = a.expr.clone();
                 let mut all_of = self.or_none(func, &a.expr)?.is_some();
@@ -2127,6 +2127,15 @@ impl<'a> Compiler<'a> {
                     let callee = ast::Callee::Expr(Box::new(super::records::ident("__pairsOf", a.span())));
                     let pairs = ast::Expr::Call(ast::CallExpr { span: a.span(), callee, args: vec![super::records::arg((*from).clone())], ..Default::default() });
                     spread = ast::NewExpr { args: Some(vec![super::records::arg(pairs)]), ..n.clone() };
+                    n = &spread;
+                } else if !all_of && self.in_javascript && { let t = self.type_aside(func, &a.expr)?; self.is_unknown(t) } {
+                    let items = ast::Expr::Call(ast::CallExpr {
+                        span: a.span(),
+                        callee: ast::Callee::Expr(Box::new(super::records::ident("__itemsFor", a.span()))),
+                        args: vec![super::records::arg((*from).clone())],
+                        ..Default::default()
+                    });
+                    spread = ast::NewExpr { args: Some(vec![super::records::arg(items)]), ..n.clone() };
                     n = &spread;
                 } else if all_of || self.wider_items(func, n, c, &a.expr, hint) {
                     let all = ast::ExprOrSpread { spread: Some(a.span()), expr: from };

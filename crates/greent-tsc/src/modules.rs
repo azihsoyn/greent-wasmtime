@@ -460,6 +460,7 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "worker_threads" => include_str!("node/worker_threads.ts"),
         "os" => include_str!("node/os.ts"),
         "tty" => include_str!("node/tty.ts"),
+        "constants" => include_str!("node/constants.ts"),
         "timers/promises" => include_str!("node/timers_promises.ts"),
         "querystring" => include_str!("node/querystring.ts"),
         "readline" => include_str!("node/readline.ts"),
@@ -747,7 +748,7 @@ impl Joiner<'_> {
         }
         if name != "library.ts" && !name.starts_with("node:") {
             super::compiled::called(&mut module);
-            super::by_name::instances(&mut module);
+            super::by_name::instances(&mut module, javascript);
             if javascript {
                 super::set_protos::plain(&mut module);
                 super::env_classes::rewrite(&mut module);
@@ -760,8 +761,11 @@ impl Joiner<'_> {
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
                 super::idle::rewrite(&mut module);
+                super::own_iterators::rewrite(&mut module);
+                module.visit_mut_with(&mut super::same_methods::OfRegExp);
                 super::given_globals::rewrite(&mut module);
                 super::globals::aliases_in(&mut module);
+                super::wrappers::rewrite(&mut module);
                 super::by_name::looked(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
@@ -899,7 +903,9 @@ impl Joiner<'_> {
                     let from = self.import(path, &d.src, d.type_only, &mut file)?;
                     let maybe = made.as_ref().is_some_and(|m| m.maybe.contains(&d.span));
                     if maybe && !self.files[from].built_in && !self.files[from].quiet && !self.files[from].lazy && !self.being_read(from) {
-                        if self.files[from].commonjs {
+                        // One that exports nothing becomes one when it is lazy.
+                        let nothing = |f: &File| f.javascript && f.exports.is_empty() && f.stars.is_empty();
+                        if self.files[from].commonjs || nothing(&self.files[from]) {
                             self.later.borrow_mut().extend(self.path_of(from));
                         }
                         return self.err(d.span, "`require` in a function or a condition is only supported yet for files of CommonJS");
@@ -1588,7 +1594,7 @@ impl Joiner<'_> {
                     declared(d, &mut hides);
                 }
             }
-            hides.retain(|n| LANGUAGE.contains(&&**n));
+            hides.retain(|n| LANGUAGE.contains(&&**n) || super::globals::is_function(n));
             for name in &file.decls {
                 let entity = Entity::Decl(id, name.clone());
                 let taken = |other: usize| {
@@ -1725,6 +1731,9 @@ impl Joiner<'_> {
             methods = names.find_in(&mut library_text);
         }
         if !scripts.is_empty() {
+            if super::wrappers::any(&mut scripts) {
+                library_text = library_text.replace("//%W ", "").replace("//%j ", "");
+            }
             super::js_enums::rewrite(&mut scripts, &mut body);
             super::named_literals::rewrite(&mut body, &mut scripts);
             let mut outside = Idents::default();

@@ -1377,10 +1377,18 @@ impl<'a> Compiler<'a> {
             }
             without.extend(args.iter().skip(sig.params.len()).cloned());
         }
-        let args = if without.is_empty() { args } else { &without[..] };
-        let args = &self.arguments(func, args, &sig.params, sig.rest)?[..];
+        let given = if without.is_empty() { args } else { &without[..] };
+        let args = &self.arguments(func, given, &sig.params, sig.rest)?[..];
         let least = sig.params.iter().rposition(|t| !self.takes_undefined(*t)).map_or(0, |i| i + 1);
         let args = &self.fitting(func, args, sig.params.len())?[..];
+        // `f(...xs)` of a list of any length.
+        if self.loose_arrays(func) && args.iter().any(|a| a.spread.is_some()) {
+            func.code.push_str(callee);
+            let unknown = self.unknown();
+            self.coerce(func, span, unknown, Ty::Fn(f))?;
+            func.this_given = this;
+            return self.any_call(func, span, given);
+        }
         // `make(opts as O)`, where `O` is `undefined` and `make` takes nothing.
         let quiet = |a: &ast::ExprOrSpread| {
             let mut e = super::strip(&a.expr);

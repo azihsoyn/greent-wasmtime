@@ -325,7 +325,8 @@ impl Spread {
                 }
             }
         }
-        let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions, &own_this, &makers.0)).collect();
+        let out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions, &own_this, &makers.0)).collect();
+        let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototypes_apart).collect();
         self.aliases(&mut out);
         let out = unrolled(plain_literals(out));
         *stmts = self.members(out);
@@ -334,15 +335,21 @@ impl Spread {
 
 /// The function `P` and the object in `P.prototype = { ... }`.
 fn whole(e: &ast::Expr) -> Option<(&ast::AssignExpr, &ast::ObjectLit)> {
-    let ast::Expr::Assign(a) = strip(e) else { return None };
-    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
-    prototype(&ast::Expr::Member(m.clone())).filter(|_| a.op == ast::AssignOp::Assign)?;
+    let a = to_prototype(e)?;
     Some((a, strip(&a.right).as_object()?))
 }
 
+fn to_prototype(e: &ast::Expr) -> Option<&ast::AssignExpr> {
+    let ast::Expr::Assign(a) = strip(e) else { return None };
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
+    prototype(&ast::Expr::Member(m.clone())).filter(|_| a.op == ast::AssignOp::Assign)?;
+    Some(a)
+}
+
 /// `var P = F.prototype = { ... };` as `F.prototype = { ... }; var P =
-/// F.prototype;`.
+/// F.prototype;`, and the same with `G.prototype` for the object.
 fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
+    let whole = |e: &ast::Expr| to_prototype(e).filter(|a| strip(&a.right).is_object() || prototype(&a.right).is_some()).cloned();
     let ast::Stmt::Decl(ast::Decl::Var(v)) = &s else { return vec![s] };
     if !v.decls.iter().any(|d| d.init.as_deref().is_some_and(|e| whole(e).is_some())) {
         return vec![s];
@@ -350,14 +357,40 @@ fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
     let mut out = Vec::new();
     for d in &v.decls {
         let mut d = d.clone();
-        if let Some((a, _)) = d.init.as_deref().and_then(whole) {
+        if let Some(a) = d.init.as_deref().and_then(whole) {
             let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { unreachable!("it is one") };
             let to = ast::Expr::Member(m.clone());
-            out.push(statement(ast::Expr::Assign(a.clone())));
+            out.push(statement(ast::Expr::Assign(a)));
             d.init = Some(Box::new(to));
         }
         out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: v.kind, decls: vec![d], ..Default::default() }))));
     }
+    out
+}
+
+/// `P.prototype = Q.prototype = { constructor: P, ... };` as `P.prototype =
+/// { ... }; Q.prototype = P.prototype;`.
+fn prototypes_apart(s: ast::Stmt) -> Vec<ast::Stmt> {
+    let ast::Stmt::Expr(e) = &s else { return vec![s] };
+    let (mut all, mut value) = (Vec::new(), strip(&e.expr));
+    while let Some(a) = to_prototype(value) {
+        all.push(a);
+        value = strip(&a.right);
+    }
+    let (2.., Some(o)) = (all.len(), value.as_object()) else { return vec![s] };
+    let says = o.props.iter().find_map(|p| match p {
+        ast::PropOrSpread::Prop(p) => match &**p {
+            ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("constructor") => kv.value.as_ident(),
+            _ => None,
+        },
+        _ => None,
+    });
+    let of = |a: &ast::AssignExpr| target(a).and_then(|t| prototype(&t).map(str::to_string)).expect("it is one");
+    let at = all.iter().position(|a| says.is_some_and(|c| *c.sym == *of(a))).unwrap_or(all.len() - 1);
+    let main = all.remove(at);
+    let set = |a: &ast::AssignExpr, right: ast::Expr| statement(ast::Expr::Assign(ast::AssignExpr { right: Box::new(right), ..a.clone() }));
+    let mut out = vec![set(main, value.clone())];
+    out.extend(all.into_iter().map(|a| set(a, target(main).expect("it is one"))));
     out
 }
 

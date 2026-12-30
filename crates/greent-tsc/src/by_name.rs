@@ -818,7 +818,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], own: &HashSet<String>) {
 
 /// `x instanceof Array`, `Function`, `Object` and the classes of strings and
 /// numbers, of which there are no objects here.
-struct Instances(HashSet<String>);
+struct Instances(HashSet<String>, bool);
 
 impl VisitMut for Instances {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
@@ -840,6 +840,8 @@ impl VisitMut for Instances {
                 ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(kind), right: Box::new(text("function", span)) })
             }
             "Object" => super::this::call("__isObject", vec![x], span),
+            // `wrappers.rs`
+            "String" | "Number" | "Boolean" if self.1 => return,
             "String" | "Number" | "Boolean" | "BigInt" | "Symbol" => ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(x), Box::new(not(false))] }),
             _ => return,
         };
@@ -847,7 +849,7 @@ impl VisitMut for Instances {
     }
 }
 
-pub(super) fn instances(module: &mut ast::Module) {
+pub(super) fn instances(module: &mut ast::Module, javascript: bool) {
     let own = super::undeclared::declared_in(module);
-    module.visit_mut_with(&mut Instances(own));
+    module.visit_mut_with(&mut Instances(own, javascript));
 }

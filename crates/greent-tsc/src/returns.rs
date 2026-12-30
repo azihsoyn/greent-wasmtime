@@ -378,7 +378,14 @@ impl<'a> Compiler<'a> {
 
     /// Turns arguments of any type into numbers: `Number(x)` for each `x`.
     pub(super) fn to_numbers(&mut self, func: &mut Func, args: &mut [ast::ExprOrSpread]) -> R<()> {
-        let simple = |e: &ast::Expr| matches!(strip(e), ast::Expr::Bin(_) | ast::Expr::Unary(_) | ast::Expr::Update(_) | ast::Expr::Lit(ast::Lit::Num(_)));
+        use ast::BinaryOp::{Add, LogicalAnd, LogicalOr, NullishCoalescing};
+        let simple = |e: &ast::Expr| match strip(e) {
+            // These give what they are given, or text.
+            ast::Expr::Bin(b) => !matches!(b.op, Add | LogicalAnd | LogicalOr | NullishCoalescing),
+            ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Minus | ast::UnaryOp::Plus | ast::UnaryOp::Tilde),
+            ast::Expr::Update(_) | ast::Expr::Lit(ast::Lit::Num(_)) => true,
+            _ => false,
+        };
         for a in args.iter_mut().filter(|a| !simple(&a.expr)) {
             let span = a.span();
             let to = match a.spread {

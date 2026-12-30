@@ -258,6 +258,38 @@ fn each(e: &ast::Expr) -> Option<ast::Expr> {
     Some(ast::Expr::Paren(ast::ParenExpr { span: *span, expr: Box::new(all) }))
 }
 
+/// `x` in `x[Symbol.matchAll] === RegExp.prototype[Symbol.matchAll]`: whether
+/// a regular expression has the methods of all, as no class extends `RegExp`.
+fn of_regexp(of: &ast::Expr, x: &ast::Expr) -> Option<ast::Expr> {
+    fn symbol(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(k), .. }) = strip(e) else { return None };
+        let ast::Expr::Member(ast::MemberExpr { obj: s, prop: ast::MemberProp::Ident(name), .. }) = strip(&k.expr) else { return None };
+        (s.is_ident_ref_to("Symbol") && matches!(&*name.sym, "match" | "matchAll" | "replace" | "search" | "split")).then_some((&**obj, &*name.sym))
+    }
+    let ((of, a), (x, b)) = (symbol(of)?, symbol(x)?);
+    (a == b && prototype(of).is_some_and(|p| &*p.sym == "RegExp") && prototype(x).is_none()).then(|| x.clone())
+}
+
+/// Those comparisons of a file as `x instanceof RegExp`.
+pub(super) struct OfRegExp;
+
+impl VisitMut for OfRegExp {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let span = e.span();
+        let ast::Expr::Bin(b) = e else { return };
+        let same = match b.op {
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => true,
+            ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => false,
+            _ => return,
+        };
+        let Some(x) = of_regexp(&b.right, &b.left).or_else(|| of_regexp(&b.left, &b.right)) else { return };
+        let is = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: Box::new(x), right: Box::new(super::records::ident("RegExp", span)) });
+        let is = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(is) });
+        *e = if same { is } else { ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(is) }) };
+    }
+}
+
 struct Same<'c>(&'c Classes);
 
 impl Same<'_> {

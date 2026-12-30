@@ -1,0 +1,1 @@
+const xs = [{ v: function (...a) { return a.length; } }]; let as; console.log(xs[0].v.apply(null, as)); as = [1]; console.log(xs[0].v.apply(null, as), Math.max.apply(null, as), Math.max.apply(null, undefined));

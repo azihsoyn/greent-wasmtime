@@ -1471,7 +1471,7 @@ impl<'a> Compiler<'a> {
             ast::Expr::Lit(_) => Some(String::new()),
             _ => None,
         };
-        if self.in_javascript || func.name.starts_with("__") || literal.as_ref().is_some_and(|k| !INHERITED.split(' ').any(|n| n == k)) || !self.decls.contains_key("__inherits") {
+        if func.name.starts_with("__") || literal.as_ref().is_some_and(|k| !INHERITED.split(' ').any(|n| n == k)) || !self.decls.contains_key("__inherits") {
             return self.has_own_key(func, b);
         }
         // `k in x`, also for what comes from the prototype of `x`.
@@ -1586,7 +1586,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
-        let ty = self.expr(func, &b.right)?;
+        let mut ty = self.expr(func, &b.right)?;
+        // Only objects have properties to ask for.
+        if self.is_unknown(ty) && !func.name.starts_with("__") && matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Ident(_)) {
+            ty = self.library_call(func, b.span, "__holder", ty, vec![arg(as_text((*b.left).clone(), b.span))], None)?;
+        }
         if self.record_value(ty).is_some() && !self.sets_prototypes() {
             return self.accessor(func, b.span, ty, "__has", vec![arg(as_text((*b.left).clone(), b.span))]);
         }
@@ -1642,7 +1646,7 @@ impl<'a> Compiler<'a> {
             }
         }
         // What a class has a getter or method for, which is on its prototype.
-        if let (ast::Expr::Lit(ast::Lit::Str(s)), false, false) = (strip(&b.left), self.in_javascript, func.name.starts_with("__")) {
+        if let (ast::Expr::Lit(ast::Lit::Str(s)), false) = (strip(&b.left), func.name.starts_with("__")) {
             let name = s.value.to_string_lossy();
             let on = |c: usize| self.classes[c].object.is_none() && !self.classes[c].name.starts_with("__") && self.classes[c].methods.contains_key(&*name) || self.has_accessor(c, &format!("get.{name}"));
             let ids: Vec<Ty> = (0..self.classes.len()).filter(|c| self.record_value(Ty::Obj(*c)).is_none() && self.field(*c, &name).is_none() && on(*c)).map(Ty::Obj).collect();

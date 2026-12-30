@@ -1,0 +1,1 @@
+const go = (xs) => { const o = { k: 2, f(a, b) { return this.k + a + (b || 0); } }; const g = function (a, b) { return [this && this.k, a, b]; }; return [o.f(...xs), g.call(o, ...xs), g.apply(o, xs), g(...xs).length]; }; console.log(go([1]), go([1, 2]), go([]));

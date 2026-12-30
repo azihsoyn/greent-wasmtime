@@ -1,0 +1,1 @@
+const get = () => { if (typeof globalThis !== "undefined" && typeof globalThis.btoa === "function") return (str) => globalThis.btoa(unescape(encodeURIComponent(str))); throw new Error("x"); }; const btoa = get(); console.log(btoa("{\"a\":1}"));

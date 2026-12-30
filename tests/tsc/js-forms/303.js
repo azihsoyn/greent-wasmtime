@@ -1,0 +1,1 @@
+const f = (a, b) => [1, 2, 3, 4]; const g = (i, j) => { const x = [1, 2, 3, 4]; return [x.at(i), x.with(i, 9), x.indexOf(3, j), x.includes(1, j), x.lastIndexOf(4, j), x.toSpliced(i, j), x.fill(0, i, j)]; }; console.log(g("1", "3"), g(undefined, undefined), g(null, 2), g(true, "x"));

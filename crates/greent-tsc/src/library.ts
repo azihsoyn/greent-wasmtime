@@ -785,6 +785,9 @@ class __Keys<K> extends __TableIterator<K, K> {
   __value(): K { return this.table.keys[this.at - 1]; }
 }
 
+// Those of a set.
+class __Members<K> extends __Keys<K> {}
+
 class __KeyPairs<K> extends __TableIterator<K, [K, K]> {
   __value(): [K, K] { const k = this.table.keys[this.at - 1]; return [k, k]; }
 }
@@ -887,10 +890,10 @@ class Set<T> extends __Iterable<T> {
     const it = new __Keys<T>(this.__table);
     while (it.__more()) { const v = it.__value(); f(v, v, this); }
   }
-  keys(): __Iterator<T> { return new __Keys<T>(this.__table); }
-  values(): __Iterator<T> { return new __Keys<T>(this.__table); }
+  keys(): __Iterator<T> { return new __Members<T>(this.__table); }
+  values(): __Iterator<T> { return new __Members<T>(this.__table); }
   entries(): __Iterator<[T, T]> { return new __KeyPairs<T>(this.__table); }
-  [Symbol.iterator](): __Iterator<T> { return new __Keys<T>(this.__table); }
+  [Symbol.iterator](): __Iterator<T> { return new __Members<T>(this.__table); }
 }
 
 type ReadonlyMap<K, V> = Map<K, V>;
@@ -1630,7 +1633,7 @@ function __constructorOf(x: unknown): any {
 const __natives: [string, any][] = [];
 function __nativeClass(x: unknown): any {
   if (x === undefined || x === null) return undefined;
-  const name = __kind(x) === 7 && !__isPlain(x) ? __className(x) : __tag(x).slice(8, -1);
+  const name = __kind(x) === 7 && !__isPlain(x) ? __className(x) : __kind(x) === 5 ? __functionKind(x) : __tag(x).slice(8, -1);
   for (const n of __natives) if (n[0] === name) return n[1];
   const made: any = (...a: any[]): any => { throw new TypeError("`" + name + "` as the `constructor` of a value is not supported here"); };
   __natives.push([name, made]);
@@ -1699,6 +1702,7 @@ function __tag(x: unknown): string {
   else if (typeof x === "bigint") of = "BigInt";
   else if (typeof x === "function") of = __functionKind(x);
   else if (Array.isArray(x)) of = "Array";
+  //%W else if (x instanceof __Wrapped) return __tag(x.__v);
   else if (x instanceof Error) of = "Error";
   else if (x instanceof Date) of = "Date";
   else if (x instanceof RegExp) of = "RegExp";
@@ -1709,6 +1713,12 @@ function __tag(x: unknown): string {
     // The classes of the language and of the web that have a tag.
     const name = __typeName(x);
     if (name === "Buffer") of = "Uint8Array";
+    else if (name === "__ArrayValues" || name === "__ArrayEntries" || name === "__ArrayKeys" || name === "__TypedValues") of = "Array Iterator";
+    else if (name === "__Keys" || name === "__Values" || name === "__Entries") of = "Map Iterator";
+    else if (name === "__Members" || name === "__KeyPairs") of = "Set Iterator";
+    else if (name === "__Letters") of = "String Iterator";
+    else if (name === "__Matches") of = "RegExp String Iterator";
+    else if (name === "__Mapped" || name === "__Filtered" || name === "__Part" || name === "__Flat") of = "Iterator Helper";
     else if (name !== "" && " Generator AsyncGenerator ArrayBuffer DataView Uint8Array Uint8ClampedArray Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array WeakMap WeakSet WeakRef URL URLSearchParams TextEncoder TextDecoder AbortController AbortSignal ".includes(" " + name + " ")) of = name;
   }
   return "[object " + of + "]";
@@ -2033,7 +2043,8 @@ class __ArrayValues<T> extends __Iterator<T> {
 
 function __array_entries<T>(a: T[]): __Iterator<[number, T]> { return new __ArrayEntries<T>(a); }
 function __array_keys<T>(a: T[]): __Iterator<number> { return new __ArrayKeys<T>(a); }
-function __str_values(s: string) { return new __ArrayValues<string>([...s]); }
+class __Letters extends __ArrayValues<string> {}
+function __str_values(s: string) { return new __Letters([...s]); }
 function __array_values<T>(a: T[]): __Iterator<T> { return new __ArrayValues<T>(a); }
 function __Array_of<T>(...xs: T[]): T[] { return xs; }
 
@@ -2806,8 +2817,9 @@ function __collection(x: unknown): string {
 // `x.constructor.name`.
 function __objectName(name: string): string { return name === "" || name === "__Record" ? "Object" : name; }
 function __className(x: unknown): string {
+  //%W if (x instanceof __Wrapped) return __className(x.__v);
   const kind = __kind(x);
-  return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? "Function" : kind === 6 ? "Array" : __objectName(__typeName(x));
+  return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? __functionKind(x) : kind === 6 ? "Array" : __objectName(__typeName(x));
 }
 
 function __show(x: unknown): string { return typeof x === "string" ? x : __inspect(x); }
@@ -2863,6 +2875,7 @@ class __Inspector {
   }
 
   object(x: unknown, kind: number, level: number): string {
+    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : "Boolean") + ": " + this.value(v, level) + "]"; }
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     //%r const named = __onLists.get(x) as Record<string, unknown> | undefined, none: string[] = [], onX: string[] = named === undefined ? none : named.__keys();
@@ -3827,6 +3840,11 @@ function __keysOf(x: unknown): string[] {
   return isArray ? out : __ordered(out);
 }
 
+// The `x` of `key in x`.
+function __holder(x: unknown, key: string): unknown {
+  if (__kind(x) < 5) throw new TypeError("Cannot use 'in' operator to search for '" + (key.startsWith("@") ? "Symbol(" + (key.endsWith("terator") ? "Symbol." : "") + key.slice(1) + ")" : key) + "' in " + __text(x));
+  return x;
+}
 // `key in x`
 function __within(x: unknown, key: string): boolean {
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
@@ -3941,6 +3959,22 @@ function __noClassGiven(name: string): any { throw new TypeError("Object.setProt
 function __tooDeep(): Error { return new TypeError("the type arguments of this call have too many levels"); }
 function __notThere(name: string): any { throw new TypeError(name + " is not a function"); }
 function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
+//%W class __Wrapped {
+//%W   __v: unknown;
+//%W   constructor(v: unknown) { this.__v = v; }
+//%W   toString(): string { return __text(this.__v); }
+//%W   valueOf(): unknown { return this.__v; }
+//%W   toJSON(): unknown { return this.__v; }
+//%W   get length(): number | undefined { const v = this.__v; return typeof v === "string" ? v.length : undefined; }
+//%W }
+function __wrapped(v: unknown): any {
+  //%W if (true) return new __Wrapped(v);
+  return v;
+}
+function __isWrapped(x: unknown, kind: string): boolean {
+  //%W if (x instanceof __Wrapped) return typeof x.__v === kind;
+  return false;
+}
 function __noWrapper(name: string, x?: unknown): any { throw new TypeError("objects of the class " + name + " are not supported here"); }
 // `new Function(text)`: there is no compiler in the program.
 function __noFunction(...a: unknown[]): any { throw new Error("a function cannot be made from a text here"); }
@@ -4062,6 +4096,26 @@ function __iterate(x: unknown): unknown {
   return __kind(x) === 7 && __kind(__ownItems(x)) !== 6 && __collection(x) === "" ? __iteratorOf(x) : new __Each(x);
 }
 
+// `Iterator.from(x)`: an `x` that cannot be iterated is an iterator.
+function __iteratorFrom(x: unknown): unknown {
+  if (x instanceof __Iterator) return x;
+  if (__kind(x) !== 7) { if (typeof x !== "string" && __kind(x) !== 6) throw new TypeError("Iterator.from called on non-object"); return new __Each(x); }
+  const of: any = x;
+  if (__collection(x) !== "" || __kind(__ownItems(x)) === 6 || typeof of[Symbol.iterator] === "function") return new __Each(x);
+  const it = new __Each([]);
+  it.list = null; it.items = undefined;
+  it.from = x;
+  return it;
+}
+function __isIterator(x: unknown): boolean { return x instanceof __Iterator; }
+
+// The same for what a collection is made from, which only reads it.
+function __itemsFor(x: unknown): unknown[] | null {
+  if (x === undefined || x === null) return null;
+  const plain = __plainList(x);
+  if (typeof x === "number" || typeof x === "boolean") throw new TypeError(typeof x + " " + __text(x) + " is not iterable (cannot read property Symbol(Symbol.iterator))");
+  return plain !== null ? plain : __itemsOf(x);
+}
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
   //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
@@ -4193,7 +4247,30 @@ function __any_findLastIndex(x: unknown, a: unknown[]): unknown { return __listO
 function __any_some(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_some(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "some").some((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_every(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_every(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "every").every((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_forEach(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { __iter_forEach(it, (v, i) => { __call(a[0], [v, i]); }); return undefined; } __listOf(x, "forEach").forEach((v, i) => { __call(a[0], [v, i, x]); }); return undefined; }
-function __any_flatMap(x: unknown, a: unknown[]): unknown { const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
+// The methods that only iterators have.
+class __Flat extends __Iterator<unknown> {
+  it: __Iterator<unknown>;
+  f: unknown;
+  part: __Each | null = null;
+  n: number = 0;
+  constructor(it: __Iterator<unknown>, f: unknown) { super(); this.it = it; this.f = f; }
+  __more(): boolean {
+    for (;;) {
+      const part = this.part;
+      if (part !== null && part.__more()) return true;
+      if (!this.it.__more()) return false;
+      const v = __call(this.f, [this.it.__value(), this.n++]);
+      if (__kind(v) < 6) throw new TypeError(__text(v) + " is not an object");
+      this.part = new __Each(v);
+    }
+  }
+  __value(): unknown { const part = this.part; return part === null ? undefined : part.__value(); }
+  __close(): void { const part = this.part; if (part !== null) part.__close(); this.it.__close(); }
+}
+function __any_toArray(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_toArray(it) : __otherMethod(x, "toArray", a); }
+function __any_take(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_take(it, __asNumber(a[0])) : __otherMethod(x, "take", a); }
+function __any_drop(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_drop(it, __asNumber(a[0])) : __otherMethod(x, "drop", a); }
+function __any_flatMap(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return new __Flat(it, a[0]); const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
 function __any_flat(x: unknown, a: unknown[]): unknown { return __flatten(__listOf(x, "flat"), a.length > 0 ? __asNumber(a[0]) : 1); }
 function __any_reduce(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { const f = (sum: unknown, v: unknown, i: number) => __call(a[0], [sum, v, i]); return a.length > 1 ? __iter_reduce(it, f, a[1]) : __iter_reduce1(it, f); } const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[0]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
 function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[n - 1]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = n - 1 - i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }

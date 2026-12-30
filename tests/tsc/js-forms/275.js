@@ -1,0 +1,1 @@
+function Event(t) { this.t = t; } Event.prototype = { get type() { return this.t; }, stop() { return 1; } }; Object.defineProperty(Event.prototype, "constructor", { value: Event, configurable: true, writable: true }); const e = new Event("a"); console.log(e.type, e.stop(), e.constructor === Event);

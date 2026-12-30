@@ -293,6 +293,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::apply_lists::rewrite(files);
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
@@ -358,6 +359,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         f.visit_mut_with(&mut types);
         f.visit_mut_with(&mut Parents(&line));
     }
+    super::grown_literals::rewrite(files);
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }
@@ -508,6 +510,13 @@ fn or_nothing(s: &Set, t: Box<ast::TsType>, span: Span) -> Box<ast::TsType> {
         return types.remove(0);
     }
     Box::new(ast::TsType::TsUnionOrIntersectionType(ast::TsUnionOrIntersectionType::TsUnionType(ast::TsUnionType { span, types })))
+}
+
+/// `undefined`, as the table of an object that has got none yet.
+pub(super) fn no_table(span: Span) -> ast::Expr {
+    let type_ann = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(span), span);
+    let nothing = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), span)));
+    ast::Expr::TsAs(ast::TsAsExpr { span, expr: nothing, type_ann })
 }
 
 /// `{ [k: string]: any }`.

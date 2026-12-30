@@ -20,7 +20,7 @@ impl VisitMut for At {
     }
 }
 
-fn parsed(text: &str, span: Span) -> ast::Expr {
+pub(super) fn parsed(text: &str, span: Span) -> ast::Expr {
     let input = StringInput::new(text, BytePos(1), BytePos(1 + text.len() as u32));
     let mut e = Parser::new(Syntax::Typescript(TsSyntax::default()), input, None).parse_expr().expect("it is written here");
     e.visit_mut_with(&mut At(span));

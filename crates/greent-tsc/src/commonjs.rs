@@ -857,6 +857,55 @@ fn all_name(stmts: &[ast::Stmt], at: usize) -> Option<String> {
     c.args.first()?.expr.as_ident().map(|i| i.sym.to_string())
 }
 
+/// `exports.a = a; ... module.exports = f; module.exports.a = a;`: what was
+/// stored in the first object is gone, if nothing else uses it.
+fn replaced(stmts: &mut Vec<ast::Stmt>) {
+    /// The uses of the first object as `exports`.
+    struct Bare(usize);
+    impl Visit for Bare {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.0 += usize::from(&*i.sym == "exports");
+        }
+        fn visit_ident_name(&mut self, _: &ast::IdentName) {}
+    }
+    fn stored(s: &ast::Stmt) -> Option<&ast::AssignExpr> {
+        let ast::Stmt::Expr(e) = s else { return None };
+        if let ast::Expr::Assign(a) = &*e.expr { Some(a) } else { None }
+    }
+    let by_module = |e: &ast::Expr| !is_name(e, "exports") && all_exports(e);
+    let Some(at) = stmts.iter().position(|s| stored(s).is_some_and(|a| target(a).as_ref().is_some_and(by_module) && matches!(strip(&a.right), ast::Expr::Ident(i) if &*i.sym != "exports"))) else { return };
+    // `exports.a = exports.b = a`, where `a` is a name.
+    let dead = |s: &ast::Stmt| {
+        let Some(mut a) = stored(s) else { return false };
+        loop {
+            if !target(a).is_some_and(|to| exported(&to).is_some() && member(&to).is_some_and(|(of, _)| is_name(of, "exports"))) {
+                return false;
+            }
+            match strip(&a.right) {
+                ast::Expr::Assign(b) => a = b,
+                v => return v.is_ident() || is_undefined(v),
+            }
+        }
+    };
+    let mut bare = Bare(0);
+    stmts.iter().enumerate().filter(|(i, s)| *i > at || !dead(s) && !marked(s)).for_each(|(_, s)| s.visit_with(&mut bare));
+    if bare.0 == 0 {
+        let mut n = 0;
+        stmts.retain(|s| {
+            n += 1;
+            n > at || !dead(s)
+        });
+    }
+}
+
+/// `Object.defineProperty(exports, "__esModule", ...)`
+fn marked(s: &ast::Stmt) -> bool {
+    match s {
+        ast::Stmt::Expr(e) => about_exports(&e.expr) && matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.args.get(1).map(|a| &*a.expr), Some(ast::Expr::Lit(ast::Lit::Str(s))) if s.value == *"__esModule")),
+        _ => false,
+    }
+}
+
 /// `exports.default = undefined; exports.default = value; module.exports =
 /// exports.default;` as `module.exports = value;`, if `value` is no function
 /// or name (`one_export`) and nothing else is exported.
@@ -868,10 +917,6 @@ fn only_default(stmts: &mut Vec<ast::Stmt>) {
     }
     let is_default = |e: &ast::Expr| exported(e).is_some_and(|k| &*k.sym == "default");
     let nothing = |e: &ast::Expr| is_undefined(e) || is_name(e, "undefined");
-    let marks = |s: &ast::Stmt| match s {
-        ast::Stmt::Expr(e) => about_exports(&e.expr) && matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.args.get(1).map(|a| &*a.expr), Some(ast::Expr::Lit(ast::Lit::Str(s))) if s.value == *"__esModule")),
-        _ => false,
-    };
     let at = |f: &dyn Fn(&ast::Expr, &ast::Expr) -> bool| -> Vec<usize> { (0..stmts.len()).filter(|i| stored(&stmts[*i]).is_some_and(|(to, v)| f(&to, v))).collect() };
     let whole = at(&|to, v| all_exports(to) && is_default(v));
     let first = at(&|to, v| is_default(to) && nothing(v));
@@ -886,7 +931,7 @@ fn only_default(stmts: &mut Vec<ast::Stmt>) {
         fn visit_ident_name(&mut self, _: &ast::IdentName) {}
     }
     let mut times = Times(0);
-    let gone: Vec<usize> = first.iter().copied().chain((0..stmts.len()).filter(|i| marks(&stmts[*i]))).chain([*whole]).collect();
+    let gone: Vec<usize> = first.iter().copied().chain((0..stmts.len()).filter(|i| marked(&stmts[*i]))).chain([*whole]).collect();
     (0..stmts.len()).filter(|i| !gone.contains(i)).for_each(|i| stmts[i].visit_with(&mut times));
     if times.0 != 1 || set > whole {
         return;
@@ -960,6 +1005,8 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         uses.0 = false;
         m.visit_with(&mut uses);
     }
+    // It exports nothing, but does not run before the others.
+    uses.0 |= about.own_lazy;
     if !uses.0 || m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) {
         return Ok(None);
     }
@@ -978,6 +1025,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     }
     stmts.visit_mut_with(&mut Dotted);
     getters(&mut stmts);
+    replaced(&mut stmts);
     only_default(&mut stmts);
     one_export(&mut stmts);
     let mut same = HashMap::new();

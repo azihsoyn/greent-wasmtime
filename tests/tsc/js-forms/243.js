@@ -1,0 +1,1 @@
+const cache = new Map(); const S = String; const ref = (i) => S(i); class X {} const o = { a: new S("1"), b: 2 }; for (const k of Object.keys(o)) if (o[k] instanceof S) o[k] = +o[k]; console.log(o, ref(3));

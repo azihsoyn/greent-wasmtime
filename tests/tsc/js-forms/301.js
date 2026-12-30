@@ -1,0 +1,1 @@
+class T { r(f, n) { this.f = f; this.n = n; } } const t = new T(); let total = 1; const go = (cb) => { t.r(function tick(e) { t.r(tick, total += 3); cb(e); }, 1); }; go((e) => console.log(e)); t.f(1); console.log(t.n);

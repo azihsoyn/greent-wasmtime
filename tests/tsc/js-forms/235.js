@@ -1,0 +1,1 @@
+class I extends Iterator { constructor(n) { super(); this.n = n; } next() { return this.n > 0 ? { done: false, value: this.n-- } : { done: true, value: undefined }; } } console.log([...new I(3)], new I(4).map((x) => x * 2).filter((x) => x > 2).toArray(), new I(2) instanceof Iterator); for (const x of new I(2)) console.log(x);

@@ -25,6 +25,13 @@ impl Visit for Defined {
         }
         m.visit_children_with(self);
     }
+    /// `new String(x)`, whose class is in the library.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__wrapped")) {
+            self.0.insert("valueOf".into());
+        }
+        c.visit_children_with(self);
+    }
     /// `o.valueOf = ...`
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {

@@ -1,0 +1,1 @@
+function mk() { let n = 1; const q = { push, get c() { return n; }, set c(v) { n = v; } }; return q; function push(x) { n += x; return n; } } const q = mk(); q.drained = function () { return q.c; }; q.c = 7; q.push(2); console.log(q.drained(), q.c);

@@ -251,6 +251,27 @@ impl<'a> Compiler<'a> {
         made.map(Some)
     }
 
+    /// In JavaScript, the call with those of its arguments that are to be
+    /// numbers turned into some, if they can be anything else. `absent` has
+    /// their places, and what each is as `undefined`.
+    pub(super) fn with_numbers(&mut self, func: &mut Func, c: &ast::CallExpr, absent: &[(usize, f64)]) -> R<Option<ast::CallExpr>> {
+        if !self.loose_arrays(func) || c.args.iter().any(|a| a.spread.is_some()) {
+            return Ok(None);
+        }
+        let mut args = c.args.clone();
+        let mut any = false;
+        for &(i, or) in absent {
+            let Some(a) = args.get_mut(i) else { continue };
+            if matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Num(_))) || matches!(self.type_aside(func, &a.expr)?, Ty::Num | Ty::Int | Ty::Opt) {
+                continue;
+            }
+            let span = a.expr.span();
+            a.expr = Box::new(super::this::call("__numberOr", vec![(*a.expr).clone(), number(or, span)], span));
+            any = true;
+        }
+        Ok(any.then(|| ast::CallExpr { args, ..c.clone() }))
+    }
+
     pub(super) fn array_method(&mut self, func: &mut Func, c: &ast::CallExpr, k: usize, name: &ast::IdentName) -> R<Ty> {
         let non_null = std::mem::take(&mut func.non_null);
         let (ty, elem) = (Ty::Arr(k), self.elem(k));
@@ -261,6 +282,21 @@ impl<'a> Compiler<'a> {
             if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) && !(elem == Ty::Str && self.lost_strings()) {
                 return self.search_missing(func, ty, name, &a.expr);
             }
+        }
+        // Places and counts of any type become numbers; what `undefined` means
+        // is known here.
+        let absent: &[(usize, f64)] = match method {
+            "slice" => &[(0, 0.0), (1, f64::INFINITY)],
+            "fill" => &[(1, 0.0), (2, f64::INFINITY)],
+            "copyWithin" => &[(0, 0.0), (1, 0.0), (2, f64::INFINITY)],
+            "at" | "with" => &[(0, 0.0)],
+            "splice" | "toSpliced" => &[(0, 0.0), (1, 0.0)],
+            "includes" | "indexOf" | "lastIndexOf" => &[(1, 0.0)],
+            _ => &[],
+        };
+        if let Some(c) = self.with_numbers(func, c, absent)? {
+            func.non_null = non_null;
+            return self.array_method(func, &c, k, name);
         }
         // `xs.map(f, x)`: `f` with `x` as its `this`.
         let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");

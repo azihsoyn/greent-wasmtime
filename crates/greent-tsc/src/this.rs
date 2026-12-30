@@ -290,8 +290,21 @@ impl Taken {
         // With such a key it is a table, not an object of a class.
         let computed = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if matches!(&kv.key, ast::PropName::Computed(k) if !matches!(&*k.expr, ast::Expr::Lit(_) | ast::Expr::Member(_)))));
         let given = std::mem::take(&mut self.given) || name.is_some_and(|n| self.uses.given.contains(n));
+        // `q.m = f` gives one with getters, which has a type of its own,
+        // another method.
+        let own = o.props.iter().any(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_) | ast::Prop::Setter(_))));
+        let over = |k: &ast::PropName| super::objects::prop_name(k).is_some_and(|k| self.uses.stored.values().any(|s| s.contains(&Some(k.clone()))));
+        let replaced = |p: &ast::PropOrSpread| match p {
+            ast::PropOrSpread::Prop(p) => match &**p {
+                ast::Prop::Method(m) => takes(&m.function) && over(&m.key),
+                ast::Prop::KeyValue(kv) => matches!(&*kv.value, ast::Expr::Fn(f) if takes(&f.function)) && over(&kv.key),
+                _ => false,
+            },
+            _ => false,
+        };
         let loose = copied
             || given
+            || own && o.props.iter().any(replaced)
             || grows(o, name.and_then(|n| self.uses.stored.get(n)))
             || self.uses.keys
             || o.props.iter().any(computed)

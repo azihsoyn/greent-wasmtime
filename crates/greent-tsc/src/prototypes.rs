@@ -309,6 +309,13 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
             }
             if super::is_member(&c.callee, "Object", "defineProperty") {
                 let [to, ast::Expr::Lit(ast::Lit::Str(x)), ast::Expr::Object(o)] = args[..] else { return None };
+                // `Object.defineProperty(P.prototype, "constructor", { value: P })`
+                if let ("constructor", Some(p)) = (x.value.as_str()?, prototype(to)) {
+                    let itself = |p: &ast::PropOrSpread, of: &str| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("value") && name(&kv.value) == Some(of)));
+                    if o.props.iter().any(|v| itself(v, p)) {
+                        return Some((p.to_string(), Says::Nothing));
+                    }
+                }
                 let mut members = defined(x.value.as_str()?, o)?;
                 if let Some(p) = prototype(to) {
                     return Some((p.to_string(), Says::Members(members)));
@@ -1206,8 +1213,28 @@ impl VisitMut for Symbols {
     }
 }
 
+/// `{ "": x }` as ``{ [``]: x }``: no field has that name.
+struct Unnamed;
+
+impl VisitMut for Unnamed {
+    fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
+        o.visit_mut_children_with(self);
+        for p in &mut o.props {
+            let ast::PropOrSpread::Prop(p) = p else { continue };
+            let ast::Prop::KeyValue(kv) = &mut **p else { continue };
+            if let ast::PropName::Str(s) = &kv.key {
+                if s.value.is_empty() {
+                    let span = s.span;
+                    kv.key = ast::PropName::Computed(ast::ComputedPropName { span, expr: Box::new(ast::Expr::Tpl(ast::Tpl { span, exprs: Vec::new(), quasis: vec![ast::TplElement { span, tail: true, cooked: Some("".into()), raw: "".into() }] })) });
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn quoted_in(module: &mut ast::Module) {
     module.visit_mut_with(&mut Symbols);
+    module.visit_mut_with(&mut Unnamed);
     let mut names = Quoted::default();
     module.visit_with(&mut names);
     if !names.0.is_empty() {

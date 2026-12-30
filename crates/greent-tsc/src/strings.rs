@@ -348,6 +348,13 @@ impl Compiler<'_> {
             }
         }
         let c = texts.as_ref().unwrap_or(c);
+        let absent: &[(usize, f64)] = match method {
+            "at" | "codePointAt" | "padStart" | "padEnd" => &[(0, 0.0)],
+            "substr" => &[(0, 0.0), (1, f64::INFINITY)],
+            _ => &[],
+        };
+        let numbers = self.with_numbers(func, c, absent)?;
+        let c = numbers.as_ref().unwrap_or(c);
         if method == "codePointAt" {
             if let Some(ty) = self.code_point_at(func, c)? {
                 return Ok(ty);
@@ -491,6 +498,9 @@ impl Compiler<'_> {
             }
             Ty::Int => func.emit("f64.convert_i32_s"),
             Ty::Num => {}
+            t if self.loose_arrays(func) && t != Ty::Void => {
+                self.to_number(func, a.expr_span(), t)?;
+            }
             t => return self.err(a.expr_span(), format!("expected a number, not {}", self.tn(t))),
         }
         Ok(())

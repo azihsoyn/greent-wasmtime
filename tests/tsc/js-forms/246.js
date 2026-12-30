@@ -1,0 +1,1 @@
+const f = (v) => ({ "": v }); const r = f(3); console.log(r[""], Object.keys(r), JSON.stringify(r), r); const g = function (k, v) { return this[k] + v; }; console.log(g.call({ "": 5 }, "", 1), JSON.stringify({ a: { "": 1 } }), JSON.parse('{"":2}')[""]);

@@ -781,8 +781,23 @@ impl File {
             }
         }
         let mut sets: Vec<Vec<ast::Stmt>> = vec![Vec::new(); rest.len() + 1];
-        for (f, at) in fns.into_iter().zip(at) {
+        for (mut f, at) in fns.into_iter().zip(at) {
             let span = f.ident.span;
+            // One of JavaScript that calls itself, where nothing told all of its type.
+            if !self.typed && uses(&*f.function, &f.ident.sym) {
+                let any = || Some(ann(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword })));
+                f.function.return_type = f.function.return_type.take().or_else(any);
+                for p in &mut f.function.params {
+                    match &mut p.pat {
+                        ast::Pat::Ident(b) => b.type_ann = b.type_ann.take().or_else(any),
+                        ast::Pat::Rest(r) if r.type_ann.is_none() => {
+                            let elem_type = any().expect("it is one").type_ann;
+                            r.type_ann = Some(ann(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type })));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let ret = f.function.return_type.as_ref();
             let t = ret.and_then(|r| with_type_params(fn_type(f.function.params.iter().map(|p| &p.pat), &r.type_ann, span), &f.function.type_params));
             let value = ast::Expr::Fn(ast::FnExpr { ident: None, function: f.function });

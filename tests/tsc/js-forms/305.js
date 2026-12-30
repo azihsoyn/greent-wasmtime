@@ -1,0 +1,1 @@
+console.log("abcdef".slice("1", "3"), "abcdef".slice(null, true), "abc".charAt("1"), "abcabc".indexOf("a", "1"), "abc".substr("1"), "ab".padEnd("5", "x"), [1, 2, 3].slice("1"), [1, 2, 3].slice(null), [3, 4].at("1"));

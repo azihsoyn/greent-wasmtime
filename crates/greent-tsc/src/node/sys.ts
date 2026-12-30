@@ -210,7 +210,12 @@ export class Place {
   at: number;
   size: number;
   constructor(path: string, syscall: string, at: number) {
-    const p = clean(path);
+    let p = clean(path);
+    // From the working directory, if the directories have only full names.
+    if (!p.startsWith("/") && !dirs().some((d) => !d.name.startsWith("/"))) {
+      const cwd = strings(true).find((s) => s.startsWith("PWD="));
+      if (cwd !== undefined) p = clean(cwd.slice(4) + "/" + p);
+    }
     let fd = -1, rest = "", longest = -1;
     for (const d of dirs()) {
       const inside = d.name === "." ? !p.startsWith("/") : p === d.name || p.startsWith(d.name === "/" ? "/" : d.name + "/");

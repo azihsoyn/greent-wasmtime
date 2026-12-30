@@ -1,0 +1,1 @@
+class I extends Iterator { it; constructor(p) { super(); this.p = p; } next(...[v]) { if (this.it === void 0) this.it = this.p(); return this.it.next(v); } } const lazy = (p) => new I(p); console.log(lazy(function* () { yield 1; yield 2; }).take(1).toArray(), [...lazy(() => [5, 6][Symbol.iterator]())]);

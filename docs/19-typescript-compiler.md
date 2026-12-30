@@ -121,6 +121,13 @@ greent-tsc は Rust で書き、構文解析は swc を使う。greent に組み
 - 型にないプロパティは、オブジェクトの隠れた表（`__more`）に入る。`Object.keys`、スプレッド、`JSON.stringify`、`any` からの変換は、この表も見る（`grown.rs`、`takes.rs`）。TypeScript では、`any` や JSON から作られうる型（`Spec::extras`）のうち、`JSON.stringify` などで `any` として見られるものと、そこへスプレッドされるものだけが表を持つ（`extras.rs`）。`const { token, ...rest } = s` や `{ ...rest, at: 1 }` でも残る。`{ limit: 1, ...options }` の `limit` は、`options` の型に無くても表にあればそちらになる。表のプロパティは、型の欄より後に並ぶ（JavaScript では書かれた順）
 - JavaScript の `P.prototype.x = null` のあとでインスタンスが `x` に代入するとき、プロトタイプの値は `%x` という名前で持ち、`o.x` は `"x" in o ? o.x : o.%x` として読む（`proto_values.rs`）。`P.prototype.constructor = Q` もここで扱う。同じ名前のメソッドやゲッターを持つクラスがあるプログラムでは使わず、コンパイルエラーになる
 - `x.m === P.prototype.m` は、`x` のクラスを調べる式になる（`same_methods.rs`）。メソッドは値としての同一性を持たないため。`["a", "b"].every((m) => this[m] === proto[m])` は、名前ごとの比較に開く
+- JavaScript で、`next` を持つオブジェクトや `[Symbol.iterator]` を代入したオブジェクトは、`for...of` やスプレッドで回せる（`own_iterators.rs`）。`new Boolean(x)`・`new Number(x)`・`new String(x)` は、値を 1 つ持つオブジェクトになる（`wrappers.rs`）。kind-of が見る `[object Arguments]` はまだなく、`arguments` は配列に見える
+- `f.apply(x, args)` の `args` は、`undefined` や `null` でもよい（`apply_lists.rs`）。`f(...xs)` は、`f` が関数の中の関数でも、長さの分からないリストを渡せる
+- getter や setter を持つオブジェクトリテラルに、プログラムがほかの名前のプロパティを足すときは、隠れた表（`__more`）を持つ型にする（`grown_literals.rs`）
+- `name in x` は、JavaScript でも、クラスのメソッドと、`constructor`・`toString` のような継承した名前を見つける（`records.rs`）。`x` がオブジェクトでなければ `TypeError`。以前はエラーなしに `false` になっていた
+- 数値を取る組み込みの関数やメソッドに、型の分からない値を渡すと、JavaScript と同じ規則で数値に変える（`xs.slice("1", undefined)`）。以前は実行時に止まっていた
+- `module.exports` のないスクリプトを関数の中で `require` すると、最初にそこを通ったときに 1 度だけ実行する
+- 実行時に継承元のクラスを選ぶもの（@babel/parser）と、`fs` そのものを書き換えるもの（graceful-fs と、それを使う fs-extra・exceljs）は、事前コンパイルに向かないので、QuickJS に任せる
 - `Buffer`・`URL` などが `globalThis` にあるかを尋ねる式（`"Buffer" in globalThis`、`const { Buffer: B } = globalThis`）は、コンパイル時に決まる（`given_globals.rs`）。結果が決まっていて実行しない枝と、esbuild や Babel が書く決まった形は `idle.rs` が片付ける
 - `x.constructor` は、プログラムが名前を書いていないクラスなら、クラスごとに 1 つの関数になる。`name` と `===` は使えて、呼ぶと `TypeError`（`__nativeClass`）
 - `f.length` と、`this` を取るかどうかは、ファイルごとに名前を付け直したあとの名前で持つ。別のファイルに同じ名前の関数があってもよい

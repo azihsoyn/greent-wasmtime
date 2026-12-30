@@ -323,6 +323,10 @@ pub(super) fn before(c: &ast::Class, above: bool) -> &[ast::Stmt] {
 struct Tables(bool);
 
 impl Visit for Tables {
+    fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+        self.0 |= matches!(&p.key, ast::PropName::Ident(k) if &*k.sym == MORE);
+        p.visit_children_with(self);
+    }
     fn visit_class_prop(&mut self, p: &ast::ClassProp) {
         self.0 |= matches!(&p.key, ast::PropName::Ident(n) if *n.sym == *MORE);
         p.visit_children_with(self);
