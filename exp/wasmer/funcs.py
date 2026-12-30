@@ -9,7 +9,7 @@ run, funcs, sizes = {}, {}, {}
 # Without counters in the virtual machine: time, so "kcycles" are microseconds.
 EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
 print("event", EVENT)
-for v, on in {"off": {}, "ollvm": {"SG_LLVM": "1"}}.items():
+for v, on in {"off": {"GREENT_CRANELIFT_ONE_COPY_CHECK": "0"}, "one": {}, "olib": {"GREENT_CRANELIFT_INLINE_COPY": "0"}, "ollvm": {"SG_LLVM": "1"}}.items():
     code = f"{T}/{v}.cwasm"
     env = {**on, "SG_DENSE": "1"}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
@@ -81,7 +81,7 @@ print(f"{'':34}", *(f"{v:>9}" for v in run))
 for n, _ in (res["off"] + res["default"]).most_common(22):
     print(f"{n[:34]:34}", *(f"{res[v][n]:9.1f}" for v in run))
 # Where the hottest functions spend theirs, per instruction.
-for v, code in {"off": f"{T}/off.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default": None, "volatile": None}.items():
+for v, code in {"off": f"{T}/off.cwasm", "one": f"{T}/one.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default": None, "volatile": None}.items():
     for f, _ in res[v].most_common(8):
         if code:
             sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f]

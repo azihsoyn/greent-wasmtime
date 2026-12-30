@@ -146,6 +146,14 @@ jobs:
           - { os: ubuntu-24.04, shard: 8 }
           - { os: ubuntu-24.04, shard: 9 }
           - { os: ubuntu-24.04, shard: 10 }
+          - { os: ubuntu-24.04-arm, shard: 11 }
+          - { os: ubuntu-24.04-arm, shard: 12 }
+          - { os: ubuntu-24.04-arm, shard: 13 }
+          - { os: ubuntu-24.04-arm, shard: 14 }
+          - { os: ubuntu-24.04-arm, shard: 15 }
+          - { os: ubuntu-24.04-arm, shard: 16 }
+          - { os: ubuntu-24.04-arm, shard: 17 }
+          - { os: ubuntu-24.04-arm, shard: 18 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -187,6 +195,7 @@ jobs:
           # The vendored code on greent main.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin d0516f39587f82e4572474771987f739cd04bee7
           git -C vendor/wasmtime-src checkout -q d0516f39587f82e4572474771987f739cd04bee7
+          git -C vendor/wasmtime-src apply "$PWD/exp/one-copy-check.patch"
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
           (cd exp/sg && cargo build --release --locked)
 
@@ -205,6 +214,8 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=tinygo/tinygo-regex.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
+          taskset -c 1 python3 exp/wasmer/switches.py off=GREENT_CRANELIFT_ONE_COPY_CHECK=0 again=GREENT_CRANELIFT_ONE_COPY_CHECK=0 one= lib=GREENT_CRANELIFT_INLINE_COPY=0 | tee "$RUNNER_TEMP/prof/suite.log"
+          if [ "$(uname -m)" != x86_64 ]; then exit; fi
           python3 exp/wasmer/probe.py
           taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
 

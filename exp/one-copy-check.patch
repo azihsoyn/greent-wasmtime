@@ -1,0 +1,107 @@
+diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
+index 3c8d54e8..f886af29 100644
+--- a/crates/cranelift/src/func_environ.rs
++++ b/crates/cranelift/src/func_environ.rs
+@@ -5079,6 +5079,37 @@ impl FuncEnvironment<'_> {
+             builder.ins().uextend(I64, len)
+         };
+ 
++        // greent patch: within one 32-bit memory, the range at the larger of
++        // the two addresses ends last, so its check is that of both.
++        if let (CheckedEntity::Memory(d), CheckedEntity::Memory(s)) = (dst_entity, src_entity)
++            && d == s
++            && dst_idx_ty == IndexType::I32
++            && one_copy_check()
++        {
++            let last = builder.ins().umax(dst, src);
++            let oob = self.check_entity_bounds(builder, dst_entity, last, len)?;
++            let dst = self.checked_entity_addr(builder, dst_entity, dst, oob)?;
++            let src = self.checked_entity_addr(builder, src_entity, src, oob)?;
++            let len_ptr = self.unchecked_cast_wasm_addr_to_native_addr(
++                &mut builder.cursor(),
++                len,
++                len_idx_ty,
++            );
++            let len_ptr = Self::spectre_guard_len(builder, len_ptr, &[oob]);
++            let const_len = Self::value_as_const_int(builder, len);
++            return self.raw_bulk_memory_operation(
++                builder,
++                BulkOp::MemoryCopy {
++                    dst,
++                    src,
++                    len: len_ptr,
++                    const_len,
++                    src_entity,
++                    dst_entity,
++                },
++            );
++        }
++
+         // Perform a bounds check for the src/dst entities and compute the raw
+         // heap addresses at the same time.
+         let EntityBoundsCheck {
+@@ -5186,6 +5217,20 @@ impl FuncEnvironment<'_> {
+         len: ir::Value,
+     ) -> WasmResult<EntityBoundsCheck> {
+         let entity = entity.into();
++        let spectre_oob = self.check_entity_bounds(builder, entity, idx, len)?;
++        let addr = self.checked_entity_addr(builder, entity, idx, spectre_oob)?;
++        Ok(EntityBoundsCheck { addr, spectre_oob })
++    }
++
++    /// The check of `translate_entity_bounds_check`: returns the
++    /// out-of-bounds condition.
++    fn check_entity_bounds(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        entity: CheckedEntity,
++        idx: ir::Value,
++        len: ir::Value,
++    ) -> WasmResult<Option<ir::Value>> {
+         let pointer_type = self.pointer_type();
+         let idx_type = entity.index_type(self);
+         let idx_clif_type = index_type_to_ir_type(idx_type);
+@@ -5297,6 +5342,21 @@ impl FuncEnvironment<'_> {
+             None
+         };
+ 
++        Ok(spectre_oob)
++    }
++
++    /// The raw host-native address of `idx`, which `check_entity_bounds` has
++    /// checked with the condition `spectre_oob`.
++    fn checked_entity_addr(
++        &mut self,
++        builder: &mut FunctionBuilder<'_>,
++        entity: CheckedEntity,
++        idx: ir::Value,
++        spectre_oob: Option<ir::Value>,
++    ) -> WasmResult<ir::Value> {
++        let pointer_type = self.pointer_type();
++        let idx_type = entity.index_type(self);
++
+         // Compute the actual raw heap address to return
+         let base = match entity {
+             CheckedEntity::Memory(i) => {
+@@ -5369,7 +5429,7 @@ impl FuncEnvironment<'_> {
+             let null = builder.ins().iconst(pointer_type, 0);
+             addr = builder.ins().select_spectre_guard(oob, null, addr);
+         }
+-        Ok(EntityBoundsCheck { addr, spectre_oob })
++        Ok(addr)
+     }
+ 
+     fn load_runtime_data_length(
+@@ -7712,6 +7772,12 @@ enum DeferredBulkUnits {
+ /// done inline (`emit_small_dynamic_copy`).
+ const INLINE_DYNAMIC_COPY_MAX: i64 = 16;
+ 
++/// greent patch: `GREENT_CRANELIFT_ONE_COPY_CHECK=0` checks the two ranges of
++/// a `memory.copy` within one memory separately.
++fn one_copy_check() -> bool {
++    std::env::var("GREENT_CRANELIFT_ONE_COPY_CHECK").map_or(true, |v| v != "0")
++}
++
+ /// greent patch: `GREENT_CRANELIFT_INLINE_COPY=0` sends every copy with a
+ /// run-time length to the libcall.
+ fn inline_dynamic_copy() -> bool {
