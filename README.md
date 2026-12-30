@@ -219,14 +219,14 @@ The difference is the scheduling. The connections and instances run on greent's 
 
 | Short WASI 0.2 requests, `greent serve` over `wasmtime serve` | 1 connection | 4 | 16 | 64 |
 | --- | ---: | ---: | ---: | ---: |
-| Intel Xeon 6975P (2 runners) | 0.94x | 1.9x | 2.2x | 2.2x |
-| Intel Xeon 6973P (1) | 1.5x | 1.8x | 2.1x | 2.0x |
-| Intel Xeon 8573C (3) | 1.4x | 1.9x | 2.0x | 2.0x |
-| AMD EPYC 9V45 (2) | 1.5x | 1.5x | 1.8x | 1.8x |
-| AMD EPYC 9V74 (1) | 1.5x | 1.5x | 1.6x | 1.6x |
-| AMD EPYC 7763 (1) | 1.4x | 1.4x | 1.6x | 1.6x |
-| Neoverse V3 (1) | 1.4x | 1.2x | 1.7x | 1.7x |
-| Neoverse N2 (9) | 1.4x | 1.5x | 1.5x | 1.5x |
+| Intel Xeon 6975P (8 runners) | 1.4x | 2.1x | 2.3x | 2.3x |
+| Intel Xeon 8573C (5) | 1.5x | 2.0x | 2.2x | 2.3x |
+| Intel Xeon 8370C (1) | 1.4x | 1.8x | 1.9x | 1.9x |
+| AMD EPYC 9V45 (1) | 1.6x | 1.9x | 2.1x | 2.2x |
+| AMD EPYC 9V74 (2) | 1.5x | 1.6x | 1.7x | 1.8x |
+| AMD EPYC 7763 (3) | 1.4x | 1.6x | 1.6x | 1.6x |
+| Neoverse V3 (1) | 1.5x | 1.5x | 2.0x | 2.1x |
+| Neoverse N2 (9) | 1.6x | 1.6x | 1.7x | 1.7x |
 
 Requests per second on GitHub's 4-core runners, the server on three cores and the client on one, both with their default settings (December 2026; medians over the runners).
 
