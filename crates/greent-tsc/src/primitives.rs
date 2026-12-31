@@ -91,12 +91,33 @@ pub(super) fn typed(mut text: String, body: &[ast::ModuleItem]) -> String {
     text
 }
 
+/// Whether a class of the program extends `Date`.
+pub(super) fn extends_date(body: &[ast::ModuleItem]) -> bool {
+    struct Extends(bool);
+    impl Visit for Extends {
+        fn visit_class(&mut self, c: &ast::Class) {
+            self.0 |= c.super_class.as_deref().is_some_and(|p| super::strip(p).is_ident_ref_to("Date"));
+            c.visit_children_with(self);
+        }
+    }
+    let mut found = Extends(false);
+    body.iter().for_each(|i| i.visit_with(&mut found));
+    found.0
+}
+
 /// The key of `util.inspect.custom`.
 pub(super) const CUSTOM: &str = "@@:for:nodejs.util.inspect.custom";
 
 struct Tags(&'static str, bool);
 
 impl Visit for Tags {
+    /// `Object.defineProperty(P.prototype, Symbol.toStringTag, { ... })`
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if super::is_member(&c.callee, "Object", "defineProperty") {
+            self.1 |= c.args.get(1).and_then(|k| super::symbols::key_of(&k.expr)).is_some_and(|k| k == self.0);
+        }
+        c.visit_children_with(self);
+    }
     fn visit_prop_name(&mut self, p: &ast::PropName) {
         // `desugar.rs` has renamed the getters.
         self.1 |= prop_name(p).is_some_and(|n| n.strip_prefix("get.").unwrap_or(&n) == self.0);

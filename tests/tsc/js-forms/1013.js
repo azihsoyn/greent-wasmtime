@@ -1,0 +1,1 @@
+async function G(s) { return G.sync(s); } (function (G) { G.x = 1; function sync(s) { return s + G.x; } G.sync = sync; let win; (function (win) { function e() { return "e"; } win.e = e; })(win = G.win || (G.win = {})); })(G || (G = {})); module.exports = G; console.log(G.sync(2), G.win.e()); G(3).then(console.log);

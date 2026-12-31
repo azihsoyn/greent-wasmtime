@@ -676,10 +676,27 @@ impl<'a> Compiler<'a> {
     /// Adds to `code`, which gives a value of type `ty`, the time of that
     /// value if it is a `Date`; returns the type of what it gives now.
     pub(super) fn date_time(&self, ty: Ty, code: &mut String) -> Ty {
-        let Some(c) = self.library_class(ty, "Date") else { return ty };
+        let Some(c) = self.library_class(ty, "Date").or_else(|| self.extends_date(ty)) else { return ty };
         let (at, ty) = self.field(c, "__time").expect("checked");
         let _ = writeln!(code, "struct.get ${} {at}", self.cname(c));
         ty
+    }
+
+    /// A class of the program that extends `Date` and has no other value for
+    /// operators.
+    fn extends_date(&self, ty: Ty) -> Option<usize> {
+        let Ty::Obj(c) = ty else { return None };
+        let mut at = c;
+        for _ in 0..self.classes.len() {
+            if ["valueOf", super::primitives::TO_PRIMITIVE].iter().any(|m| self.classes[at].methods.get(*m).is_some_and(|m| m.1 == at)) {
+                return None;
+            }
+            at = self.classes[at].parent?;
+            if self.library_class(Ty::Obj(at), "Date").is_some() {
+                return self.field(c, "__time").is_some().then_some(c);
+            }
+        }
+        None
     }
 
     /// `Math.PI` and the like.

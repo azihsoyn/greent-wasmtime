@@ -89,6 +89,16 @@ fn known(e: &ast::Expr) -> Option<(String, String)> {
     Some((key, format!("Symbol.{}", p.sym)))
 }
 
+/// The key of such a symbol that is a value, also after `rewrite`.
+pub(super) fn key_of(e: &ast::Expr) -> Option<String> {
+    if let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = strip(e) {
+        if let (true, Some(ast::Expr::Lit(ast::Lit::Str(k)))) = (f.is_ident_ref_to("__symbolAt"), args.first().map(|a| &*a.expr)) {
+            return k.value.as_str().map(str::to_string);
+        }
+    }
+    known(e).map(|k| k.0)
+}
+
 /// Whether this is a call of `Symbol` itself.
 fn makes(e: &ast::Expr) -> bool {
     matches!(strip(e), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Symbol")))

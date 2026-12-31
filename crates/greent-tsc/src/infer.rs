@@ -738,6 +738,7 @@ impl Infer {
     fn declare_vars(&mut self, of: &impl VisitWith<Vars>) {
         let mut vars = Vars::default();
         of.visit_with(&mut vars);
+        vars.finish();
         for (p, may_not_run) in &vars.found {
             self.declare_pattern(p, true);
             let mut names = Names::default();
@@ -2420,6 +2421,21 @@ pub(super) struct Vars {
     used: Mentions,
     /// The names in functions so far. A call may run them.
     inside: HashSet<String>,
+    /// Which of these a loop declares, `for (var i = 0; ...)`, and the names in
+    /// the functions that are declared outside of loops: these see it, too.
+    heads: Vec<usize>,
+    declared: HashSet<String>,
+    loops: usize,
+}
+
+impl Vars {
+    pub(super) fn finish(&mut self) {
+        for &i in &self.heads {
+            let mut names = Names::default();
+            self.found[i].0.visit_with(&mut names);
+            self.found[i].1 |= names.0.iter().any(|n| self.declared.contains(&*n.sym));
+        }
+    }
 }
 
 /// The names in functions, and whether anything is called outside of them.
@@ -2498,6 +2514,24 @@ impl Visit for Vars {
         self.depth += 1;
         s.visit_children_with(self);
         self.depth -= 1;
+    }
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        let from = self.found.len();
+        f.init.visit_with(self);
+        self.heads.extend(from..self.found.len());
+        self.loops += 1;
+        f.test.visit_with(self);
+        f.update.visit_with(self);
+        f.body.visit_with(self);
+        self.loops -= 1;
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        let mut inside = Inside::default();
+        inside.within(&*f.function);
+        if self.loops == 0 {
+            self.declared.extend(inside.names.iter().cloned());
+        }
+        self.inside.extend(inside.names);
     }
     fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
         self.depth += 1;

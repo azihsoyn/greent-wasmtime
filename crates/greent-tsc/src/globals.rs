@@ -331,6 +331,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     if values.used.contains("globalThis") {
         let name = value("globalThis");
         let _ = writeln!(out, "const {name} = {{ {} }};\n{name}.globalThis = {name};", members.join(", "));
+        if said.names.contains("global") {
+            let _ = writeln!(out, "{name}.global = {name};");
+        }
     }
     Some(out)
 }

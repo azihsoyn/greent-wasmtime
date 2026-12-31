@@ -1,0 +1,1 @@
+class A { } Object.defineProperty(A.prototype, Symbol.toStringTag, { get: function () { return "Q" + this.k; }, enumerable: false }); class B extends A { constructor() { super(); this.k = 3; } } console.log(String(new B()));

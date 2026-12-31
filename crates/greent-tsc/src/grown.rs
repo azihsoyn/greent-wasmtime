@@ -202,7 +202,21 @@ impl Found {
 
 /// `P.prototype[k] = f`, with a `k` that is only known when the program runs,
 /// as `__protoPut("P", k, f)`.
-pub(super) struct Puts;
+#[derive(Default)]
+pub(super) struct Puts {
+    /// Parameters, and variables with what a function gives, are no classes:
+    /// what they hold is known when the program runs (`open_functions.rs`).
+    unknown: HashSet<String>,
+}
+
+impl Puts {
+    fn with(&mut self, params: HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let before = self.unknown.clone();
+        self.unknown.extend(params);
+        visit(self);
+        self.unknown = before;
+    }
+}
 
 const PUT: &str = "__protoPut";
 /// `__protoOpen("P", proto, names)` lets the program store in the object that
@@ -210,13 +224,25 @@ const PUT: &str = "__protoPut";
 pub(super) const OPEN: &str = "__protoOpen";
 
 impl VisitMut for Puts {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.with(super::nested::heads(&f.params).into_iter().collect(), |v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        self.with(super::nested::heads(&a.params).into_iter().collect(), |v| a.visit_mut_children_with(v));
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Call(_))) = (&d.name, d.init.as_deref().map(super::strip)) {
+            self.unknown.insert(i.id.sym.to_string());
+        }
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Assign(a) = e else { return };
         let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
         let (ast::Expr::Member(p), ast::MemberProp::Computed(k)) = (super::strip(&m.obj), &m.prop) else { return };
         let (ast::Expr::Ident(class), ast::MemberProp::Ident(prototype)) = (&*p.obj, &p.prop) else { return };
-        if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() {
+        if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() || self.unknown.contains(&*class.sym) {
             return;
         }
         let name = super::records::text(&class.sym, class.span);

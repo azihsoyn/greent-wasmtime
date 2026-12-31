@@ -1820,6 +1820,7 @@ function __tag(x: unknown): string {
   else if (typeof x === "symbol") of = "Symbol";
   else if (typeof x === "bigint") of = "BigInt";
   else if (typeof x === "function") of = __functionKind(x);
+  //%R else if (__isArguments(x)) of = "Arguments";
   else if (Array.isArray(x)) of = "Array";
   //%W else if (x instanceof __Wrapped) return __tag(x.__v);
   else if (x instanceof Error) of = "Error";
@@ -3049,7 +3050,8 @@ class __Inspector {
   }
 
   object(x: unknown, kind: number, level: number): string {
-    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : "Boolean") + ": " + this.value(v, level) + "]"; }
+    //%R if (__isArguments(x)) return "[Arguments] " + this.value(__argumentsRecord(x), level);
+    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : typeof v === "symbol" ? "Symbol" : "Boolean") + ": " + this.value(v, level) + "]"; }
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     //%r const named = __onLists.get(x) as Record<string, unknown> | undefined, none: string[] = [], onX: string[] = named === undefined ? none : named.__keys();
@@ -4257,6 +4259,19 @@ function __wrapped(v: unknown): any {
   //%W if (true) return new __Wrapped(v);
   return v;
 }
+// `arguments` (`arguments.rs`).
+//%R const __allArguments: WeakMap<any, boolean> = new WeakMap<any, boolean>();
+//%R let __someArguments = false;
+//%R function __markArguments(x: any): void { __someArguments = true; __allArguments.set(x, true); }
+//%R function __isArguments(x: any): boolean { return __someArguments && __kind(x) === 6 && __allArguments.has(x); }
+//%R function __isRealArray(x: any): boolean { return Array.isArray(x) && !__isArguments(x); }
+//%R function __argumentsRecord(x: any): Record<string, unknown> { const out: Record<string, unknown> = {}; for (let i = 0; i < x.length; i++) out["" + i] = x[i]; return out; }
+// `Object(x)` of what can be a symbol, and `k in Object(x)` of a string.
+function __objectOf(x: any): any {
+  //%W if (typeof x === "symbol") return new __Wrapped(x);
+  return x;
+}
+function __inText(x: any, k: any): boolean { const key = __text(k), i = Number(key); return key === "length" || (i >= 0 && i < x.length && "" + i === key); }
 function __isPrimitive(x: unknown, kind: string): boolean { return typeof x === kind || __isWrapped(x, kind); }
 // `C.prototype.name.call(x)`, where `is` says whether `x` is a `C`.
 function __branded(x: any, is: boolean, of: string, name: string): any {
@@ -5410,6 +5425,7 @@ class __JsonWriter {
     //%p if (x instanceof __Proxy) x = x.__plain();
     //%j if (!asked && __kind(x) === 7) { const of: any = x; if (typeof of.toJSON === "function") { x = of.toJSON(key); asked = true; } }
     if (!asked && __kind(x) === 7) x = __ownJson(x);
+    //%R if (__isArguments(x)) x = __argumentsRecord(x);
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;
     if (f !== null) x = f(key, x);

@@ -1,0 +1,1 @@
+(function(f){if(typeof exports==="object"&&typeof module!=="undefined"){module.exports=f()}else if(typeof define==="function"&&define.amd){define([],f)}else{var g;if(typeof window!=="undefined"){g=window}else{g=this}g.ELK = f()}})(function(){ function E(k){ this.k = k; } E.prototype.go = function () { return this.k + 1; }; var o = {}; o["default"] = E; return o; });

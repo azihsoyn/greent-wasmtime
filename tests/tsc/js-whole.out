@@ -1,0 +1,10 @@
+5 5 1 { default: 5, k: 1 } 5 true 5 1 5
+undefined 2 undefined 1
+4 true
+1 1 [ 'default' ]
+[ 'x', 'undefined' ] z! function
+null [ 'y' ]
+7 9 [ 'default', 'k' ] 11
+1 object
+Symbol(Symbol.toStringTag) object true 2
+function true true

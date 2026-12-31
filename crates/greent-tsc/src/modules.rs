@@ -368,6 +368,7 @@ struct Source {
     span: Span,
 }
 
+#[derive(Clone)]
 enum From {
     /// This file.
     Local(String),
@@ -692,6 +693,13 @@ fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (
     j.finish(&orders)
 }
 
+/// The value in `const name = value;`.
+fn constant<'s>(s: &'s ast::Stmt, name: &str) -> Option<&'s ast::Expr> {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return None };
+    let [d] = &v.decls[..] else { return None };
+    d.init.as_deref().filter(|_| matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == *name))
+}
+
 /// The first passes for a file of JavaScript, which go by the places of names.
 fn begin(module: &mut ast::Module) {
     super::early::rewrite(module);
@@ -880,6 +888,9 @@ impl Joiner<'_> {
             super::applied::rewrite(&mut module);
         }
         if name != "library.ts" && !name.starts_with("node:") {
+            if javascript {
+                super::arguments::defaults(&mut module);
+            }
             super::compiled::called(&mut module);
             super::by_name::instances(&mut module, javascript);
             if javascript {
@@ -891,6 +902,7 @@ impl Joiner<'_> {
                 super::frozen_classes::rewrite(&mut module);
                 super::prototypes::quoted_in(&mut module);
                 super::compiled::answered(&mut module);
+                self.lifted.borrow_mut().extend(super::own_names::apart(&mut module));
                 let names = super::factories::rewrite(&mut module);
                 self.lifted.borrow_mut().extend(names);
                 super::idle::rewrite(&mut module);
@@ -1081,6 +1093,8 @@ impl Joiner<'_> {
                         if let (true, ast::ImportSpecifier::Named(n)) = (commonjs, &s) {
                             let name = n.imported.as_ref().map_or(n.local.sym.to_string(), |i| i.atom().to_string());
                             if self.part(from, &name) {
+                                // "default" is all of the exports here.
+                                let name = super::commonjs::own(&name);
                                 let span = s.span();
                                 let ns = of_all.get_or_insert_with(|| {
                                     let ns = format!("%all{parts}");
@@ -1113,6 +1127,9 @@ impl Joiner<'_> {
                                     From::Namespace(self.built_in(&format!("{all}/promises"))?.expect("in the list"))
                                 } else if name == "strict" && matches!(&*d.src.value.to_string_lossy(), "assert" | "node:assert") {
                                     From::Namespace(self.built_in("assert/strict")?.expect("in the list"))
+                                } else if commonjs && name == DEFAULT {
+                                    // `require("m").default` is `exports.default`.
+                                    From::Name(from, super::compiled::EITHER_DEFAULT.into())
                                 } else {
                                     From::Name(from, name)
                                 }
@@ -1266,6 +1283,11 @@ impl Joiner<'_> {
         if jobs_first && self.ids.contains_key(&(self.of, PathBuf::from("node:process"))) {
             file.stmts.insert(0, super::desugar::ticks_later());
         }
+        if let Some(n) = self.handed_on(&file) {
+            file.stmts.retain(|s| constant(s, "%default").is_none());
+            let from = file.imports[&n].from.clone();
+            file.exports.get_mut(DEFAULT).expect("just seen").from = from;
+        }
         self.files[id] = file;
         Ok(id)
     }
@@ -1308,6 +1330,15 @@ impl Joiner<'_> {
         Ok(())
     }
 
+    /// `x` where a file is `module.exports = require("./other.js")`, which is
+    /// `import x` here, and the other has a `default` among its exports.
+    fn handed_on(&self, file: &File) -> Option<String> {
+        let only = file.commonjs && file.exports.len() == 1 && matches!(&file.exports.get(DEFAULT)?.from, From::Local(n) if n == "%default");
+        let ast::Expr::Ident(x) = file.stmts.iter().filter(|_| only).find_map(|s| constant(s, "%default"))? else { return None };
+        let From::Namespace(f) = file.imports.get(&*x.sym)?.from else { return None };
+        self.files[f].exports.contains_key(super::commonjs::OWN_DEFAULT).then(|| x.sym.to_string())
+    }
+
     /// Whether file `id` is being read, as one of those that need it.
     fn being_read(&self, id: usize) -> bool {
         let f = &self.files[id];
@@ -1316,6 +1347,10 @@ impl Joiner<'_> {
 
     /// Whether `name` is only a property of what file `id` exports.
     fn part(&self, id: usize, name: &str) -> bool {
+        // Each of both requires the other: it is known from the last time.
+        if self.being_read(id) {
+            return self.path_of(id).is_some_and(|p| self.whole.contains(&p));
+        }
         let f = &self.files[id];
         f.commonjs && f.exports.contains_key(DEFAULT) && f.stars.is_empty() && !f.exports.contains_key(super::commonjs::own(name))
     }
@@ -2160,6 +2195,9 @@ impl Joiner<'_> {
             if super::set_protos::any(&scripts) {
                 library_text = library_text.replace("//%z ", "").replace("//%q ", "");
             }
+            if super::arguments::any(&scripts) {
+                library_text = library_text.replace("//%R ", "");
+            }
             if in_functions {
                 library_text = library_text.replace("//%q ", "");
             }
@@ -2406,6 +2444,9 @@ impl Joiner<'_> {
             library_text += CUSTOM_EVENT;
         }
         library_text = super::primitives::typed(library_text, &body);
+        if super::primitives::extends_date(&body) {
+            library_text = library_text.replace("if (__typeName(x) === \"Date\") return __valueToNumber(", "if (x instanceof Date) return __valueToNumber(");
+        }
         let mut with_fields = super::function_props::WithFields(false);
         body.iter().for_each(|i| i.visit_with(&mut with_fields));
         if with_fields.0 {
@@ -3128,6 +3169,13 @@ impl Visit for Assigned {
     }
 }
 
+/// The variables that these store something in, besides where they are declared.
+pub(super) fn assigned(stmts: &[ast::Stmt]) -> HashSet<String> {
+    let mut all = Assigned::default();
+    stmts.iter().for_each(|s| s.visit_with(&mut all));
+    all.0
+}
+
 /// `util` in `(function (util) { ... })(util || (util = {}))`, which is what
 /// TypeScript makes of a namespace.
 fn filled(s: &ast::Stmt) -> Option<&str> {
@@ -3328,7 +3376,16 @@ impl Rename<'_> {
             }
             _ => return None,
         };
-        if let Entity::Namespace(f) = entity { Some(f) } else { None }
+        let Entity::Namespace(mut f) = entity else { return None };
+        // One that hands on the exports of another.
+        for _ in 0..self.joiner.files.len() {
+            let file = &self.joiner.files[f];
+            match file.exports.get(DEFAULT) {
+                Some(Source { from: From::Namespace(g), .. }) if file.commonjs && file.exports.len() == 1 => f = *g,
+                _ => break,
+            }
+        }
+        Some(f)
     }
 
     /// `f("x")`, which a class extends, with a function `f` of another file:
@@ -3371,6 +3428,8 @@ impl Rename<'_> {
         let own = self.joiner.files[*f].exports.contains_key(super::commonjs::OWN_DEFAULT);
         let wanted = match &*name.sym {
             "default" | super::compiled::EITHER_DEFAULT if own => super::commonjs::OWN_DEFAULT,
+            // What `require` gives has it only as a property.
+            "default" if self.joiner.files[self.id].commonjs && self.joiner.files[*f].commonjs => super::commonjs::OWN_DEFAULT,
             n => n,
         };
         match self.joiner.exported(*f, wanted, name.span, &mut HashSet::new()) {
@@ -3542,6 +3601,9 @@ impl VisitMut for Rename<'_> {
                 if let Some(i) = (!inner).then(|| self.member(&m.obj, name)).flatten() {
                     *e = ast::Expr::Ident(i);
                     return;
+                }
+                if &*name.sym == super::commonjs::OWN_DEFAULT {
+                    m.prop = ast::MemberProp::Ident(ast::IdentName::new("default".into(), name.span));
                 }
             }
         }

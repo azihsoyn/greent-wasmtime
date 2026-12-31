@@ -1912,6 +1912,18 @@ fn js_forms_22_to_27_match_node() {
     run_file("js-forms-27", "js");
 }
 
+#[test]
+fn js_forms_28_and_29_match_node() {
+    run_file("js-forms-28", "js");
+    run_file("js-forms-29", "js");
+}
+
+/// Files of CommonJS whose exports are one value, or are joined into one.
+#[test]
+fn whole_exports_match_node() {
+    run_file("js-whole", "js");
+}
+
 /// Files of CommonJS that require each other, also from functions.
 #[test]
 fn cycles_of_files_match_node() {

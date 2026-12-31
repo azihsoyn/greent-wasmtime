@@ -231,7 +231,9 @@ impl Known<'_> {
             };
             (nothing && strip(l).is_member() && self.type_of(l).is_some()).then_some(false)
         };
-        one(l, r).or_else(|| one(r, l))
+        // `global.Object === Object`
+        let same = matches!((strip(l), strip(r)), (ast::Expr::Ident(a), ast::Expr::Ident(b)) if a.sym == b.sym && (self.has(CLASSES, &a.sym) || self.has(OBJECTS, &a.sym)));
+        one(l, r).or_else(|| one(r, l)).or_else(|| same.then_some(true))
     }
 
     /// What a variable holds that is set to `e`, a question about the
@@ -242,7 +244,10 @@ impl Known<'_> {
 
     /// Whether `e` is something that `truth` answers with more than a name.
     fn asks(e: &ast::Expr) -> bool {
-        matches!(strip(e), ast::Expr::Bin(b) if !matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr)) || matches!(strip(e), ast::Expr::Unary(_))
+        match strip(e) {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => Self::asks(&b.left) && Self::asks(&b.right),
+            e => matches!(e, ast::Expr::Bin(_) | ast::Expr::Unary(_)),
+        }
     }
 }
 
@@ -285,6 +290,11 @@ impl VisitMut for Known<'_> {
             *e = new;
             self.changed = true;
             return;
+        }
+        // Node has both names.
+        if e.is_ident_ref_to("global") && !(self.declared)("global") && !(self.declared)("globalThis") {
+            *e = ident("globalThis", e.span());
+            self.changed = true;
         }
         // `globalThis.Buffer?.isBuffer(x)`: there is a `Buffer`.
         if let Some(new) = self.global(e).or_else(|| self.there(e)) {
@@ -366,7 +376,9 @@ impl Known<'_> {
     fn global(&self, e: &ast::Expr) -> Option<ast::Expr> {
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = e else { return None };
         let fits = matches!(&**obj, ast::Expr::Ident(g) if &*g.sym == "globalThis") && !(self.declared)("globalThis") && (self.has(CLASSES, &p.sym) || self.has(FUNCTIONS, &p.sym));
-        fits.then(|| ident(&p.sym, *span))
+        // `global.global === global`
+        let itself = obj.is_ident_ref_to("globalThis") && !(self.declared)("globalThis") && matches!(&*p.sym, "global" | "globalThis");
+        (fits || itself).then(|| ident(if itself { "globalThis" } else { &p.sym }, *span))
     }
 
     /// `X?.m` as `X.m`.

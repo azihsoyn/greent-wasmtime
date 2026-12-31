@@ -1,0 +1,1 @@
+const T = typeof Symbol === "function" && typeof Symbol.toStringTag === "symbol"; class A { } if (T) { Object.defineProperty(A.prototype, Symbol.toStringTag, { configurable: true, value: "AA" }); } console.log(String(new A()), Object.prototype.toString.call(new A()), new A());

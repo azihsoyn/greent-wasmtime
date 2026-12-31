@@ -317,15 +317,113 @@ pub(super) fn in_files(files: &mut [Vec<ast::Stmt>]) {
     }
 }
 
-/// Whether a program has such functions.
+/// Whether a program has such functions, or changes the prototype of a function
+/// that it is given: `function def(f, m) { for (k in m) f.prototype[k] = m[k]; }`.
 pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
-    struct Asks(bool);
-    impl Visit for Asks {
-        fn visit_str(&mut self, s: &ast::Str) {
-            self.0 |= &*s.value.to_string_lossy() == OPEN;
+    struct Asks {
+        any: bool,
+        /// The parameters of the functions around.
+        given: HashSet<String>,
+        /// Variables with the prototype of one of these.
+        held: HashSet<String>,
+        /// Variables with what a function gives that is given another one.
+        made: HashSet<String>,
+    }
+    impl Asks {
+        fn prototype(&self, e: &ast::Expr) -> bool {
+            let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) else { return false };
+            // `this.rs` can have given `this` a name.
+            &*p.sym == "prototype" && (obj.is_this() || matches!(super::strip(obj), ast::Expr::Ident(i) if self.given.contains(&*i.sym) || i.sym.contains("%this")) || matches!(super::strip(obj), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__takeThis"))))
+        }
+        fn with(&mut self, params: Vec<String>, visit: impl FnOnce(&mut Self)) {
+            let before = self.given.clone();
+            self.given.extend(params);
+            visit(self);
+            self.given = before;
         }
     }
-    let mut a = Asks(false);
+    impl Visit for Asks {
+        fn visit_str(&mut self, s: &ast::Str) {
+            self.any |= &*s.value.to_string_lossy() == OPEN;
+        }
+        fn visit_function(&mut self, f: &ast::Function) {
+            self.with(super::nested::heads(&f.params).into_iter().collect(), |v| f.visit_children_with(v));
+        }
+        fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+            self.with(super::nested::heads(&a.params).into_iter().collect(), |v| a.visit_children_with(v));
+        }
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(p), Some(e)) = (&d.name, d.init.as_deref()) {
+                if self.prototype(e) {
+                    self.held.insert(p.id.sym.to_string());
+                }
+                // `const F = def(function () { ... })`
+                if matches!(super::strip(e), ast::Expr::Call(c) if c.args.iter().any(|a| matches!(super::strip(&a.expr), ast::Expr::Fn(_)))) {
+                    self.given.insert(p.id.sym.to_string());
+                    self.made.insert(p.id.sym.to_string());
+                }
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+            self.any |= matches!(super::strip(&n.callee), ast::Expr::Ident(i) if self.made.contains(&*i.sym));
+            n.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                // `p.prototype = q.prototype` only gives a class another name.
+                self.any |= a.op == ast::AssignOp::Assign && self.prototype(&ast::Expr::Member(m.clone())) && prototype(super::strip(&a.right)).is_none();
+                self.any |= self.prototype(&m.obj) || matches!(super::strip(&m.obj), ast::Expr::Ident(i) if self.held.contains(&*i.sym));
+            }
+            a.visit_children_with(self);
+        }
+    }
+    let mut a = Asks { any: false, given: HashSet::new(), held: HashSet::new(), made: HashSet::new() };
     files.iter().for_each(|f| f.visit_with(&mut a));
-    a.0
+    a.any
+}
+
+/// Leaves a statement that `any` finds, before others change what it looks at.
+pub(super) fn mark(files: &mut [Vec<ast::Stmt>]) {
+    if any(files) {
+        let span = swc_common::DUMMY_SP;
+        files[0].insert(0, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(text(OPEN, span)) }));
+    }
+}
+
+/// `Object.create(p.prototype)` for a parameter `p` in such a program: the
+/// prototype is one that the function has when this runs.
+pub(super) fn creates(files: &mut [Vec<ast::Stmt>]) {
+    struct Given(HashSet<String>);
+    impl Given {
+        fn with(&mut self, params: Vec<String>, visit: impl FnOnce(&mut Self)) {
+            let before = self.0.clone();
+            self.0.extend(params);
+            visit(self);
+            self.0 = before;
+        }
+    }
+    impl VisitMut for Given {
+        fn visit_mut_function(&mut self, f: &mut ast::Function) {
+            self.with(super::nested::heads(&f.params).into_iter().collect(), |v| f.visit_mut_children_with(v));
+        }
+        fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+            self.with(super::nested::heads(&a.params).into_iter().collect(), |v| a.visit_mut_children_with(v));
+        }
+        fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+            c.visit_mut_children_with(self);
+            if !super::is_member(&c.callee, "Object", "create") {
+                return;
+            }
+            let Some(a) = c.args.first_mut() else { return };
+            if let Some(p) = prototype(super::strip(&a.expr)).filter(|p| self.0.contains(*p)) {
+                let span = a.expr.span();
+                a.expr = Box::new(call("__givenPrototype", vec![super::records::ident(p, span)], span));
+            }
+        }
+    }
+    if any(files) {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Given(HashSet::new())));
+    }
 }

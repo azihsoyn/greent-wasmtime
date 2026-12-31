@@ -16,6 +16,12 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::class_values::KNOWN;
 
+/// Names that passes know. `(function (global) { ... })(this)` is common, next
+/// to `typeof global` for that of Node.
+fn language(name: &str) -> bool {
+    name == "global" || KNOWN.contains(&name)
+}
+
 /// The names that patterns bind, and those that functions and classes in the
 /// body have, which programs can ask for.
 struct Bound<'n> {
@@ -33,16 +39,17 @@ impl<'n> Bound<'n> {
 
 impl Visit for Bound<'_> {
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
-        self.names.extend(Some(i.id.sym.to_string()).filter(|n| KNOWN.contains(&&**n)));
+        self.names.extend(Some(i.id.sym.to_string()).filter(|n| language(n)));
     }
     fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
-        self.names.extend(Some(p.key.id.sym.to_string()).filter(|n| KNOWN.contains(&&**n)));
+        self.names.extend(Some(p.key.id.sym.to_string()).filter(|n| language(n)));
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         // `const { Buffer } = require("buffer")` is the one of the language.
         let mut asks = Requires(self.modules, false);
         d.init.visit_with(&mut asks);
-        if !asks.1 {
+        // Lodash has `var Symbol = root.Symbol` in functions.
+        if !asks.1 || matches!(&d.name, ast::Pat::Ident(i) if &*i.id.sym == "Symbol") {
             d.name.visit_with(self);
         }
     }
@@ -66,16 +73,16 @@ impl Visit for Requires<'_> {
 
 /// Every such name in a function, which are all its own or those of what is
 /// in it.
-struct Rename<'n>(&'n HashSet<String>);
+struct Rename<'n>(&'n HashSet<String>, &'static str);
 
-fn new_name(name: &str) -> String {
-    format!("{name}$own")
-}
+/// Classes of the library that only it uses where the program has classes with
+/// the same names, as packages for older engines have.
+const APART: [&str; 2] = ["AbortSignal", "AbortController"];
 
 impl VisitMut for Rename<'_> {
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
         if self.0.contains(&*i.sym) {
-            i.sym = new_name(&i.sym).into();
+            i.sym = format!("{}{}", i.sym, self.1).into();
         }
     }
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
@@ -118,7 +125,7 @@ impl VisitMut for Functions {
             b.stmts.visit_with(&mut bound);
         }
         if let Some(names) = own(bound) {
-            f.visit_mut_children_with(&mut Rename(&names));
+            f.visit_mut_children_with(&mut Rename(&names, "$own"));
         }
         f.visit_mut_children_with(self);
     }
@@ -129,7 +136,7 @@ impl VisitMut for Functions {
             b.stmts.visit_with(&mut bound);
         }
         if let Some(names) = own(bound) {
-            f.visit_mut_children_with(&mut Rename(&names));
+            f.visit_mut_children_with(&mut Rename(&names, "$own"));
         }
         f.visit_mut_children_with(self);
     }
@@ -149,4 +156,13 @@ pub(super) fn rewrite(m: &mut ast::Module) {
         }
     }
     m.visit_mut_with(&mut Functions(modules));
+}
+
+/// Gives the classes of `APART` other names, each with the one to show.
+pub(super) fn apart(m: &mut ast::Module) -> Vec<(String, String)> {
+    let apart: HashSet<String> = m.body.iter().filter_map(|i| i.as_stmt()?.as_decl()?.as_class()).map(|c| c.ident.sym.to_string()).filter(|n| APART.contains(&&**n)).collect();
+    if !apart.is_empty() {
+        m.visit_mut_with(&mut Rename(&apart, "%mine"));
+    }
+    apart.into_iter().map(|n| (format!("{n}%mine"), n)).collect()
 }

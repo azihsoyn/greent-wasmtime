@@ -1,0 +1,1 @@
+function f(l) { var k; m(l); return k; function m(l) { var ch = false; for (var i = 0, j = -1, len = l.length; i < len; i++) { var s = l[i]; g(s); } l.length = j + 1; k = l; function g(v) { l[++j] = v + 1; var e = j; if (e) ch = true; return ch; } } } console.log(f([1, 2]));

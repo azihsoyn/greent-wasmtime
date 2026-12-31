@@ -218,7 +218,45 @@ fn asks(e: &ast::Expr) -> bool {
     }
 }
 
+/// `P.prototype[Symbol.toStringTag] = "x"` for `Object.defineProperty(
+/// P.prototype, Symbol.toStringTag, { value: "x" })`.
+fn tag(s: &ast::Stmt) -> Option<ast::Stmt> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Call(c) = &*e.expr else { return None };
+    let [to, key, about] = &c.args[..] else { return None };
+    if !super::is_member(&c.callee, "Object", "defineProperty") {
+        return None;
+    }
+    prototype(&to.expr)?;
+    let ast::Expr::Member(k) = &*key.expr else { return None };
+    if !k.obj.is_ident_ref_to("Symbol") || !matches!(&k.prop, ast::MemberProp::Ident(p) if &*p.sym == "toStringTag") {
+        return None;
+    }
+    let ast::Expr::Object(o) = &*about.expr else { return None };
+    let mut value = None;
+    for p in &o.props {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let ast::Prop::KeyValue(kv) = &**p else { return None };
+        match &*super::objects::prop_name(&kv.key)? {
+            "value" if matches!(&*kv.value, ast::Expr::Lit(ast::Lit::Str(_))) => value = Some(kv.value.clone()),
+            "enumerable" | "configurable" | "writable" => {}
+            _ => return None,
+        }
+    }
+    let span = c.span;
+    let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: key.expr.clone() });
+    let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { span, obj: to.expr.clone(), prop }));
+    let expr = Box::new(ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: value? }));
+    Some(ast::Stmt::Expr(ast::ExprStmt { span, expr }))
+}
+
 impl VisitMut for Split {
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        s.visit_mut_children_with(self);
+        if let Some(t) = tag(s) {
+            *s = t;
+        }
+    }
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         f.visit_mut_children_with(self);
         let Some(body) = &mut f.function.body else { return };

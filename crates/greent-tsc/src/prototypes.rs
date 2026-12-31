@@ -449,6 +449,22 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 return Some((name(to)?.to_string(), Says::Extends(name(from)?.to_string())));
             }
             if super::is_member(&c.callee, "Object", "defineProperty") {
+                if let [to, k @ (ast::Expr::Member(_) | ast::Expr::Call(_)), ast::Expr::Object(o)] = args[..] {
+                    // `Object.defineProperty(P.prototype, Symbol.toStringTag, { get() { ... } })`
+                    let named = super::symbols::key_of(k)?;
+                    let mut members = defined("", o)?;
+                    // The compiler iterates with methods only.
+                    let getter = |m: &ast::ClassMember| matches!(m, ast::ClassMember::Method(m) if m.kind != ast::MethodKind::Method);
+                    if !named.starts_with("@@:") && members.iter().any(getter) {
+                        return None;
+                    }
+                    for m in &mut members {
+                        if let ast::ClassMember::Method(m) = m {
+                            m.key = ast::PropName::Ident(ast::IdentName::new(named.as_str().into(), k.span()));
+                        }
+                    }
+                    return Some((prototype(to)?.to_string(), Says::Members(members)));
+                }
                 let [to, ast::Expr::Lit(ast::Lit::Str(x)), ast::Expr::Object(o)] = args[..] else { return None };
                 // `Object.defineProperty(P.prototype, "constructor", { value: P })`
                 if let ("constructor", Some(p)) = (x.value.as_str()?, prototype(to)) {

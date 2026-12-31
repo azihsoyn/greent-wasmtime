@@ -634,6 +634,95 @@ impl VisitMut for Called {
 
 pub(super) fn called(m: &mut ast::Module) {
     m.visit_mut_with(&mut Called(None));
+    m.visit_mut_with(&mut ErrorsAsThis);
+    let functions = m.body.iter().filter_map(|i| i.as_stmt()).filter_map(declared_function).collect();
+    m.visit_mut_with(&mut Spaces(functions));
+}
+
+/// `var e = new Error(m); ... Object.setPrototypeOf(e, Object.getPrototypeOf(this)); ... return e;`
+/// in a constructor: an instance of its class with a message, which `this` is.
+struct ErrorsAsThis;
+
+impl ErrorsAsThis {
+    /// Whether `s` gives `e` the prototype of `this`, perhaps if it can.
+    fn sets(s: &ast::Stmt, e: &str) -> bool {
+        match s {
+            ast::Stmt::Expr(x) => matches!(open(&x.expr), ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "setPrototypeOf") && matches!(&c.args[..], [a, p]
+                if is_name(&a.expr, e) && matches!(open(&p.expr), ast::Expr::Call(g) if super::is_member(&g.callee, "Object", "getPrototypeOf") && matches!(&g.args[..], [t] if t.expr.is_this())))),
+            ast::Stmt::If(i) => i.alt.is_none() && matches!(open(&i.test), ast::Expr::Member(m) if is_name(&m.obj, "Object")) && Self::sets(&i.cons, e),
+            ast::Stmt::Block(b) => matches!(&b.stmts[..], [s] if Self::sets(s, e)),
+            _ => false,
+        }
+    }
+}
+
+impl VisitMut for ErrorsAsThis {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        let Some(b) = &mut f.body else { return };
+        let Some(ast::Stmt::Return(ast::ReturnStmt { arg: Some(back), .. })) = b.stmts.last() else { return };
+        let ast::Expr::Ident(e) = open(back) else { return };
+        let e = e.clone();
+        let Some(set) = b.stmts.iter().position(|s| Self::sets(s, &e.sym)) else { return };
+        for at in 0..set {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = &mut b.stmts[at] else { continue };
+            let Some(d) = v.decls.iter_mut().find(|d| matches!(&d.name, ast::Pat::Ident(i) if i.id.sym == e.sym)) else { continue };
+            let Some(ast::Expr::New(n)) = d.init.as_deref().map(open) else { return };
+            let args = n.args.clone().unwrap_or_default();
+            if !matches!(open(&n.callee), ast::Expr::Ident(c) if c.sym.ends_with("Error")) || args.len() > 1 || args.iter().any(|a| a.spread.is_some()) {
+                return;
+            }
+            let span = n.span;
+            d.init = Some(Box::new(ast::Expr::This(ast::ThisExpr { span })));
+            b.stmts.remove(set);
+            if let Some(m) = args.into_iter().next() {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new("message".into(), span));
+                let left = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(e)), prop }.into();
+                let store = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: m.expr });
+                b.stmts.insert(at + 1, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(store) }));
+            }
+            return;
+        }
+    }
+}
+
+fn declared_function(s: &ast::Stmt) -> Option<String> {
+    match s {
+        ast::Stmt::Decl(ast::Decl::Fn(f)) => Some(f.ident.sym.to_string()),
+        _ => None,
+    }
+}
+
+/// `(function (F) { ... })(F || (F = {}))` for functions `F`, which are never
+/// false: a namespace that adds to a function.
+struct Spaces(HashSet<String>);
+
+impl VisitMut for Spaces {
+    fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+        let before = self.0.clone();
+        let mut own = super::nested::Vars::default();
+        b.stmts.visit_with(&mut own);
+        for n in own.0 .0.into_iter().chain(super::nested::direct(b.stmts.iter())) {
+            self.0.remove(&n);
+        }
+        self.0.extend(b.stmts.iter().filter_map(declared_function));
+        b.visit_mut_children_with(self);
+        self.0 = before;
+    }
+    fn visit_mut_expr_stmt(&mut self, s: &mut ast::ExprStmt) {
+        s.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = &mut *s.expr else { return };
+        let (ast::Callee::Expr(f), [given]) = (&c.callee, &mut c.args[..]) else { return };
+        if !matches!(open(f), ast::Expr::Fn(_) | ast::Expr::Arrow(_)) {
+            return;
+        }
+        let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::LogicalOr, left, right, .. }) = open(&given.expr) else { return };
+        let ast::Expr::Ident(name) = open(left) else { return };
+        let begins = matches!(open(right), ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if i.id.sym == name.sym) && matches!(open(&a.right), ast::Expr::Object(o) if o.props.is_empty()));
+        if begins && self.0.contains(&*name.sym) {
+            given.expr = Box::new(ast::Expr::Ident(name.clone()));
+        }
+    }
 }
 
 /// `Error.captureStackTrace(...)` and `Object.setPrototypeOf(this, A.prototype)`,

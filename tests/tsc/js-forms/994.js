@@ -1,0 +1,1 @@
+function f(a, b = this, c = 3) { return [a, b === undefined || b === globalThis, c]; } console.log(f(1), f(1, 2, 4), f.length); const o = { m(a = arguments.length) { return a; } }; console.log(o.m(), o.m(undefined, 1)); class C { m(a, { n = arguments.length } = {}) { return n + a; } } console.log(new C().m(1), new C().m(1, { n: 5 }));

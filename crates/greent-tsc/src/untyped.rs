@@ -337,11 +337,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::open_functions::mark(files);
+    super::arguments::rewrite(files);
     super::apply_lists::rewrite(files);
     super::error_options::rewrite(files);
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts::default()));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
     super::js_statics::with_this(files);
@@ -355,6 +357,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::lists::rewrite(files);
     super::grown::left(files);
     prototypes(files);
+    super::open_functions::creates(files);
     let reflects = super::reflect::rewrite(files, super::set_protos::any(files) || super::open_functions::any(files));
     super::set_protos::instances(files);
     super::late_accessors::rewrite(files);
@@ -1002,6 +1005,7 @@ impl Types {
     fn vars(&self, params: &[ast::Pat], stmts: &mut Vec<ast::Stmt>) {
         let mut vars = Vars::default();
         stmts.visit_with(&mut vars);
+        vars.finish();
         let mut given = Names::default();
         params.iter().for_each(|p| p.visit_with(&mut given));
         let given: HashSet<String> = given.0.iter().map(|i| i.sym.to_string()).collect();
