@@ -421,4 +421,6 @@ apply . wasmtime-next-value.patch
 apply . wasmtime-generational-gc.patch
 # While more than half of the young objects survive, the young part is not used.
 apply . wasmtime-generational-gc-survival.patch
+# It is tried again without a collection of the whole heap in between.
+apply . wasmtime-generational-gc-retry.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
