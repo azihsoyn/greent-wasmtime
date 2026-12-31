@@ -3,12 +3,10 @@ import json, math, os, random, statistics as st, subprocess, tempfile
 E, SG = os.environ, os.environ["SIGHTGLASS"] + "/benchmarks/"
 SHARD, ROUNDS = int(E.get("SHARD", "1")), int(E.get("ROUNDS", "7"))
 JS = os.path.dirname(os.path.abspath(__file__)) + "/run.mjs"
+# As the greent CLI runs a module without threads: dense memories, and the instruction order for the CPU it runs on.
 MODEL = subprocess.run("lscpu | grep 'Model name'", shell=True, capture_output=True, text=True).stdout
-# greent picks the order of instructions for the CPU it runs on; the runner here is told.
-CPU = {"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {}
-# The same code at other places, different on each runner, to tell what is only due to where the code is.
-MOVED = {f"greent moved {s}": (E.get("SGBIN"), {**CPU, "GREENT_CRANELIFT_SHIFT": str(s * 8), "GREENT_CRANELIFT_JITTER": str(SHARD * 1000 + s)}) for s in (1, 2, 3)}
-NATIVE = {"greent": (E.get("SGBIN"), CPU), "greent again": (E.get("SGBIN"), CPU), **MOVED, "greent llvm": (E.get("SGBIN"), {"SG_LLVM": "1"}), "wasmtime 51": (E.get("SG51"), {})}
+ON = {"SG_DENSE": "1", **({"SG_CPU": "neoverse_n2"} if "N2" in MODEL else {"SG_CPU": "neoverse_v3"} if "V3" in MODEL else {})}
+NATIVE = {"greent": (E.get("SGBIN"), ON), "greent again": (E.get("SGBIN"), ON), "greent llvm": (E.get("SGBIN"), {**ON, "SG_LLVM": "1"}), "wasmtime 51": (E.get("SG51"), {})}
 SCRIPT = {"v8": [E.get("NODE"), JS], "v8 turbofan": [E.get("NODE"), "--no-liftoff", "--no-wasm-lazy-compilation", JS], "jsc": [E.get("BUN"), JS]}
 NATIVE = {k: v for k, v in NATIVE.items() if v[0]}
 WASMER = E.get("WASMER")
