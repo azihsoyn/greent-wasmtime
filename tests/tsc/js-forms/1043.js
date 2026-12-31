@@ -1,0 +1,1 @@
+try { [].reduce((a) => a); } catch (e) { console.log(e.message); } try { JSON.parse("{a"); } catch (e) { console.log(e.name, e.message); } try { "x".repeat(-1); } catch (e) { console.log(e.message); }

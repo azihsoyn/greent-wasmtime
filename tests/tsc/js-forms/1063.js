@@ -1,0 +1,1 @@
+function f(x) { return new Map(x); } try { f(["ab"]); } catch (e) { console.log(e.message); } try { f(5); } catch (e) { console.log(e.message); } console.log(f([{ 0: "k", 1: "v" }]).get("k"), f([[1, 2]]), f(null), f(new Map([["a", 1]])), f([["a"]]).get("a"));

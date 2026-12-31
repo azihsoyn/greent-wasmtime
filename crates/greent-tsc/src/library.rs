@@ -858,7 +858,8 @@ impl<'a> Compiler<'a> {
             _ => return self.err(c.span, "`Array.from` takes 1 or 2 arguments"),
         };
         // `Array.from({ length: n }, f)`.
-        if let (ast::Expr::Object(o), Some(f)) = (strip(from), f) {
+        let only_length = |o: &ast::ObjectLit| matches!(&o.props[..], [ast::PropOrSpread::Prop(p)] if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("length")) || matches!(&**p, ast::Prop::Shorthand(i) if &*i.sym == "length"));
+        if let (ast::Expr::Object(o), Some(f)) = (strip(from), f.filter(|_| !self.in_javascript || matches!(strip(from), ast::Expr::Object(o) if only_length(o)))) {
             let [ast::PropOrSpread::Prop(p)] = o.props.as_slice() else {
                 return self.err(o.span, "only `{ length: n }` is supported here yet");
             };
@@ -875,7 +876,10 @@ impl<'a> Compiler<'a> {
             };
             return self.call(func, &call).map(Some);
         }
-        let all = ast::ExprOrSpread { spread: Some(c.span), expr: Box::new(from.clone()) };
+        let like = if self.in_javascript { self.type_aside(func, from)? } else { Ty::Void };
+        let like = self.is_unknown(like) || like == Ty::Any || matches!(like, Ty::Null | Ty::Undef | Ty::Num | Ty::Int | Ty::Bool) || self.record_value(like).is_some() || matches!(like, Ty::Obj(_)) && self.iterated(like).is_none() && self.typed_item(like).is_none() && self.list_of(like).is_none();
+        let from = if like { super::this::call("__fromLike", vec![from.clone()], c.span) } else { from.clone() };
+        let all = ast::ExprOrSpread { spread: Some(c.span), expr: Box::new(from) };
         let ty = self.expr(func, &array_lit(&[all], c.span))?;
         match f {
             None => Ok(Some(ty)),

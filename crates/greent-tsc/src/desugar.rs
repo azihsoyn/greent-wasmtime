@@ -191,7 +191,7 @@ pub(super) fn reflect(e: &mut ast::Expr) {
     let at = |x: &ast::Expr, k: &ast::Expr| ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(k.clone()) }) };
     let of = |x: &ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: p.span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), p.span)) });
     *e = match (&*p.sym, &args[..]) {
-        ("ownKeys", [x]) => call(ident("__ownNames", span), vec![x.clone()], span),
+        ("ownKeys", [x]) => call(ident("__ownKeys", span), vec![x.clone()], span),
         ("has", [x, k]) => ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(k.clone()), right: Box::new(x.clone()) }),
         ("get", [x, k]) => ast::Expr::Member(at(x, k)),
         ("isExtensible", [x]) => call(of(&ident("Object", span), "isExtensible"), vec![x.clone()], span),

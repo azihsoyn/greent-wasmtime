@@ -1,0 +1,1 @@
+for (const x of [1, 2]) { try { x = 3; } catch (e) { console.log(e.message, x); } } const [p, { q }] = [1, { q: 2 }]; try { q = 1; } catch (e) { console.log(e.message); } try { p++; } catch (e) { console.log(e.message); } console.log(p, q);

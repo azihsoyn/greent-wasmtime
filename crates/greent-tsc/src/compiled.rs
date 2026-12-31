@@ -1000,6 +1000,57 @@ fn parents_of_modules(m: &mut ast::Module) {
     m.visit_mut_with(&mut Named(names));
 }
 
+/// `B.super_` as `A` after `util.inherits(B, A)`, so that
+/// `B.super_.call(this, x)` is a call of the constructor of the parent.
+fn parents_by_name(m: &mut ast::Module) {
+    #[derive(Default)]
+    struct Find {
+        times: HashMap<String, usize>,
+        parents: HashMap<String, Vec<String>>,
+    }
+    impl Visit for Find {
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            *self.times.entry(i.id.sym.to_string()).or_default() += 1;
+        }
+        fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+            *self.times.entry(f.ident.sym.to_string()).or_default() += 1;
+            f.function.visit_with(self);
+        }
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            *self.times.entry(c.ident.sym.to_string()).or_default() += 1;
+            c.class.visit_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if super::is_member(&c.callee, "%util", "inherits") || super::is_member(&c.callee, "util", "inherits") {
+                if let [ast::ExprOrSpread { expr: b, .. }, ast::ExprOrSpread { expr: a, .. }] = &c.args[..] {
+                    if let (ast::Expr::Ident(b), ast::Expr::Ident(a)) = (&**b, &**a) {
+                        self.parents.entry(b.sym.to_string()).or_default().push(a.sym.to_string());
+                    }
+                }
+            }
+            c.visit_children_with(self);
+        }
+    }
+    let mut find = Find::default();
+    m.visit_with(&mut find);
+    let once = |n: &String| find.times.get(n).copied().unwrap_or(1) == 1;
+    let parents: HashMap<String, String> = find.parents.iter().filter(|(b, a)| a.len() == 1 && once(b) && once(&a[0])).map(|(b, a)| (b.clone(), a[0].clone())).collect();
+    struct Named(HashMap<String, String>);
+    impl VisitMut for Named {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = &*e else { return };
+            let ast::Expr::Ident(b) = open(obj) else { return };
+            if let (true, Some(a)) = (&*p.sym == "super_", self.0.get(&*b.sym)) {
+                *e = ast::Expr::Ident(ident(a, *span));
+            }
+        }
+    }
+    if !parents.is_empty() {
+        m.visit_mut_with(&mut Named(parents));
+    }
+}
+
 /// Calls of `inherits(B, A)`, from the package `inherits` or from `util`, as
 /// `%util.inherits(B, A)`, which `prototypes.rs` knows, whatever the file calls
 /// `util`.
@@ -1099,6 +1150,9 @@ fn inherits(m: &mut ast::Module) {
         }
     }
     m.visit_mut_with(&mut calls);
+    if parents.0 {
+        parents_by_name(m);
+    }
     // The package itself is not needed then.
     let mut names = HashMap::<String, usize>::new();
     struct Count<'n>(&'n mut HashMap<String, usize>);

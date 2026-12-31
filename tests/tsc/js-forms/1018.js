@@ -1,0 +1,1 @@
+console.log([].concat([1], 2, [[3]]), Array.prototype.concat.apply([], [[1, 2], [3]]), [3, 1, 2].toSorted(), [1, 2, 3].with(1, 9), [1, 2, 3, 4].toSpliced(1, 2, "x"), [1, 2, 3].at(-1), [1, 2, 3].findLast((x) => x < 3), [1, 2, 3].findLastIndex((x) => x > 5));

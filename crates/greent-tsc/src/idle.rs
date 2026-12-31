@@ -107,7 +107,7 @@ impl Easier<'_> {
     fn set(&self, c: &ast::CallExpr) -> Option<ast::Expr> {
         let ([x, p], true) = (&c.args[..], super::is_member(&c.callee, "Object", "setPrototypeOf")) else { return None };
         let class = prototype(&p.expr).filter(|c| self.own.contains(&*c.sym) && !self.functions.contains(&*c.sym))?;
-        if x.spread.is_some() || p.spread.is_some() || !super::untyped::plain(&x.expr) || matches!(&*x.expr, ast::Expr::This(_)) {
+        if x.spread.is_some() || p.spread.is_some() || prototype(&x.expr).is_some() || !super::untyped::plain(&x.expr) || matches!(&*x.expr, ast::Expr::This(_)) {
             return None;
         }
         let test = Box::new(ast::Expr::Bin(ast::BinExpr { span: c.span, op: ast::BinaryOp::InstanceOf, left: x.expr.clone(), right: Box::new(ast::Expr::Ident(class.clone())) }));
@@ -205,15 +205,38 @@ fn dotted(m: &ast::MemberExpr) -> Option<ast::Expr> {
     Some(ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), c.span)), ..m.clone() }))
 }
 
-/// `{ ...o, __proto__: C.prototype }`
+/// Where `{ a: 1, __proto__: p }` has its prototype.
+fn proto(o: &ast::ObjectLit) -> Option<(usize, &ast::KeyValueProp)> {
+    o.props.iter().enumerate().find_map(|(i, p)| match p {
+        ast::PropOrSpread::Prop(p) => p.as_key_value().filter(|kv| super::objects::prop_name(&kv.key).as_deref() == Some("__proto__")).map(|kv| (i, kv)),
+        _ => None,
+    })
+}
+
+/// Whether the text of an object starts with that, as `bare` leaves it.
+pub(super) fn begins_with_proto(text: &str) -> bool {
+    text.trim_start_matches(['"', '\'']).starts_with("__proto__")
+}
+
+/// `{ a: 1, __proto__: null }` as `{ a: 1 }`, whose place is then that of the
+/// name: this says that it has no prototype.
+pub(super) fn bare(o: &mut ast::ObjectLit) -> bool {
+    let Some((i, kv)) = proto(o).filter(|(_, kv)| matches!(strip(&kv.value), ast::Expr::Lit(ast::Lit::Null(_)))) else { return false };
+    o.span.lo = kv.key.span().lo;
+    o.props.remove(i);
+    true
+}
+
+/// `{ ...o, __proto__: C.prototype }`, and `{ a: 1, __proto__: p }` as
+/// `Object.setPrototypeOf({ a: 1 }, p)`.
 fn with_prototype(o: &ast::ObjectLit) -> Option<ast::Expr> {
-    let (last, others) = o.props.split_last()?;
-    let ast::PropOrSpread::Prop(p) = last else { return None };
-    let ast::Prop::KeyValue(kv) = &**p else { return None };
-    if super::objects::prop_name(&kv.key).as_deref() != Some("__proto__") {
+    let (at, kv) = proto(o)?;
+    if matches!(strip(&kv.value), ast::Expr::Lit(ast::Lit::Null(_))) {
         return None;
     }
-    prototype(&kv.value)?;
+    let mut others = o.props.clone();
+    others.remove(at);
+    let accessors = others.iter().any(|p| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::Getter(_) | ast::Prop::Setter(_))));
     let span = o.span;
     let on_object = |name: &str, args: Vec<ast::Expr>| {
         let object = ast::Expr::Ident(ast::Ident::new_no_ctxt("Object".into(), span));
@@ -221,8 +244,13 @@ fn with_prototype(o: &ast::ObjectLit) -> Option<ast::Expr> {
         let args = args.into_iter().map(|e| ast::ExprOrSpread { spread: None, expr: Box::new(e) }).collect();
         ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args, ..Default::default() })
     };
+    if prototype(&kv.value).is_none() || accessors {
+        let rest = ast::Expr::Object(ast::ObjectLit { span, props: others });
+        // What is no object is not a prototype.
+        return Some(if matches!(strip(&kv.value), ast::Expr::Lit(_)) { rest } else { on_object("setPrototypeOf", vec![rest, (*kv.value).clone()]) });
+    }
     let made = on_object("create", vec![(*kv.value).clone()]);
-    let rest = match others {
+    let rest = match &others[..] {
         [ast::PropOrSpread::Spread(s)] => (*s.expr).clone(),
         _ => ast::Expr::Object(ast::ObjectLit { span, props: others.to_vec() }),
     };

@@ -1320,7 +1320,8 @@ impl Infer {
         if of.bits & (ARR | ANY) != 0 {
             let from = match name {
                 "push" | "unshift" | "fill" => 0,
-                "splice" => 2,
+                "splice" | "toSpliced" => 2,
+                "with" => 1,
                 _ => args.0.len(),
             };
             if args.1 {
@@ -1490,6 +1491,19 @@ impl Infer {
                     }
                 }
                 return self.call_set(&just(ANY), args);
+            }
+            ast::Expr::Ident(i) if &*i.sym == "__onLike" => {
+                let of = self.eval(&c[1].expr);
+                if of.only_arrays() {
+                    let ast::Expr::Lit(ast::Lit::Str(method)) = &*c[0].expr else { return just(ANY) };
+                    let on = on_like(&method.value.to_string_lossy(), &ast::CallExpr { args: c.to_vec(), ..Default::default() });
+                    return self.call(&on.callee, &on.args);
+                }
+                let args = self.arguments(c);
+                args.0.iter().for_each(|a| self.escape(a));
+                self.keyed(&of);
+                self.write_all();
+                return just(ANY);
             }
             ast::Expr::Ident(i) if self.lookup(&i.sym).is_none() => {
                 let args = self.arguments(c);
@@ -2256,6 +2270,13 @@ impl Infer {
             }),
         }
     }
+}
+
+/// `__onLike("push", x, a)` as `x.push(a)`.
+pub(super) fn on_like(method: &str, c: &ast::CallExpr) -> ast::CallExpr {
+    let prop = ast::MemberProp::Ident(ast::IdentName::new(method.into(), c.span));
+    let callee = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: c.args[1].expr.clone(), prop });
+    ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args: c.args[2..].to_vec(), ..Default::default() }
 }
 
 fn bare(e: &ast::Expr) -> &ast::Expr {

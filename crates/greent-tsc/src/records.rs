@@ -1361,7 +1361,7 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let this = |span| ident(&of, span);
-        if o.props.is_empty() && self.bare_literals.contains(&o.span.lo.0) {
+        if self.bare_literals.contains(&o.span.lo.0) {
             if let Some((at, _)) = self.field(c, "__bare") {
                 self.expr(func, &this(o.span))?;
                 func.emit(&format!("i32.const 1\nstruct.set ${} {at}", self.cname(c)));

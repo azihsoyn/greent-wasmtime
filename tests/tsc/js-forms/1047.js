@@ -1,0 +1,1 @@
+var v = 1; function h() { v = 2; const v2 = 1; return () => { v2 = 3; }; } try { h()(); } catch (e) { console.log(v, e.message); } switch (1) { case 1: const z = 1; try { z = 2; } catch (e) { console.log(e.message); } }

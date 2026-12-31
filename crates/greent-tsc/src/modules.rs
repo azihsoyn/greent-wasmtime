@@ -304,7 +304,7 @@ struct Bare<'c>(&'c SourceMap, HashSet<u32>);
 impl Visit for Bare<'_> {
     fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
         use swc_common::SourceMapper;
-        if o.props.is_empty() && self.0.span_to_snippet(original(o.span)).is_ok_and(|s| s.starts_with("Object.create(")) {
+        if self.0.span_to_snippet(original(o.span)).is_ok_and(|s| s.starts_with("Object.create(") || super::idle::begins_with_proto(&s)) {
             self.1.insert(o.span.lo.0);
         }
         o.visit_children_with(self);
@@ -766,6 +766,8 @@ impl Joiner<'_> {
         }
         if javascript {
             // First, as it goes by the places of the names.
+            let strict = name.ends_with(".mjs") || super::fixed_stores::strict(&module);
+            super::constants::rewrite(&mut module, strict);
             begin(&mut module);
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
@@ -789,6 +791,8 @@ impl Joiner<'_> {
                     let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
                     self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
                     let mut module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().ok()?;
+                    let strict = name.ends_with(".mjs") || super::fixed_stores::strict(&module);
+                    super::constants::rewrite(&mut module, strict);
                     begin(&mut module);
                     Some((module, fm.start_pos, fm.end_pos))
                 };
@@ -2410,7 +2414,7 @@ impl Joiner<'_> {
         if wanted.contains("__template") {
             library_text = library_text.replace("//%J ", "");
         }
-        if wanted.contains("__symbolsOf") {
+        if ["__symbolsOf", "__ownKeys"].iter().any(|f| wanted.contains(*f)) {
             library_text = library_text.replace("//%e ", "");
         }
         // Threads of `go` have the same symbols.
@@ -2431,7 +2435,7 @@ impl Joiner<'_> {
         }
         let mut bare = Bare(self.cm, HashSet::new());
         body.iter().for_each(|i| i.visit_with(&mut bare));
-        if !bare.1.is_empty() || props.0.contains("groupBy") || library_text.contains("class __Proxy ") {
+        if !bare.1.is_empty() || ["groupBy", "setPrototypeOf"].iter().any(|n| props.0.contains(*n)) || library_text.contains("class __Proxy ") {
             library_text = library_text.replace("//%b ", "");
         }
         if wanted.contains("URL") || wanted.contains("URLSearchParams") {

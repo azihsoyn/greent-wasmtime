@@ -18,6 +18,19 @@ fn computed(p: &ast::MemberProp) -> bool {
     matches!(p, ast::MemberProp::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(ast::Lit::Num(_))))
 }
 
+/// Whether `f` is `Array.prototype.push.call` or `[].push.call`.
+fn borrowed(f: &ast::Expr) -> bool {
+    let is = |p: &ast::MemberProp, names: &[&str]| matches!(p, ast::MemberProp::Ident(p) if names.contains(&&*p.sym));
+    let ast::Expr::Member(call) = f else { return false };
+    let ast::Expr::Member(push) = super::strip(&call.obj) else { return false };
+    let array = match super::strip(&push.obj) {
+        ast::Expr::Array(a) => a.elems.is_empty(),
+        ast::Expr::Member(p) => p.obj.is_ident_ref_to("Array") && is(&p.prop, &["prototype"]),
+        _ => false,
+    };
+    array && is(&call.prop, &["call", "apply"]) && is(&push.prop, &["push", "pop", "shift", "unshift"])
+}
+
 /// What `e` stores such names in: the `x` of `x[k] = v` or
 /// `Object.assign(x, y)`.
 fn target(e: &ast::Expr) -> Option<&ast::Expr> {
@@ -34,6 +47,9 @@ fn target(e: &ast::Expr) -> Option<&ast::Expr> {
             [a, k, _] if a.spread.is_none() && k.spread.is_none() && !(k.expr.is_lit() && a.expr.is_this()) => Some(super::strip(&a.expr)),
             _ => None,
         },
+        // `Array.prototype.push.call(x, v)`
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if f.is_ident_ref_to("__onLike") => args.get(1).map(|a| super::strip(&a.expr)),
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if borrowed(f) => args.first().map(|a| super::strip(&a.expr)),
         ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperties") => c.args.first().map(|a| super::strip(&a.expr)),
         _ => None,
     }

@@ -2126,7 +2126,18 @@ impl<'a> Compiler<'a> {
         let spread;
         let mut n = n;
         if let ("Map" | "Set" | "WeakMap" | "WeakSet", Some([a])) = (&*c.sym, n.args.as_deref()) {
-            if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
+            // `new Map([1])`, which throws
+            let odd = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Array(l) if l.elems.iter().flatten().any(|e| e.spread.is_none() && matches!(super::strip(&e.expr), ast::Expr::Lit(_))));
+            let mut odd = self.in_javascript && c.sym.ends_with("Map") && a.spread.is_none() && odd(&a.expr);
+            if !odd && self.in_javascript && c.sym.ends_with("Map") && a.spread.is_none() && !matches!(super::strip(&a.expr), ast::Expr::Array(_)) {
+                let ty = self.type_aside(func, &a.expr)?;
+                odd = self.is_unknown(ty) || matches!(ty, Ty::Arr(k) if self.is_unknown(self.elem(k)));
+            }
+            if odd {
+                let entries = super::this::call("__entriesFor", vec![(*a.expr).clone()], a.span());
+                spread = ast::NewExpr { args: Some(vec![super::records::arg(entries)]), ..n.clone() };
+                n = &spread;
+            } else if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
                 let mut from = a.expr.clone();
                 let mut all_of = self.or_none(func, &a.expr)?.is_some();
                 if !all_of {
@@ -3349,12 +3360,14 @@ local.set $x
                 }
                 found
             };
-            if let Some(of) = of.filter(|of| self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}"))) {
+            // What the function gives can be of any type there.
+            let flat = of == Some("iter") && name == "flatMap" && self.loose_arrays(func);
+            if let Some(of) = of.filter(|of| !flat && (self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}")))) {
                 let p = if of == "iter" && name == "reduce" && c.args.len() == 1 { &one } else { p };
                 return self.library_method(func, c, p, of, obj);
             }
             // `promise.off()`, for what the program gave one.
-            if self.loose_arrays(func) && self.is_opaque(cid) {
+            if flat || self.loose_arrays(func) && self.is_opaque(cid) {
                 func.code.truncate(start);
                 let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
                 let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));

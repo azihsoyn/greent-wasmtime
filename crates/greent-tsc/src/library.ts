@@ -511,6 +511,7 @@ function __iter_reduce1<T>(it: __Iterator<T>, f: (a: T, x: T, i: number) => T): 
   return a;
 }
 function __iter_map<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U): __Iterator<U> { return new __Mapped<T, U>(it, f); }
+function __iter_flatMap<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U[]): __Iterator<U> { return new __Flattened<T, U>(it, f); }
 function __iter_filter<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): __Iterator<T> { return new __Filtered<T, B>(it, f); }
 function __iter_take<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, 0, n); }
 function __iter_drop<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, n, Infinity); }
@@ -523,6 +524,25 @@ class __Mapped<T, U> extends __Iterator<U> {
   constructor(from: __Iterator<T>, f: (x: T, i: number) => U) { super(); this.from = from; this.f = f; }
   __more(): boolean { return this.from.__more(); }
   __value(): U { const f = this.f; return f(this.from.__value(), this.at++); }
+  __close(): void { this.from.__close(); }
+}
+class __Flattened<T, U> extends __Iterator<U> {
+  from: __Iterator<T>;
+  f: (x: T, i: number) => U[];
+  at: number = 0;
+  part: U[] = [];
+  next_: number = 0;
+  constructor(from: __Iterator<T>, f: (x: T, i: number) => U[]) { super(); this.from = from; this.f = f; }
+  __more(): boolean {
+    const f = this.f;
+    while (this.next_ >= this.part.length) {
+      if (!this.from.__more()) return false;
+      this.part = f(this.from.__value(), this.at++);
+      this.next_ = 0;
+    }
+    return true;
+  }
+  __value(): U { return this.part[this.next_++]; }
   __close(): void { this.from.__close(); }
 }
 class __Filtered<T, B> extends __Iterator<T> {
@@ -3534,6 +3554,13 @@ interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
 // --- The own properties of an object, for typed code.
+// `Reflect.ownKeys(x)`: symbols come last.
+function __ownKeys(x: any): any {
+  const out: any[] = [];
+  for (const k of __ownNames(x)) if (k.charCodeAt(0) !== 64 || k !== "@iterator" && k !== "@asyncIterator" && !k.startsWith("@@:")) out.push(k);
+  //%3 for (const s of __symbolsOf(x)) out.push(s);
+  return out;
+}
 function __ownNames(x: any): string[] { return __Object_getOwnPropertyNames(x); }
 function __Object_getOwnPropertyNames(x: unknown): string[] {
   //%p if (x instanceof __Proxy && x.__made) return __Object_getOwnPropertyNames(x.__t);
@@ -4229,6 +4256,7 @@ function __noOtherClass(name: string): any { throw new Error("a class cannot be 
 // `Object.setPrototypeOf(x, p)`. A class has the static members of what it
 // extends already.
 function __setProto(x: unknown, p: unknown): any {
+  //%b if (__isRecord(x)) (x as Record<string, unknown>).__bare = p === null;
   //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
   //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
@@ -4440,6 +4468,19 @@ function __itemsFor(x: unknown): unknown[] | null {
   if (typeof x === "number" || typeof x === "boolean") throw new TypeError(typeof x + " " + __text(x) + " is not iterable (cannot read property Symbol(Symbol.iterator))");
   return plain !== null ? plain : __itemsOf(x);
 }
+// And those of a `Map`.
+function __entriesFor(x: unknown): [unknown, unknown][] | null {
+  const items = __itemsFor(x);
+  if (items === null) return null;
+  const out: [unknown, unknown][] = [];
+  for (let i = 0; i < items.length; i++) out.push(__entryOf(items[i]));
+  return out;
+}
+function __entryOf(e: unknown): [unknown, unknown] {
+  if (__kind(e) < 5) throw new TypeError("Iterator value " + __text(e) + " is not an entry object");
+  if (__kind(e) === 6) { const n = __size(e); return [n > 0 ? __valueAt(e, 0) : undefined, n > 1 ? __valueAt(e, 1) : undefined]; }
+  return [__property(e, "0"), __property(e, "1")];
+}
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
   //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
@@ -4544,6 +4585,51 @@ function __iteratorIn(x: unknown): __Each | null { return __kind(x) === 7 && x i
 function __listOf(x: unknown, name: string): unknown[] {
   if (__kind(x) !== 6) throw new TypeError(__siteOf(name) + " is not a function");
   return x as unknown[];
+}
+// How often `repeat` repeats.
+function __timesOf(n: number): number {
+  if (n <= -1 || n === Infinity) throw new RangeError("Invalid count value: " + n);
+  return n;
+}
+// `Array.prototype.push.call(x, ...a)` and the like. `x` can be any object.
+function __changeLike(x: unknown, name: string, a: unknown[]): any {
+  const o: any = x;
+  if (__kind(x) === 6 || __kind(x) === 7 && __kind(__ownItems(x)) === 6) return name === "push" ? o.push(...a) : name === "pop" ? o.pop() : name === "shift" ? o.shift() : o.unshift(...a);
+  if (__kind(x) < 2) throw new TypeError("Array.prototype." + name + " called on null or undefined");
+  let n = Math.trunc(__valueToNumber(__property(x, "length")));
+  if (!(n > 0)) n = 0;
+  if (name === "push") {
+    for (let i = 0; i < a.length; i++) __any___put(x, ["" + (n + i), a[i]]);
+    __any___put(x, ["length", n + a.length]);
+    return n + a.length;
+  }
+  if (name === "unshift") {
+    const by = a.length;
+    if (by > 0) for (let i = n - 1; i >= 0; i--) __moveIn(x, i, i + by);
+    for (let i = 0; i < by; i++) __any___put(x, ["" + i, a[i]]);
+    __any___put(x, ["length", n + by]);
+    return n + by;
+  }
+  let out: unknown = undefined;
+  if (n > 0) {
+    out = __property(x, name === "pop" ? "" + (n - 1) : "0");
+    if (name === "shift") for (let i = 1; i < n; i++) __moveIn(x, i, i - 1);
+    __any___remove(x, ["" + (n - 1)]);
+    n--;
+  }
+  __any___put(x, ["length", n]);
+  return out;
+}
+function __moveIn(x: unknown, from: number, to: number): void {
+  if (__hasKey(x, "" + from)) __any___put(x, ["" + to, __property(x, "" + from)]);
+  else __any___remove(x, ["" + to]);
+}
+// `Array.from(x)` of an object that cannot be iterated: what it has at the
+// indices below its length.
+function __fromLike(x: unknown): any {
+  if (__kind(x) < 2 || __kind(x) === 7 && __kind(__ownItems(x)) !== 6 && __collection(x) === "" && typeof (x as any)[Symbol.iterator] !== "function") return __arrayLikeOf(x);
+  if (__kind(x) !== 7 && __kind(x) !== 6 && typeof x !== "string") return [];
+  return x;
 }
 // What the methods of arrays see in `x`: `Array.prototype.map.call(x, f)`.
 function __arrayLikeOf(x: unknown): any {
@@ -8042,7 +8128,7 @@ function __symbolText(key: string): string {
 function __symbolsOf(x: unknown): any {
   const out: any[] = [];
   if (__kind(x) === 7) {
-    for (const [k] of __symbolSlots(x)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
+    for (const [k] of __symbolSlots(x)) out.push(!k.startsWith("@@:") ? __symbolAt(k, "Symbol." + k.slice(1)) : k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   }
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined) for (const [k] of __symbolSlots(named)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
@@ -8054,6 +8140,7 @@ function __present(x: unknown): boolean {
   return true;
 }
 // `x; let x = 1;`
+function __constant(): any { throw new TypeError("Assignment to constant variable."); }
 function __early(name: string): any { throw new ReferenceError("Cannot access '" + name + "' before initialization"); }
 // Whether `Object.prototype` has this property.
 function __ofObject(name: unknown): boolean {

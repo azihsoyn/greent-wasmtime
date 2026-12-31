@@ -48,6 +48,7 @@ mod browser;
 mod by_name;
 mod around_types;
 mod call_forms;
+mod constants;
 mod constructor_types;
 mod captures;
 mod reflect;

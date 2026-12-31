@@ -1,0 +1,1 @@
+const al = { length: 2, 0: "a", 1: "b" }; console.log(Array.from(al, (x) => x + 1)); function f(o) { return Array.from(o); } console.log(f(al), f([1]), f("ab"), f(new Set([4])), f({ length: 2 }), f({}));

@@ -1,0 +1,1 @@
+const w = new WeakMap(), k = {}; w.set(k, 1); console.log(w.get(k), w.has({}), w.delete(k), w.has(k)); const r = new WeakRef(k); console.log(r.deref() === k); const s = Symbol("d"); const o = { [s]: 1, a: 2 }; console.log(o, Object.getOwnPropertySymbols(o).length, s.description, s.toString(), Symbol.for("x") === Symbol.for("x"), JSON.stringify(o), Reflect.ownKeys(o));

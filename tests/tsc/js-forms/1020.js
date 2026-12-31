@@ -1,0 +1,1 @@
+let s = ""; for (const [k, v] of Object.entries({ b: 1, a: 2, 1: 3 })) s += k + v; console.log(s); const o = { ["a" + 1]: 1, "b-c": 2, 3: 4, __proto__: { inh: 1 } }; console.log(o, o.inh, "inh" in o, Object.hasOwn(o, "inh")); for (const k in o) console.log(k);

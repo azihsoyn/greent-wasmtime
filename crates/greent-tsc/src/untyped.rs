@@ -1902,6 +1902,20 @@ impl Plainer {
                     let obj = Box::new(super::this::call("__arrayLike", vec![this.clone()], f.span));
                     Some(ast::Expr::Member(ast::MemberExpr { span: f.span, obj, prop: f.prop.clone() }))
                 }
+                // On an array, or on an object with a length.
+                ("Array", "push" | "pop" | "shift" | "unshift") => {
+                    let mut args = c.args[1..].to_vec();
+                    if how == "apply" {
+                        if args.len() > 1 {
+                            return None;
+                        }
+                        args.iter_mut().for_each(|a| a.spread = Some(c.span));
+                    }
+                    let name = super::records::text(&member_prop(f), f.span);
+                    let first = [name, this.clone()].map(super::records::arg);
+                    let callee = ast::Callee::Expr(Box::new(super::records::ident("__onLike", f.span)));
+                    return Some(ast::Expr::Call(ast::CallExpr { span: c.span, callee, args: first.into_iter().chain(args).collect(), ..Default::default() }));
+                }
                 // These only work on their own class.
                 ("String" | "Number" | "Boolean" | "Symbol", "valueOf" | "toString") | ("Map" | "Set" | "WeakMap" | "WeakSet" | "Date", _) if super::builtin_protos::branded(of, this).is_some() => {
                     let is = super::builtin_protos::branded(of, this).expect("it was there");
@@ -2114,6 +2128,11 @@ impl VisitMut for Plainer {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Object(o) = e {
+            if super::idle::bare(o) {
+                self.bare.insert(o.span.lo.0);
+            }
+        }
         super::desugar::reflect(e);
         // A method that is read from an object always has its `this`, so
         // `this.f = this.f.bind(this)` does nothing.
@@ -2265,7 +2284,7 @@ impl VisitMut for Plainer {
             return;
         }
         let ast::Callee::Expr(f) = &c.callee else { return };
-        // `Object.create(null)` as `{}`.
+        // `Object.create(null)` as `{}`, and see below.
         if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Null(_)))) {
             self.bare.insert(c.span.lo.0);
             *e = ast::Expr::Object(ast::ObjectLit { span: c.span, props: Vec::new() });

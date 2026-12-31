@@ -47,6 +47,20 @@ impl<'a> Compiler<'a> {
             let ty = self.expr(func, of)?;
             return self.library_call(func, c.span, "__arrayLikeOf", ty, Vec::new(), None).map(Some);
         }
+        if name == "__onLike" {
+            // `__onLike("push", x, ...items)`: `x.push(...items)` of an array.
+            let ast::Expr::Lit(ast::Lit::Str(method)) = super::strip(&c.args[0].expr) else { return self.err(c.span, "this needs the name of a method") };
+            let method = method.value.to_string_lossy().into_owned();
+            let ty = self.type_aside(func, &c.args[1].expr)?;
+            if matches!(self.non_nullish(ty), Ty::Arr(_)) {
+                return self.call(func, &super::infer::on_like(&method, c)).map(Some);
+            }
+            let unknown = self.unknown();
+            let ty = self.expr_hint(func, &c.args[1].expr, Some(unknown))?;
+            let elems = c.args[2..].iter().cloned().map(Some).collect();
+            let rest = ast::Expr::Array(ast::ArrayLit { span: c.span, elems });
+            return self.library_call(func, c.span, "__changeLike", ty, vec![super::records::arg(super::records::text(&method, c.span)), super::records::arg(rest)], None).map(Some);
+        }
         if name == "__setFnTable" {
             self.views = true;
             let unknown = self.unknown();

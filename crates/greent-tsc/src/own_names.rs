@@ -66,6 +66,10 @@ impl Visit for Bound<'_> {
 struct Requires<'n>(&'n HashSet<String>, bool);
 
 impl Visit for Requires<'_> {
+    /// `getNative(root, "Map")` can be another one.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        c.callee.visit_with(self);
+    }
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.1 |= matches!(&*i.sym, "require" | "globalThis" | "global" | "self" | "window" | "root") && !self.0.contains(&*i.sym);
     }

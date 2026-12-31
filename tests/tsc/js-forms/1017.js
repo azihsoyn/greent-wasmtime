@@ -1,0 +1,1 @@
+const al = { length: 2, 0: 5, 1: 6 }; Array.prototype.push.call(al, 7); console.log(al, al.length); console.log(Array.prototype.pop.call(al), al.length, Array.prototype.includes.call(al, 6), Array.prototype.reduce.call(al, (a, b) => a + b, 0));

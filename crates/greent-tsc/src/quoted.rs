@@ -139,7 +139,9 @@ pub(super) fn fields(m: &mut ast::Module) {
             m.visit_mut_children_with(self);
         }
         fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
-            member(&mut p.key, p.span);
+            let name = member(&mut p.key, p.span);
+            // A static one is read from the class, as methods are.
+            self.0.extend(name.filter(|_| p.is_static));
             p.visit_mut_children_with(self);
         }
         // `x["a"]` as `x.a`.

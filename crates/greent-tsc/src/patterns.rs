@@ -204,7 +204,14 @@ impl<'a> Compiler<'a> {
                 // What replaces a match may be a string or a function.
                 let literal = matches!(strip(&by.expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_));
                 let ty = if literal { Ty::Str } else { self.type_aside(func, &by.expr)? };
-                if self.loose_arrays(func) && !matches!(ty, Ty::Str | Ty::Fn(_)) {
+                // `(...a) => a[1]` gets the groups that there are.
+                let all = |p: &ast::Pat| !matches!(p, ast::Pat::Ident(_));
+                let all = match strip(&by.expr) {
+                    ast::Expr::Arrow(f) => f.params.iter().any(all),
+                    ast::Expr::Fn(f) => f.function.params.iter().any(|p| all(&p.pat)),
+                    _ => false,
+                };
+                if self.loose_arrays(func) && (all || !matches!(ty, Ty::Str)) {
                     args.push(arg(ast::Expr::Lit(ast::Lit::Bool((method == "replaceAll").into()))));
                     return self.library_call(func, c.span, "__replaceAny", Ty::Str, args, None).map(Some);
                 }

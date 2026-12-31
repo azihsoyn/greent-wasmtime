@@ -1918,6 +1918,13 @@ fn js_forms_28_and_29_match_node() {
     run_file("js-forms-29", "js");
 }
 
+/// Stores in constants, objects with `__proto__`, own symbols, and methods of
+/// arrays on other objects.
+#[test]
+fn js_forms_30_matches_node() {
+    run_file("js-forms-30", "js");
+}
+
 /// Files of CommonJS whose exports are one value, or are joined into one.
 #[test]
 fn whole_exports_match_node() {

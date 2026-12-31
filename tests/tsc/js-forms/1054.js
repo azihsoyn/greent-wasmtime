@@ -1,0 +1,1 @@
+try { "x".repeat(-1); } catch (e) { console.log(e.name, e.message); } let n = -2; try { "x".repeat(n); } catch (e) { console.log(e.message); } console.log("ab".repeat(n + 4), "x".repeat(-0.5) === "");

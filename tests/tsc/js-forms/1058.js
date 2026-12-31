@@ -1,0 +1,1 @@
+console.log([1, 2].values().flatMap((x) => [x, x]).toArray(), [1, 2].values().flatMap((x) => [x].values()).toArray(), new Set([3]).values().flatMap((x) => new Set([x, 1])).toArray()); function* g() { yield 1; } console.log([...g().flatMap(() => g())]);
