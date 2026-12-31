@@ -1,7 +1,7 @@
 .text
 .p2align 6
-.globl _l26h40
-_l26h40:
+.globl _l26h12
+_l26h12:
 sub sp, sp, #96
 stp x29, x30, [sp, #0]
 stp x27, x28, [sp, #16]
@@ -25,7 +25,6 @@ ror x23, x24, #0x3f
 mov w23, w23
 ldr x22, [x2, #0x30]
 ldp x21, x20, [x2, #0x8]
-str x20, [sp, #0]
 eor x19, x21, x22
 ldp x15, x14, [x2, #0x58]
 ldp x13, x12, [x2, #0x80]
@@ -37,9 +36,10 @@ eor x23, x11, x23
 ldr x10, [x2, #0xb0]
 eor x9, x23, x10
 ubfx x9, x9, #3, #32
+str x20, [sp, #0]
 ldr x8, [x2, #0x38]
-str x8, [sp, #8]
 eor x10, x8, x10
+str x8, [sp, #8]
 eor x7, x20, x14
 eor x7, x10, x7
 eor x7, x7, x12
@@ -73,7 +73,6 @@ eor x27, x0, x27
 ldr x0, [x2, #0xc0]
 ror x11, x11, #0x3f
 ror x20, x20, #0x3f
-str x2, [sp, #64]
 eor x27, x27, x0
 mov w11, w11
 eor x11, x27, x11
@@ -86,7 +85,6 @@ eor x3, x11, x3
 ror x3, x3, #0x3d
 mov w3, w3
 eor x13, x3, x13
-str x13, [sp, #72]
 eor x19, x10, x19
 ror x19, x19, #0x3e
 mov w19, w19
@@ -103,8 +101,10 @@ ror x8, x8, #0x2e
 mov w26, w26
 mov w8, w8
 eor x4, x4, x24
+str x2, [sp, #64]
 ror x4, x4, #0x38
 mov w4, w4
+str x13, [sp, #72]
 bic x20, x8, x4
 eor x20, x26, x20
 str x20, [sp, #80]
@@ -138,14 +138,13 @@ ldr x7, [sp, #32]
 ldr x13, [sp, #8]
 str x27, [sp, #8]
 ldr x27, [sp, #0]
-str x2, [sp, #0]
-str x20, [sp, #32]
-str x26, [sp, #40]
 eor x7, x7, x23
 eor x13, x13, x23
+str x2, [sp, #0]
 eor x23, x27, x23
 ror x15, x15, #0x36
 mov w15, w15
+str x20, [sp, #32]
 ror x11, x11, #0x24
 mov w11, w11
 ror x9, x9, #0x2c
@@ -153,6 +152,7 @@ mov w9, w9
 bic x27, x3, x9
 eor x27, x11, x27
 ubfx x6, x6, #28, #32
+str x26, [sp, #40]
 ror x12, x12, #0x25
 mov w12, w12
 bic x2, x15, x6
@@ -253,7 +253,6 @@ mov w1, w1
 eor x5, x1, x5
 ldr x1, [sp, #0]
 ldr x7, [sp, #96]
-ldr x11, [sp, #8]
 mov w28, w28
 eor x13, x27, x13
 lsr x13, x13, #9
@@ -264,14 +263,15 @@ eor x6, x6, x28
 eor x7, x25, x7
 eor x20, x5, x20
 ror x20, x20, #0x25
+ldr x11, [sp, #8]
 lsr x7, x7, #28
-str x7, [sp, #8]
 mov w20, w20
 eor x19, x27, x19
 lsr x19, x19, #8
 bic x23, x7, x20
-ldr x7, [sp, #88]
 eor x23, x23, x19
+str x7, [sp, #8]
+ldr x7, [sp, #88]
 eor x26, x5, x26
 ror x26, x26, #0x2c
 eor x0, x27, x0
@@ -323,19 +323,19 @@ eor x3, x25, x3
 ldr x25, [sp, #128]
 ldr x9, [sp, #120]
 str x13, [sp, #120]
-str x23, [sp, #128]
-str x2, [sp, #48]
-str x6, [sp, #56]
 eor x25, x5, x25
+str x23, [sp, #128]
 eor x9, x5, x9
 lsl w12, w12, #21
 lsr x27, x27, #21
 bic x5, x24, x12
 eor x5, x5, x27
+str x2, [sp, #48]
 ubfx x15, x15, #19, #32
 lsl w14, w14, #3
 ror x25, x25, #0x38
 bic x13, x11, x15
+str x6, [sp, #56]
 eor x13, x13, x14
 mov w25, w25
 lsl w8, w8, #25
@@ -394,9 +394,7 @@ bic x27, x8, x27
 eor x22, x27, x22
 ldr x27, [sp, #8]
 ldr x8, [sp, #56]
-ldr x9, [sp, #48]
 bic x10, x10, x4
-ldr x24, [sp, #128]
 eor x10, x10, x27
 bic x27, x4, x27
 eor x20, x27, x20
@@ -420,11 +418,13 @@ eor x5, x5, x7
 ror x7, x7, #0x3f
 mov w7, w7
 eor x6, x7, x6
+ldr x9, [sp, #48]
 eor w19, w8, w19
 lsl w19, w19, #21
 eor x23, x27, x23
 lsr x23, x23, #21
 eor x15, x5, x15
+ldr x24, [sp, #128]
 ubfx x15, x15, #20, #32
 bic x7, x19, x23
 eor x7, x7, x15
@@ -433,9 +433,9 @@ ubfx x10, x10, #19, #32
 eor w22, w4, w22
 lsl w22, w22, #3
 str x22, [sp, #128]
-str x7, [sp, #48]
 eor x9, x6, x9
 ror x9, x9, #0x2c
+str x7, [sp, #48]
 mov w9, w9
 bic x14, x10, x22
 eor x14, x14, x9
@@ -449,8 +449,8 @@ lsl w13, w13, #6
 bic x22, x24, x21
 eor x22, x22, x13
 str x22, [sp, #56]
-str x14, [sp, #8]
 eor x7, x7, x14
+str x14, [sp, #8]
 ldr x14, [sp, #120]
 eor x7, x7, x22
 eor w2, w27, w2
@@ -488,9 +488,9 @@ ldr x5, [sp, #0]
 eor x4, x6, x4
 eor x5, x6, x5
 ldr x6, [sp, #112]
-str x25, [sp, #112]
 eor x6, x8, x6
 ror x6, x6, #0x24
+str x25, [sp, #112]
 eor x28, x8, x28
 mov w6, w6
 lsr x7, x7, #3
@@ -605,20 +605,20 @@ lsl w8, w8, #1
 eor x7, x8, x7
 ldr x8, [sp, #32]
 ldr x0, [sp, #40]
-ldr x28, [sp, #48]
-ldr x19, [sp, #56]
-ldr x1, [sp, #104]
 eor w12, w11, w12
+ldr x28, [sp, #48]
 lsl w12, w12, #3
 eor x8, x27, x8
 ror x8, x8, #0x2c
 mov w8, w8
+ldr x19, [sp, #56]
 eor x0, x7, x0
 ror x0, x0, #0x24
 mov w0, w0
 bic x9, x12, x8
 eor x9, x9, x0
 eor w25, w7, w25
+ldr x1, [sp, #104]
 lsl w25, w25, #25
 eor w10, w14, w10
 eor x28, x13, x28
@@ -773,8 +773,6 @@ lsl w5, w5, #1
 eor x28, x5, x28
 ldr x5, [sp, #40]
 ldr x4, [sp, #32]
-ldr x7, [sp, #0]
-ldr x9, [sp, #24]
 mov w0, w0
 eor x5, x2, x5
 ror x5, x5, #0x24
@@ -782,6 +780,7 @@ mov w5, w5
 eor x27, x11, x27
 lsr x27, x27, #3
 eor x25, x1, x25
+ldr x7, [sp, #0]
 ror x25, x25, #0x3e
 bic x22, x0, x5
 eor x22, x22, x27
@@ -795,6 +794,7 @@ eor x12, x12, x25
 eor x8, x1, x8
 ubfx x8, x8, #20, #32
 eor x7, x28, x7
+ldr x9, [sp, #24]
 eor x23, x3, x23
 ror x23, x23, #0x32
 mov w23, w23
@@ -804,12 +804,12 @@ str x24, [sp, #24]
 str x12, [sp, #0]
 eor x26, x12, x24
 ldr x12, [sp, #80]
-str x22, [sp, #80]
 eor x26, x22, x26
 eor w20, w11, w20
 lsl w20, w20, #6
 eor x21, x1, x21
 ror x21, x21, #0x3f
+str x22, [sp, #80]
 mov w21, w21
 eor w9, w28, w9
 lsl w9, w9, #18
@@ -845,16 +845,16 @@ ldr x28, [sp, #8]
 str x24, [sp, #8]
 ldr x24, [sp, #88]
 str x4, [sp, #88]
-str x12, [sp, #56]
-str x20, [sp, #48]
 eor x28, x3, x28
+str x12, [sp, #56]
 eor x24, x3, x24
 lsl w26, w26, #21
 lsr x2, x2, #21
 bic x3, x23, x26
+str x20, [sp, #48]
 eor x3, x3, x2
-str x3, [sp, #120]
 ubfx x6, x6, #19, #32
+str x3, [sp, #120]
 lsl w1, w1, #3
 ror x28, x28, #0x38
 bic x4, x27, x6
@@ -924,8 +924,6 @@ eor x13, x13, x10
 bic x26, x10, x26
 eor x15, x26, x15
 ldr x26, [sp, #8]
-ldr x10, [sp, #80]
-ldr x22, [sp, #112]
 bic x28, x24, x28
 eor x19, x28, x19
 eor x28, x8, x15
@@ -935,7 +933,6 @@ eor x24, x28, x24
 ror x28, x3, #0x3f
 mov w28, w28
 eor x28, x28, x11
-ldr x2, [sp, #96]
 lsl w11, w11, #1
 eor x11, x11, x26
 lsl w26, w26, #1
@@ -945,13 +942,14 @@ lsl w20, w20, #1
 eor x20, x20, x24
 ror x24, x24, #0x3f
 mov w24, w24
-ldr x25, [sp, #32]
 eor x3, x24, x3
+ldr x10, [sp, #80]
 eor w23, w26, w23
 lsl w23, w23, #21
 eor x12, x28, x12
 lsr x12, x12, #21
 eor x6, x20, x6
+ldr x22, [sp, #112]
 ubfx x6, x6, #20, #32
 bic x24, x23, x12
 eor x24, x24, x6
@@ -965,6 +963,7 @@ mov w10, w10
 bic x27, x14, x21
 eor x27, x27, x10
 eor x22, x3, x22
+ldr x2, [sp, #96]
 ror x22, x22, #0x38
 mov w22, w22
 eor w9, w26, w9
@@ -973,14 +972,15 @@ eor w4, w28, w4
 lsl w4, w4, #6
 bic x0, x22, x9
 eor x0, x0, x4
-str x0, [sp, #32]
 eor x1, x24, x27
+ldr x25, [sp, #32]
 eor x1, x1, x0
-ldr x0, [sp, #136]
-str x24, [sp, #136]
 eor w13, w28, w13
+str x0, [sp, #32]
+ldr x0, [sp, #136]
 lsl w13, w13, #15
 eor x2, x20, x2
+str x24, [sp, #136]
 ror x2, x2, #0x36
 mov w2, w2
 eor x5, x11, x5
@@ -1018,9 +1018,9 @@ ldr x3, [sp, #40]
 str x24, [sp, #40]
 ldr x24, [sp, #16]
 str x0, [sp, #16]
-str x2, [sp, #24]
 eor x3, x26, x3
 ror x3, x3, #0x24
+str x2, [sp, #24]
 eor x24, x26, x24
 mov w3, w3
 lsr x1, x1, #3
@@ -1099,12 +1099,12 @@ bic x5, x4, x5
 eor x20, x5, x20
 ldr x5, [sp, #16]
 ldr x4, [sp, #40]
-ldr x10, [sp, #128]
 bic x5, x25, x5
 eor x7, x5, x7
 eor x5, x6, x20
 eor x5, x5, x3
 eor x25, x7, x27
+ldr x10, [sp, #128]
 eor x25, x5, x25
 ror x5, x0, #0x3f
 mov w5, w5
@@ -1131,21 +1131,21 @@ lsl w26, w26, #1
 eor x24, x26, x24
 ldr x26, [sp, #120]
 ldr x25, [sp, #8]
-ldr x1, [sp, #136]
-ldr x11, [sp, #32]
-ldr x19, [sp, #104]
 eor w27, w4, w27
 eor x26, x0, x26
+ldr x1, [sp, #136]
 ror x26, x26, #0x2c
 lsl w27, w27, #3
 mov w26, w26
 eor x25, x24, x25
 ror x25, x25, #0x24
+ldr x11, [sp, #32]
 mov w25, w25
 bic x28, x27, x26
 eor x28, x28, x25
 eor w2, w24, w2
 lsl w2, w2, #25
+ldr x19, [sp, #104]
 eor w14, w5, w14
 lsl w14, w14, #6
 eor x1, x9, x1
@@ -1296,10 +1296,8 @@ eor x4, x4, x20
 lsl w20, w20, #1
 eor x1, x20, x1
 ldr x20, [sp, #8]
-ldr x23, [sp, #120]
-ldr x24, [sp, #0]
-ldr x28, [sp, #56]
 eor x25, x21, x25
+ldr x23, [sp, #120]
 ror x25, x25, #0x2c
 eor x20, x19, x20
 ror x20, x20, #0x24
@@ -1308,6 +1306,7 @@ mov w20, w20
 eor x0, x4, x0
 lsr x0, x0, #3
 bic x13, x25, x20
+ldr x24, [sp, #0]
 eor x13, x13, x0
 eor x2, x7, x2
 ror x2, x2, #0x3e
@@ -1321,6 +1320,7 @@ eor x27, x27, x2
 eor x26, x7, x26
 ubfx x26, x26, #20, #32
 eor x24, x1, x24
+ldr x28, [sp, #56]
 eor x12, x21, x12
 ror x12, x12, #0x32
 mov w12, w12
@@ -1330,12 +1330,12 @@ str x22, [sp, #56]
 str x27, [sp, #0]
 eor x8, x27, x22
 ldr x27, [sp, #72]
-str x13, [sp, #72]
 eor x8, x13, x8
 eor w15, w4, w15
 lsl w15, w15, #6
 eor x10, x7, x10
 ror x10, x10, #0x3f
+str x13, [sp, #72]
 mov w10, w10
 eor w28, w1, w28
 lsl w28, w28, #18
@@ -1371,16 +1371,16 @@ ldr x1, [sp, #128]
 str x22, [sp, #128]
 ldr x22, [sp, #112]
 str x23, [sp, #112]
-str x27, [sp, #32]
-str x15, [sp, #136]
 eor x1, x21, x1
+str x27, [sp, #32]
 eor x22, x21, x22
 lsl w8, w8, #21
 lsr x19, x19, #21
 bic x21, x12, x8
+str x15, [sp, #136]
 eor x21, x21, x19
-str x21, [sp, #16]
 ubfx x3, x3, #19, #32
+str x21, [sp, #16]
 lsl w7, w7, #3
 bic x23, x0, x3
 eor x23, x23, x7
@@ -1452,8 +1452,6 @@ eor x9, x9, x14
 bic x8, x14, x8
 eor x6, x8, x6
 ldr x8, [sp, #128]
-ldr x14, [sp, #72]
-ldr x13, [sp, #40]
 bic x1, x22, x1
 eor x11, x1, x11
 eor x1, x26, x6
@@ -1463,7 +1461,6 @@ eor x22, x1, x22
 ror x1, x21, #0x3f
 mov w1, w1
 eor x1, x1, x4
-ldr x19, [sp, #80]
 lsl w4, w4, #1
 eor x4, x4, x8
 lsl w8, w8, #1
@@ -1473,13 +1470,14 @@ lsl w15, w15, #1
 eor x15, x15, x22
 ror x22, x22, #0x3f
 mov w22, w22
-ldr x2, [sp, #120]
 eor x21, x22, x21
+ldr x14, [sp, #72]
 eor w12, w8, w12
 lsl w12, w12, #21
 eor x27, x1, x27
 lsr x27, x27, #21
 eor x3, x15, x3
+ldr x13, [sp, #40]
 ubfx x3, x3, #20, #32
 bic x22, x12, x27
 eor x22, x22, x3
@@ -1493,6 +1491,7 @@ mov w14, w14
 bic x0, x5, x10
 eor x0, x0, x14
 eor x13, x21, x13
+ldr x19, [sp, #80]
 ror x13, x13, #0x38
 mov w13, w13
 eor w28, w8, w28
@@ -1501,14 +1500,15 @@ eor w23, w1, w23
 lsl w23, w23, #6
 bic x25, x13, x28
 eor x25, x25, x23
-str x25, [sp, #120]
 eor x7, x22, x0
+ldr x2, [sp, #120]
 eor x7, x7, x25
-ldr x25, [sp, #48]
-str x22, [sp, #48]
 eor w9, w1, w9
+str x25, [sp, #120]
+ldr x25, [sp, #48]
 lsl w9, w9, #15
 eor x19, x15, x19
+str x22, [sp, #48]
 ror x19, x19, #0x36
 mov w19, w19
 eor x20, x4, x20
@@ -1546,9 +1546,9 @@ ldr x21, [sp, #8]
 str x22, [sp, #8]
 ldr x22, [sp, #88]
 str x25, [sp, #88]
-str x19, [sp, #56]
 eor x21, x8, x21
 eor x22, x8, x22
+str x19, [sp, #56]
 ror x21, x21, #0x24
 mov w21, w21
 lsr x7, x7, #3
@@ -1658,21 +1658,21 @@ lsl w8, w8, #1
 eor x22, x8, x22
 ldr x8, [sp, #16]
 ldr x23, [sp, #128]
-ldr x7, [sp, #48]
-ldr x4, [sp, #120]
-ldr x11, [sp, #104]
 eor w0, w20, w0
 lsl w0, w0, #3
+ldr x7, [sp, #48]
 eor x8, x25, x8
 ror x8, x8, #0x2c
 eor x23, x22, x23
 ror x23, x23, #0x24
 mov w8, w8
+ldr x4, [sp, #120]
 mov w23, w23
 bic x10, x0, x8
 eor x10, x10, x23
 eor w19, w22, w19
 lsl w19, w19, #25
+ldr x11, [sp, #104]
 eor w5, w2, w5
 lsl w5, w5, #6
 eor x7, x28, x7
@@ -1824,10 +1824,8 @@ eor x20, x20, x15
 lsl w15, w15, #1
 eor x7, x15, x7
 ldr x15, [sp, #128]
-ldr x12, [sp, #16]
-ldr x22, [sp, #0]
-ldr x10, [sp, #32]
 eor x23, x1, x23
+ldr x12, [sp, #16]
 ror x23, x23, #0x2c
 mov w23, w23
 eor x15, x11, x15
@@ -1836,6 +1834,7 @@ mov w15, w15
 eor x25, x20, x25
 lsr x25, x25, #3
 bic x9, x23, x15
+ldr x22, [sp, #0]
 eor x9, x9, x25
 eor x19, x24, x19
 ror x19, x19, #0x3e
@@ -1849,6 +1848,7 @@ eor x0, x0, x19
 eor x8, x24, x8
 ubfx x8, x8, #20, #32
 eor x22, x7, x22
+ldr x10, [sp, #32]
 eor x27, x1, x27
 ror x27, x27, #0x32
 mov w27, w27
@@ -1858,12 +1858,12 @@ str x13, [sp, #32]
 str x0, [sp, #0]
 eor x26, x0, x13
 ldr x0, [sp, #96]
-str x9, [sp, #96]
 eor x26, x9, x26
 eor w6, w20, w6
 lsl w6, w6, #6
 eor x14, x24, x14
 ror x14, x14, #0x3f
+str x9, [sp, #96]
 mov w14, w14
 eor w10, w7, w10
 lsl w10, w10, #18
@@ -1899,16 +1899,16 @@ ldr x7, [sp, #24]
 str x13, [sp, #24]
 ldr x13, [sp, #40]
 str x12, [sp, #40]
-str x0, [sp, #120]
-str x6, [sp, #48]
 eor x7, x1, x7
+str x0, [sp, #120]
 eor x13, x1, x13
 lsl w26, w26, #21
 lsr x11, x11, #21
 bic x1, x27, x26
+str x6, [sp, #48]
 eor x1, x1, x11
-str x1, [sp, #88]
 ubfx x21, x21, #19, #32
+str x1, [sp, #88]
 lsl w24, w24, #3
 bic x12, x25, x21
 eor x12, x12, x24
@@ -1996,17 +1996,15 @@ eor x6, x6, x13
 lsl w20, w20, #1
 ror x13, x13, #0x3f
 eor x7, x20, x7
-ldr x20, [sp, #96]
-ldr x9, [sp, #8]
-ldr x11, [sp, #72]
 mov w13, w13
-ldr x19, [sp, #16]
 eor x1, x13, x1
+ldr x20, [sp, #96]
 eor w27, w26, w27
 lsl w27, w27, #21
 eor x0, x5, x0
 lsr x0, x0, #21
 eor x21, x6, x21
+ldr x9, [sp, #8]
 ubfx x21, x21, #20, #32
 bic x13, x27, x0
 eor x13, x13, x21
@@ -2020,6 +2018,7 @@ mov w20, w20
 bic x25, x2, x14
 eor x25, x25, x20
 eor x9, x1, x9
+ldr x11, [sp, #72]
 ror x9, x9, #0x38
 mov w9, w9
 eor w10, w26, w10
@@ -2028,14 +2027,15 @@ eor w12, w5, w12
 lsl w12, w12, #6
 bic x23, x9, x10
 eor x23, x23, x12
-str x23, [sp, #16]
 eor x24, x13, x25
+ldr x19, [sp, #16]
 eor x24, x24, x23
-ldr x23, [sp, #136]
-str x13, [sp, #136]
 eor w28, w5, w28
+str x23, [sp, #16]
+ldr x23, [sp, #136]
 lsl w28, w28, #15
 eor x11, x6, x11
+str x13, [sp, #136]
 ror x11, x11, #0x36
 mov w11, w11
 eor x15, x7, x15
@@ -2073,9 +2073,9 @@ ldr x1, [sp, #128]
 str x13, [sp, #128]
 ldr x13, [sp, #112]
 str x23, [sp, #112]
-str x11, [sp, #32]
 eor x1, x26, x1
 eor x13, x26, x13
+str x11, [sp, #32]
 ror x1, x1, #0x24
 mov w1, w1
 lsr x24, x24, #3
@@ -2155,7 +2155,6 @@ bic x15, x12, x15
 eor x6, x15, x6
 ldr x15, [sp, #112]
 ldr x10, [sp, #128]
-ldr x14, [sp, #56]
 bic x15, x19, x15
 eor x22, x15, x22
 eor x15, x21, x6
@@ -2165,6 +2164,7 @@ eor x19, x15, x19
 mov w15, #0x82
 mov w12, #0x8009
 movk w12, #0x8000, lsl #16
+ldr x14, [sp, #56]
 orr x15, x12, x15
 ror x12, x23, #0x3f
 mov w12, w12
@@ -2189,21 +2189,21 @@ lsl w26, w26, #1
 eor x13, x26, x13
 ldr x26, [sp, #88]
 ldr x19, [sp, #24]
-ldr x24, [sp, #136]
-ldr x7, [sp, #16]
-ldr x4, [sp, #104]
 eor w25, w10, w25
 eor x26, x23, x26
+ldr x24, [sp, #136]
 ror x26, x26, #0x2c
 lsl w25, w25, #3
 mov w26, w26
 eor x19, x13, x19
 ror x19, x19, #0x24
+ldr x7, [sp, #16]
 mov w19, w19
 bic x15, x25, x26
 eor x15, x15, x19
 eor w11, w13, w11
 lsl w11, w11, #25
+ldr x4, [sp, #104]
 eor w2, w12, w2
 lsl w2, w2, #6
 eor x24, x20, x24
@@ -2354,10 +2354,8 @@ eor x10, x10, x6
 lsl w6, w6, #1
 eor x24, x6, x24
 ldr x6, [sp, #24]
-ldr x27, [sp, #88]
-ldr x13, [sp, #0]
-ldr x15, [sp, #120]
 eor x19, x5, x19
+ldr x27, [sp, #88]
 ror x19, x19, #0x2c
 eor x6, x4, x6
 ror x6, x6, #0x24
@@ -2366,6 +2364,7 @@ mov w6, w6
 eor x23, x10, x23
 lsr x23, x23, #3
 bic x28, x19, x6
+ldr x13, [sp, #0]
 eor x28, x28, x23
 eor x11, x22, x11
 ror x11, x11, #0x3e
@@ -2379,6 +2378,7 @@ eor x25, x25, x11
 eor x26, x22, x26
 ubfx x26, x26, #20, #32
 eor x13, x24, x13
+ldr x15, [sp, #120]
 eor x0, x5, x0
 ror x0, x0, #0x32
 mov w0, w0
@@ -2388,12 +2388,12 @@ str x9, [sp, #120]
 str x25, [sp, #0]
 eor x8, x25, x9
 ldr x25, [sp, #80]
-str x28, [sp, #80]
 eor x8, x28, x8
 eor w3, w10, w3
 lsl w3, w3, #6
 eor x14, x22, x14
 ror x14, x14, #0x3f
+str x28, [sp, #80]
 mov w14, w14
 eor w15, w24, w15
 lsl w15, w15, #18
@@ -2429,16 +2429,16 @@ ldr x24, [sp, #56]
 str x9, [sp, #56]
 ldr x9, [sp, #8]
 str x27, [sp, #8]
-str x25, [sp, #16]
-str x3, [sp, #136]
 eor x24, x5, x24
+str x25, [sp, #16]
 eor x9, x5, x9
 lsl w8, w8, #21
 lsr x4, x4, #21
 bic x5, x0, x8
+str x3, [sp, #136]
 eor x5, x5, x4
-str x5, [sp, #112]
 ubfx x1, x1, #19, #32
+str x5, [sp, #112]
 lsl w22, w22, #3
 bic x27, x23, x1
 eor x27, x27, x22
@@ -2528,17 +2528,15 @@ eor x3, x3, x9
 lsl w10, w10, #1
 ror x9, x9, #0x3f
 eor x24, x10, x24
-ldr x10, [sp, #80]
-ldr x28, [sp, #128]
-ldr x4, [sp, #96]
 mov w9, w9
-ldr x11, [sp, #88]
 eor x5, x9, x5
+ldr x10, [sp, #80]
 eor w0, w8, w0
 lsl w0, w0, #21
 eor x25, x2, x25
 lsr x25, x25, #21
 eor x1, x3, x1
+ldr x28, [sp, #128]
 ubfx x1, x1, #20, #32
 bic x9, x0, x25
 eor x9, x9, x1
@@ -2552,6 +2550,7 @@ mov w10, w10
 bic x23, x12, x14
 eor x23, x23, x10
 eor x28, x5, x28
+ldr x4, [sp, #96]
 ror x28, x28, #0x38
 mov w28, w28
 eor w15, w8, w15
@@ -2560,14 +2559,15 @@ eor w27, w2, w27
 lsl w27, w27, #6
 bic x19, x28, x15
 eor x19, x19, x27
-str x19, [sp, #88]
 eor x22, x9, x23
+ldr x11, [sp, #88]
 eor x22, x22, x19
-ldr x19, [sp, #48]
-str x9, [sp, #48]
 eor w20, w2, w20
+str x19, [sp, #88]
+ldr x19, [sp, #48]
 lsl w20, w20, #15
 eor x4, x3, x4
+str x9, [sp, #48]
 ror x4, x4, #0x36
 mov w4, w4
 eor x6, x24, x6
@@ -2605,9 +2605,9 @@ ldr x5, [sp, #24]
 str x9, [sp, #24]
 ldr x9, [sp, #40]
 str x19, [sp, #40]
-str x4, [sp, #120]
 eor x5, x8, x5
 eor x9, x8, x9
+str x4, [sp, #120]
 ror x5, x5, #0x24
 mov w5, w5
 lsr x22, x22, #3
@@ -2688,12 +2688,12 @@ bic x6, x27, x6
 eor x3, x6, x3
 ldr x6, [sp, #40]
 ldr x27, [sp, #24]
-ldr x10, [sp, #32]
 bic x6, x11, x6
 eor x13, x6, x13
 eor x6, x1, x3
 eor x6, x6, x5
 eor x11, x13, x23
+ldr x10, [sp, #32]
 eor x11, x6, x11
 ror x6, x19, #0x3f
 mov w6, w6
@@ -2721,21 +2721,21 @@ lsl w8, w8, #1
 eor x9, x8, x9
 ldr x8, [sp, #112]
 ldr x11, [sp, #56]
-ldr x22, [sp, #48]
-ldr x24, [sp, #88]
-ldr x7, [sp, #104]
 eor w23, w27, w23
 lsl w23, w23, #3
+ldr x22, [sp, #48]
 eor x8, x19, x8
 ror x8, x8, #0x2c
 mov w8, w8
 eor x11, x9, x11
 ror x11, x11, #0x24
+ldr x24, [sp, #88]
 mov w11, w11
 bic x14, x23, x8
 eor x14, x14, x11
 eor w4, w9, w4
 lsl w4, w4, #25
+ldr x7, [sp, #104]
 eor w12, w6, w12
 lsl w12, w12, #6
 eor x22, x15, x22
@@ -2886,10 +2886,8 @@ eor x27, x27, x3
 lsl w3, w3, #1
 eor x22, x3, x22
 ldr x3, [sp, #56]
-ldr x0, [sp, #112]
-ldr x9, [sp, #16]
-ldr x24, [sp, #0]
 eor x11, x2, x11
+ldr x0, [sp, #112]
 ror x11, x11, #0x2c
 mov w11, w11
 eor x3, x20, x3
@@ -2898,6 +2896,7 @@ mov w3, w3
 eor x19, x27, x19
 lsr x19, x19, #3
 bic x13, x11, x3
+ldr x9, [sp, #16]
 eor x13, x13, x19
 eor x4, x7, x4
 ror x4, x4, #0x3e
@@ -2911,6 +2910,7 @@ eor x23, x23, x4
 eor x8, x7, x8
 ubfx x8, x8, #20, #32
 eor x9, x22, x9
+ldr x24, [sp, #0]
 eor x25, x2, x25
 ror x25, x25, #0x32
 mov w25, w25
@@ -2920,12 +2920,12 @@ str x28, [sp, #0]
 str x23, [sp, #16]
 eor x26, x23, x28
 ldr x23, [sp, #72]
-str x13, [sp, #72]
 eor x26, x13, x26
 eor w21, w27, w21
 eor x10, x7, x10
 ror x10, x10, #0x3f
 lsl w21, w21, #6
+str x13, [sp, #72]
 mov w10, w10
 eor w24, w22, w24
 lsl w24, w24, #18
@@ -2961,16 +2961,16 @@ ldr x22, [sp, #32]
 str x28, [sp, #32]
 ldr x28, [sp, #128]
 str x0, [sp, #128]
-str x23, [sp, #88]
-str x21, [sp, #48]
 eor x22, x2, x22
+str x23, [sp, #88]
 eor x28, x2, x28
 lsl w26, w26, #21
 lsr x20, x20, #21
 bic x2, x25, x26
+str x21, [sp, #48]
 eor x2, x2, x20
-str x2, [sp, #40]
 ubfx x5, x5, #19, #32
+str x2, [sp, #40]
 lsl w7, w7, #3
 bic x0, x19, x5
 eor x0, x0, x7
@@ -3041,8 +3041,6 @@ eor x15, x15, x12
 bic x26, x12, x26
 eor x1, x26, x1
 ldr x26, [sp, #32]
-ldr x12, [sp, #72]
-ldr x13, [sp, #24]
 bic x22, x28, x22
 eor x14, x22, x14
 eor x22, x8, x1
@@ -3052,7 +3050,6 @@ eor x28, x22, x28
 ror x22, x2, #0x3f
 mov w22, w22
 eor x22, x22, x27
-ldr x20, [sp, #80]
 lsl w27, w27, #1
 eor x27, x27, x26
 lsl w26, w26, #1
@@ -3062,13 +3059,14 @@ lsl w21, w21, #1
 eor x21, x21, x28
 ror x28, x28, #0x3f
 mov w28, w28
-ldr x4, [sp, #112]
 eor x2, x28, x2
+ldr x12, [sp, #72]
 eor w25, w26, w25
 lsl w25, w25, #21
 eor x23, x22, x23
 lsr x23, x23, #21
 eor x5, x21, x5
+ldr x13, [sp, #24]
 ubfx x5, x5, #20, #32
 bic x28, x25, x23
 eor x28, x28, x5
@@ -3082,6 +3080,7 @@ mov w12, w12
 bic x19, x6, x10
 eor x19, x19, x12
 eor x13, x2, x13
+ldr x20, [sp, #80]
 ror x13, x13, #0x38
 mov w13, w13
 eor w24, w26, w24
@@ -3090,14 +3089,15 @@ eor w0, w22, w0
 lsl w0, w0, #6
 bic x11, x13, x24
 eor x11, x11, x0
-str x11, [sp, #112]
 eor x7, x28, x19
+ldr x4, [sp, #112]
 eor x7, x7, x11
-ldr x11, [sp, #136]
-str x28, [sp, #136]
 eor w15, w22, w15
+str x11, [sp, #112]
+ldr x11, [sp, #136]
 lsl w15, w15, #15
 eor x20, x21, x20
+str x28, [sp, #136]
 ror x20, x20, #0x36
 mov w20, w20
 eor x3, x27, x3
@@ -3135,9 +3135,9 @@ ldr x2, [sp, #56]
 str x28, [sp, #56]
 ldr x28, [sp, #8]
 str x11, [sp, #8]
-str x20, [sp, #0]
 eor x2, x26, x2
 ror x2, x2, #0x24
+str x20, [sp, #0]
 eor x28, x26, x28
 mov w2, w2
 lsr x7, x7, #3
@@ -3217,12 +3217,12 @@ bic x3, x0, x3
 eor x21, x3, x21
 ldr x3, [sp, #8]
 ldr x0, [sp, #56]
-ldr x12, [sp, #120]
 bic x3, x4, x3
 eor x9, x3, x9
 eor x3, x5, x21
 eor x3, x3, x2
 eor x4, x9, x19
+ldr x12, [sp, #120]
 eor x4, x3, x4
 ror x3, x11, #0x3f
 mov w3, w3
@@ -3248,21 +3248,21 @@ lsl w26, w26, #1
 eor x28, x26, x28
 ldr x26, [sp, #40]
 ldr x4, [sp, #32]
-ldr x7, [sp, #136]
-ldr x27, [sp, #112]
-ldr x14, [sp, #104]
 eor w19, w0, w19
 eor x26, x11, x26
+ldr x7, [sp, #136]
 ror x26, x26, #0x2c
 lsl w19, w19, #3
 mov w26, w26
 eor x4, x28, x4
 ror x4, x4, #0x24
+ldr x27, [sp, #112]
 mov w4, w4
 bic x10, x19, x26
 eor x10, x10, x4
 eor w20, w28, w20
 lsl w20, w20, #25
+ldr x14, [sp, #104]
 eor w6, w3, w6
 lsl w6, w6, #6
 eor x7, x24, x7
@@ -3414,10 +3414,8 @@ eor x0, x0, x21
 lsl w21, w21, #1
 eor x7, x21, x7
 ldr x21, [sp, #32]
-ldr x25, [sp, #40]
-ldr x28, [sp, #16]
-ldr x10, [sp, #88]
 eor x4, x22, x4
+ldr x25, [sp, #40]
 ror x4, x4, #0x2c
 eor x21, x14, x21
 ror x21, x21, #0x24
@@ -3426,6 +3424,7 @@ mov w21, w21
 eor x11, x0, x11
 lsr x11, x11, #3
 bic x15, x4, x21
+ldr x28, [sp, #16]
 eor x15, x15, x11
 eor x20, x9, x20
 ror x20, x20, #0x3e
@@ -3439,6 +3438,7 @@ eor x19, x19, x20
 eor x26, x9, x26
 ubfx x26, x26, #20, #32
 eor x28, x7, x28
+ldr x10, [sp, #88]
 eor x23, x22, x23
 ror x23, x23, #0x32
 mov w23, w23
@@ -3448,12 +3448,12 @@ str x13, [sp, #88]
 str x19, [sp, #16]
 eor x8, x19, x13
 ldr x19, [sp, #96]
-str x15, [sp, #96]
 eor x8, x15, x8
 eor w1, w0, w1
 lsl w1, w1, #6
 eor x12, x9, x12
 ror x12, x12, #0x3f
+str x15, [sp, #96]
 mov w12, w12
 eor w10, w7, w10
 lsl w10, w10, #18
@@ -3489,16 +3489,16 @@ ldr x7, [sp, #120]
 str x13, [sp, #120]
 ldr x13, [sp, #24]
 str x25, [sp, #24]
-str x19, [sp, #112]
-str x1, [sp, #136]
 eor x7, x22, x7
+str x19, [sp, #112]
 eor x13, x22, x13
 lsl w8, w8, #21
 lsr x14, x14, #21
 bic x22, x23, x8
+str x1, [sp, #136]
 eor x22, x22, x14
-str x22, [sp, #8]
 ubfx x2, x2, #19, #32
+str x22, [sp, #8]
 lsl w9, w9, #3
 bic x25, x11, x2
 eor x25, x25, x9
@@ -3569,8 +3569,6 @@ eor x24, x24, x6
 bic x8, x6, x8
 eor x5, x8, x5
 ldr x8, [sp, #120]
-ldr x6, [sp, #96]
-ldr x15, [sp, #56]
 bic x7, x13, x7
 eor x27, x7, x27
 eor x7, x26, x5
@@ -3580,7 +3578,6 @@ eor x13, x7, x13
 ror x7, x22, #0x3f
 mov w7, w7
 eor x7, x7, x0
-ldr x14, [sp, #72]
 lsl w0, w0, #1
 eor x0, x0, x8
 lsl w8, w8, #1
@@ -3590,13 +3587,14 @@ lsl w1, w1, #1
 eor x1, x1, x13
 ror x13, x13, #0x3f
 mov w13, w13
-ldr x20, [sp, #40]
 eor x22, x13, x22
+ldr x6, [sp, #96]
 eor w23, w8, w23
 lsl w23, w23, #21
 eor x19, x7, x19
 lsr x19, x19, #21
 eor x2, x1, x2
+ldr x15, [sp, #56]
 ubfx x2, x2, #20, #32
 bic x13, x23, x19
 eor x13, x13, x2
@@ -3610,6 +3608,7 @@ mov w6, w6
 bic x11, x3, x12
 eor x11, x11, x6
 eor x15, x22, x15
+ldr x14, [sp, #72]
 ror x15, x15, #0x38
 mov w15, w15
 eor w10, w8, w10
@@ -3618,14 +3617,15 @@ eor w25, w7, w25
 lsl w25, w25, #6
 bic x4, x15, x10
 eor x4, x4, x25
-str x4, [sp, #40]
 eor x9, x13, x11
+ldr x20, [sp, #40]
 eor x9, x9, x4
-ldr x4, [sp, #48]
-str x13, [sp, #48]
 eor w24, w7, w24
+str x4, [sp, #40]
+ldr x4, [sp, #48]
 lsl w24, w24, #15
 eor x14, x1, x14
+str x13, [sp, #48]
 ror x14, x14, #0x36
 mov w14, w14
 eor x21, x0, x21
@@ -3663,9 +3663,9 @@ ldr x22, [sp, #32]
 str x13, [sp, #32]
 ldr x13, [sp, #128]
 str x4, [sp, #128]
-str x14, [sp, #88]
 eor x22, x8, x22
 eor x13, x8, x13
+str x14, [sp, #88]
 ror x22, x22, #0x24
 mov w22, w22
 lsr x9, x9, #3
@@ -3745,12 +3745,12 @@ bic x21, x25, x21
 eor x1, x21, x1
 ldr x21, [sp, #128]
 ldr x25, [sp, #32]
-ldr x6, [sp, #0]
 bic x21, x20, x21
 eor x28, x21, x28
 eor x21, x2, x1
 eor x21, x21, x22
 eor x20, x28, x11
+ldr x6, [sp, #0]
 eor x20, x21, x20
 ror x21, x4, #0x3f
 mov w21, w21
@@ -3778,21 +3778,21 @@ lsl w8, w8, #1
 eor x13, x8, x13
 ldr x8, [sp, #8]
 ldr x20, [sp, #120]
-ldr x9, [sp, #48]
-ldr x0, [sp, #40]
-ldr x27, [sp, #104]
 eor w11, w25, w11
 lsl w11, w11, #3
+ldr x9, [sp, #48]
 eor x8, x4, x8
 ror x8, x8, #0x2c
 eor x20, x13, x20
 ror x20, x20, #0x24
 mov w8, w8
+ldr x0, [sp, #40]
 mov w20, w20
 bic x12, x11, x8
 eor x12, x12, x20
 eor w14, w13, w14
 lsl w14, w14, #25
+ldr x27, [sp, #104]
 eor w3, w21, w3
 lsl w3, w3, #6
 eor x9, x10, x9
@@ -3887,11 +3887,11 @@ eor x20, x20, x5
 bic x2, x6, x2
 eor x2, x2, x0
 str x2, [sp, #56]
-str x20, [sp, #0]
 eor x26, x19, x2
 eor x26, x20, x26
 bic x9, x3, x9
 eor x9, x9, x28
+str x20, [sp, #0]
 bic x27, x22, x27
 eor x27, x27, x21
 eor x2, x27, x9
@@ -3923,8 +3923,6 @@ eor x21, x21, x26
 bic x26, x24, x26
 eor x22, x26, x22
 ldr x26, [sp, #136]
-ldr x24, [sp, #16]
-ldr x11, [sp, #112]
 bic x20, x1, x20
 eor x14, x20, x14
 eor x20, x6, x8
@@ -3933,7 +3931,6 @@ eor x1, x14, x22
 eor x1, x20, x1
 eor x5, x5, x21
 lsl w20, w2, #1
-ldr x15, [sp, #80]
 eor x20, x20, x5
 lsl w5, w5, #1
 eor x5, x5, x26
@@ -3946,10 +3943,12 @@ eor x10, x10, x1
 lsl w1, w1, #1
 eor x2, x1, x2
 eor x19, x26, x19
+ldr x24, [sp, #16]
 ror x19, x19, #0x32
 mov w19, w19
 eor w23, w20, w23
 lsl w23, w23, #21
+ldr x11, [sp, #112]
 eor x28, x10, x28
 lsr x28, x28, #21
 bic x1, x19, x23
@@ -3962,7 +3961,7 @@ eor w24, w2, w24
 lsl w24, w24, #3
 bic x12, x4, x22
 eor x12, x12, x24
-str x12, [sp, #80]
+ldr x15, [sp, #80]
 eor w11, w2, w11
 eor x27, x26, x27
 ror x27, x27, #0x38
@@ -3970,6 +3969,7 @@ lsl w11, w11, #18
 mov w27, w27
 eor w25, w20, w25
 lsl w25, w25, #25
+str x12, [sp, #80]
 bic x13, x11, x27
 eor x13, x13, x25
 eor x14, x5, x14
@@ -4013,20 +4013,20 @@ eor x12, x20, x12
 ldr x20, [sp, #128]
 str x28, [sp, #128]
 ldr x28, [sp, #32]
-str x25, [sp, #32]
 eor w21, w10, w21
 eor w20, w10, w20
+str x25, [sp, #32]
 eor x28, x10, x28
 ror x3, x3, #0x36
 mov w3, w3
-str x3, [sp, #8]
-str x24, [sp, #56]
 ror x2, x2, #0x2c
 mov w2, w2
+str x3, [sp, #8]
 ror x1, x1, #0x24
 mov w1, w1
 bic x10, x24, x2
 eor x10, x10, x1
+str x24, [sp, #56]
 lsl w20, w20, #6
 ror x6, x6, #0x3f
 mov w6, w6
@@ -4099,17 +4099,17 @@ eor x26, x26, x1
 bic x1, x21, x1
 eor x5, x1, x5
 ldr x1, [sp, #120]
-ldr x23, [sp, #72]
-ldr x6, [sp, #64]
 eor x1, x1, x26
 lsl w21, w3, #1
 eor x21, x21, x1
 lsl w1, w1, #1
 eor x1, x1, x24
+ldr x23, [sp, #72]
 eor x27, x1, x9
 ror x27, x27, #0x3e
 eor x22, x8, x2
 eor x22, x22, x20
+ldr x6, [sp, #64]
 eor x9, x9, x5
 eor x9, x22, x9
 mov w27, w27
@@ -4125,13 +4125,13 @@ eor x28, x28, x27
 str x28, [x6, #0xc0]
 lsl w9, w9, #1
 eor x3, x9, x3
-ldr x9, [sp, #104]
-ldr x28, [sp, #24]
 ror x24, x24, #0x3f
 mov w24, w24
+ldr x9, [sp, #104]
 eor x14, x24, x14
 eor x19, x21, x19
 ror x19, x19, #0x24
+ldr x28, [sp, #24]
 mov w19, w19
 eor x2, x1, x2
 ubfx x2, x2, #20, #32

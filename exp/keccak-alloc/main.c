@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#define FORMS(X) X(orig) X(llvm) X(re26) X(h12) X(h40) X(h200) X(re28) X(l26) X(l26h40) X(l28)
+#define FORMS(X) X(orig) X(llvm) X(re26) X(h12) X(s12) X(r12) X(sr0) X(sr12) X(l26) X(l26h12)
 typedef void F(void *, void *, uint64_t, void *, uint64_t);
 #define DECL(n) extern F n __asm__("_" #n);
 FORMS(DECL)

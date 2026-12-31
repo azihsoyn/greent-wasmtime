@@ -38,6 +38,46 @@ for l in body:
     de = {}
     for p in pos[:nd]: n += 1; de[p] = n; cur[int(toks[p][1:])] = n
     ins.append((op, toks, use, de, tied))
+MODE = sys.argv[6] if len(sys.argv) > 6 else ""
+def count():
+    c, where = {}, {}
+    for i, (_, _, u, d, t) in enumerate(ins):
+        for v in [*u.values(), *([t] if t else [])]: c[v] = c.get(v, 0) + 1; where.setdefault(v, i)
+    return c, where
+if "s" in MODE:  # a load goes right before its first use
+    c, where = count()
+    late = {i: min(where[v] for v in x[3].values()) for i, x in enumerate(ins) if x[0].startswith("ld") and all(v in where for v in x[3].values())}
+    at = {}
+    for i, k in late.items(): at.setdefault(k, []).append(ins[i])
+    ins = [y for i, x in enumerate(ins) for y in ([*at.get(i, []), x] if i not in late else at.get(i, []))]
+if "r" in MODE:  # chains of eor become trees, the values that are ready first being combined first
+    import heapq
+    c, _ = count()
+    plain = lambda x: x[0] == "eor" and len(x[1]) == 7 and not x[1][6].strip() and x[1][1][0] == "x"
+    made = {v: x for x in ins for v in x[3].values()}
+    inner = {v for x in ins if plain(x) for v in x[2].values() if v in made and plain(made[v]) and c[v] == 1}
+    depth, res2, trees = {}, [], 0
+    def leaves(x):
+        return [y for v in x[2].values() for y in (leaves(made[v]) if v in inner else [v])]
+    for x in ins:
+        u = [*x[2].values(), *([x[4]] if x[4] else [])]
+        if plain(x) and next(iter(x[3].values())) in inner: continue
+        lv = leaves(x) if plain(x) else []
+        if len(lv) > 2:
+            trees += 1
+            h = [(depth.get(v, 0), i, v) for i, v in enumerate(lv)]; heapq.heapify(h); k = len(h)
+            while len(h) > 1:
+                a, b = heapq.heappop(h), heapq.heappop(h)
+                if h: n += 1; d = n
+                else: d = next(iter(x[3].values()))
+                res2.append(("eor", ["", "x0", ", ", "x0", ", ", "x0", ""], {3: a[2], 5: b[2]}, {1: d}, None))
+                depth[d] = b[0] + 1; k += 1; heapq.heappush(h, (depth[d], k, d))
+            continue
+        e = max([depth.get(v, 0) for v in u], default=0) + (4 if x[0].startswith("ld") else 1)
+        for v in x[3].values(): depth[v] = e
+        res2.append(x)
+    ins = res2
+    print("trees", trees, "longest chain", max(depth.values()))
 uses = {}
 for i, (_, _, u, _, t) in enumerate(ins):
     for v in {*u.values(), *([t] if t else [])}: uses.setdefault(v, []).append(i)
