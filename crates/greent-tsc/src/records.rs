@@ -2029,6 +2029,11 @@ impl<'a> Compiler<'a> {
         if let (Ty::Arr(_), "values" | "entries", false) = (ty, what, self.in_javascript) {
             return self.library_call(func, c.span, &format!("__array_{what}List"), ty, Vec::new(), None).map(Some);
         }
+        if matches!(ty, Ty::Arr(k) if k >= super::typed::STORES.len()) && what != "keys" && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, c.span, unknown, ty)?;
+            ty = unknown;
+        }
         // The items of a typed array are not its fields.
         let typed = self.has_elements(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {

@@ -1,0 +1,1 @@
+class M{constructor(a){this.a=a}} class N{} function mk(c){const w=function(...a){return new c(...a)}; w.prototype=c.prototype; return w} const C=mk(M), D=mk(N); console.log(C(1) instanceof C, D() instanceof C, D() instanceof D);

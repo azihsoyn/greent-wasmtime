@@ -347,7 +347,9 @@ fn iterator_of(m: &ast::MemberExpr) -> Option<&ast::Expr> {
         ast::MemberProp::Ident(p) => &*p.sym == "@iterator",
         _ => false,
     };
-    is.then_some(&*m.obj)
+    // `C.prototype[Symbol.iterator]` is a method of the class.
+    let of_class = matches!(super::strip(&m.obj), ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if !matches!(&*c.sym, "Array" | "String")));
+    (is && !of_class).then_some(&*m.obj)
 }
 
 /// Whether a file of TypeScript looks for `Symbol.iterator` in something,

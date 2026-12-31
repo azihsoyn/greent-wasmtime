@@ -1,0 +1,1 @@
+const a = [, 2, , 4]; console.log(a.reduceRight((p, c) => p + c), a.indexOf(undefined), a.lastIndexOf(undefined), a.findIndex((x) => x === undefined), a.toReversed(), a.with(0, 9), Array.from(a), a.flatMap((x) => [x, x]));

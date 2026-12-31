@@ -124,8 +124,20 @@ struct Class {
     keys: Option<Vec<String>>,
 }
 
+/// The classes that have something with one name, in order. There can be more
+/// in `fields` than still have it.
+#[derive(Clone, Default)]
+struct Named {
+    fields: BTreeSet<usize>,
+    methods: Vec<usize>,
+    getters: Vec<usize>,
+    setters: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Infer {
+    /// What `classes` and `slots` have, by name.
+    named: HashMap<String, Named>,
     /// Whether the name of a method of a class can be computed.
     pub(super) by_name: bool,
     /// Whether the program has BigInts, which are of any type here.
@@ -216,6 +228,7 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
         i.typed.insert(name.into(), i.classes.len());
         i.classes.push(Class { name: name.into(), foreign: true, ..Class::default() });
     }
+    i.index();
     // The library calls these.
     if !super::primitives::defined(files).is_empty() {
         for name in ["valueOf", "toString", super::primitives::TO_PRIMITIVE] {
@@ -255,6 +268,29 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
 }
 
 impl Infer {
+    fn index(&mut self) {
+        let mut named: HashMap<String, Named> = HashMap::new();
+        for (k, c) in self.classes.iter().enumerate() {
+            for x in &c.fields {
+                named.entry(x.clone()).or_default().fields.insert(k);
+            }
+            c.methods.keys().for_each(|x| named.entry(x.clone()).or_default().methods.push(k));
+            c.getters.keys().for_each(|x| named.entry(x.clone()).or_default().getters.push(k));
+            c.setters.keys().for_each(|x| named.entry(x.clone()).or_default().setters.push(k));
+        }
+        for s in self.slots.keys() {
+            if let Slot::Field(k, x) = s {
+                named.entry(x.clone()).or_default().fields.insert(*k);
+            }
+        }
+        self.named = named;
+    }
+
+    /// The methods with this name of all classes.
+    fn methods_named(&self, x: &str) -> Vec<u32> {
+        self.named.get(x).into_iter().flat_map(|n| &n.methods).filter_map(|k| self.classes[*k].methods.get(x)).copied().collect()
+    }
+
     /// What a variable or parameter that starts at `at` holds.
     pub(super) fn var(&self, at: u32) -> Set {
         self.slots.get(&Slot::Var(at)).cloned().unwrap_or_default()
@@ -477,12 +513,44 @@ impl Infer {
         }
     }
 
+    fn has_field(&mut self, c: usize, x: &str) {
+        match self.named.get_mut(x) {
+            Some(n) => {
+                n.fields.insert(c);
+            }
+            None => {
+                self.named.insert(x.into(), Named { fields: [c].into(), ..Named::default() });
+            }
+        }
+    }
+
+    /// Whether `union` would change neither `now` nor what is known of the
+    /// classes in the two. It may say no where that is so.
+    fn holds(&self, now: &Set, s: &Set) -> bool {
+        if s.bits & !now.bits != 0 || !s.fns.is_subset(&now.fns) || !s.arrays.is_subset(&now.arrays) || !s.lost.is_subset(&now.lost) {
+            return false;
+        }
+        if now.bits & ANY != 0 {
+            let loose = |c: usize| self.loose_classes.contains(&c) && (!self.open || self.dictionaries.contains(&c));
+            return now.class.is_none() && now.more.is_empty() && s.classes().all(|c| if self.is_shape(c) { loose(self.one(c)) } else { now.lost.contains(&c) });
+        }
+        // A dictionary makes one of all of them (`meet`).
+        let apart = now.more.is_empty() || !now.classes().any(|c| self.dictionaries.contains(&c));
+        apart && now.classes().all(|c| self.one(c) == c) && s.classes().all(|c| now.class == Some(c) || now.more.contains(&c))
+    }
+
     fn join(&mut self, slot: Slot, s: &Set) {
+        if self.slots.get(&slot).is_some_and(|now| self.holds(now, s)) {
+            return;
+        }
         let mut now = self.slots.get(&slot).cloned().unwrap_or_default();
         let before = now.clone();
         self.union(&mut now, s);
         if now != before {
             self.changed = true;
+            if let Slot::Field(c, x) = &slot {
+                self.has_field(*c, x);
+            }
             self.slots.insert(slot, now);
         }
     }
@@ -568,15 +636,21 @@ impl Infer {
             let e = self.slots.get(&Slot::Element(a)).cloned().unwrap_or_default();
             self.escape(&e);
         }
+        // The loose classes and those above them, while there are as many.
+        let (mut loose, mut above) = (usize::MAX, BTreeSet::new());
         for (slot, s) in self.slots.clone() {
             if let Slot::Field(c, x) = slot {
+                if loose != self.loose_classes.len() {
+                    loose = self.loose_classes.len();
+                    above = self.loose_classes.iter().flat_map(|l| self.line(*l)).collect();
+                }
                 let one = self.one(c);
                 if one != c {
                     self.same(Slot::Field(c, x.clone()), Slot::Field(one, x));
                 }
                 if self.dictionaries.contains(&one) {
                     self.escape(&s);
-                } else if self.loose_classes.iter().any(|l| self.line(*l).contains(&c) || self.line(c).contains(l)) {
+                } else if above.contains(&c) || self.line(c).iter().any(|c| self.loose_classes.contains(c)) {
                     self.escape(&s);
                 }
             }
@@ -608,6 +682,11 @@ impl Infer {
     }
 
     fn same(&mut self, a: Slot, b: Slot) {
+        if let (Some(x), Some(y)) = (self.slots.get(&a), self.slots.get(&b)) {
+            if self.holds(x, y) && self.holds(y, x) {
+                return;
+            }
+        }
         for (from, to) in [(a.clone(), b.clone()), (b, a)] {
             let s = self.slots.get(&from).cloned().unwrap_or_default();
             self.join(to, &s);
@@ -939,7 +1018,7 @@ impl Infer {
     /// Everything that a method `name`, called on a `c`, can be.
     fn methods(&self, c: usize, name: &str) -> Vec<u32> {
         let mut found: Vec<u32> = self.line(c).iter().find_map(|k| self.classes[*k].methods.get(name)).copied().into_iter().collect();
-        for k in 0..self.classes.len() {
+        for k in self.named.get(name).into_iter().flat_map(|n| &n.methods).copied() {
             if k != c && self.line(k).contains(&c) {
                 found.extend(self.classes[k].methods.get(name));
             }
@@ -970,7 +1049,7 @@ impl Infer {
                 if let Some(o) = self.owner(c, x) {
                     return self.slots.get(&Slot::Field(o, x.into())).cloned().unwrap_or_default();
                 }
-                let getters: Vec<u32> = (0..self.classes.len())
+                let getters: Vec<u32> = (self.named.get(x).into_iter().flat_map(|n| &n.getters).copied())
                     .filter(|k| self.line(*k).contains(&c) || self.line(c).contains(k))
                     .filter_map(|k| self.classes[k].getters.get(x).copied())
                     .collect();
@@ -994,12 +1073,13 @@ impl Infer {
         if x == "length" && of.class.is_none() && of.fns.is_empty() && of.bits != 0 && of.bits & !(STR | ARR | NULL | UNDEF) == 0 {
             return just(NUM);
         }
-        for c in 0..self.classes.len() {
+        let named = self.named.get(x).cloned().unwrap_or_default();
+        for c in named.fields {
             if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned().filter(|_| self.reached(c, of)) {
                 self.escape(&s);
             }
         }
-        let methods: BTreeSet<u32> = self.classes.iter().filter_map(|c| c.methods.get(x)).copied().collect();
+        let methods: BTreeSet<u32> = self.methods_named(x).into_iter().collect();
         self.escape(&Set { fns: methods, ..Set::default() });
         if *of == Set::default() {
             return Set::default();
@@ -1023,20 +1103,24 @@ impl Infer {
         if *of == Set::default() {
             return;
         }
+        let named = self.named.get(x).cloned().unwrap_or_default();
         let mut all: BTreeSet<usize> = of.classes().chain(of.lost.iter().copied()).collect();
-        if of.bits & ANY != 0 && !OF_ALL.contains(&x) && !self.classes.iter().any(|k| k.fields.contains(x) || k.setters.contains_key(x)) {
+        if of.bits & ANY != 0 && !OF_ALL.contains(&x) && !named.fields.iter().any(|k| self.classes[*k].fields.contains(x)) && named.setters.is_empty() {
             // No class has it, so any whose instances can be anywhere gets it.
             all.extend(&self.loose_classes);
             self.unowned.insert(x.to_string());
         }
         for c in all {
+            if self.is_shape(c) {
+                continue;
+            }
             let line = self.line(c);
             let known = |k: &usize| {
                 let k = &self.classes[*k];
                 k.foreign && !(k.of_error && !super::untyped::OF_ERRORS.contains(&x)) || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
             };
-            let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
-            if !self.is_shape(c) && !below && !line.iter().any(known) {
+            let below = named.fields.iter().any(|&k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
+            if !below && !line.iter().any(known) {
                 let new = (self.classes[c].name.clone(), x.to_string());
                 if !self.onto.contains(&new) {
                     self.onto.push(new);
@@ -1044,7 +1128,12 @@ impl Infer {
             }
         }
         self.escape(&v);
-        for c in 0..self.classes.len() {
+        // Those with the name, and the shapes that become dictionaries.
+        let mut all: BTreeSet<usize> = named.fields;
+        all.extend(named.setters);
+        all.extend(self.loose_classes.difference(&self.dictionaries).filter(|c| self.is_shape(**c)));
+        all.extend(of.classes().map(|c| self.one(c)));
+        for c in all {
             if !self.reached(c, of) {
                 continue;
             }
@@ -1262,8 +1351,7 @@ impl Infer {
             return just(ANY);
         }
         if of.class.is_some() || of.bits & ANY != 0 {
-            let all: Vec<u32> = self.classes.iter().filter_map(|c| c.methods.get(name)).copied().collect();
-            for f in all {
+            for f in self.methods_named(name) {
                 self.pass(f, &args.0, args.1);
                 let r = self.result(f);
                 self.escape(&r);
@@ -1878,6 +1966,7 @@ impl Infer {
         let keys: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
         if shapes && known && self.undecided.remove(&c) {
             self.changed = true;
+            keys.iter().for_each(|x| self.has_field(c, x));
             self.classes[c].fields = keys.iter().cloned().collect();
             self.classes[c].keys = Some(keys.clone());
         }

@@ -39,13 +39,13 @@ class ReferenceError extends Error {
 
 function __array_forEach<T>(a: T[], f: (x: T, i: number, a: T[]) => void): void {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) f(a[i], i, a);
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i])) f(a[i], i, a);
 }
 
 function __array_map<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U): U[] {
   const n = a.length;
   const out = new Array<U>(n);
-  for (let i = 0; i < n; i++) out[i] = f(a[i], i, a);
+  for (let i = 0; i < n; i++) if (__isHole(a[i])) __makeHole(out, i); else out[i] = f(a[i], i, a);
   return out;
 }
 
@@ -54,7 +54,7 @@ function __array_filter<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): T[] {
   const n = a.length;
   for (let i = 0; i < n && i < a.length; i++) {
     const x = a[i];
-    if (f(x, i, a)) out.push(x);
+    if (!__isHole(x) && f(x, i, a)) out.push(x);
   }
   return out;
 }
@@ -62,15 +62,25 @@ function __array_filter<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): T[] {
 function __array_reduce<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A, init: A): A {
   let acc = init;
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
+// The first element that is no hole, and the last.
+function __firstOf<T>(a: T[]): number {
+  for (let i = 0; i < a.length; i++) if (!__isHole(a[i])) return i;
+  throw new TypeError("Reduce of empty array with no initial value");
+}
+function __lastOf<T>(a: T[]): number {
+  for (let i = a.length - 1; i >= 0; i--) if (!__isHole(a[i])) return i;
+  throw new TypeError("Reduce of empty array with no initial value");
+}
 function __array_reduce1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[0];
+  const from = __firstOf(a);
+  let acc = a[from];
   const n = a.length;
-  for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = from + 1; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
@@ -84,39 +94,42 @@ function __array_copyWithin<T>(a: T[], to: number, from: number = 0, end: number
 
 function __array_reduceAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[0] as unknown as A;
+  const from = __firstOf(a);
+  let acc = a[from] as unknown as A;
   const n = a.length;
-  for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = from + 1; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
 function __array_reduceRight1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[a.length - 1];
-  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  const from = __lastOf(a);
+  let acc = a[from];
+  for (let i = from - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 function __array_reduceRightAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[a.length - 1] as unknown as A;
-  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  const from = __lastOf(a);
+  let acc = a[from] as unknown as A;
+  for (let i = from - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 function __array_reduceRight<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A, init: A): A {
   let acc = init;
-  for (let i = a.length - 1; i >= 0; i--) acc = f(acc, a[i], i, a);
+  for (let i = a.length - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
 function __array_some<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): boolean {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) if (f(a[i], i, a)) return true;
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i]) && f(a[i], i, a)) return true;
   return false;
 }
 
 function __array_every<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): boolean {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) if (!f(a[i], i, a)) return false;
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i]) && !f(a[i], i, a)) return false;
   return true;
 }
 
@@ -155,13 +168,13 @@ function __index(i: number, n: number): number {
 }
 
 function __array_indexOf<T>(a: T[], v: T, from: number = 0): number {
-  for (let i = __index(from, a.length); i < a.length; i++) if (a[i] === v) return i;
+  for (let i = __index(from, a.length); i < a.length; i++) if (a[i] === v && !__isHole(a[i])) return i;
   return -1;
 }
 
 function __array_lastIndexOf<T>(a: T[], v: T, from: number = Infinity): number {
   const n = a.length, k = from !== from ? 0 : Math.trunc(from);
-  for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (a[i] === v) return i;
+  for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (a[i] === v && !__isHole(a[i])) return i;
   return -1;
 }
 
@@ -232,10 +245,10 @@ function __array_filterAs<T, U>(a: T[]): U[] {
 }
 
 // `Object.values(a)` and `Object.entries(a)`.
-function __array_valuesList<T>(a: T[]): T[] { return __array_slice(a); }
+function __array_valuesList<T>(a: T[]): T[] { return __array_filter(a, () => true); }
 function __array_entriesList<T>(a: T[]): [string, T][] {
   const n = a.length, out: [string, T][] = [];
-  for (let i = 0; i < n; i = (i + 1) | 0) out.push(__pair(String(i), a[i]));
+  for (let i = 0; i < n; i = (i + 1) | 0) if (!__isHole(a[i])) out.push(__pair(String(i), a[i]));
   return out;
 }
 
@@ -244,15 +257,21 @@ function __array_sortBy<T>(a: T[], cmp: unknown): T[] {
   if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined [" + __text(cmp) + "]");
   return __array_sort(a, (x, y) => __valueToNumber(__call(cmp, [x, y])));
 }
-function __array_toSortedBy<T>(a: T[], cmp: unknown): T[] { return __array_sortBy(__array_slice(a), cmp); }
-function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__array_slice(a), cmp); }
-function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__array_slice(a)); }
-function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__array_slice(a)); }
+function __array_toSortedBy<T>(a: T[], cmp: unknown): T[] { return __array_sortBy(__solid(a), cmp); }
+function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__solid(a), cmp); }
+function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__solid(a)); }
+function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__solid(a)); }
+// A copy with `undefined` for each hole.
+function __solid<T>(a: T[]): T[] {
+  const out = __array_slice(a);
+  for (let i = 0; i < out.length; i++) if (__isHole(out[i])) __emptyAt(out, i);
+  return out;
+}
 
 function __array_with<T>(a: T[], i: number, v: T): T[] {
   const n = a.length, at = Math.trunc(i) || 0, k = at < 0 ? at + n : at;
   if (k < 0 || k >= n) throw new RangeError("Invalid index : " + i);
-  const out = __array_slice(a);
+  const out = __solid(a);
   out[k] = v;
   return out;
 }
@@ -272,7 +291,7 @@ function __array_unshift<T>(a: T[], items: T[]): number {
 }
 
 function __array_toSpliced<T>(a: T[], start: number, count: number, items: T[]): T[] {
-  const out = __array_slice(a);
+  const out = __solid(a);
   __array_splice(out, start, count, items);
   return out;
 }
@@ -299,12 +318,12 @@ function __array_setLength<T>(a: T[], n: number, holes: boolean): void {
   if (n !== n >>> 0) throw new RangeError("Invalid array length");
   if (n > a.length && !holes) throw new Error("greent-tsc: this array's length can only be made smaller, as its elements cannot be undefined");
   while (a.length > n) a.pop();
-  while (a.length < n) a.push(undefined as unknown as T);
+  while (a.length < n) { a.push(undefined as unknown as T); __makeHole(a, a.length - 1); }
 }
 
 function __array_flat<T>(a: T[][]): T[] {
   const out: T[] = [];
-  for (const xs of a) for (const x of xs) out.push(x);
+  for (const xs of a) if (!__isHole(xs)) for (const x of xs) if (!__isHole(x)) out.push(x);
   return out;
 }
 
@@ -318,13 +337,13 @@ function __trimmed<T>(a: T[], least: number): T[] {
 // `xs.flat(depth)`, and that of arrays with other values between them.
 function __array_flatAs<T, U>(a: T[], depth: number): U[] {
   const out: U[] = [];
-  for (const x of a) __flatInto<U>(x, depth - 1, out);
+  for (const x of a) if (!__isHole(x)) __flatInto<U>(x, depth - 1, out);
   return out;
 }
 
 function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
   if (depth >= 0 && Array.isArray(v)) {
-    for (const x of v) __flatInto<U>(x, depth - 1, out);
+    for (const x of v) if (!__isHole(x)) __flatInto<U>(x, depth - 1, out);
   } else {
     out.push(v as U);
   }
@@ -332,14 +351,17 @@ function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
 
 function __array_flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[] {
   const out: U[] = [];
-  for (let i = 0; i < a.length; i++) for (const x of f(a[i], i, a)) out.push(x);
+  for (let i = 0; i < a.length; i++) if (!__isHole(a[i])) for (const x of f(a[i], i, a)) if (!__isHole(x)) out.push(x);
   return out;
 }
 
 // A merge sort, which keeps the order of equal elements: runs of 8 by
 // insertion, then merged back and forth between two arrays.
 function __array_sort<T>(a: T[], cmp: (x: T, y: T) => number): T[] {
-  const n = a.length;
+  // Each `undefined` goes to the end, without a call, and holes after them.
+  let n = 0, holes = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] === undefined) { if (__isHole(a[i])) holes++; } else { if (n < i) a[n] = a[i]; n++; }
+  for (let i = n; i < a.length; i++) if (i >= a.length - holes) __makeHole(a, i); else __emptyAt(a, i);
   for (let from = 0; from < n; from += 8) {
     const to = Math.min(from + 8, n);
     for (let i = from + 1; i < to; i++) {
@@ -376,8 +398,6 @@ function __array_sort<T>(a: T[], cmp: (x: T, y: T) => number): T[] {
 
 function __array_sort0<T>(a: T[]): T[] {
   return __array_sort(a, (x, y) => {
-    if (x === undefined) return y === undefined ? 0 : 1;
-    if (y === undefined) return -1;
     const s = `${x}`;
     const t = `${y}`;
     return s < t ? -1 : s > t ? 1 : 0;
@@ -567,7 +587,7 @@ class Generator<T, R = any, N = any> extends __Iterator<T> {
     this.started = true;
     __toNext = undefined;
     const more = body();
-    if (more) this.done = false; else { this.body = null; __ended = undefined; }
+    if (more) this.done = false; else { this.body = null; __ended = this.result; }
     return more;
   }
   __value(): T { return this.item; }
@@ -1622,10 +1642,20 @@ function __construct(f: unknown, a: unknown[]): any {
   return __call(f, a);
 }
 function __plainObject(): unknown { const o: Record<string, unknown> = {}; return o; }
+// The `prototype` that the program gave `f`.
+function __givenPrototype(f: unknown): unknown {
+  //%q const own = __ownOf(f);
+  //%q if (own !== null && own.__has("prototype")) return own.__get("prototype");
+  throw new TypeError("the prototype of a function that is no class is not supported yet");
+}
 function __isInstance(x: unknown, f: unknown): boolean {
   const n = __classNumber(f);
   if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
   //%p x = __unproxied(x);
+  //%p //%q // `f.prototype = C.prototype`
+  //%p //%q const own = n < 0 ? __ownOf(f) : null, p = own === null ? undefined : own.__get("prototype");
+  //%p //%q const c: any = p instanceof __Prototype ? p.__of : p === undefined || p === null ? undefined : __property(p, "constructor");
+  //%p //%q if (c !== f && __kind(c) === 5 && __prototype(c) === p) return __isInstance(x, c);
   return __classIs(n, x, f);
 }
 function __constructorOf(x: unknown): any {
@@ -2042,7 +2072,7 @@ class __ArrayEntries<T> extends __Iterator<[number, T]> {
   at: number = -1;
   constructor(list: T[]) { super(); this.list = list; }
   __more(): boolean { this.at++; return this.at < this.list.length; }
-  __value(): [number, T] { return [this.at, this.list[this.at]]; }
+  __value(): [number, T] { return [this.at, __unhole(this.list[this.at])]; }
 }
 
 class __ArrayKeys<T> extends __Iterator<number> {
@@ -2968,6 +2998,18 @@ class __Inspector {
     if (all !== x) {
       const n = __size(all);
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
+        //%r if (onX.length > 0 && __isNumbers(name)) {
+        //%r   if (level > this.most) return "[" + name + "]";
+        //%r   const bytes = name === "Buffer";
+        //%r   this.indent += 2;
+        //%r   for (let i = 0; i < n && i < (bytes ? 50 : 100/*items*/); i++) { const v = __valueAt(all, i); out.push(bytes && typeof v === "number" ? (v < 16 ? "0" : "") + v.toString(16) : this.value(v, level + 1)); }
+        //%r   if (!bytes && n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
+        //%r   const fields = onX.map((k) => this.key(k) + ": " + this.value(__onList(x, k), level + 1));
+        //%r   this.indent -= 2;
+        //%r   if (bytes) return "<Buffer" + (n > 0 ? " " + out.join(" ") : "") + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + (n > 0 ? ", " : " ") + fields.join(", ") + ">";
+        //%r   for (const f of fields) out.push(f);
+        //%r   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
+        //%r }
         //%f if (name === "Buffer") { let s = "<Buffer"; for (let i = 0; i < n && i < 50; i++) { const b = __valueAt(all, i); if (typeof b === "number") s += (b < 16 ? " 0" : " ") + b.toString(16); } return s + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + ">"; }
         //%M let more: string[] = [];
         //%l if (x instanceof __List) more = __keysOf(x).filter((k) => !__isIndex(k));
@@ -3068,12 +3110,23 @@ class __Inspector {
     this.depth = level;
     this.indent += 2;
     if (isArray) {
-      for (let i = 0; i < size && i < 100/*items*/; i++) {
+      let holes = 0, shown = 0;
+      for (let i = 0; i < size && out.length < 100/*items*/; i++) {
         const v = __valueAt(x, i);
+        if (__isHole(v)) {
+          holes++;
+          if (i + 1 < size && __isHole(__valueAt(x, i + 1))) continue;
+          out.push("<" + holes + " empty item" + (holes > 1 ? "s>" : ">"));
+          shown += holes;
+          holes = 0;
+          numbers = false;
+          continue;
+        }
+        shown++;
         if (typeof v !== "number") numbers = false;
         out.push(this.value(v, level + 1));
       }
-      if (size > 100/*items*/) { more = true; out.push(this.rest(size - 100/*items*/)); }
+      if (size > shown) { more = true; out.push(this.rest(size - shown)); }
       //%r for (const k of onX) { numbers = false; out.push((__isIndex(k.slice(1)) && k.startsWith("-") ? "'" + k + "'" : this.key(k)) + ": " + this.value(__onList(x, k), level + 1)); }
     } else if (table !== null) {
       const keys = __valueAt(table, 0), n = __size(keys);
@@ -3904,14 +3957,15 @@ function __keysOf(x: unknown): string[] {
     return fields === undefined ? [] : __keysOf(fields);
   }
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
+  //%r const named = __onLists.get(x);
   //%a if (x instanceof __Typed) x = __ownItems(x);
   //%1 if (x instanceof __BigTyped) x = __ownItems(x);
   const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
   for (let i = 0; i < n; i++) {
+    if (isArray && __isHole(__valueAt(x, i))) continue;
     const key = isArray ? "" + i : __keyAt(x, i);
     if (key !== "") out.push(key);
   }
-  //%r const named = __onLists.get(x);
   //%r if (named !== undefined) for (const k of (named as Record<string, unknown>).__keys()) out.push(k);
   //%l if (x instanceof __List) { const at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < x.__l.length; i++) out.push("" + i); }
   //%L if (!isArray && __isListed(x)) { const l = __ownItems(x), n = l === x ? 0 : __size(l), at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < n; i++) out.push("" + i); }
@@ -4149,7 +4203,7 @@ function __endOf(x: any): any {
     // `next` has taken it, or not.
     const r = x.__left();
     if (r !== undefined) return r;
-  } else if (__collection(x) !== "" || __kind(__ownItems(x)) === 6) return undefined;
+  } else if (__collection(x) !== "" || __kind(__ownItems(x)) === 6 || __isIterator(x)) return undefined;
   const v = __ended;
   __ended = undefined;
   return v;
@@ -4350,6 +4404,7 @@ function __stringOf(x: unknown, name: string): string {
 function __flatten(list: unknown[], depth: number): unknown[] {
   const out: unknown[] = [];
   for (const v of list) {
+    if (__isHole(v)) continue;
     if (__kind(v) === 6 && depth >= 1) for (const w of __flatten(v as unknown[], depth - 1)) out.push(w);
     else out.push(v);
   }
@@ -4402,20 +4457,21 @@ class __Flat extends __Iterator<unknown> {
 function __any_toArray(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_toArray(it) : __otherMethod(x, "toArray", a); }
 function __any_take(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_take(it, __asNumber(a[0])) : __otherMethod(x, "take", a); }
 function __any_drop(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_drop(it, __asNumber(a[0])) : __otherMethod(x, "drop", a); }
-function __any_flatMap(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return new __Flat(it, a[0]); const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
+function __any_flatMap(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return new __Flat(it, a[0]); const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { if (__isHole(list[i])) continue; const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) { for (const w of v) if (!__isHole(w)) out.push(w); } else out.push(v); } return out; }
 function __any_flat(x: unknown, a: unknown[]): unknown { return __flatten(__listOf(x, "flat"), a.length > 0 ? __asNumber(a[0]) : 1); }
-function __any_reduce(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { const f = (sum: unknown, v: unknown, i: number) => __call(a[0], [sum, v, i]); return a.length > 1 ? __iter_reduce(it, f, a[1]) : __iter_reduce1(it, f); } const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[0]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
-function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[n - 1]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = n - 1 - i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_reduce(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { const f = (sum: unknown, v: unknown, i: number) => __call(a[0], [sum, v, i]); return a.length > 1 ? __iter_reduce(it, f, a[1]) : __iter_reduce1(it, f); } const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a[1]; if (a.length < 2) { i = __firstOf(list); sum = list[i++]; } for (; i < n; i++) { const k = i; if (!__isHole(list[k])) sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a[1]; if (a.length < 2) { i = __lastOf(list); sum = list[i]; i = n - i; } for (; i < n; i++) { const k = n - 1 - i; if (!__isHole(list[k])) sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
 function __any_includes(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.includes(__textAt(a, 0), from); return __listOf(x, "includes").includes(__argument(a, 0), from); }
 function __any_indexOf(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.indexOf(__textAt(a, 0), from); return __listOf(x, "indexOf").indexOf(__argument(a, 0), from); }
 function __any_lastIndexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.lastIndexOf(__textAt(a, 0), __numberAt(a, 1, Infinity)); return __listOf(x, "lastIndexOf").lastIndexOf(__argument(a, 0), a.length > 1 ? __numberAt(a, 1, 0) : Infinity); }
 function __any_join(x: unknown, a: unknown[]): unknown { return __listOf(x, "join").map((v) => __kind(v) < 2 ? "" : __text(v)).join(a.length > 0 && a[0] !== undefined ? __text(a[0]) : ","); }
 function __any_slice(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 0, 0), to = __numberAt(a, 1, Infinity); if (typeof x === "string") return x.slice(from, to); return __listOf(x, "slice").slice(from, to); }
-function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = [...__listOf(x, "concat")]; for (const v of a) { if (Array.isArray(v)) for (const w of __itemsOf(v)) out.push(w); else out.push(v); } return out; }
+function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = []; __joinTo(out, __listOf(x, "concat")); for (const v of a) { if (Array.isArray(v)) __joinTo(out, __itemsOf(v)); else out.push(v); } return out; }
+function __joinTo(out: unknown[], list: unknown[]): void { for (const v of list) { out.push(v); if (__isHole(v)) __makeHole(out, out.length - 1); } }
 function __any_at(x: unknown, a: unknown[]): unknown { const i = __numberAt(a, 0, 0); if (typeof x === "string") return x.at(i); return __listOf(x, "at").at(i); }
 function __any_keys(x: unknown, a: unknown[]): unknown { const out: unknown[] = []; for (let i = 0; i < __listOf(x, "keys").length; i++) out.push(i); return out.values(); }
 function __any_values(x: unknown, a: unknown[]): unknown { return __listOf(x, "values").values(); }
-function __any_entries(x: unknown, a: unknown[]): unknown { const out: unknown[] = [], list = __listOf(x, "entries"); for (let i = 0; i < list.length; i++) { const e: unknown[] = [i, list[i]]; out.push(e); } return out.values(); }
+function __any_entries(x: unknown, a: unknown[]): unknown { const out: unknown[] = [], list = __listOf(x, "entries"); for (let i = 0; i < list.length; i++) { const e: unknown[] = [i]; e.push(list[i]); out.push(e); } return out.values(); }
 function __any_toUpperCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toUpperCase"); return s.toUpperCase(); }
 function __any_toLowerCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toLowerCase"); return s.toLowerCase(); }
 function __any_trim(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trim"); return s.trim(); }
@@ -4505,15 +4561,16 @@ function __any___put(x: unknown, a: unknown[]): unknown {
   if (kind < 2) throw new TypeError("Cannot set properties of " + (kind === 0 ? "null" : "undefined") + " (setting '" + __text(k) + "')");
   if (kind === 6) {
     const n = __size(x);
-    if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v); return undefined; }
+    if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v === undefined ? undefined : v); return undefined; }
     const key = __keyText(k);
     if (key === "length") {
       for (let i = n; i > __asNumber(v); i--) __popOf(x);
+      for (let i = n; i < __asNumber(v); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       return undefined;
     }
-    if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v); return undefined; }
+    if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v === undefined ? undefined : v); return undefined; }
     if (__isIndex(key)) {
-      for (let i = n; i < __small(key); i++) __pushTo(x, undefined);
+      for (let i = n; i < __small(key); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       __pushTo(x, v);
       return undefined;
     }
@@ -4533,7 +4590,8 @@ function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 //%r // The properties with names that the program gave its arrays.
-//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
+//%r function __isNumbers(name: string): boolean { return name === "Buffer" || (name.endsWith("Array") && " Uint8Array Uint8ClampedArray Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array ".includes(" " + name + " ")); }
+//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return __isNumbers(name) || name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
 //%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
@@ -4613,8 +4671,11 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) return x.__remove(key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
   if (!__hasKey(x, key)) return true;
-  // Arrays have no holes here, only elements that are `undefined`.
-  if (__kind(x) === 6 && key !== "length") return __any___put(x, [key, undefined]) === undefined;
+  if (__kind(x) === 6 && key !== "length") {
+    __any___put(x, [key, undefined]);
+    if (__isIndex(key)) __putAt(x, __small(key), __hole());
+    return true;
+  }
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return own.__remove(key);
   //%r const onX = __onLists.get(x);
@@ -4643,6 +4704,7 @@ function __indexed(x: unknown, k: unknown): unknown {
 function __assignAny(x: unknown, from: unknown[]): unknown {
   //%G for (const f of from) __mayAssign(x, f);
   for (const f of from) if (__kind(f) > 1) for (const k of __isRecord(f) ? (f as Record<string, unknown>).__all() : __keysOf(f)) __any___put(x, [k, __property(f, k)]);
+  //%3 for (const f of from) if (__kind(f) > 1 && !__isRecord(f)) for (const [k, v] of __symbolSlots(f)) __any___put(x, [k, v]);
   return x;
 }
 function __keysOfText(s: string): string[] { return s.split("").map((_, i) => "" + i); }
@@ -4709,6 +4771,7 @@ function __fromAny(entries: unknown): unknown {
 function __restOf(x: unknown, ...names: string[]): unknown {
   const out: any = {};
   for (const k of __keysOf(x)) if (!names.includes(k)) out[k] = __property(x, k);
+  //%3 for (const [k, v] of __symbolSlots(x)) if (!names.includes(k)) __setNamed(out, k, [v]);
   return out;
 }
 function __spreadInto(to: unknown, x: unknown): void {
@@ -4716,6 +4779,7 @@ function __spreadInto(to: unknown, x: unknown): void {
   //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
   //%1 if (x instanceof __BigTyped) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__big(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
+  //%3 if (__kind(x) === 7) for (const [k, v] of __symbolSlots(x)) __setNamed(to, k, [v]);
 }
 
 // `x.key` for an `any`.
@@ -5914,22 +5978,39 @@ class AsyncGenerator<T, R = any, N = any> {
   __serve(): void {
     while (this.asked.length > 0 && !this.running) {
       const a = this.asked[0];
+      if (a.how === 2) {
+        // `return(v)` waits for `v`, whether anything is left to run or not.
+        this.running = true;
+        const p = __promise_from<unknown>(a.extra);
+        p.__on(() => this.__comeBack(p));
+        return;
+      }
       if (this.done || (!this.started && a.how !== 0)) {
         this.done = true;
         this.asked.shift();
         if (a.how === 1) a.promise.__reject(a.extra);
-        else if (a.how === 2) a.promise.__fulfill({ value: a.extra as R | undefined, done: true });
         else a.promise.__fulfill({ value: undefined, done: true });
         continue;
       }
       this.how = a.how;
       this.input = a.input;
       if (a.how === 1) this.error = a.extra;
-      if (a.how === 2) this.result = a.extra as R | undefined;
       this.started = true;
       this.running = true;
       this.__step();
     }
+  }
+  __comeBack(p: Promise<unknown>): void {
+    if (this.done || !this.started) {
+      this.__finish();
+      const a = this.asked.shift() as __Asked<T, R, N>;
+      if (p.state === 1) a.promise.__fulfill({ value: p.value as R | undefined, done: true }); else a.promise.__reject(p.reason);
+      this.__serve();
+      return;
+    }
+    this.input = undefined;
+    if (p.state === 1) { this.how = 2; this.result = p.value as R | undefined; } else { this.how = 1; this.error = p.reason; }
+    this.__step();
   }
   __step(): void {
     const body = this.body;
@@ -5956,11 +6037,41 @@ class AsyncGenerator<T, R = any, N = any> {
     this.__serve();
   }
   __finish(): void { this.done = true; this.running = false; this.body = null; this.result = undefined; }
-  next(x?: N): Promise<IteratorResult<T, R>> { return this.__ask(0, x, undefined); }
-  return(x?: R): Promise<IteratorResult<T, R>> { return this.__ask(2, undefined, x); }
-  throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
+  //%H // The methods that the program gave it (`generator_methods.rs`).
+  //%H __own: any[] = [undefined, undefined, undefined];
+  //%H __ownStep(how: number, x: unknown): Promise<IteratorResult<T, R>> {
+  //%H   const f = this.__own[how];
+  //%H   __giveThis(f, this);
+  //%H   const p: any = f(x);
+  //%H   return __asStep(__promise_from<unknown>(p)) as Promise<IteratorResult<T, R>>;
+  //%H }
+  next(x?: N): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[0] !== undefined) return this.__ownStep(0, x);
+    return this.__ask(0, x, undefined);
+  }
+  return(x?: R): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[2] !== undefined) return this.__ownStep(2, x);
+    return this.__ask(2, undefined, x);
+  }
+  throw(e: unknown): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[1] !== undefined) return this.__ownStep(1, e);
+    return this.__ask(1, undefined, e);
+  }
   [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
 }
+//%H function __genKey(key: string): number { return key === "next" ? 0 : key === "throw" ? 1 : 2; }
+//%H function __genSet(x: any, key: string, f: any): any {
+//%H   if (x instanceof AsyncGenerator) x.__own[__genKey(key)] = f; else x[key] = f;
+//%H   return f;
+//%H }
+//%H function __genGet(x: any, key: string): any {
+//%H   if (!(x instanceof AsyncGenerator)) return x[key];
+//%H   const own = x.__own[__genKey(key)];
+//%H   if (own !== undefined) return own;
+//%H   // Programs only call these for `x`.
+//%H   const how = __genKey(key);
+//%H   return (v?: any) => x.__ask(how, how === 0 ? v : undefined, how === 0 ? undefined : v);
+//%H }
 // An `AsyncGenerator<T, number, undefined>` where the types of the last value
 // and of what `next` takes are not given, as in `AsyncIterable<T>`.
 class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
@@ -5982,7 +6093,11 @@ interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIt
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 
 // The end of something that is not async takes one more job, as its values do.
-function __asyncDone<T>(out: Promise<IteratorResult<T>>): void { __loop.add(() => out.__fulfill({ value: undefined, done: true })); }
+function __asyncDone<T>(out: Promise<IteratorResult<T>>): void {
+  const p = __promise_from<unknown>(__ended);
+  __ended = undefined;
+  p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: true }); else out.__reject(p.reason); });
+}
 
 // `for await` over things that are not async.
 class __AsyncFrom<E, T> {
@@ -5991,6 +6106,7 @@ class __AsyncFrom<E, T> {
   constructor(from: __Iterator<E>, make: (x: E) => Promise<T>) { this.from = from; this.make = make; }
   next(): Promise<IteratorResult<T>> {
     const out = new Promise<IteratorResult<T>>();
+    __ended = undefined;
     if (!this.from.__more()) { __asyncDone<T>(out); return out; }
     const make = this.make;
     const p = make(this.from.__value());
@@ -6000,6 +6116,21 @@ class __AsyncFrom<E, T> {
   return(): Promise<undefined> { this.from.__close(); return __promise_new<undefined>(undefined); }
 }
 // `for await` over an `any`.
+// `got` with the type of a step of an iterator: it settles at the same time.
+function __asStep(got: Promise<unknown>): Promise<IteratorResult<unknown>> {
+  const out = new Promise<IteratorResult<unknown>>(), more = got.same;
+  const settle = () => {
+    if (more !== null) more();
+    if (got.state !== 1) { out.__reject(got.reason); return; }
+    const r: any = got.value;
+    if (__truthy(r.done)) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
+  };
+  out.root = got.root ?? got;
+  //%4 if (!got.__first()) { settle(); return out; }
+  if (got.state !== 0) settle(); else got.same = settle;
+  //%4 __unlock(got.home.at + 236);
+  return out;
+}
 class __EachAsync {
   from: any = undefined;
   each: __Each | null = null;
@@ -6009,22 +6140,10 @@ class __EachAsync {
     else this.each = new __Each(x);
   }
   next(v?: unknown): Promise<IteratorResult<unknown>> {
-    const out = new Promise<IteratorResult<unknown>>(), each = this.each;
-    if (each === null) {
-      const got = __promise_from<unknown>(v === undefined ? this.from.next() : this.from.next(v)), more = got.same;
-      const settle = () => {
-        if (more !== null) more();
-        if (got.state !== 1) { out.__reject(got.reason); return; }
-        const r: any = got.value;
-        if (__truthy(r.done)) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
-      };
-      // `out` is `got` with another type: it settles at the same time.
-      out.root = got.root ?? got;
-      //%4 if (!got.__first()) { settle(); return out; }
-      if (got.state !== 0) settle(); else got.same = settle;
-      //%4 __unlock(got.home.at + 236);
-      return out;
-    }
+    const each = this.each;
+    if (each === null) return __asStep(__promise_from<unknown>(v === undefined ? this.from.next() : this.from.next(v)));
+    const out = new Promise<IteratorResult<unknown>>();
+    __ended = undefined;
     if (!each.__more()) { __asyncDone<unknown>(out); return out; }
     const p = __promise_from<unknown>(each.__value());
     p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: false }); else out.__reject(p.reason); });
@@ -6836,7 +6955,15 @@ class __Pattern {
     if (!lazy && !this.back && ((op === 1 && a.length === 2) || (op === 3 && a.length === a[1] + 1))) return [18, min, max, a.length + 4, ...a];
     if (this.groups > from) a = [9, from * 2, this.groups * 2, ...a];
     const out: number[] = [];
-    if ((min + Math.max(max - min, 1)) * a.length > 1000000) this.fail("Regular expression too large");
+    if ((min + Math.max(max - min, 1)) * a.length > 5000) {
+      // Too much to have a copy for each time: a slot counts them.
+      const slot = (this.total + this.loops++) * 2;
+      if (this.empty(a)) a = [8, slot, ...a, 22, slot, min];
+      out.push(19, slot + 1, 20, slot + 1, min, max, lazy ? 1 : 0, a.length + 10, 21, slot + 1);
+      for (const x of a) out.push(x);
+      out.push(5, -a.length - 8);
+      return out;
+    }
     for (let i = 0; i < min; i++) for (const x of a) out.push(x);
     if (max < 0) {
       // An iteration that matches nothing ends the loop.
@@ -6869,6 +6996,7 @@ class __Pattern {
       if (op === 18 && a[i + 1] > 0) return false;
       if (op === 8) i += 2;
       else if (op === 9) i += 3;
+      else if (op === 19 && a[i + 4] > 0) i += 10;
       else if (op === 18) i += a[i + 3];
       else if (op === 16) i += a[i + 2];
       else if (op >= 10 && op <= 13) i++;
@@ -7169,9 +7297,12 @@ class __Pattern {
         for (let i = 0; i < 8; i++) bits[i] = bits[i] | code[pc + 2 + i];
         return true;
       }
-      if (op === 8) pc += 2;
+      if (op === 8 || op === 19 || op === 21) pc += 2;
       else if (op === 9) pc += 3;
-      else if (op >= 10 && op <= 13) pc += 1;
+      else if (op === 20) {
+        if (code[pc + 2] === 0 && !this.starts(pc + code[pc + 5], bits, depth + 1)) return false;
+        pc += 6;
+      } else if (op >= 10 && op <= 13) pc += 1;
       else if (op === 16) pc += code[pc + 2];
       else if (op === 17) pc += 2;
       else if (op === 5) { if (code[pc + 1] < 0) return false; pc += code[pc + 1]; }
@@ -7393,6 +7524,33 @@ class __Pattern {
         case 17:
           if (caps[code[(pc + 1) | 0]] === at) ok = false; else pc = (pc + 2) | 0;
           break;
+        case 22:
+          if (caps[code[(pc + 1) | 0]] === at && caps[(code[(pc + 1) | 0] + 1) | 0] > code[(pc + 2) | 0]) ok = false; else pc = (pc + 3) | 0;
+          break;
+        // A loop that counts: from 0, whether to go on, and one more.
+        case 19:
+        case 21: {
+          const slot = code[(pc + 1) | 0], old = caps[slot];
+          stack[sp] = (-1 - slot) | 0;
+          stack[(sp + 1) | 0] = old;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          caps[slot] = code[pc] === 19 ? 0 : (old + 1) | 0;
+          pc = (pc + 2) | 0;
+          break;
+        }
+        case 20: {
+          const times = caps[code[(pc + 1) | 0]], max = code[(pc + 3) | 0], out = (pc + code[(pc + 5) | 0]) | 0;
+          if (times < code[(pc + 2) | 0]) { pc = (pc + 6) | 0; break; }
+          if (max >= 0 && times >= max) { pc = out; break; }
+          const lazy = code[(pc + 4) | 0] === 1;
+          stack[sp] = lazy ? (pc + 6) | 0 : out;
+          stack[(sp + 1) | 0] = at;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          pc = lazy ? out : (pc + 6) | 0;
+          break;
+        }
         default: {
           const max = code[(pc + 2) | 0], item = (pc + 4) | 0, next = (pc + code[(pc + 3) | 0]) | 0;
           const stop = max >= 0 && max < n - at ? (at + max) | 0 : n | 0;
@@ -8686,6 +8844,9 @@ class Date {
   getSeconds(): number { return this.__part(6); }
   getMilliseconds(): number { return this.__part(7); }
   getUTCFullYear(): number { return this.__part(0); }
+  getYear(): number { return this.__part(0) - 1900; }
+  setYear(y: number): number { const n = Math.trunc(y); return this.setFullYear(n >= 0 && n <= 99 ? 1900 + n : y); }
+  toGMTString(): string { return this.toUTCString(); }
   getUTCMonth(): number { return this.__part(1); }
   getUTCDate(): number { return this.__part(2); }
   getUTCDay(): number { return this.__part(3); }

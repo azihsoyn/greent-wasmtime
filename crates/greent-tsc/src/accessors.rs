@@ -168,10 +168,110 @@ fn created(s: &ast::Stmt, out: &mut Vec<ast::Stmt>) -> Option<()> {
 
 pub(super) struct Accessors;
 
+/// `Object.defineProperties(F, { a: { get() {} }, b: { value: 1 } })` for a
+/// function `F` of the same statements, or a variable that holds its
+/// prototype, as a statement for each property. One with a value is stored.
+fn of_function(s: &ast::Stmt, functions: &HashMap<String, Option<String>>, out: &mut Vec<ast::Stmt>) -> Option<()> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let ast::Expr::Call(c) = &*e.expr else { return None };
+    let to = match c.args.first().map(|a| &*a.expr)? {
+        ast::Expr::Ident(i) => match functions.get(&*i.sym)? {
+            None => ast::Expr::Ident(i.clone()),
+            Some(f) => ast::Expr::Member(ast::MemberExpr { span: i.span, obj: Box::new(ident(f, i.span)), prop: ast::MemberProp::Ident(ast::IdentName::new("prototype".into(), i.span)) }),
+        },
+        ast::Expr::Member(m) if member_name(m).as_deref() == Some("prototype") && matches!(&*m.obj, ast::Expr::Ident(i) if functions.get(&*i.sym) == Some(&None)) => ast::Expr::Member(m.clone()),
+        _ => return None,
+    };
+    let mut all: Vec<(String, &ast::ObjectLit)> = Vec::new();
+    match &c.args[1..] {
+        [about] if super::is_member(&c.callee, "Object", "defineProperties") => {
+            for p in &literal(&about.expr)?.props {
+                let ast::PropOrSpread::Prop(p) = p else { return None };
+                let ast::Prop::KeyValue(kv) = &**p else { return None };
+                all.push((prop_name(&kv.key)?, literal(&kv.value)?));
+            }
+        }
+        [key, about] if super::is_member(&c.callee, "Object", "defineProperty") => match &*key.expr {
+            ast::Expr::Lit(ast::Lit::Str(s)) => all.push((s.value.as_str()?.to_string(), literal(&about.expr)?)),
+            _ => return None,
+        },
+        _ => return None,
+    }
+    let mut made = Vec::new();
+    for (name, about) in all {
+        let span = about.span;
+        let mut value = None;
+        for p in &about.props {
+            let ast::PropOrSpread::Prop(p) = p else { return None };
+            match &**p {
+                ast::Prop::KeyValue(kv) if prop_name(&kv.key).as_deref() == Some("value") => value = Some(kv.value.clone()),
+                ast::Prop::Shorthand(i) if &*i.sym == "value" => value = Some(Box::new(ast::Expr::Ident(i.clone()))),
+                _ => {}
+            }
+        }
+        if matches!(&*name, "constructor" | "name" | "length" | "prototype") {
+            return None;
+        }
+        let member = |obj: ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+        let e = match value {
+            Some(right) => {
+                let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member(to.clone(), &name)));
+                ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right })
+            }
+            None => {
+                let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
+                let args = vec![arg(to.clone()), arg(key), arg(ast::Expr::Object(about.clone()))];
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(member(ident("Object", span), "defineProperty"))));
+                ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() })
+            }
+        };
+        made.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) }));
+    }
+    out.extend(made);
+    Some(())
+}
+
+/// The functions that `stmts` declare and use the prototype of, and the
+/// variables that hold these prototypes.
+fn functions(stmts: &[ast::Stmt]) -> HashMap<String, Option<String>> {
+    let mut found: HashMap<String, Option<String>> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some((f.ident.sym.to_string(), None)) } else { None }).collect();
+    for s in stmts {
+        let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+        for d in &v.decls {
+            let (ast::Pat::Ident(i), Some(ast::Expr::Member(m))) = (&d.name, d.init.as_deref()) else { continue };
+            let ast::Expr::Ident(of) = &*m.obj else { continue };
+            if member_name(m).as_deref() == Some("prototype") && found.get(&*of.sym) == Some(&None) {
+                found.insert(i.id.sym.to_string(), Some(of.sym.to_string()));
+            }
+        }
+    }
+    let mut has = Prototypes::default();
+    stmts.visit_with(&mut has);
+    found.retain(|n, of| of.is_some() || has.0.contains(n));
+    found
+}
+
+/// The names in `P.prototype`.
+#[derive(Default)]
+struct Prototypes(std::collections::HashSet<String>);
+
+impl Visit for Prototypes {
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if let (Some("prototype"), ast::Expr::Ident(i)) = (member_name(m).as_deref(), &*m.obj) {
+            self.0.insert(i.sym.to_string());
+        }
+        m.visit_children_with(self);
+    }
+}
+
 fn rewrite(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+    let defining = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if ["defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n))));
+    let all = if stmts.iter().any(defining) { stmts.clone() } else { Vec::new() };
+    let mut functions = None;
     let mut split_up = Vec::with_capacity(stmts.len());
     for s in stmts {
-        if created(&s, &mut split_up).is_none() {
+        let done = if defining(&s) { of_function(&s, functions.get_or_insert_with(|| self::functions(&all)), &mut split_up) } else { created(&s, &mut split_up) };
+        if done.is_none() {
             split_up.push(s);
         }
     }

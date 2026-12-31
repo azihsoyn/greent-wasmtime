@@ -526,7 +526,16 @@ impl VisitMut for Methods<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Member(m) = &*e else { return };
-        let (ast::Expr::Member(of), ast::MemberProp::Ident(name)) = (&*m.obj, &m.prop) else { return };
+        // `["@iterator"]` is the name of a symbol.
+        let name = match &m.prop {
+            ast::MemberProp::Ident(p) => p.clone(),
+            ast::MemberProp::Computed(k) => match super::strip(&k.expr) {
+                ast::Expr::Lit(ast::Lit::Str(s)) if s.value.to_string_lossy().starts_with('@') => ast::IdentName::new((&*s.value.to_string_lossy()).into(), k.span),
+                _ => return,
+            },
+            _ => return,
+        };
+        let ast::Expr::Member(of) = &*m.obj else { return };
         let (ast::Expr::Ident(c), true) = (&*of.obj, matches!(&of.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) else { return };
         let mut at = self.classes.get(&*c.sym);
         for _ in 0..1000 {
@@ -858,6 +867,17 @@ impl Visit for Makers {
 /// The functions that `library.ts` has for a program without such classes.
 pub(super) const ASKED: [&str; 4] = ["__classIs", "__classMember", "__classOf", "__classStore"];
 
+/// Gives variable `.0` the name `.1`.
+pub(super) struct Renamed<'n>(pub(super) &'n str, pub(super) &'n str);
+
+impl VisitMut for Renamed<'_> {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if *i.sym == *self.0 {
+            i.sym = self.1.into();
+        }
+    }
+}
+
 /// Gives `$C{n}` the names of the classes.
 pub(super) struct Named<'n>(pub(super) &'n [String]);
 
@@ -865,7 +885,17 @@ impl VisitMut for Named<'_> {
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
         if let Some(n) = i.sym.strip_prefix("$C").and_then(|n| n.parse::<usize>().ok()) {
             i.sym = self.0[n].as_str().into();
+        } else if self.0.iter().any(|n| **n == *i.sym) && !super::undeclared::of_node(&i.sym) {
+            // A parameter here would hide the class of the program.
+            i.sym = format!("{}$in", i.sym).into();
         }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            let key = ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span));
+            *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(ast::Expr::Ident(i.clone())) });
+        }
+        p.visit_mut_children_with(self);
     }
 }
 

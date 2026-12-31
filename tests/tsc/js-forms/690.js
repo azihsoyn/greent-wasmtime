@@ -1,0 +1,1 @@
+const K = Symbol.for("a"); const o = Object.assign({ b: 1 }, { [K]: 1 }, null, { c: 3 }); console.log(o, o[K]); const { [K]: v, ...r } = o; console.log(v, r); const { b, ...q } = o; console.log(q, Object.getOwnPropertySymbols(q).length);

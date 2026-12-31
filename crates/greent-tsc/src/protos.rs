@@ -54,7 +54,7 @@ fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
     }
 }
 
-fn statement(e: ast::Expr) -> ast::Stmt {
+pub(super) fn statement(e: ast::Expr) -> ast::Stmt {
     ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
 }
 
@@ -155,7 +155,7 @@ pub(super) struct Spread {
 }
 
 /// `a, b, c` one by one.
-fn parts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
+pub(super) fn parts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
     match e {
         ast::Expr::Paren(p) if matches!(strip(&p.expr), ast::Expr::Seq(_)) => parts(*p.expr, out),
         ast::Expr::Seq(s) => s.exprs.into_iter().for_each(|e| parts(*e, out)),

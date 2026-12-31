@@ -16,6 +16,32 @@ struct Uses {
     /// Those that are called without it, also as `f.call(...)`.
     called: HashSet<String>,
     this: bool,
+    /// Those that a property of an object other than the exports gets, with
+    /// the name of the property, and the properties that are called with
+    /// `new`.
+    held: Vec<(String, String)>,
+    made_of: HashSet<String>,
+}
+
+impl Uses {
+    /// Whether `p` is a method that a function gives to objects:
+    /// `x.write = WriteText`.
+    fn is_method(&self, p: &str) -> bool {
+        let mut held = self.held.iter().filter(|(of, _)| of == p).peekable();
+        held.peek().is_some() && held.all(|(_, k)| k.starts_with(|c: char| c.is_ascii_lowercase()) && !matches!(&**k, "constructor" | "default" | "type") && !self.made_of.contains(k))
+    }
+    fn hold(&mut self, key: Option<String>, value: &ast::Expr) {
+        self.held.extend(name(value).zip(key).map(|(p, k)| (p.to_string(), k)));
+    }
+}
+
+/// Whether `e` is `exports`, `module.exports` or a part of these.
+fn of_exports(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Ident(i) => &*i.sym == "exports" || &*i.sym == "module",
+        ast::Expr::Member(m) => of_exports(&m.obj),
+        _ => false,
+    }
 }
 
 impl Visit for Uses {
@@ -23,7 +49,26 @@ impl Visit for Uses {
         if let ast::Expr::Ident(i) = &*n.callee {
             self.made.insert(i.sym.to_string());
         }
+        self.made_of.extend(member(&n.callee).map(|(_, k)| k.to_string()));
         n.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            let to = ast::Expr::Member(m.clone());
+            if of_exports(&to) {
+                // `module.exports = { parser: Parser }`
+                let before = self.held.len();
+                a.visit_children_with(self);
+                self.held.truncate(before);
+                return;
+            }
+            self.hold(member(&to).map(|(_, k)| k.to_string()), &a.right);
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+        self.hold(super::objects::prop_name(&p.key), &p.value);
+        p.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let ast::Callee::Expr(f) = &c.callee {
@@ -47,7 +92,7 @@ impl Visit for Uses {
 /// Whether `f` looks like a constructor that something elsewhere uses: it has
 /// the name of one, and starts to store in `this`.
 fn constructs(name: &str, f: &ast::Function) -> bool {
-    let stores = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&*m.obj, ast::Expr::This(_)))));
+    let stores = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&*m.obj, ast::Expr::This(_)))));
     name.starts_with(|c: char| c.is_ascii_uppercase()) && f.body.as_ref().is_some_and(|b| b.stmts.iter().any(stores))
 }
 
@@ -328,6 +373,14 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 }
                 // `Object.defineProperty(P, "x", { get() { ... } })`
                 let p = name(to)?.to_string();
+                if members.len() > 1 {
+                    for m in &mut members {
+                        if let ast::ClassMember::Method(m) = m {
+                            m.is_static = true;
+                        }
+                    }
+                    return Some((p, Says::Members(members)));
+                }
                 let [ast::ClassMember::Method(m)] = &mut members[..] else { return None };
                 m.is_static = true;
                 return Some((p, Says::Static(members.remove(0), true)));
@@ -794,8 +847,11 @@ pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
     let mut others = Others::default();
     let shared: HashMap<String, String> = files.iter().flatten().filter_map(shared).collect();
     if !shared.is_empty() {
+        // Where one is a value, too, `x instanceof f` asks as the program runs.
+        let mut values = Values::default();
+        files.iter().for_each(|f| f.visit_with(&mut values));
         for f in files.iter_mut() {
-            f.retain(|s| self::shared(s).is_none() && !matches!(own_constructor(s), Some(p) if shared.contains_key(p)));
+            f.retain(|s| self::shared(s).is_none_or(|(p, _)| values.0.contains(&p)) && !matches!(own_constructor(s), Some(p) if shared.contains_key(p)));
         }
         others.extended.extend(shared.values().cloned());
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut Shared(&shared)));
@@ -1021,7 +1077,43 @@ fn stored(s: &ast::Stmt) -> Option<(ast::Expr, &ast::Expr)> {
 /// gives what `P` returns, as a call.
 struct Shared<'n>(&'n HashMap<String, String>);
 
+/// The names that are used as values: not only called, made, asked for with
+/// `instanceof` or for their `prototype`.
+#[derive(Default)]
+struct Values(HashSet<String>);
+
+impl Visit for Values {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        match e {
+            ast::Expr::Ident(i) => {
+                self.0.insert(i.sym.to_string());
+            }
+            ast::Expr::Member(m) if prototype(e).is_some() => m.prop.visit_with(self),
+            ast::Expr::New(n) if n.callee.is_ident() => n.args.visit_with(self),
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) => c.args.visit_with(self),
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && b.right.is_ident() => b.left.visit_with(self),
+            e => e.visit_children_with(self),
+        }
+    }
+    fn visit_stmt(&mut self, s: &ast::Stmt) {
+        if own_constructor(s).is_none() {
+            s.visit_children_with(self);
+        }
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            self.0.insert(i.sym.to_string());
+        }
+        p.visit_children_with(self);
+    }
+}
+
 impl VisitMut for Shared<'_> {
+    fn visit_mut_stmt(&mut self, s: &mut ast::Stmt) {
+        if shared(s).is_none() {
+            s.visit_mut_children_with(self);
+        }
+    }
     fn visit_mut_member_expr(&mut self, m: &mut ast::MemberExpr) {
         if let Some(q) = prototype(&ast::Expr::Member(m.clone())).and_then(|p| self.0.get(p)) {
             m.obj = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(q.as_str().into(), m.obj.span())));
@@ -1072,6 +1164,12 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
     }
     let mut uses = Uses::default();
     stmts.visit_with(&mut uses);
+    // `const K = o.kind; new K()` can make one of any of them.
+    let known: HashSet<&str> = stmts.iter().filter_map(function).map(|(i, _)| &*i.sym).collect();
+    let unknown = |n: &String| !known.contains(&**n) && super::known::kind(n).is_none() && !stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == **n));
+    if uses.made.iter().any(unknown) {
+        uses.held.clear();
+    }
     let mut said: Vec<Option<(String, Says)>> = stmts.iter().map(says).collect();
     let mut stored = None;
     for (at, s) in stmts.iter().enumerate() {
@@ -1118,7 +1216,7 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
                 let p = i.sym.to_string();
                 let mut own = Uses::default();
                 f.body.visit_with(&mut own);
-                if !is_class.contains(&*p) && !(uses.made.contains(&p) && (own.this || !uses.called.contains(&p) && gives_nothing(f))) && !(constructs(&p, f) && !uses.called.contains(&p)) {
+                if !is_class.contains(&*p) && !(uses.made.contains(&p) && (own.this || !uses.called.contains(&p) && gives_nothing(f))) && !(constructs(&p, f) && !uses.called.contains(&p) && !uses.is_method(&p)) {
                     continue;
                 }
                 let extends = said.iter().flatten().find_map(|(q, what)| match what {
@@ -1388,7 +1486,7 @@ impl Visit for Quoted {
         match &m.key {
             ast::PropName::Str(s) => self.add(&s.value.to_string_lossy()),
             // It was one before.
-            ast::PropName::Ident(i) if i.sym.contains(|c: char| "/:-+*~!?=<>&|^#".contains(c)) => self.add(&i.sym),
+            ast::PropName::Ident(i) if i.sym.contains(|c: char| "@/:-+*~!?=<>&|^#".contains(c)) => self.add(&i.sym),
             _ => {}
         }
         m.visit_children_with(self);

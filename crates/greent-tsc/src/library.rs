@@ -554,6 +554,8 @@ impl<'a> Compiler<'a> {
         if self.grow(func, k) {
             let got = self.expr_hint(func, e, Some(elem))?;
             self.coerce(func, e.span(), elem, got)?;
+            // `...a` has `undefined` for the holes of `a`.
+            self.solid(func, elem);
             func.emit(&format!("call $push_A{k}"));
         }
         if func.kind == Kind::Int {
@@ -795,7 +797,11 @@ impl<'a> Compiler<'a> {
             let at = func.code.rfind('\n').map_or(0, |i| i + 1);
             func.code.split_off(at)
         } else {
-            self.zero(self.elem(k)).to_string()
+            // The library stores in all of them.
+            let own = !func.name.starts_with("__") && !(self.at)(n.span).starts_with("library.ts:");
+            let hole = self.hole(self.elem(k)).filter(|_| own && !matches!(super::strip(&args[0].expr), ast::Expr::Lit(ast::Lit::Num(n)) if n.value == 0.0));
+            self.spec.gaps |= hole.is_some();
+            hole.unwrap_or_else(|| self.zero(self.elem(k))).to_string()
         };
         func.emit(&format!("local.set {len}\n{zero}\nlocal.get {len}\narray.new $A{k}"));
         if self.grows(k) {
@@ -882,7 +888,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn non_null(&self, func: &mut Func, ty: Ty) -> Ty {
         if ty == Ty::Opt {
             let x = func.temp(Ty::Num);
-            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\n{}\ni64.reinterpret_f64\ni64.eq\nif\nunreachable\nend\nlocal.get {x}", super::opt::UNDEFINED));
+            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.sub\ni64.const 2\ni64.lt_u\nif\nunreachable\nend\nlocal.get {x}"));
             return Ty::Num;
         }
         let rest = self.non_nullish(ty);

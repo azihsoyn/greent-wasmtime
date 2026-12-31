@@ -1,0 +1,25 @@
+// How many jobs the steps of async generators take.
+const t0 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); class K{constructor(v){this.v=v}*[Symbol.iterator](){return this.v}} async function*V(e){return yield*await e} (async()=>{const g=V(Promise.resolve(new K(4)));await g.next();console.log(n)})(); });
+const t1 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*V(e){return yield*e} (async()=>{const g=V([1]);await g.next();console.log(n);await g.next();console.log(n)})(); });
+const t2 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*V(e){yield*e} (async()=>{const g=V([1]);await g.next();console.log(n);await g.next();console.log(n)})(); });
+const t3 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*V(e){return 5} (async()=>{const g=V([1]);await g.next();console.log(n)})(); });
+const t4 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*V(e){yield 5} (async()=>{const g=V([1]);await g.next();console.log(n);await g.next();console.log(n)})(); });
+const t5 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield 1; return 2} async function*V(e){return yield*W()} (async()=>{const g=V([1]);await g.next();console.log(n);await g.next();console.log(n)})(); });
+const t6 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield 1; yield 2} (async()=>{const g=W();await g.next();console.log(n);await g.return(3);console.log(n)})(); });
+const t7 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){try{yield 1; yield 2}finally{console.log("e",n)}} (async()=>{const g=W();await g.next();console.log(n);await g.return(3);console.log(n)})(); });
+const t8 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield 1; yield 2} (async()=>{for await(const x of W())console.log(x,n);console.log(n);for await(const x of [1,2])console.log(x,n);console.log(n)})(); });
+const t9 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield 1} (async()=>{const g=W();const o=g.next;g.next=()=>o.call(g);for await(const x of g)console.log(x,n);console.log(n)})(); });
+const t10 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield Promise.resolve(1);return Promise.resolve(2)} (async()=>{const g=W();await g.next();console.log(n);await g.next();console.log(n);await g.next();console.log(n)})(); });
+const t11 = () => new Promise((done) => { setTimeout(done, 5); let n=0; (async()=>{for(let i=0;i<30;i++){await null;n++}})(); async function*W(){yield 1} (async()=>{const g=W();await g.return(3);console.log(n);const h=W();await h.throw(3).catch(()=>0);console.log(n)})(); });
+console.log("--", 0); await t0();
+console.log("--", 1); await t1();
+console.log("--", 2); await t2();
+console.log("--", 3); await t3();
+console.log("--", 4); await t4();
+console.log("--", 5); await t5();
+console.log("--", 6); await t6();
+console.log("--", 7); await t7();
+console.log("--", 8); await t8();
+console.log("--", 9); await t9();
+console.log("--", 10); await t10();
+console.log("--", 11); await t11();

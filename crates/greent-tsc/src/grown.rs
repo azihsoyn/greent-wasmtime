@@ -432,12 +432,26 @@ struct Lists {
     /// function gives a new `RegExp` or another of those that are no arrays.
     results: HashSet<String>,
     gives: bool,
+    /// The functions that store in properties of a parameter, and those that
+    /// are called with a new array: `list.push([a, b])`.
+    changing: HashSet<String>,
+    called: HashSet<String>,
+    /// The functions with the names of the variables that they are called with.
+    passed: HashSet<(String, String)>,
 }
 
 fn plain(e: &ast::Expr) -> &ast::Expr {
     match e {
         ast::Expr::Paren(p) => plain(&p.expr),
         ast::Expr::TsAs(a) => plain(&a.expr),
+        e => e,
+    }
+}
+
+/// `value` of `x = y = value`
+fn last_value(e: &ast::Expr) -> &ast::Expr {
+    match plain(e) {
+        ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => last_value(&a.right),
         e => e,
     }
 }
@@ -452,6 +466,10 @@ fn last_name(e: &ast::Expr) -> Option<String> {
 
 impl Lists {
     fn given(&mut self, name: Option<String>, value: &ast::Expr) {
+        let value = last_value(value);
+        if let (Some(name), ast::Expr::Fn(f)) = (&name, value) {
+            self.function(name, &f.function);
+        }
         if closed(value) {
             self.arrays.extend(name);
         } else if plain(value).is_call() {
@@ -460,12 +478,28 @@ impl Lists {
     }
 }
 
+impl Lists {
+    fn function(&mut self, name: &str, f: &ast::Function) {
+        let mut inside = Lists::default();
+        f.body.visit_with(&mut inside);
+        if f.params.iter().any(|p| matches!(&p.pat, ast::Pat::Ident(i) if inside.stored.contains(&*i.id.sym))) {
+            self.changing.insert(name.into());
+        }
+    }
+}
+
+/// The classes whose elements are numbers.
+pub(super) const TYPED: [&str; 12] =
+    ["Buffer", "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];
+
 /// Whether `e` makes an array, or an object of the language that has no place
 /// for more properties.
 fn closed(e: &ast::Expr) -> bool {
     match plain(e) {
         ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Regex(_)) => true,
-        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date")),
+        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date") || TYPED.contains(&&*i.sym)),
+        ast::Expr::Cond(c) => closed(&c.cons) || closed(&c.alt),
+        ast::Expr::Call(c) if ["from", "alloc", "allocUnsafe", "concat"].iter().any(|n| super::is_member(&c.callee, "Buffer", n)) => true,
         ast::Expr::Call(c) => ["resolve", "reject", "all", "race", "any", "allSettled"].iter().any(|n| super::is_member(&c.callee, "Promise", n)),
         _ => false,
     }
@@ -476,11 +510,28 @@ impl Visit for Lists {
         if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
             self.assigned |= closed(&to.expr);
         }
+        if let (ast::Callee::Expr(f), true) = (&c.callee, c.args.iter().any(|a| a.spread.is_none() && closed(&a.expr))) {
+            self.called.extend(last_name(f));
+        }
+        if let ast::Callee::Expr(f) = &c.callee {
+            let names = c.args.iter().filter(|a| a.spread.is_none()).filter_map(|a| last_name(&a.expr));
+            self.passed.extend(last_name(f).into_iter().flat_map(|f| names.clone().map(move |n| (f.clone(), n))));
+        }
         // `const { promise } = Promise.withResolvers()`
         if super::is_member(&c.callee, "Promise", "withResolvers") {
             self.arrays.insert("promise".into());
         }
         c.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.function(&f.ident.sym, &f.function);
+        f.visit_children_with(self);
+    }
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if let Some(name) = super::objects::prop_name(&m.key) {
+            self.function(&name, &m.function);
+        }
+        m.visit_children_with(self);
     }
     fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
         self.gives |= r.arg.as_deref().is_some_and(|e| closed(e) && !plain(e).is_array());
@@ -521,7 +572,8 @@ impl Visit for Lists {
 pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
-    found.assigned || found.stored.iter().any(|n| found.arrays.contains(n) || found.gives && found.results.contains(n))
+    let holds = |n: &String| found.arrays.contains(n) || found.gives && found.results.contains(n);
+    found.assigned || found.changing.iter().any(|f| found.called.contains(f)) || found.stored.iter().any(holds) || found.passed.iter().any(|(f, n)| found.changing.contains(f) && holds(n))
 }
 
 /// Variables that start below 0, and the names in the indices that something

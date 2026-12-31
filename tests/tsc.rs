@@ -1866,6 +1866,21 @@ fn js_forms_16_match_node() {
     run_file("js-forms-16", "js");
 }
 
+/// Holes of arrays, typed arrays with other properties, functions that store
+/// in `this` and are no constructors, prototypes that functions are given,
+/// Node's classes as values, and repeats of large groups.
+#[test]
+fn js_forms_17_match_node() {
+    run_file("js-forms-17", "js");
+}
+
+/// Classes that functions of other files make, and classes of TypeScript that
+/// JavaScript takes from static fields.
+#[test]
+fn classes_of_other_files_match_node() {
+    run_file("js-class-files", "mjs");
+}
+
 /// `import(...)` of files that run late, once or never, and `import.meta`.
 #[test]
 fn dynamic_imports_match_node() {
@@ -1882,6 +1897,8 @@ fn js_modules_2_match_node() {
     run_file("js-modules-5", "mjs");
     run_file("js-modules-6", "mjs");
     run_file("js-modules-7", "mjs");
+    run_file("js-modules-8", "mjs");
+    run_file("js-generator-jobs", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2285,7 +2302,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=390 {
+    for i in 1..=392 {
         run(&format!("ts-flow-{i}"));
     }
 }

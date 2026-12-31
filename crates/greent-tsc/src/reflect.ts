@@ -357,6 +357,8 @@ function __asPrototype(c: unknown, under: unknown, all: unknown[][]): any {
 // The prototype of a class of the language is kept by its name, as there may be
 // no value for the class.
 function __prototype(c: unknown): unknown {
+  //%q const given = __kind(c) === 5 ? __ownOf(c) : null;
+  //%q if (given !== null && given.__has("prototype")) return given.__get("prototype");
   const key = __isNative(c) ? "of " + __functionName(c) : c, old = __prototypes.get(key);
   if (old !== undefined) {
     if (key !== c && old instanceof __Prototype && (typeof old.__of === "string" || __classNumber(old.__of) < 0)) old.__of = c;

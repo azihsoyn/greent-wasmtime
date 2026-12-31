@@ -1392,10 +1392,15 @@ impl<'a> Compiler<'a> {
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
             }
-            // An object type that can be called.
-            for c in 0..self.classes.len() {
+            // An object type that can be called; those that extend others are
+            // first.
+            let depth = |c: usize| std::iter::successors(self.classes[c].parent, |p| self.classes[*p].parent).take(1000).count();
+            let mut all: Vec<usize> = (0..self.classes.len()).collect();
+            all.sort_by_key(|c| std::cmp::Reverse(depth(*c)));
+            for c in all {
                 // Of the versions of a generic function, the one that takes most.
-                let call = self.field(c, super::objects::CALL).or_else(|| {
+                let own = self.classes[c].fields.iter().rev().find(|f| f.0.starts_with(super::static_values::OWN_CALL));
+                let call = own.and_then(|f| self.field(c, &f.0)).or_else(|| self.field(c, super::objects::CALL)).or_else(|| {
                     let all: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| self.method_base(&f.0) == super::objects::CALL).collect();
                     // It has the most parameters of any type. `max_by_key` gives
                     // the last of several, so the order is turned around.

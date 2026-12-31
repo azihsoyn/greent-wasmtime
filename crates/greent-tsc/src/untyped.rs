@@ -349,6 +349,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files, of_node);
+    super::generator_methods::rewrite(files);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
     prototypes(files);
@@ -1972,10 +1973,10 @@ pub(super) fn plain(e: &ast::Expr) -> bool {
 }
 
 impl VisitMut for Plainer {
-    /// A hole is an `undefined`.
+    /// `[1, , 3]` as `[1, __hole(), 3]` (`gaps.rs`).
     fn visit_mut_array_lit(&mut self, a: &mut ast::ArrayLit) {
         for x in a.elems.iter_mut().filter(|x| x.is_none()) {
-            *x = Some(super::records::arg(super::records::ident("undefined", a.span)));
+            *x = Some(super::records::arg(super::this::call("__hole", Vec::new(), a.span)));
         }
         a.visit_mut_children_with(self);
     }

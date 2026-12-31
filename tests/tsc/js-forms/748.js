@@ -1,0 +1,1 @@
+function mk(b){b.rs=RS; b.w=W; return b;} function RS(k){this.l+=k; return this.l;} function W(k,v){ if(k===1){this[this.l++]=v;} else {this.l-=k;} return this;} const o=mk({l:0}); o.w(1,"a"); console.log(o.rs(3), o);

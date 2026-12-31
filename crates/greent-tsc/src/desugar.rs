@@ -177,7 +177,17 @@ pub(super) fn reflect(e: &mut ast::Expr) {
         return;
     }
     let span = c.span;
-    let args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+    let mut args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+    // `new.target ? new.target : C` for the class `C`: what is made is a `C`
+    // where nothing extends the function around it, which is an error.
+    let same = |t: &ast::Expr, c: &ast::Expr| match (super::strip(t), c) {
+        (ast::Expr::Ident(a), ast::Expr::Ident(b)) => a.sym == b.sym,
+        (ast::Expr::Cond(t), ast::Expr::Ident(b)) => matches!(super::strip(&t.cons), ast::Expr::MetaProp(_)) && matches!(super::strip(&t.alt), ast::Expr::Ident(a) if a.sym == b.sym),
+        _ => false,
+    };
+    if &*p.sym == "construct" && args.len() == 3 && same(&args[2], &args[0]) {
+        args.pop();
+    }
     let at = |x: &ast::Expr, k: &ast::Expr| ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(k.clone()) }) };
     let of = |x: &ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: p.span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), p.span)) });
     *e = match (&*p.sym, &args[..]) {

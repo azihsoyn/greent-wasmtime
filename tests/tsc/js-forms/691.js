@@ -1,0 +1,1 @@
+const K = Symbol.for("a"); class A { constructor() { this.x = 1; this[K] = 5; } } const c = { ...new A() }; console.log(c, c[K]); function f(o) { return { ...o }; } console.log(f({ [K]: 1 }), f({ z: 1 }));

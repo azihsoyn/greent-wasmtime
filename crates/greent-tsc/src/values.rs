@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
                 self.char_reads.set((self.char_reads.get().0, true));
                 func.emit(if self.spec.no_char { "global.get $no_char\nref.eq" } else { "drop\ni32.const 0" });
             }
-            Ty::Opt if undef => func.emit("i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.eq"),
+            Ty::Opt if undef => func.emit("i64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.sub\ni64.const 2\ni64.lt_u"),
             _ => func.emit("drop\ni32.const 0"),
         }
     }

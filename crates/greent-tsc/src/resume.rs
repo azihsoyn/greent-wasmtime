@@ -202,6 +202,8 @@ struct Body<'p> {
     result: Option<String>,
     /// Whether it can `await`.
     waits: bool,
+    /// Whether it is that of a generator.
+    generator: bool,
     /// Whether it is that of an async function without `await`, which needs
     /// no closure: it settles the promise and returns it.
     direct: bool,
@@ -247,7 +249,7 @@ impl Rewrite {
         stmts.iter().for_each(|s| s.visit_with(&mut has));
         // A `finally` can still change what it returns.
         let direct = !has.yields && !has.tries;
-        let mut body = Body { pass: self, me: me.clone(), item: None, result, waits: true, direct };
+        let mut body = Body { pass: self, me: me.clone(), item: None, result, waits: true, generator: false, direct };
         body.stmts(stmts, &mut out);
         if !ended {
             let mut v = ident("undefined", span);
@@ -346,7 +348,7 @@ impl Rewrite {
         let any = || ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
         let types = vec![next(named_type(&item, Vec::new(), span)), next(any()), next(any())];
         let mut out = Vec::new();
-        let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits, direct: false };
+        let mut body = Body { pass: self, me: me.clone(), item: find, result: None, waits, generator: true, direct: false };
         body.stmts(stmts, &mut out);
         out.push(body.done(span));
         before.extend(started(&me, if waits { "AsyncGenerator" } else { "Generator" }, types, out, ident(&me, span), span));
@@ -468,7 +470,7 @@ impl Body<'_> {
                     let mut e = self.take(*e, out);
                     if let Some(name) = &self.result {
                         e = self.learned(name, e, r.span);
-                    } else if self.waits && self.item.is_some() {
+                    } else if self.waits && self.generator {
                         e = self.wait(e, r.span, out);
                     }
                     out.push(effect(method(&self.me, if self.direct { "__resolve" } else { "__returned" }, vec![e], r.span)));
@@ -728,7 +730,9 @@ impl Body<'_> {
                     Some(a) => self.take(*a, out),
                     None => ident("undefined", span),
                 };
-                let v = if self.waits { self.wait(v, span, out) } else { v };
+                // `yield*` has waited for it.
+                let waited = matches!(&v, ast::Expr::Ident(i) if i.sym.starts_with("%d"));
+                let v = if self.waits && !waited { self.wait(v, span, out) } else { v };
                 let v = match &self.item {
                     Some(item) => self.learned(item, v, span),
                     None => v,

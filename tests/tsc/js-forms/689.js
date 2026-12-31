@@ -1,0 +1,1 @@
+const K = Symbol.for("a"), L = Symbol("l"); const sh = (f, i, o) => { const r = f({ [L]: i.level, ...i }, o ?? {}); console.log(r, r[K]); }; sh((x) => x, { level: "i", [K]: ["x", { m: 1 }] }); sh((x) => x, { level: "i", n: 2 });

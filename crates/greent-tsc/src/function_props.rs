@@ -308,6 +308,8 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
                 let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
                 self.1 |= !of_all && self.function(&m.obj);
+                // `f.prototype = C.prototype`
+                self.1 |= matches!((&m.prop, &*m.obj), (ast::MemberProp::Ident(p), ast::Expr::Ident(i)) if &*p.sym == "prototype" && !self.2.contains(&*i.sym));
                 // `f.toString = function () { ... }` of any variable.
                 self.1 |= matches!((&m.prop, &*m.obj), (ast::MemberProp::Ident(p), ast::Expr::Ident(i)) if &*p.sym == "toString" && !self.2.contains(&*i.sym));
                 self.1 |= m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(i) if self.2.contains(&*i.sym));

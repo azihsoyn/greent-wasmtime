@@ -1,0 +1,1 @@
+const a = new Array(200); a[3] = 1; a[150] = 2; console.log(a); let k = 0; for (const i in a) k++; console.log(k, JSON.stringify(a).length); try { new Array(3).reduce((p) => p); } catch (e) { console.log(e.message); }

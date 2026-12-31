@@ -19,7 +19,7 @@ const ANY: &str = "(func $is_any (param $v eqref) (result i32) (i32.ge_u (call $
 const OBJECT: &str = "(if (i32.ge_s (local.get $id) (i32.const 0)) (then\n";
 
 /// The function that an `any` on the stack is, without its adapters.
-const OWN_FUNCTION: &str = "ref.cast (ref $CL)\ncall $fn_own\nref.cast (ref $CL)";
+const OWN_FUNCTION: &str = "call $v_closure\ncall $fn_own\nref.cast (ref $CL)";
 
 impl<'a> Compiler<'a> {
     pub(super) fn unknown(&self) -> Ty {
@@ -48,6 +48,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, c.span, "__arrayLikeOf", ty, Vec::new(), None).map(Some);
         }
         if name == "__setFnTable" {
+            self.views = true;
             let unknown = self.unknown();
             for (i, a) in c.args.iter().enumerate() {
                 let ty = self.expr_hint(func, &a.expr, Some(unknown))?;
@@ -65,6 +66,7 @@ impl<'a> Compiler<'a> {
             return Ok(Some(Ty::Str));
         }
         if name == "__fnTable" {
+            self.views = true;
             let unknown = self.unknown();
             let ty = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
             self.coerce(func, c.span, unknown, ty)?;
@@ -246,6 +248,20 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
         }
         out.push_str("(i32.const 6))\n");
+
+        if self.has_closures() {
+            // The function that a class with static members is called by has
+            // its other properties.
+            out.push_str("(func $v_closure (param $v eqref) (result (ref $CL))\n(local $id i32)\n(if (ref.test (ref $CL) (local.get $v)) (then (return (ref.cast (ref $CL) (local.get $v)))))\n");
+            out.push_str(id);
+            for c in (0..count).filter(|&c| self.classes[c].name.ends_with(super::static_values::WHOLE)) {
+                if let Some((i, _)) = self.field(c, super::objects::CALL) {
+                    let name = self.cname(c);
+                    let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (ref.cast (ref $CL) (struct.get ${name} {i} (ref.cast (ref ${name}) (local.get $v)))))))");
+                }
+            }
+            out.push_str("unreachable)\n");
+        }
 
         let test = if self.has_closures() { "(ref.test (ref $CL) (local.get $v))" } else { "(i32.const 0)" };
         let _ = writeln!(out, "(func $is_fn (param $v eqref) (result i32) {test})");

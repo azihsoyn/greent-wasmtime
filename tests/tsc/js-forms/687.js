@@ -1,0 +1,1 @@
+const g = [[1, 2], , [3]]; console.log(g.flat(), g.length, g[1]?.length, structuredClone([1, , 2])); const h = {}; h.a = []; h.a[2] = { b: 1 }; console.log(h, JSON.stringify(h)); console.log(Object.assign([], [, 1]), Object.fromEntries(Object.entries([, 1])), { ...[, 1] }, [, 1].concat([, 2]));

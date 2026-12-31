@@ -227,6 +227,10 @@ impl VisitMut for Early {
         self.scopes.truncate(self.scopes.len() - 2);
     }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if super::kinds::is_tag(e) {
+            *e = tag(e.span());
+            return;
+        }
         e.visit_mut_children_with(self);
         match e {
             ast::Expr::Ident(i) if self.is_early(i) => *e = throws(&i.sym, i.span),
@@ -259,6 +263,14 @@ fn head(h: &ast::ForHead, from: BytePos) -> Names {
         }
     }
     scope
+}
+
+/// The getter of `%TypedArray%.prototype[Symbol.toStringTag]`, which programs
+/// call with a value to ask for its kind.
+fn tag(span: Span) -> ast::Expr {
+    let of = super::this::call("__typedTag", vec![ast::Expr::This(ast::ThisExpr { span })], span);
+    let body = ast::FunctionBody { span, stmts: vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(of)) })], ..Default::default() };
+    ast::Expr::Fn(ast::FnExpr { ident: None, function: Box::new(ast::Function { span, body: Some(body), ..Default::default() }) })
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {

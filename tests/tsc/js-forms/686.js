@@ -1,0 +1,1 @@
+const a = [1, , 2]; a.push(a[1]); a.unshift(a[2]); console.log(a, a.splice(1, 2), a); const { length, 1: x } = [, , 3]; console.log(length, x); const [p, q = 7] = [, ,]; console.log(p, q); console.log(a.entries().next(), [...[, 1].keys()], [...[, 1].entries()]);

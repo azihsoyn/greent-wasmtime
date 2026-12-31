@@ -207,6 +207,9 @@ mod phantom;
 mod linked;
 mod own_name;
 mod own_statics;
+mod generator_methods;
+mod requires;
+mod gaps;
 mod error_options;
 mod known_keys;
 mod taken_out;
@@ -849,6 +852,8 @@ struct Spec {
     /// Whether TypeScript code stores in arrays at any index: elements before
     /// it can be missing (`Compiler::element_store`).
     holes: bool,
+    /// Whether something makes holes in arrays (`gaps.rs`).
+    gaps: bool,
     /// Whether it makes arrays of objects by their length, or deletes elements:
     /// what is not there is `undefined`.
     blanks: bool,
@@ -1888,10 +1893,13 @@ impl<'a> Compiler<'a> {
         out = strings::texts_as_any(out, self.lost_strings());
         // Types last: arrays are added as they are met.
         let mut types = self.types();
-        if ["$undef", "$Und", "$given"].iter().any(|n| out.contains(n) || types.contains(n)) {
+        if ["$undef", "$Und", "$given", "$hole"].iter().any(|n| out.contains(n) || types.contains(n)) {
             types.insert_str("(rec\n".len(), "(type $Und (sub final (struct)))\n");
             // Before the globals that start with it; imports come first.
             out.insert_str(RUNTIME.len(), "(global $undef (ref $Und) (struct.new $Und))\n");
+        }
+        if out.contains("$hole") {
+            out.insert_str(RUNTIME.len(), gaps::GLOBAL);
         }
         if out.contains("$no_char") {
             out.insert_str(RUNTIME.len(), NO_CHAR);
@@ -5700,6 +5708,9 @@ impl<'a> Compiler<'a> {
                 return Ok(ty);
             }
             if let Some(ty) = self.store_call(func, c, &i.sym)? {
+                return Ok(ty);
+            }
+            if let Some(ty) = self.gap_call(func, c, &i.sym)? {
                 return Ok(ty);
             }
             if let Some(ty) = self.view_call(func, c, &i.sym)? {

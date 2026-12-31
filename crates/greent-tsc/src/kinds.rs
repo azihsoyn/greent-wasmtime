@@ -66,6 +66,19 @@ fn held(e: &ast::Expr) -> Option<Held> {
     fits.then_some(Held::Tag)
 }
 
+/// Whether `e` is the getter of `%TypedArray%.prototype[Symbol.toStringTag]`,
+/// taken from the prototype of the prototype of a new one or of `Uint8Array`.
+pub(super) fn is_tag(e: &ast::Expr) -> bool {
+    if !matches!(e, ast::Expr::Member(_)) || held(e) != Some(Held::Tag) {
+        return false;
+    }
+    let typed = |i: &ast::Ident| super::typed::names().any(|n| *n == *i.sym);
+    let Some(ast::Expr::Call(c)) = member_of(e, "get").map(bare) else { return false };
+    let Some(inner) = asked(&c.args[0].expr) else { return false };
+    let new = asked(inner).is_some_and(|x| matches!(bare(x), ast::Expr::New(n) if n.callee.as_ident().is_some_and(typed)));
+    new || member_of(inner, "prototype").is_some_and(|c| c.as_ident().is_some_and(typed))
+}
+
 /// Whether `e` is `Uint8Array.prototype.set.call` or the like.
 fn of_typed(e: &ast::Expr) -> bool {
     let of = |e: &ast::Expr| match bare(e) {

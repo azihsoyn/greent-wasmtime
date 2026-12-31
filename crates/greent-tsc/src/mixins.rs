@@ -126,6 +126,30 @@ fn decl(i: &ast::ModuleItem) -> Option<&ast::Decl> {
     }
 }
 
+/// As `decl`, and also `export const m = ...`.
+fn any_decl(i: &ast::ModuleItem) -> Option<&ast::Decl> {
+    match i {
+        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) => Some(&e.decl),
+        i => decl(i),
+    }
+}
+
+/// `const a = 1, m = (x) => class ...` at the top level of a file as two
+/// statements.
+fn apart(module: &mut ast::Module) {
+    for i in std::mem::take(&mut module.body) {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.decls.len() > 1 => {
+                for d in v.decls.iter().cloned() {
+                    let own = ast::VarDecl { span: d.span, decls: vec![d], ..(*v).clone() };
+                    module.body.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(Box::new(own)))));
+                }
+            }
+            i => module.body.push(i),
+        }
+    }
+}
+
 /// Where the statement of each function is, from the start of the file, and
 /// which of its parameters are parents and which can be left out.
 type Mixins = HashMap<String, (BytePos, Vec<(bool, bool)>)>;
@@ -171,8 +195,38 @@ impl Visit for Others<'_> {
     }
 }
 
+/// A class that another file extends: what makes it, its name, and the
+/// arguments.
+pub(super) type Wanted = (String, String, Vec<ast::Expr>);
+
+pub(super) fn copy_name(function: &str, number: usize) -> String {
+    format!("{function}%w{number}")
+}
+
+/// Arguments that mean the same in any file, as text.
+pub(super) fn key_of(args: &[ast::ExprOrSpread]) -> Option<String> {
+    let mut key = String::new();
+    for a in args {
+        if a.spread.is_some() {
+            return None;
+        }
+        key += &match super::strip(&a.expr) {
+            ast::Expr::Lit(ast::Lit::Str(s)) => format!("{:?},", s.value),
+            ast::Expr::Lit(ast::Lit::Num(n)) => format!("{},", n.value),
+            ast::Expr::Lit(ast::Lit::Bool(b)) => format!("{},", b.value),
+            ast::Expr::Lit(ast::Lit::Null(_)) => "null,".into(),
+            ast::Expr::Tpl(t) if t.exprs.is_empty() => format!("{:?},", t.quasis[0].cooked),
+            _ => return None,
+        };
+    }
+    Some(key)
+}
+
 struct Expand<'a> {
     mixins: Mixins,
+    /// Those that are also values: only what extends a class of theirs gets
+    /// a class of its own.
+    kept: HashSet<String>,
     /// Parses the file again: its statements, and where it starts.
     again: &'a mut dyn FnMut() -> Option<(ast::Module, BytePos)>,
     made: Vec<ast::Stmt>,
@@ -183,10 +237,42 @@ struct Expand<'a> {
 }
 
 impl Expand<'_> {
+    /// `m(A)`, which `extended` says is the parent of a class, as the name of a class.
+    fn apply(&mut self, e: &mut ast::Expr, extended: bool) {
+        if self.depth >= DEEPEST {
+            return;
+        }
+        let Some((name, args)) = applied(e, &self.mixins) else { return };
+        if !extended && self.kept.contains(name) {
+            return;
+        }
+        let name = name.to_string();
+        let type_args = if let ast::Expr::Call(c) = bare(e) { c.type_args.clone() } else { None };
+        let mut named = |e: &ast::Expr| match e {
+            ast::Expr::Class(c) => {
+                let (mut class, own) = (c.class.clone(), c.ident.as_ref().map_or(String::new(), |i| i.sym.to_string()));
+                let new = format!("class%{}", class.span.lo.0);
+                if !own.is_empty() {
+                    class.visit_mut_with(&mut Global(&own, &new));
+                }
+                self.names.push((new.clone(), own));
+                let ident = ast::Ident::new_no_ctxt(new.into(), class.span);
+                self.made.push(ast::Stmt::Decl(ast::Decl::Class(ast::ClassDecl { ident: ident.clone(), declare: false, class })));
+                ast::Expr::Ident(ident)
+            }
+            e => e.clone(),
+        };
+        let args: Vec<ast::Expr> = args.iter().map(|a| named(bare(&a.expr))).collect();
+        if let Some(c) = self.class(&name, args, type_args.as_deref()) {
+            *e = ast::Expr::Ident(c);
+        }
+    }
+
     fn class(&mut self, name: &str, args: Vec<ast::Expr>, type_args: Option<&ast::TsTypeParamInstantiation>) -> Option<ast::Ident> {
         let at = self.mixins.get(name)?.0;
-        let (module, start) = (self.again)()?;
-        let found = module.body.iter().filter_map(decl).find(|d| start_of(d) - start == at)?;
+        let (mut module, start) = (self.again)()?;
+        apart(&mut module);
+        let found = module.body.iter().filter_map(any_decl).find(|d| start_of(d) - start == at)?;
         let (_, mut params, mut class, shown, types) = mixin(found, &self.extended)?;
         match type_args {
             // `M<User>("users")`
@@ -247,7 +333,11 @@ impl Expand<'_> {
 
 fn start_of(d: &ast::Decl) -> BytePos {
     use swc_common::Spanned;
-    let span: Span = d.span();
+    let span: Span = match d {
+        // Another pass may have taken it apart from those before it.
+        ast::Decl::Var(v) if v.decls.len() == 1 => v.decls[0].span,
+        d => d.span(),
+    };
     span.lo
 }
 
@@ -266,32 +356,15 @@ impl VisitMut for Expand<'_> {
         }
         self.made.append(&mut made);
     }
+    fn visit_mut_class(&mut self, c: &mut ast::Class) {
+        c.visit_mut_children_with(self);
+        if let Some(e) = &mut c.super_class {
+            self.apply(e, true);
+        }
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
-        if self.depth >= DEEPEST {
-            return;
-        }
-        let Some((name, args)) = applied(e, &self.mixins) else { return };
-        let name = name.to_string();
-        let type_args = if let ast::Expr::Call(c) = bare(e) { c.type_args.clone() } else { None };
-        let mut named = |e: &ast::Expr| match e {
-            ast::Expr::Class(c) => {
-                let (mut class, own) = (c.class.clone(), c.ident.as_ref().map_or(String::new(), |i| i.sym.to_string()));
-                let new = format!("class%{}", class.span.lo.0);
-                if !own.is_empty() {
-                    class.visit_mut_with(&mut Global(&own, &new));
-                }
-                self.names.push((new.clone(), own));
-                let ident = ast::Ident::new_no_ctxt(new.into(), class.span);
-                self.made.push(ast::Stmt::Decl(ast::Decl::Class(ast::ClassDecl { ident: ident.clone(), declare: false, class })));
-                ast::Expr::Ident(ident)
-            }
-            e => e.clone(),
-        };
-        let args: Vec<ast::Expr> = args.iter().map(|a| named(bare(&a.expr))).collect();
-        if let Some(c) = self.class(&name, args, type_args.as_deref()) {
-            *e = ast::Expr::Ident(c);
-        }
+        self.apply(e, false);
     }
     fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
         n.visit_mut_children_with(self);
@@ -638,7 +711,7 @@ fn passes_on(k: &mut ast::Constructor, given: Option<&[ast::ParamOrTsParamProp]>
 }
 
 /// Makes the classes. Gives their names, and what the program calls them.
-pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn FnMut() -> Option<(ast::Module, BytePos)>) -> Vec<(String, String)> {
+pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn FnMut() -> Option<(ast::Module, BytePos)>, javascript: bool, wanted: &[Wanted]) -> Vec<(String, String)> {
     // Those of which something extends what they give; all classes, and what
     // is imported, which can be one.
     #[derive(Default)]
@@ -664,10 +737,26 @@ pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn F
     }
     let mut extended = Extended::default();
     module.visit_with(&mut extended);
-    let Extended(extended, classes) = extended;
+    let Extended(mut extended, classes) = extended;
+    extended.extend(wanted.iter().map(|w| w.0.clone()));
+    if !extended.is_empty() {
+        apart(module);
+    }
     let mut mixins: Mixins = HashMap::new();
-    for d in module.body.iter().filter_map(decl) {
+    let mut kept: HashSet<String> = HashSet::new();
+    for i in &module.body {
+        let own = decl(i).is_some();
+        let Some(d) = any_decl(i).filter(|_| own || javascript) else { continue };
         if let Some((name, params, ..)) = mixin(d, &extended) {
+            if wanted.iter().any(|w| w.0 == name) && params.iter().all(|p| !p.parent) {
+                kept.insert(name.clone());
+            }
+            if !own {
+                if !extended.contains(&name) || params.iter().any(|p| p.parent) {
+                    continue;
+                }
+                kept.insert(name.clone());
+            }
             mixins.insert(name, (start_of(d) - start, params.iter().map(|p| (p.parent, p.default.is_some() || p.name.id.optional)).collect()));
         }
     }
@@ -676,7 +765,15 @@ pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn F
         let mut others = Others { mixins: &mixins, left: HashMap::new() };
         module.visit_with(&mut others);
         // Its own name is there once.
-        let stay: Vec<String> = others.left.into_iter().filter(|(_, n)| *n != 1).map(|(name, _)| name).collect();
+        let mut stay: Vec<String> = others.left.into_iter().filter(|(n, times)| *times != 1 && !kept.contains(n)).map(|(name, _)| name).collect();
+        // In JavaScript its classes can still have copies.
+        stay.retain(|n| {
+            let copied = javascript && extended.contains(n) && !mixins[n].1.iter().any(|p| p.0);
+            if copied {
+                kept.insert(n.clone());
+            }
+            !copied
+        });
         if stay.is_empty() {
             break;
         }
@@ -685,8 +782,21 @@ pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn F
     if mixins.is_empty() {
         return Vec::new();
     }
-    module.body.retain(|i| !decl(i).is_some_and(|d| mixins.values().any(|m| m.0 == start_of(d) - start)));
-    let mut expand = Expand { mixins, again, made: Vec::new(), extended, classes, names: Vec::new(), depth: 0 };
+    module.body.retain(|i| !decl(i).is_some_and(|d| mixins.iter().any(|(n, m)| !kept.contains(n) && m.0 == start_of(d) - start)));
+    let mut expand = Expand { mixins, kept, again, made: Vec::new(), extended, classes, names: Vec::new(), depth: 0 };
     module.visit_mut_with(&mut expand);
+    for (function, name, args) in wanted {
+        if !expand.kept.contains(function) || !expand.mixins.contains_key(function) {
+            continue;
+        }
+        if expand.class(function, args.clone(), None).is_some() {
+            if let (Some(ast::Stmt::Decl(ast::Decl::Class(c))), Some(names)) = (expand.made.last_mut(), expand.names.last_mut()) {
+                let old = std::mem::replace(&mut c.ident.sym, name.as_str().into());
+                names.0.clone_from(name);
+                c.class.visit_mut_with(&mut Global(&old, name));
+            }
+        }
+        module.body.extend(expand.made.drain(..).map(ast::ModuleItem::Stmt));
+    }
     expand.names
 }

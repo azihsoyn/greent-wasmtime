@@ -1,0 +1,1 @@
+export{h as T,x as U};const h=e=>{class t extends Error{_tag=e;constructor(a){super(a.message)}match(e){return g(this,e)}}return t};const g=(a,b)=>b; var x=class extends h(`U`){constructor(e){super({message:"q"+e})}};

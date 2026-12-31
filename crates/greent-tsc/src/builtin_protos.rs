@@ -441,10 +441,16 @@ impl VisitMut for Named<'_> {
 /// Puts such objects in all files, and gives the methods that have functions.
 /// `old` is the name that a file has for a name, and `parse` reads a text.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], old: &dyn Fn(&str) -> String, parse: &mut dyn FnMut(&str, String) -> Vec<ast::Stmt>) -> BTreeSet<(String, String)> {
-    for (file, at, text) in of_classes(files).into_iter().rev() {
+    let made = of_classes(files);
+    let any = !made.is_empty();
+    for (file, at, text) in made.into_iter().rev() {
         let mut stmts = parse("prototype.js", text);
         stmts.visit_mut_with(&mut Renamed);
         files[file].splice(at..at, stmts);
+    }
+    if any {
+        // `C.prototype["a-b"]`
+        super::prototypes::quoted(files);
     }
     let declared = super::undeclared::declared(files);
     let mut prototypes = Prototypes { declared: &declared, used: BTreeSet::new() };

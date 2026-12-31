@@ -261,6 +261,8 @@ struct File<'p> {
     given: HashSet<String>,
     /// The files whose exports variables hold.
     modules: HashMap<String, ast::Str>,
+    /// The names that get another value later: they are variables, not imports.
+    changed: HashSet<String>,
     whole: bool,
     /// The names of modules that are required inside expressions.
     inline: HashMap<String, (String, Span)>,
@@ -299,6 +301,16 @@ impl File<'_> {
         }
         let d = ast::ImportDecl { span, specifiers, src: Box::new(src.clone()), type_only: false, with: None, phase: ast::ImportPhase::Evaluation };
         self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)));
+    }
+
+    /// `require` as a statement of the file. If the file itself runs late, the
+    /// other one runs when this statement does.
+    fn import_first(&mut self, span: Span, src: &ast::Str, specifiers: Vec<ast::ImportSpecifier>) {
+        if self.about.own_lazy {
+            let expr = Box::new(super::lazy::after(span, super::records::ident("undefined", span)));
+            self.out.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt { span, expr })));
+        }
+        self.import(span, src, specifiers);
     }
 
     fn export(&mut self, span: Span, local: &str, name: &str) {
@@ -403,12 +415,13 @@ impl File<'_> {
                 d.init = Some(Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() })));
             }
         }
-        match imported(&d) {
+        let changes = |names: &[ast::ImportSpecifier]| names.iter().any(|n| self.changed.contains(&*n.local().sym));
+        match imported(&d).filter(|(_, names)| !changes(names)) {
             Some((src, names)) => {
                 if let [ast::ImportSpecifier::Default(m)] = &names[..] {
                     self.modules.insert(m.local.sym.to_string(), src.clone());
                 }
-                self.import(d.span, &src, names)
+                self.import_first(d.span, &src, names)
             }
             None => self.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind, decls: vec![d], ..Default::default() })))),
         }
@@ -432,7 +445,7 @@ impl File<'_> {
     /// A statement that is an expression.
     fn expr(&mut self, span: Span, mut e: Box<ast::Expr>) {
         if let Some(src) = required(&e) {
-            return self.import(span, &src.clone(), Vec::new());
+            return self.import_first(span, &src.clone(), Vec::new());
         }
         if let ast::Expr::Call(c) = &*e {
             // `__exportStar(require("m"), exports)`
@@ -542,12 +555,15 @@ impl VisitMut for File<'_> {
     /// that is used nowhere else.
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         let mut names = Vec::new();
+        let imports = |s: &ast::Stmt| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().any(|d| imported(d).is_some()));
+        let changed = if stmts.iter().any(imports) { super::requires::changed(stmts) } else { HashSet::new() };
         for s in stmts.iter_mut() {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
             for d in std::mem::take(&mut v.decls) {
-                let Some((src, mut specifiers)) = imported(&d).filter(|(src, _)| {
+                let Some((src, mut specifiers)) = imported(&d).filter(|(src, names)| {
                     let name = src.value.to_string_lossy();
-                    !(self.about.lazy)(&name) && (!self.in_try && !super::lenient::on() || (self.about.there)(&name))
+                    let changes = names.iter().any(|n| changed.contains(&*n.local().sym));
+                    !changes && !(self.about.lazy)(&name) && (!self.in_try && !super::lenient::on() || (self.about.there)(&name))
                 }) else {
                     v.decls.push(d);
                     continue;
@@ -1082,6 +1098,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         return Ok(None);
     }
     stmts.visit_mut_with(&mut Dotted);
+    super::requires::rewrite(&mut stmts);
     getters(&mut stmts);
     replaced(&mut stmts);
     only_default(&mut stmts);
@@ -1167,6 +1184,7 @@ fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry:
         later,
         given,
         modules: HashMap::new(),
+        changed: super::requires::changed(&stmts),
         whole: false,
         inline: HashMap::new(),
         maybe: HashSet::new(),

@@ -1,0 +1,1 @@
+const a = [3, , 1]; console.log(a.sort(), a.some((x) => x === undefined), a.every((x) => x !== undefined), a.reduce((p, c) => p + c)); a.length = 5; console.log(a, a.find((x) => x === undefined), a.findIndex((x) => x === undefined));

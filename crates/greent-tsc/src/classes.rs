@@ -48,7 +48,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn is_opaque(&self, c: usize) -> bool {
         let class = &self.classes[c];
         let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
-        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp")
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp") || super::grown::TYPED.contains(&name)
     }
 
     pub(super) fn wt(&self, ty: Ty) -> String {
@@ -1781,6 +1781,9 @@ impl<'a> Compiler<'a> {
             };
             let got = self.expr_hint(func, &el.expr, Some(elem).filter(|_| !more))?;
             self.coerce(func, el.span(), elem, got)?;
+            if (got == Ty::Opt || matches!(got, Ty::Union(_))) && !func.name.starts_with("__") && super::strip(&el.expr).is_member() {
+                self.solid(func, elem);
+            }
         }
         if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
             self.spec.empty.insert(self.tn(Ty::Arr(k)));
@@ -2683,6 +2686,11 @@ impl<'a> Compiler<'a> {
             (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && Self::dynamic_key(m) && self.members(u).iter().all(|t| matches!(t, Ty::Undef | Ty::Null) || matches!(t, Ty::Obj(c) if !self.is_tuple(*c))) => self.any_member(func, m.span, &m.prop, obj),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
+            // One that the program gave it: `f.prototype = C.prototype`.
+            (Ty::Fn(_), ast::MemberProp::Ident(p)) if &*p.sym == "prototype" && self.loose_arrays(func) => {
+                let unknown = self.unknown();
+                self.library_call(func, m.span, "__givenPrototype", obj, Vec::new(), None).map(|_| unknown)
+            }
             // One that the program gave it.
             (Ty::Arr(_), ast::MemberProp::Ident(p)) if self.loose_arrays(func) && (!super::by_name::has_method(&p.sym) || super::modules::is_method(&p.sym)) => self.any_member(func, m.span, &m.prop, obj),
             // It has no such property.

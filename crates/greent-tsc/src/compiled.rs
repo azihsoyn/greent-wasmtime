@@ -274,6 +274,23 @@ impl Visit for Given<'_> {
     }
 }
 
+/// What variable `name` of the function is another name of.
+struct Same<'n> {
+    name: &'n str,
+    is: Option<ast::Ident>,
+}
+
+impl Visit for Same<'_> {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Ident(to))) = (&d.name, d.init.as_deref()) {
+            if &*i.id.sym == self.name {
+                self.is = Some(to.clone());
+            }
+        }
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+}
+
 /// Whether `e` asks, with `typeof`, only for what a CommonJS module has:
 /// `typeof module != "undefined" && module.exports`.
 fn asks_for_module(e: &ast::Expr, typeofs: &mut bool) -> bool {
@@ -364,7 +381,16 @@ fn universal(s: &ast::Stmt) -> Option<ast::Stmt> {
     let ast::Pat::Ident(factory) = params.get(at)? else { return None };
     let mut given = Given { factory: &factory.id.sym, found: None, looks: false };
     body.visit_with(&mut given);
-    let (args, whole) = given.found.filter(|_| given.looks)?;
+    let (mut args, whole) = given.found.filter(|_| given.looks)?;
+    // `var x = table; module.exports = factory(x);`
+    for a in &mut args {
+        let ast::Expr::Ident(i) = open(&a.expr) else { continue };
+        let mut same = Same { name: &i.sym, is: None };
+        body.visit_with(&mut same);
+        if let Some(to) = same.is {
+            a.expr = Box::new(ast::Expr::Ident(to));
+        }
+    }
     let span = c.span;
     let mut function = c.args[at].expr.clone();
     // `const p = require("p")` in the function, instead of an argument.
@@ -520,6 +546,31 @@ impl Plain {
         if matches!(head, ast::ForHead::Pat(p) if p.is_expr()) {
             let t = format!("%each{}", head.span().lo.0);
             _ = super::desugar::stored_each(head, body, &t);
+        }
+    }
+}
+
+/// `if (a, b, c) ...` as `a; b; if (c) ...`, and `a, b;` as `a; b;`, which
+/// tools that make code smaller write.
+fn apart(stmts: &mut Vec<ast::Stmt>) {
+    let seq = |e: &ast::Expr| matches!(open(e), ast::Expr::Seq(_));
+    if !stmts.iter().any(|s| matches!(s, ast::Stmt::If(i) if seq(&i.test)) || matches!(s, ast::Stmt::Expr(e) if seq(&e.expr))) {
+        return;
+    }
+    for s in std::mem::take(stmts) {
+        let mut all = Vec::new();
+        match s {
+            ast::Stmt::If(mut i) if seq(&i.test) => {
+                super::protos::parts(*i.test, &mut all);
+                i.test = Box::new(all.pop().expect("a sequence has parts"));
+                stmts.extend(all.into_iter().map(super::protos::statement));
+                stmts.push(ast::Stmt::If(i));
+            }
+            ast::Stmt::Expr(e) if seq(&e.expr) => {
+                super::protos::parts(*e.expr, &mut all);
+                stmts.extend(all.into_iter().map(super::protos::statement));
+            }
+            s => stmts.push(s),
         }
     }
 }
@@ -1062,6 +1113,7 @@ impl VisitMut for Plain {
         c.visit_mut_children_with(self);
     }
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        apart(stmts);
         proto_given(stmts);
         stmts.retain(|s| !without_effect(s) && helper(s).is_none_or(|h| h.0 != "__extends"));
         if extends_any(stmts) {

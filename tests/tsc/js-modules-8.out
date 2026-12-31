@@ -1,0 +1,16 @@
+function function function
+n
+{ value: 1, done: false }
+1
+n
+2
+own
+2
+n
+end
+n
+{ value: 4, done: true }
+{ value: undefined, done: true }
+{ value: 1, done: false } { value: 7, done: true }
+{ value: 3, done: true }
+{ value: 1, done: false } { value: 8, done: true }

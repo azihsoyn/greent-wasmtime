@@ -1,0 +1,1 @@
+const T=(tag)=>class extends Error{constructor(m){super(m);this.tag=tag} static of(m){return new this(m)}}; class A extends T("a"){x(){return this.tag}} class B extends T("b"){} const C=T("c"); console.log(new A("q").x(),new B("w").tag,new C("e").tag,A.of("k").tag,new A("1") instanceof B,new A("1") instanceof Error); [T].forEach(f=>console.log(typeof f("z")));
