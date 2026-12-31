@@ -1,0 +1,84 @@
+diff --git a/cranelift/codegen/src/egraph/elaborate.rs b/cranelift/codegen/src/egraph/elaborate.rs
+index 8033aaf1..389f3c1a 100644
+--- a/cranelift/codegen/src/egraph/elaborate.rs
++++ b/cranelift/codegen/src/egraph/elaborate.rs
+@@ -113,6 +113,9 @@ struct KeptValues {
+     next: SecondaryMap<Loop, bool>,
+     /// A value from the block that branches to its user.
+     branch: SecondaryMap<Loop, bool>,
++    /// A value from outside of the loop, for other users: 1 for bitwise
++    /// operations, 2 for additions too.
++    invariant: SecondaryMap<Loop, u8>,
+ }
+ 
+ /// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+@@ -238,7 +241,8 @@ impl<'a> Elaborator<'a> {
+         const MAX_BLOCKS: u32 = 16;
+         let (bound, next) = (keep_loop_bound && loop_bound_enabled(), loop_exit_enabled());
+         let branch = branch_values_enabled();
+-        if !(bound || next || branch) || self.loop_analysis.loops().next().is_none() {
++        let invariant = keep_invariant();
++        if !(bound || next || branch || invariant != 0) || self.loop_analysis.loops().next().is_none() {
+             return self;
+         }
+         let mut counts: SecondaryMap<Loop, u32> = SecondaryMap::with_default(0);
+@@ -254,10 +258,12 @@ impl<'a> Elaborator<'a> {
+             self.kept.bound[l] = bound && small;
+             self.kept.next[l] = next && small;
+             self.kept.branch[l] = branch && small;
++            self.kept.invariant[l] = if small { invariant } else { 0 };
+         }
+         for l in self.loop_analysis.loops() {
+             if let Some(parent) = self.loop_analysis.loop_parent(l) {
+                 self.kept.next[parent] = false;
++                self.kept.invariant[parent] = 0;
+             }
+         }
+         self
+@@ -1122,6 +1128,23 @@ fn keep_value(
+     {
+         return true;
+     }
++    // The same for other users. Additions are often part of an address.
++    if let Some(l) = loops.innermost_loop(block)
++        && kept.invariant[l] != 0
++        && !loops.is_in_loop(arg.in_block, l)
++        && match func.dfg.insts[inst].opcode() {
++            Opcode::Band | Opcode::Bor | Opcode::Bxor => true,
++            Opcode::Iadd | Opcode::Isub => {
++                kept.invariant[l] == 2
++                    && !user.can_load()
++                    && !user.can_store()
++                    && !matches!(user, Opcode::Iadd | Opcode::Uextend)
++            }
++            _ => false,
++        }
++    {
++        return true;
++    }
+     // The next value of a loop variable, right after the loop: computing it
+     // again keeps the variable's old value too, which costs moves in the loop.
+     if let Some(l) = loops.innermost_loop(arg.in_block)
+@@ -1184,6 +1207,22 @@ fn is_loop_exit(
+     false
+ }
+ 
++#[cfg(feature = "std")]
++fn keep_invariant() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_KEEP_INVARIANT")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(1)
++    })
++}
++
++#[cfg(not(feature = "std"))]
++fn keep_invariant() -> u8 {
++    1
++}
++
+ #[cfg(feature = "std")]
+ fn loop_bound_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

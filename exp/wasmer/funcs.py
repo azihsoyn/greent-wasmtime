@@ -4,7 +4,7 @@ E, T, W = os.environ, os.environ["RUNNER_TEMP"], os.environ["SIGHTGLASS"] + "/be
 RUNS, B, data = int(E.get("RUNS", "300")), "/usr/lib/llvm-23/bin/", T + "/perf.data"
 out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
 # Go names have dots, stars and parentheses, and Wasmer changes some in its file names.
-short = lambda n: re.sub(r"[^A-Za-z0-9]", "", re.sub(r"\.o$", "", re.sub(r".*::", "", n)))
+short = lambda n: "f" + m[1] + re.sub(r"[^A-Za-z0-9]", "", m[2])[:40] if (m := re.match(r"wasm\[0\]::function\[(\d+)\](.*)", n)) else re.sub(r"[^A-Za-z0-9]", "", re.sub(r"\.o$", "", re.sub(r".*::", "", n)))
 run, funcs, sizes = {}, {}, {}
 # Without counters in the virtual machine: time, so "kcycles" are microseconds.
 EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
@@ -89,7 +89,7 @@ for v, code in {"off": f"{T}/off.cwasm", "ollvm": f"{T}/ollvm.cwasm", "default":
             sym = [n for n in re.findall(r"^[0-9a-f]+ <(.*)>:$", out(B + "llvm-objdump", "-d", code), re.M) if short(n) == f]
             if not sym:
                 continue
-            asm, at = out(B + "llvm-objdump", "-d", "--no-show-raw-insn", "--disassemble-symbols=" + sym[0], code), addr - off
+            asm, at = re.search(r"^[0-9a-f]+ <" + re.escape(sym[0]) + r">:\n((?:.+\n)*)", out(B + "llvm-objdump", "-d", "--no-show-raw-insn", code), re.M)[1], addr - off
         else:
             hit = [(a, n) for a, n in funcs[v] if short(n) == f]
             if not hit:
