@@ -914,6 +914,26 @@ Sightglass on 20 arm64 GitHub runners. Change in run time where greent really pu
 - On x86_64 (4 runners) there was no clear effect, so it stays as it was.
 - The code from LLVM is placed the same way. That was not measured separately.
 
+## A loop computes its next value after the last use of the current one (2026-12-31)
+
+`patches/wasmtime-next-value.patch`, `GREENT_CRANELIFT_NEXT_VALUE` (`=0` turns it off). aarch64 only, floats and vectors only.
+
+The egraph pass places computations in the order in which a jump passes them. Mandelbrot's inner loop passes the next `x` and then the next `y`, which is computed from the current `x`. So both values of `x` were needed at once, in two registers, and every iteration copied one to the other. The copy was a part of the loop's longest computation and takes 2 cycles on Neoverse N2 and V3. Now the next `x` is computed after the last use of the current one and gets its register.
+
+It came from comparing threads between runtimes: on Neoverse N2, Mandelbrot took 702 ms with greent and with Wasmtime 46, and 534 to 547 ms with Wasmer, V8's TurboFan and JavaScriptCore.
+
+Change in run time:
+
+| | N2 | V3 |
+| --- | ---: | ---: |
+| the loop in assembly, without the copy (5 runners each) | −24.5% | −25.6% |
+| `guests/cbench` Mandelbrot on greent, 1, 4 and 8 threads (10 runners) | −26% | not measured |
+
+- With it, greent takes about 2% less time than the native program there.
+- It changes no function of Sightglass's default suite. So far only programs with a Mandelbrot loop are known to gain.
+- Done for integers too, it changed 10 of 31 programs by a few instructions each, so it is left to floats and vectors. A copy between integer registers takes no time on most CPUs.
+- On an Apple M5 the loop in assembly showed no clear difference (−5% to +8% between runs).
+
 ## A loop variable keeps its register through the loop (2026-12-31)
 
 `patches/cranelift-regalloc-loop-vars.patch` and `patches/cranelift-regalloc-loop-vars-short.patch`, `GREENT_CRANELIFT_LOOP_VARS` (`=0` turns it off).

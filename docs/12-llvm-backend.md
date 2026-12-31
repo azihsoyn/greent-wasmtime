@@ -914,6 +914,26 @@ Sightglass を、GitHub の arm64 20 台で測った。greent が実際に置く
 - x86_64（4 台）でははっきりした効果が無かったので、変えない。
 - LLVM が作ったコードも同じように置く。こちらは別には測っていない。
 
+## ループの次の値を、今の値を使い終わった後に計算する（2026-12-31）
+
+`patches/wasmtime-next-value.patch`、`GREENT_CRANELIFT_NEXT_VALUE`（`=0` で切る）。aarch64 の、小数とベクトルだけ。
+
+egraph の処理は、ジャンプが値を渡す順に計算を置く。Mandelbrot の内側のループは、次の `x`、次の `y` の順に渡し、次の `y` は今の `x` から計算する。そのため 2 つの `x` が同時に要り、レジスタを 2 つ使って、毎周コピーしていた。このコピーはループで一番長い計算の途中にあり、Neoverse N2 と V3 では 2 サイクルかかる。次の `x` を、今の `x` を最後に使った後に計算して、同じレジスタに置くようにした。
+
+ランタイムの間でスレッドを比べて見つけた。Neoverse N2 の Mandelbrot は、greent と Wasmtime 46 が 702 ms、Wasmer・V8 の TurboFan・JavaScriptCore が 534〜547 ms だった。
+
+実行時間の変化:
+
+| | N2 | V3 |
+| --- | ---: | ---: |
+| ループをアセンブリで書き、コピーを消したもの（各 5 台） | −24.5% | −25.6% |
+| greent で動かした `guests/cbench` の Mandelbrot、1・4・8 スレッド（10 台） | −26% | 測っていない |
+
+- この変更で、greent はネイティブのプログラムより約 2% 短い時間で終わる。
+- Sightglass の標準のスイートでは、機械語が変わる関数は無い。速くなると分かっているのは、今のところ Mandelbrot のループがあるプログラムだけ。
+- 整数にも使うと 31 本のうち 10 本が数命令ずつ変わるだけだったので、小数とベクトルに限った。整数のレジスタの間のコピーは、多くの CPU で時間がかからない。
+- Apple M5 では、アセンブリのループにはっきりした差は無かった（測るたびに −5〜+8%）。
+
 ## ループ変数を、ループを通して同じレジスタに置く（2026-12-31）
 
 `patches/cranelift-regalloc-loop-vars.patch` と `patches/cranelift-regalloc-loop-vars-short.patch`、`GREENT_CRANELIFT_LOOP_VARS`（`=0` で切る）。
