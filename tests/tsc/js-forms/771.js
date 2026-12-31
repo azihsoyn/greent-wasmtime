@@ -1,0 +1,1 @@
+class A{constructor(n){this.n=n}} class B extends A{} const o={a:A.prototype,b:B.prototype}; const b=new B(3); b.extra=1; o.b.y=5; o.a.y=6; console.log(b.y, new A(1).y, b.extra, Object.keys(b)); b.y=7; console.log(b.y, o.b.y);

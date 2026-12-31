@@ -1624,6 +1624,15 @@ function __functionName(f: unknown): string {
   for (const n of __natives) if (n[1] === f) return n[0];
   return __fnName(f);
 }
+// Whether a function has a property that the program did not give it.
+function __functionHas(f: unknown, key: string): boolean {
+  if (key === "name" || key === "length") return true;
+  const n = __classNumber(f);
+  if (key !== "prototype") return n >= 0 && __classMember(n, key) !== undefined;
+  if (n >= 0 || (__fnKind(f) & 524288) !== 0) return true;
+  for (const k of __natives) if (k[1] === f) return k[0] >= "A" && k[0] < "[";
+  return false;
+}
 function __functionKind(f: unknown): string {
   const kind = (__fnKind(f) >> 16) & 3;
   return kind === 0 ? "Function" : kind === 1 ? "AsyncFunction" : kind === 2 ? "GeneratorFunction" : "AsyncGeneratorFunction";
@@ -3704,11 +3713,16 @@ class __Record<V> {
   //%G __level: number = 0;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
+  // The same for what stands for the prototype, with the names that the class
+  // has.
+  //%w __late: __Record<V> | null = null;
+  //%w __taken: string[] | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
   //%z __under: unknown = undefined;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
   //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
   //%p __read(key: string, of: unknown): unknown {
+  //%p //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
   //%z   if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
   //%p   const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []);
   //%p }
@@ -3731,6 +3745,7 @@ class __Record<V> {
   }
   __get(key: string): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
@@ -3741,6 +3756,7 @@ class __Record<V> {
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
@@ -3784,6 +3800,8 @@ class __Record<V> {
     return true;
   }
   __put(key: string, value: V): V {
+    //%w const late = this.__late, taken = this.__taken;
+    //%w if (late !== null && taken !== null && !taken.includes(key)) return late.__put(key, value);
     //%p if (this.__closed) __noNew(key);
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
@@ -3806,6 +3824,7 @@ class __Record<V> {
     return value;
   }
   __has(key: string): boolean {
+    //%w if (this.__late !== null && this.__late.__has(key)) return true;
     const map = this.__map;
     return map !== null ? map.has(key) : this.__at(key) >= 0;
   }
@@ -3980,7 +3999,23 @@ function __holder(x: unknown, key: string): unknown {
   return x;
 }
 // `key in x`
+//%w // What `P.prototype` got in place of a method, or `undefined`.
+//%w function __protoNow(name: string, key: string): any { const t = __protos.get(name); return t === undefined || !t.__has(key) ? undefined : t.__get(key); }
+//%w // The names that `for...in` finds there.
+//%w function __lateKeys(x: unknown): string[] {
+//%w   const more = __kind(x) === 7 && !__isRecord(x) ? __moreOf(x) : undefined, out: string[] = [];
+//%w   for (let at = more === undefined ? null : more.__behind; at !== null; at = at.__behind) for (const k of at.__keys()) if (!out.includes(k)) out.push(k);
+//%w   return out;
+//%w }
+//%w // Whether the prototype of `x` got it as the program ran.
+//%w function __isLate(x: unknown, key: string): boolean {
+//%w   const more = __kind(x) === 7 && !__isRecord(x) ? __moreOf(x) : undefined;
+//%w   let at = more === undefined ? null : more.__behind;
+//%w   while (at !== null) { if (at.__has(key)) return true; at = at.__behind; }
+//%w   return false;
+//%w }
 function __within(x: unknown, key: string): boolean {
+  //%w if (__isLate(x, key)) return true;
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return __hasIn(x, key);
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
@@ -4007,6 +4042,7 @@ function __hasKey(x: unknown, key: string): boolean {
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
+  if (__kind(x) === 5) return __functionHas(x, key);
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
   if (__isSymbolKey(key)) {
@@ -4630,7 +4666,25 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w const __protos: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
 //%w function __protoTable(name: string): Record<string, unknown> { let t = __protos.get(name); if (t === undefined) { t = {}; __protos.set(name, t); } return t; }
 //%w function __protoPut(name: string, key: unknown, v: any): any { __protoTable(name).__put(__keyText(key), v); return v; }
-//%w function __moreOn(name: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoTable(name); return t; }
+// `line` has the names of the classes that `P` extends after its own.
+//%w function __protoLine(line: string): Record<string, unknown> {
+//%w   const old = __protoLines.get(line);
+//%w   if (old !== undefined) return old;
+//%w   const at = line.indexOf(","), t = __protoTable(at < 0 ? line : line.slice(0, at));
+//%w   if (at >= 0) t.__behind = __protoLine(line.slice(at + 1));
+//%w   __protoLines.set(line, t);
+//%w   return t;
+//%w }
+//%w const __protoLines: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
+//%w function __moreOn(line: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoLine(line); return t; }
+//%w function __moreTo(t: Record<string, unknown> | undefined, line: string): Record<string, unknown> { if (t === undefined) return __moreOn(line); t.__behind = __protoLine(line); return t; }
+//%w // Lets the program store in what stands for `P.prototype`, but not what the
+//%w // class has already.
+//%w function __protoOpen(name: string, p: any, taken: string[]): void {
+//%w   const own: Record<string, unknown> = p instanceof __Proxy ? p.__t : p;
+//%w   own.__late = __protoTable(name);
+//%w   own.__taken = taken;
+//%w }
 //%g // What `x` has besides the properties `names`, for an object of a type with
 //%g // these that is made from it.
 //%g function __extras(x: unknown, names: string, n: number): Record<string, unknown> | undefined {

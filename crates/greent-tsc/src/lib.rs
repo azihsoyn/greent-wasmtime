@@ -210,6 +210,7 @@ mod own_statics;
 mod generator_methods;
 mod requires;
 mod gaps;
+mod own_names;
 mod error_options;
 mod known_keys;
 mod taken_out;

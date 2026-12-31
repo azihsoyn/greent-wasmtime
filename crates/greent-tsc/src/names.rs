@@ -15,6 +15,9 @@ use swc_ecma_visit::{Visit, VisitWith};
 #[derive(Default)]
 pub(super) struct Functions(pub(super) HashMap<u32, (String, usize)>, pub(super) HashMap<String, usize>, pub(super) HashMap<(u32, u32), String>);
 
+/// What is added to the number of a function that has a `prototype`.
+const PROTOTYPE: usize = 1 << 19;
+
 /// `f` in "f is not a function", as V8 writes it.
 fn called(e: &ast::Expr) -> Option<String> {
     let inner = || "(intermediate value)".to_string();
@@ -83,6 +86,13 @@ impl Functions {
         self.add(f.span.lo.0, name, count(f.params.iter().map(|p| &p.pat).filter(this)) + (kind << 16));
     }
 
+    /// `f` is no method.
+    fn with_prototype(&mut self, f: &ast::Function) {
+        if let Some(about) = self.0.get_mut(&f.span.lo.0).filter(|_| !f.is_async || f.is_generator) {
+            about.1 |= PROTOTYPE;
+        }
+    }
+
     /// `name = value`
     fn stored(&mut self, name: &str, value: &ast::Expr) {
         match value {
@@ -94,7 +104,10 @@ impl Functions {
                 let bound = super::applied::of_bound(a, name).then(|| format!("bound {name}"));
                 self.add(a.span.lo.0, bound.as_deref().unwrap_or(name), count(a.params.iter()) + ((a.is_async as usize) << 16));
             }
-            ast::Expr::Fn(f) => self.function(&f.function, f.ident.as_ref().map_or(name, |i| &i.sym)),
+            ast::Expr::Fn(f) => {
+                self.function(&f.function, f.ident.as_ref().map_or(name, |i| &i.sym));
+                self.with_prototype(&f.function);
+            }
             _ => {}
         }
     }
@@ -194,6 +207,7 @@ impl Visit for Functions {
     }
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         self.function(&f.function, &f.ident.sym);
+        self.with_prototype(&f.function);
         self.1.insert(f.ident.sym.to_string(), self.0[&f.function.span.lo.0].1);
         f.visit_children_with(self);
     }

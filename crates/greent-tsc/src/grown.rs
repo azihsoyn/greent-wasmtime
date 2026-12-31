@@ -205,6 +205,9 @@ impl Found {
 pub(super) struct Puts;
 
 const PUT: &str = "__protoPut";
+/// `__protoOpen("P", proto, names)` lets the program store in the object that
+/// stands for `P.prototype`.
+pub(super) const OPEN: &str = "__protoOpen";
 
 impl VisitMut for Puts {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
@@ -221,10 +224,61 @@ impl VisitMut for Puts {
     }
 }
 
+/// `P.prototype.x = v` that no other pass took, for a class of the program
+/// that has no such member: as `__protoPut("P", "x", v)`.
+struct Left<'c> {
+    classes: &'c HashMap<String, (Option<String>, HashSet<String>)>,
+}
+
+impl Left<'_> {
+    /// Whether `class` is one of these and nothing in its line has `x`.
+    fn lacks(&self, class: &str, x: &str) -> bool {
+        let mut at = Some(class);
+        for _ in 0..1000 {
+            let Some(c) = at else { return true };
+            let Some((parent, names)) = self.classes.get(c) else { return c != class && super::known::kind(c).is_none() && !super::undeclared::of_node(c) };
+            if names.contains(x) {
+                return false;
+            }
+            at = parent.as_deref();
+        }
+        false
+    }
+}
+
+impl VisitMut for Left<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Assign(a) = e else { return };
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
+        let (Some(class), ast::MemberProp::Ident(x)) = (super::prototypes::prototype(&m.obj), &m.prop) else { return };
+        if a.op != ast::AssignOp::Assign || &*x.sym == "constructor" || !self.lacks(class, &x.sym) {
+            return;
+        }
+        let args = vec![super::records::text(class, m.span), super::records::text(&x.sym, x.span), (*a.right).clone()];
+        *e = super::this::call(PUT, args, a.span);
+    }
+}
+
+pub(super) fn left(files: &mut [Vec<ast::Stmt>]) {
+    let mut classes = HashMap::new();
+    for s in files.iter().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let names = c.class.body.iter().filter_map(|m| match m {
+            ast::ClassMember::Method(m) if !m.is_static => super::objects::prop_name(&m.key),
+            ast::ClassMember::ClassProp(p) if !p.is_static => super::objects::prop_name(&p.key),
+            _ => None,
+        });
+        let parent = c.class.super_class.as_deref().map(|p| p.as_ident().map_or(String::new(), |i| i.sym.to_string()));
+        classes.insert(c.ident.sym.to_string(), (parent, names.collect()));
+    }
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Left { classes: &classes }));
+}
+
 /// The class in `__protoPut("P", ...)`.
 fn put_in(e: &ast::Expr) -> Option<String> {
     let ast::Expr::Call(c) = e else { return None };
-    if !matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == PUT)) {
+    if !matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == PUT || &*i.sym == OPEN)) {
         return None;
     }
     match &*c.args.first()?.expr {
@@ -356,6 +410,16 @@ pub(super) struct Grown {
     pub(super) own: HashSet<String>,
     /// Those that get methods with computed names.
     pub(super) protos: HashSet<String>,
+    /// The classes that each class extends, the nearest first.
+    pub(super) above: HashMap<String, Vec<String>>,
+}
+
+impl Grown {
+    /// The classes whose late methods the instances of `name` have.
+    pub(super) fn chain<'n>(&'n self, name: &'n str) -> Vec<&'n str> {
+        let above = self.above.get(name).into_iter().flatten();
+        std::iter::once(name).chain(above.map(|n| &**n)).filter(|n| self.protos.contains(*n)).collect()
+    }
 }
 
 /// `given` are more classes with such instances, which the inference found.
@@ -388,7 +452,17 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
     };
     let own = found.grown.iter().filter(|n| !above(n)).cloned().collect();
     let all = found.parents.keys().filter(|n| above(n)).chain(&found.grown).cloned().collect();
-    Grown { all, own, protos: found.protos }
+    let mut above = HashMap::new();
+    for name in found.parents.keys() {
+        let mut line: Vec<String> = Vec::new();
+        let mut at = name;
+        while let Some(p) = found.parents.get(at).filter(|p| !line.contains(p)) {
+            line.push(p.clone());
+            at = p;
+        }
+        above.insert(name.clone(), line);
+    }
+    Grown { all, own, protos: found.protos, above }
 }
 
 /// The statements of a constructor before the first that stores such a name,

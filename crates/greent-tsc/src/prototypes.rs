@@ -246,6 +246,82 @@ impl Visit for ReadNow {
     }
 }
 
+/// `P.prototype.m` where a statement reads it as it runs, to be read under
+/// another name.
+struct Older<'n> {
+    class: &'n str,
+    from: &'n str,
+    to: Option<&'n str>,
+    found: bool,
+}
+
+impl VisitMut for Older<'_> {
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_arrow_expr(&mut self, _: &mut ast::ArrowExpr) {}
+    fn visit_mut_simple_assign_target(&mut self, _: &mut ast::SimpleAssignTarget) {}
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Member(m) = e {
+            if let (Some(p), ast::MemberProp::Ident(x)) = (prototype(&m.obj), &mut m.prop) {
+                if p == self.class && *x.sym == *self.from {
+                    self.found = true;
+                    if let Some(to) = self.to {
+                        x.sym = to.into();
+                    }
+                    return;
+                }
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+}
+
+/// `const old = P.prototype.m; P.prototype.m = function () { ... old ... };`:
+/// the older `m` stays in the class, with a name that no program can write.
+fn keep_older(stmts: &mut [ast::Stmt], said: &mut [Option<(String, Says)>], made: &HashSet<String>) {
+    let key_of = |m: &ast::ClassMember| match m {
+        ast::ClassMember::Method(m) if !m.is_static && m.kind == ast::MethodKind::Method => super::objects::prop_name(&m.key),
+        _ => None,
+    };
+    for at in 0..said.len() {
+        let Some((class, Says::Members(new))) = &said[at] else { continue };
+        if !made.contains(class) {
+            continue;
+        }
+        let (class, names): (String, Vec<String>) = (class.clone(), new.iter().filter_map(key_of).collect());
+        for name in names {
+            // The one that it takes the place of.
+            let before = said[..at].iter().rposition(|s| matches!(s, Some((p, Says::Members(old))) if *p == class && old.iter().any(|m| key_of(m).as_ref() == Some(&name))));
+            let from = before.map_or(0, |b| b + 1);
+            let mut reads = Older { class: &class, from: &name, to: None, found: false };
+            stmts[from..at].iter_mut().for_each(|s| s.visit_mut_with(&mut reads));
+            if !reads.found {
+                continue;
+            }
+            let older = format!("{name}%{at}");
+            let named = |m: &mut ast::ClassMember| {
+                if let ast::ClassMember::Method(m) = m {
+                    m.key = key(&older, m.span);
+                }
+            };
+            let body = |s: &ast::Stmt| matches!(s, ast::Stmt::Decl(ast::Decl::Class(c)) if *c.ident.sym == class);
+            let old = match before {
+                Some(b) => match &mut said[b] {
+                    Some((_, Says::Members(old))) => old.iter_mut().find(|m| key_of(m).as_ref() == Some(&name)),
+                    _ => None,
+                },
+                None => stmts.iter_mut().find(|s| body(s)).and_then(|s| match s {
+                    ast::Stmt::Decl(ast::Decl::Class(c)) => c.class.body.iter_mut().find(|m| key_of(m).as_ref() == Some(&name)),
+                    _ => None,
+                }),
+            };
+            let Some(old) = old else { continue };
+            named(old);
+            let mut reads = Older { class: &class, from: &name, to: Some(&older), found: false };
+            stmts[from..at].iter_mut().for_each(|s| s.visit_mut_with(&mut reads));
+        }
+    }
+}
+
 /// The members in `P.prototype = { ... }`.
 fn members(o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
     let mut all = Vec::new();
@@ -1236,6 +1312,7 @@ fn classes_with(stmts: &mut Vec<ast::Stmt>, others: &Others, bare: &mut HashSet<
         }
         made.insert(p);
     }
+    keep_older(stmts, &mut said, &made);
     let mut members: Vec<(String, ast::ClassMember)> = Vec::new();
     // One that can have the member from another class gets its own later.
     let extends = |s: &ast::Stmt| match s {

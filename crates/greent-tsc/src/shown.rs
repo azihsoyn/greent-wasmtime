@@ -143,7 +143,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<(String, Vec<Strin
     let mut classes = Classes::default();
     files.iter().for_each(|f| f.visit_with(&mut classes));
     let mut found: Vec<(usize, &String, Vec<String>)> = classes.order.iter().map(|c| (classes.of(c), c)).filter(|((_, n), _)| !n.is_empty()).map(|((far, n), c)| (far, c, n)).collect();
-    if found.is_empty() {
+    // What prototypes get as the program runs (`grown.rs`).
+    let late = super::grown::protos(files);
+    if found.is_empty() && !late {
         return None;
     }
     let mut loops = Loops(false);
@@ -156,7 +158,10 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) -> Option<(String, Vec<Strin
     let mut text = format!("function {SHOWN}(x: any): any {{\n");
     for (k, (_, _, names)) in found.iter().enumerate() {
         let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
-        text.push_str(&format!("  if (x instanceof $C{k}) return __withShown(x, [{}]);\n", names.join(", ")));
+        text.push_str(&format!("  if (x instanceof $C{k}) return __withShown(x, [{}]{});\n", names.join(", "), if late { ".concat(__lateKeys(x))" } else { "" }));
+    }
+    if late {
+        text.push_str("  const late = __lateKeys(x);\n  if (late.length > 0) return __withShown(x, late);\n");
     }
     text.push_str("  return x;\n}\n");
     Some((text, found.into_iter().map(|f| f.1.clone()).collect()))

@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__under" | "__level"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__level"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1647,7 +1647,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 func.emit(&format!("local.get {x}"));
-                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
+                self.library_call(func, b.span, self.has_in(), unknown, vec![arg(text(&name, b.span))], None)?;
                 [&has, &lacks].iter().filter(|ids| !ids.is_empty()).for_each(|_| func.emit("end"));
                 return Ok(Ty::Bool);
             }
@@ -1664,15 +1664,31 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.tee {x}"));
                 self.test_any(func, &ids);
                 func.emit(&format!("if (result i32)\ni32.const 1\nelse\nlocal.get {x}"));
-                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
+                self.library_call(func, b.span, self.has_in(), unknown, vec![arg(text(&name, b.span))], None)?;
                 func.emit("end");
                 return Ok(Ty::Bool);
             }
         }
         // A method is there too, on the prototype.
         let method = !func.name.starts_with("__") && !matches!(strip(&b.left), ast::Expr::Lit(_)) && !self.is_tuple_or_list(ty);
-        let has = if method { "__inAny" } else if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
+        let has = if method { "__inAny" } else if self.has_proxies() || self.late() { self.has_in() } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
+    }
+
+    /// Whether prototypes get members as the program runs (`grown.rs`).
+    fn late(&self) -> bool {
+        self.decls.contains_key("__isLate")
+    }
+
+    /// The function of the library that tells whether something has a key.
+    fn has_in(&self) -> &'static str {
+        if self.has_proxies() {
+            "__hasIn"
+        } else if self.late() {
+            "__within"
+        } else {
+            "__hasKey"
+        }
     }
 
     fn is_tuple_or_list(&self, ty: Ty) -> bool {

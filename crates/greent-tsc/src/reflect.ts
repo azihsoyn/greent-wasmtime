@@ -185,6 +185,7 @@ function __hasIn(x: unknown, key: string): boolean {
   if (x instanceof __Proxy) return x.__has(key);
   //%z const under = __underOf(x);
   //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
+  //%w if (__isLate(x, key)) return true;
   return __kind(x) > 1 && __hasKey(x, key);
 }
 // Whether a prototype has a setter for `key`, which is then called.

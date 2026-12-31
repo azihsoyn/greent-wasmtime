@@ -1874,6 +1874,12 @@ fn js_forms_17_match_node() {
     run_file("js-forms-17", "js");
 }
 
+/// Methods that a prototype gets, or that replace others, as the program runs.
+#[test]
+fn js_forms_18_match_node() {
+    run_file("js-forms-18", "js");
+}
+
 /// Classes that functions of other files make, and classes of TypeScript that
 /// JavaScript takes from static fields.
 #[test]
@@ -1898,6 +1904,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-6", "mjs");
     run_file("js-modules-7", "mjs");
     run_file("js-modules-8", "mjs");
+    run_file("js-modules-9", "mjs");
     run_file("js-generator-jobs", "mjs");
 }
 

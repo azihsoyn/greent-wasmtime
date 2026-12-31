@@ -737,6 +737,7 @@ impl Joiner<'_> {
             // First, as it goes by the places of the names.
             super::early::rewrite(&mut module);
             super::own_statics::rewrite(&mut module);
+            super::own_names::rewrite(&mut module);
             super::tdz::rewrite(&mut module, false);
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
@@ -2075,7 +2076,7 @@ impl Joiner<'_> {
             if super::prototypes::any_marked(&scripts) {
                 library_text = library_text.replace("//%v ", "");
             }
-            if super::grown::any(&scripts) {
+            if super::grown::any(&scripts) || super::grown::protos(&scripts) {
                 library_text = library_text.replace("//%g ", "");
                 if super::grown::protos(&scripts) {
                     library_text = library_text.replace("//%w ", "");
@@ -2090,8 +2091,11 @@ impl Joiner<'_> {
             }
             if reflects {
                 library_text = super::reflect::library(&library_text);
-                if super::grown::any(&scripts) {
+                if super::grown::any(&scripts) || super::grown::protos(&scripts) {
                     library_text = library_text.replace("//%g ", "");
+                    if super::grown::protos(&scripts) {
+                        library_text = library_text.replace("//%w ", "");
+                    }
                 }
             }
             if super::set_protos::any(&scripts) {

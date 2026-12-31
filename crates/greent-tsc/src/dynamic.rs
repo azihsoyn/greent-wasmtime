@@ -1109,7 +1109,15 @@ impl<'a> Compiler<'a> {
                 func.emit("end");
             }
             for c in held {
-                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq"));
+                if self.decls.contains_key("__isLate") && super::infer::OF_ALL.contains(&name) {
+                    // What all objects have, unless the prototype got another.
+                    func.emit("local.get $p_x");
+                    let (unknown, key) = (self.unknown(), ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None })));
+                    self.library_call(&mut func, DUMMY_SP, "__isLate", unknown, vec![arg(key)], None)?;
+                    func.emit("i32.and");
+                }
+                func.emit("if");
                 func.scopes.push(Default::default());
                 self.piece_list(&mut func, 0)?;
                 let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
@@ -1157,7 +1165,7 @@ impl<'a> Compiler<'a> {
         let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: s.into(), raw: None })));
         let library = format!("__any_{name}");
         self.piece_list(&mut func, 0)?;
-        if self.decls.contains_key(&library) && !name.starts_with("__") && !matches!(name, "call" | "apply" | "bind" | "toString" | "valueOf") && self.top_vars.contains_key("__class0") {
+        if self.decls.contains_key(&library) && !name.starts_with("__") && !matches!(name, "call" | "apply" | "bind" | "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf") && self.top_vars.contains_key("__class0") {
             // A static method of a class that is a value.
             func.emit("local.get $p_x\ncall $is_fn\nif");
             let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))]))?;

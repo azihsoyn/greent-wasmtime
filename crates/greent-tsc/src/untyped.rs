@@ -352,6 +352,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::generator_methods::rewrite(files);
     super::makers::rewrite(files);
     super::lists::rewrite(files);
+    super::grown::left(files);
     prototypes(files);
     let reflects = super::reflect::rewrite(files, super::set_protos::any(files));
     super::mixins::forward(files);
@@ -1258,10 +1259,24 @@ impl Types {
                 ..Default::default()
             }));
         }
-        if name.is_some_and(|n| self.grown.own.contains(n)) {
+        let line = name.map(|n| self.grown.chain(n).join(",")).unwrap_or_default();
+        let own = name.is_some_and(|n| self.grown.own.contains(n));
+        if !own && name.is_some_and(|n| self.grown.protos.contains(n)) {
+            // The field is there, and what it holds stays.
+            let more = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span: c.span })), prop: ast::MemberProp::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)) });
+            let value = super::this::call("__moreTo", vec![more, super::records::text(&line, c.span)], c.span);
+            fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
+                span: c.span,
+                value: Some(Box::new(value)),
+                type_ann: Some(Box::new(ast::TsTypeAnn { span: c.span, type_ann: or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span) })),
+                key: ast::PropName::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)),
+                ..Default::default()
+            }));
+        }
+        if own {
             let table = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span);
             // What `P.prototype[k] = f` stores is found from there.
-            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|n| super::this::call("__moreOn", vec![super::records::text(n, c.span)], c.span));
+            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|_| super::this::call("__moreOn", vec![super::records::text(&line, c.span)], c.span));
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
                 declare: on.is_none(),

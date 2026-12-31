@@ -1,0 +1,1 @@
+class A{constructor(n){this.n=n} hi(){return 1}} class B extends A{yo(){return 2}} const o={a:A.prototype,b:B.prototype}; const pa=o.a, pb=o.b; pa.x=function(){return "ax"+this.n}; pb.y=function(){return "by"+this.n}; const b=new B(3), a=new A(4); console.log(b.x(), b.y(), a.x(), typeof a.y, "x" in b, "y" in a, Object.keys(b), b);
