@@ -1162,6 +1162,23 @@ The change in time on Sightglass's 29 programs:
 
 Nothing gets slower beyond the noise.
 
+### Nor are the results of 32-bit arithmetic extended
+
+`patches/cranelift-aarch64-add-computed.patch`, `GREENT_CRANELIFT_ADD_COMPUTED` (`=0` turns it off). A 32-bit `iadd`, `isub`, `imul`, `band`, `bor`, `bxor`, `ishl` or `ushr` becomes a 32-bit instruction, which clears the upper 32 bits, so its result is added without extending it too. That changes half of the 54,000 adds that were left in starlingmonkey-markdown. Arguments, results of calls and of `select` are left alone.
+
+The change in time from the change above:
+
+| | N2 (14 machines) | V3 (6) |
+| --- | --- | --- |
+| richards | −0.8% | −1.0% |
+| dart-deltablue | −0.6% | −0.8% |
+| ocaml-raytrace | −0.2% | −0.8% |
+| starlingmonkey-markdown | −0.2% | −0.5% |
+| tinygo-regex | −0.4% | −0.2% |
+| Mean of the 29 | −0.11% | −0.19% |
+
+Only hex-simd is slower: measured again, it takes 0.26% more on N2 (48 machines) and 0.43% more on V3 (12), as medians, where two runs of the same code differ by 0.1%. In the function it measures only one instruction outside the loops changed, and the reason isn't known.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
