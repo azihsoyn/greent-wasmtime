@@ -1,6 +1,6 @@
 name: bench-llvm
 
-# The inner loop of a Mandelbrot program with and without a copy of a vector register (exp/copy). Run by hand.
+# Threads on every runtime that runs wasi-threads modules (exp/threads). Run by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -13,19 +13,82 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.98.0"
+  CARGO_TERM_COLOR: always
+
 jobs:
   bench:
     if: inputs.mode == 'bench'
-    name: copy ${{ matrix.shard }}
+    name: threads ${{ matrix.shard }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04-arm]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      PROGRAM: ${{ github.workspace }}/greent/guests/cbench/out/bench-wasip1-threads.wasm
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          lscpu | grep 'Model name'
-          gcc -O2 exp/copy/main.c -o m
-          ./m; ./m
+
+      # main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: greent
+
+      - name: Download Wasmtime 46, wasi-sdk, Node and Bun
+        run: |
+          if [ "$(uname -m)" = x86_64 ]; then
+            w=x86_64 s=x86_64 n=x64 b=x64
+            wh=2acc86341edd9ad8b6b8d0cbcea2bd0b1928b0b363c0a76f41ba56f33d9fd7bf
+            sh=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+            bh=a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
+          else
+            w=aarch64 s=arm64 n=arm64 b=aarch64
+            wh=9b2fd1fb7d5e735f9d8d728ccd67f594eb3d8884c12d913dd3780987cbd7f1f6
+            sh=f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+            bh=24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159
+          fi
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o wt.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/v46.0.0/wasmtime-v46.0.0-$w-linux.tar.xz"
+          curl -fsSL -o sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-$s-linux.tar.gz"
+          curl -fsSL -o bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-$b.zip"
+          printf '%s  wt.tar.xz\n%s  sdk.tar.gz\n%s  bun.zip\n' $wh $sh $bh | sha256sum -c -
+          curl -fsSLO "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-$n.tar.xz"
+          curl -fsSL https://nodejs.org/dist/v26.15.1/SHASUMS256.txt | grep "node-v26.15.1-linux-$n.tar.xz" | sha256sum -c -
+          tar xf wt.tar.xz; tar xf sdk.tar.gz; tar xf "node-v26.15.1-linux-$n.tar.xz"; unzip -q bun.zip
+          {
+            echo "WASMTIME46=$PWD/wasmtime-v46.0.0-$w-linux/wasmtime"
+            echo "WASI_SDK=$PWD/wasi-sdk-34.0-$s-linux"
+            echo "NODE=$PWD/node-v26.15.1-linux-$n/bin/node"
+            echo "BUN=$PWD/bun-linux-$b/bun"
+          } >> "$GITHUB_ENV"
+
+      - name: Build greent and the program
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          cd greent
+          git submodule update --init --depth 1 vendor/wasmtime-src
+          git -C vendor/wasmtime-src apply ../../../exp/next-value.patch
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --locked --bin greent
+          echo "GREENT=$PWD/target/release/greent" >> "$GITHUB_ENV"
+          guests/cbench/build.sh
+
+      - name: Measure
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/prof"
+          python3 exp/threads/nv.py 2>&1 | tee "$RUNNER_TEMP/prof/threads.log"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: threads-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/prof/*.log
+          retention-days: 7
