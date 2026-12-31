@@ -1,5 +1,5 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..00416ab6 100644
+index bc583aa5..63c5ca47 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -683,11 +683,16 @@ impl<'a, F: Function> Env<'a, F> {
@@ -97,9 +97,9 @@ index bc583aa5..00416ab6 100644
 +        bundle: LiveBundleIndex,
 +        point: ProgPoint,
 +    ) -> Option<(ProgPoint, ProgPoint)> {
-+        // In a longer loop, a register for the whole loop costs more than the
-+        // moves it saves.
-+        const MAX_INSTS: usize = 128;
++        // A longer loop has more values than registers more often, and then a
++        // register for the whole loop costs more than the moves it saves.
++        const MAX_INSTS: usize = 80;
 +        let ranges = &self.ctx.bundles[bundle].ranges;
 +        // One range is what `loops_covered` looks at.
 +        if ranges.len() < 2 || !keep_loop_variables_enabled() {
