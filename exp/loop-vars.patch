@@ -1,19 +1,5 @@
-diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
-index a7c151dc..0457d68c 100644
---- a/crates/cranelift/src/obj.rs
-+++ b/crates/cranelift/src/obj.rs
-@@ -151,6 +151,9 @@ impl<'a> ModuleTextBuilder<'a> {
-     ) -> (Option<SymbolId>, Range<u64>) {
-         let body = compiled_func.buffer.data();
-         let body_len = body.len() as u64;
-+        if self.end == 0 {
-+            self.append_padding(std::env::var("GREENT_PAD").map_or(0, |v| v.parse().unwrap()));
-+        }
-         let mut alignment = compiled_func.alignment;
-         if matches!(
-             self.compiler.triple().architecture,
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..d23d14bd 100644
+index bc583aa5..00416ab6 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -683,11 +683,16 @@ impl<'a, F: Function> Env<'a, F> {
@@ -98,23 +84,25 @@ index bc583aa5..d23d14bd 100644
                  );
                  trace!(
                      " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
-@@ -859,6 +877,73 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -859,6 +877,74 @@ impl<'a, F: Function> Env<'a, F> {
          covered
      }
  
 +    /// greent patch: like `loops_covered` for a loop variable, whose value goes
 +    /// from range to range through block parameters: the start and end of the
-+    /// outermost loop around `point` that carries the value of `bundle` from its
-+    /// end to its start.
++    /// outermost short loop around `point` that carries the value of `bundle` from
++    /// its end to its start, if there is no call in it.
 +    fn carried_through_loop(
 +        &self,
 +        bundle: LiveBundleIndex,
 +        point: ProgPoint,
 +    ) -> Option<(ProgPoint, ProgPoint)> {
++        // In a longer loop, a register for the whole loop costs more than the
++        // moves it saves.
++        const MAX_INSTS: usize = 128;
 +        let ranges = &self.ctx.bundles[bundle].ranges;
 +        // One range is what `loops_covered` looks at.
-+        let max_insts = loop_variables_max_insts();
-+        if ranges.len() < 2 || max_insts == 0 {
++        if ranges.len() < 2 || !keep_loop_variables_enabled() {
 +            return None;
 +        }
 +        let start = ranges.first().unwrap().range.from;
@@ -138,7 +126,7 @@ index bc583aa5..d23d14bd 100644
 +            }
 +            if last + 1 == depth.len()
 +                || cfg.block_entry[last + 1].inst().index() - cfg.block_entry[first].inst().index()
-+                    > max_insts
++                    > MAX_INSTS
 +                || !live(cfg.block_entry[first])
 +                || !live(cfg.block_entry[last + 1].prev())
 +            {
@@ -146,14 +134,13 @@ index bc583aa5..d23d14bd 100644
 +            }
 +            carried = Some((cfg.block_entry[first], cfg.block_entry[last + 1]));
 +        }
-+        if loop_vars_mode() == 3 {
-+            carried = carried.filter(|&c| !self.calls_between(c));
-+        }
-+        carried
++        // A call takes most registers from the variable anyway.
++        carried.filter(|&(from, to)| !self.clobbers_between(from, to))
 +    }
 +
-+    /// Whether an instruction between two points clobbers registers.
-+    fn calls_between(&self, (from, to): (ProgPoint, ProgPoint)) -> bool {
++    /// greent patch: whether an instruction from `from` to before `to` clobbers
++    /// registers, as a call does.
++    fn clobbers_between(&self, from: ProgPoint, to: ProgPoint) -> bool {
 +        (from.inst().index()..to.inst().index())
 +            .any(|i| self.func.inst_clobbers(Inst::new(i)) != crate::PRegSet::empty())
 +    }
@@ -172,19 +159,16 @@ index bc583aa5..d23d14bd 100644
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1593,6 +1678,21 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -1593,6 +1679,18 @@ impl<'a, F: Function> Env<'a, F> {
                      }
                  }
  
 +                // greent patch: a loop variable that has to be in one register
 +                // only after the loop, such as for a call or return there, can
 +                // stay in another one in the loop: split after the loop.
-+                if loop_vars_mode() != 0 && matches!(req, Requirement::FixedReg(_)) {
++                if matches!(req, Requirement::FixedReg(_)) {
 +                    match self.carried_through_loop(bundle, split_at_point) {
-+                        Some((head, exit))
-+                            if self.fixed_uses_after(bundle, exit)
-+                                && (loop_vars_mode() != 2 || !self.calls_between((head, exit))) =>
-+                        {
++                        Some((_, exit)) if self.fixed_uses_after(bundle, exit) => {
 +                            split_at_point = exit;
 +                        }
 +                        _ => {}
@@ -194,34 +178,23 @@ index bc583aa5..d23d14bd 100644
                  self.split_and_requeue_bundle(
                      bundle,
                      split_at_point,
-@@ -1701,3 +1801,30 @@ fn trim_outside_loops_enabled() -> bool {
+@@ -1701,3 +1799,19 @@ fn trim_outside_loops_enabled() -> bool {
  fn trim_outside_loops_enabled() -> bool {
      true
  }
 +
-+/// greent patch: the most instructions in a loop whose variables keep their
-+/// register through the whole loop when their bundle is split.
++/// greent patch: whether a variable of a short loop without calls keeps its
++/// register through the whole loop when its bundle is split.
 +#[cfg(feature = "std")]
-+fn loop_variables_max_insts() -> usize {
++fn keep_loop_variables_enabled() -> bool {
 +    extern crate std;
-+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-+    *MAX.get_or_init(|| {
-+        std::env::var("GREENT_CRANELIFT_LOOP_VARS").map_or(128, |v| v.parse().unwrap_or(128))
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("GREENT_CRANELIFT_LOOP_VARS").map_or(true, |v| v != "0")
 +    })
 +}
 +
 +#[cfg(not(feature = "std"))]
-+fn loop_variables_max_insts() -> usize {
-+    128
-+}
-+
-+#[cfg(feature = "std")]
-+fn loop_vars_mode() -> usize {
-+    extern crate std;
-+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-+    *M.get_or_init(|| std::env::var("GREENT_CRANELIFT_LOOP_VARS_MODE").map_or(2, |v| v.parse().unwrap_or(2)))
-+}
-+#[cfg(not(feature = "std"))]
-+fn loop_vars_mode() -> usize {
-+    2
++fn keep_loop_variables_enabled() -> bool {
++    true
 +}
