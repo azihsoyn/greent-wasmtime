@@ -7,7 +7,8 @@ CPU = {"SG_CPU": "neoverse_n2"} if "Neoverse-N2" in subprocess.run("lscpu", capt
 GROUPS = [["cycles:u", "instructions:u"], ["cycles:k", "page-faults"], ["branches:u", "branch-misses:u"], ["L1-icache-load-misses:u", "iTLB-load-misses:u"], ["L1-dcache-loads:u", "L1-dcache-load-misses:u"]]
 ctl, ack = tmp + "/ctl", tmp + "/ack"
 os.mkfifo(ctl), os.mkfifo(ack)
-V = {"cranelift": {}, "llvm": {"SG_LLVM": "1"}}
+ENV = lambda n, d: dict(x.split("=", 1) for x in E.get(n, d).split(",") if x)
+V = {"cranelift": ENV("FIRST", ""), "llvm": ENV("SECOND", "SG_LLVM=1")}
 for v in V:
     V[v] = {**E, **CPU, **V[v], "SG_DENSE": "1"}
     for i in range(COPIES):

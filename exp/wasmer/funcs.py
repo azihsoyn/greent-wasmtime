@@ -6,10 +6,12 @@ out = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).s
 # Go names have dots, stars and parentheses, and Wasmer changes some in its file names.
 short = lambda n: "f" + m[1] + re.sub(r"[^A-Za-z0-9]", "", m[2])[:40] if (m := re.match(r"wasm\[0\]::function\[(\d+)\](.*)", n)) else re.sub(r"[^A-Za-z0-9]", "", re.sub(r"\.o$", "", re.sub(r".*::", "", n)))
 run, funcs, sizes = {}, {}, {}
+# FIRST and SECOND: the switches of the two sides, "VAR=VALUE,...".
+ENV = lambda n, d: dict(x.split("=", 1) for x in E.get(n, d).split(",") if x)
 # Without counters in the virtual machine: time, so "kcycles" are microseconds.
 EVENT, PERIOD = ("cycles:u", 400009) if not subprocess.run(["perf", "record", "-q", "-c", "400009", "-e", "cycles:u", "-o", data, "true"], capture_output=True).returncode else ("cpu-clock:u", 100003)
 print("event", EVENT)
-for v, on in {"off": {}, "ollvm": {"SG_LLVM": "1"}}.items():
+for v, on in {"off": ENV("FIRST", ""), "ollvm": ENV("SECOND", "SG_LLVM=1")}.items():
     code = f"{T}/{v}.cwasm"
     env = {**on, "SG_DENSE": "1", **({"SG_CPU": "neoverse_n2"} if "Neoverse-N2" in out("lscpu") else {})}
     subprocess.run([E["SGBIN"], W], env={**E, **env, "COMPILE_TO": code}, check=True, capture_output=True)
