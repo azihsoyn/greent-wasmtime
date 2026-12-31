@@ -249,7 +249,7 @@ fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>
     }
     let marked = format!("{name}%own");
     let mut out = stmts.to_vec();
-    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(&name, &marked)));
+    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(&name, &marked)));
     let mut extends = Extends(&marked, false);
     out.iter().for_each(|s| s.visit_with(&mut extends));
     if extends.1 {
@@ -257,11 +257,11 @@ fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>
     }
     let ast::Stmt::Decl(ast::Decl::Class(c)) = &mut out[at] else { unreachable!("just matched") };
     c.class.body = rest;
-    c.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global(&name, &marked)));
+    c.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global::one(&name, &marked)));
     let mut new = Vec::new();
     let mut accessors: BTreeMap<String, Vec<ast::PropOrSpread>> = BTreeMap::new();
     for mut m in statics {
-        m.visit_mut_with(&mut Global(&name, &marked));
+        m.visit_mut_with(&mut Global::one(&name, &marked));
         let key = of_static(&m)?;
         let mut this = This(&marked, false);
         match m {

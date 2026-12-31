@@ -1,0 +1,1 @@
+var Co = function Co(els) { this.length = 0; for (var i = 0; i < els.length; i++) { this[i] = els[i]; this.length++; } }; var fn = Co.prototype = Object.create(Array.prototype); fn.size = function () { return this.length; }; fn.first = function () { return this[0]; }; var c = new Co([1, 2]); console.log(c.size(), c.first(), c[1], c instanceof Co);

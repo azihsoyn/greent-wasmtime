@@ -536,6 +536,8 @@ struct Joiner<'a> {
     strict: std::cell::RefCell<Vec<Span>>,
     /// The files that `new Worker` starts.
     workers: Vec<PathBuf>,
+    /// Why these files must be read again, once they are all read.
+    failed: Option<String>,
     /// The files of CommonJS whose exports are used as one value, and those
     /// that turn out to be so.
     whole: HashSet<PathBuf>,
@@ -658,13 +660,16 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), (copies, bases): (&Copies, &std::cell::RefCell<super::bases::Bases>)) -> R<Joined> {
-    let mut j = Joiner { copies, bases, copied: Default::default(), streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+    let mut j = Joiner { copies, bases, copied: Default::default(), streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new(), failed: None };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
         j.of += 1;
         let text = if path == main { Some(source.clone()) } else { load(&path) };
         roots.push(j.add(&path, &path.to_string_lossy(), text.expect("found before"))?);
+    }
+    if let Some(e) = j.failed.take() {
+        return Err(e);
     }
     j.check()?;
     let mut orders = Vec::new();
@@ -896,6 +901,9 @@ impl Joiner<'_> {
                 super::arguments::defaults(&mut module);
             }
             super::compiled::called(&mut module);
+            if javascript {
+                super::compiled::assign_calls(&mut module);
+            }
             super::by_name::instances(&mut module, javascript);
             if javascript {
                 super::set_protos::plain(&mut module);
@@ -919,6 +927,7 @@ impl Joiner<'_> {
                 super::proto_helpers::rewrite(&mut module);
                 module.visit_mut_with(&mut super::protos::Spread::default());
                 super::compiled::rewrite(&mut module);
+                super::open_functions::with_given_parents(&mut module);
                 module.visit_mut_with(&mut super::accessors::Accessors);
                 module.visit_mut_with(&mut super::hoist::Rests);
                 super::hoist::functions(&mut module);
@@ -1078,7 +1087,13 @@ impl Joiner<'_> {
                         if called || late || self.files[from].commonjs || nothing(&self.files[from]) {
                             self.later.borrow_mut().extend(self.path_of(from));
                         }
-                        return self.err(d.span, "`require` in a function or a condition is only supported yet for files of CommonJS");
+                        // Going on finds the others, too.
+                        let found: R<()> = self.err(d.span, "`require` in a function or a condition is only supported yet for files of CommonJS");
+                        if found.is_err() && self.later.borrow().is_empty() {
+                            return found.map(|()| 0);
+                        }
+                        self.failed.get_or_insert(found.expect_err("it is one"));
+                        continue;
                     }
                     if self.files[from].lazy {
                         let name = format!("%load{from}");
@@ -1253,7 +1268,7 @@ impl Joiner<'_> {
         let hidden: Vec<String> = file.imports.keys().filter(|n| locals.0.contains(*n) && !file.decls.contains(*n)).cloned().collect();
         for name in hidden {
             let new = format!("{name}%import");
-            file.stmts.visit_mut_with(&mut super::nested::Global(&name, &new));
+            file.stmts.visit_mut_with(&mut super::nested::Global::one(&name, &new));
             let source = file.imports.remove(&name).expect("it is from there");
             file.imports.insert(new.clone(), source);
             for s in file.exports.values_mut() {
@@ -1361,7 +1376,7 @@ impl Joiner<'_> {
 
     /// Reads file `id` again as one whose exports are one value, if it can be.
     fn needs_whole(&self, id: usize) {
-        if self.files[id].commonjs {
+        if self.files[id].commonjs && self.failed.is_none() {
             self.more.borrow_mut().extend(self.path_of(id).filter(|p| !self.whole.contains(p)));
         }
     }
@@ -2567,11 +2582,11 @@ impl Joiner<'_> {
         let hides: Vec<String> = body.iter().filter_map(desugar::with_statics).filter(|n| hidden.0.contains(n)).collect();
         for name in hides {
             let new = format!("{name}%static");
-            body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&name, &new)));
+            body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global::one(&name, &new)));
             // What the library asks the classes that are values.
             for (names, uses, _, item) in &mut items {
                 if with_setters.contains(&name) && names.iter().any(|n| super::class_values::ASKED.contains(&n.as_str())) {
-                    item.visit_mut_with(&mut super::nested::Global(&name, &new));
+                    item.visit_mut_with(&mut super::nested::Global::one(&name, &new));
                     if uses.remove(&name) {
                         uses.insert(new.clone());
                     }

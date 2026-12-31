@@ -883,6 +883,10 @@ impl VisitMut for Instances {
         let not = |x| ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: x }));
         let new = match &*class.sym {
             "Array" => {
+                // Two parentheses tell `prototypes.rs` that the program did
+                // not write `isArray`.
+                let paren = |e| ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(e) });
+                let x = if self.1 { paren(paren(x)) } else { x };
                 let f = ast::MemberExpr { span, obj: Box::new(ident("Array", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("isArray".into(), span)) };
                 ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args: vec![arg(x)], ..Default::default() })
             }

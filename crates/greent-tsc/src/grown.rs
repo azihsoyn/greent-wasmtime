@@ -64,6 +64,10 @@ impl Visit for Grows {
             return;
         }
         self.0 |= matches!(target(e), Some(ast::Expr::This(_)));
+        // `this[0] = x`
+        if let ast::Expr::Assign(ast::AssignExpr { left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) = e {
+            self.0 |= m.obj.is_this() && matches!(&m.prop, ast::MemberProp::Computed(k) if matches!(super::strip(&k.expr), ast::Expr::Lit(ast::Lit::Num(_))));
+        }
         e.visit_children_with(self);
     }
     fn visit_function(&mut self, _: &ast::Function) {}

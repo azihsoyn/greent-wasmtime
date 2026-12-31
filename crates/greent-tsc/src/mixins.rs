@@ -253,7 +253,7 @@ impl Expand<'_> {
                 let (mut class, own) = (c.class.clone(), c.ident.as_ref().map_or(String::new(), |i| i.sym.to_string()));
                 let new = format!("class%{}", class.span.lo.0);
                 if !own.is_empty() {
-                    class.visit_mut_with(&mut Global(&own, &new));
+                    class.visit_mut_with(&mut Global::one(&own, &new));
                 }
                 self.names.push((new.clone(), own));
                 let ident = ast::Ident::new_no_ctxt(new.into(), class.span);
@@ -298,11 +298,11 @@ impl Expand<'_> {
         for p in params {
             let own = p.name.id.sym.to_string();
             match (args.next(), p.default) {
-                (Some(ast::Expr::Ident(a)), _) if p.parent || self.classes.contains(&*a.sym) => class.visit_mut_with(&mut Global(&own, &a.sym)),
+                (Some(ast::Expr::Ident(a)), _) if p.parent || self.classes.contains(&*a.sym) => class.visit_mut_with(&mut Global::one(&own, &a.sym)),
                 (a, default) => {
                     let (span, value) = (class.span, a.or(default.map(|d| *d))?);
                     let constant = format!("{own}%{}", span.lo.0);
-                    class.visit_mut_with(&mut Global(&own, &constant));
+                    class.visit_mut_with(&mut Global::one(&own, &constant));
                     let name = ast::BindingIdent { id: ast::Ident::new_no_ctxt(constant.into(), span), type_ann: p.name.type_ann };
                     let d = ast::VarDeclarator { span, name: ast::Pat::Ident(name), init: Some(Box::new(value)), definite: false };
                     self.made.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))));
@@ -310,7 +310,7 @@ impl Expand<'_> {
             }
         }
         if !shown.is_empty() {
-            class.visit_mut_with(&mut Global(&shown, &new));
+            class.visit_mut_with(&mut Global::one(&shown, &new));
         }
         if matches!(class.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "Object") {
             // Every class extends it.
@@ -498,7 +498,7 @@ pub(super) fn typed(module: &mut ast::Module, names: &[(String, String)]) {
         false
     });
     for (name, class) in &same {
-        module.visit_mut_with(&mut Global(name, class));
+        module.visit_mut_with(&mut Global::one(name, class));
     }
     without_members(module, &made);
     type Constructor = Option<Vec<ast::ParamOrTsParamProp>>;
@@ -793,7 +793,7 @@ pub(super) fn expand(module: &mut ast::Module, start: BytePos, again: &mut dyn F
             if let (Some(ast::Stmt::Decl(ast::Decl::Class(c))), Some(names)) = (expand.made.last_mut(), expand.names.last_mut()) {
                 let old = std::mem::replace(&mut c.ident.sym, name.as_str().into());
                 names.0.clone_from(name);
-                c.class.visit_mut_with(&mut Global(&old, name));
+                c.class.visit_mut_with(&mut Global::one(&old, name));
             }
         }
         module.body.extend(expand.made.drain(..).map(ast::ModuleItem::Stmt));

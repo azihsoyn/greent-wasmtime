@@ -1,0 +1,1 @@
+function id(x) { return x; } const p = { n: 1, get a() { return id(this) === e; }, f() { return id(this) === e; } }; const e = { m: 2 }; Object.setPrototypeOf(e, p); console.log(e.a, e.f(), e.n, e.m, e);

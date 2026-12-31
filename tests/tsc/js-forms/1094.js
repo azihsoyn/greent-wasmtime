@@ -1,0 +1,1 @@
+var S = function S(x) { this.t = x; }; var selfn = S.prototype; function use(x) { return x instanceof S ? x : new S(x); } var h = { is: function (f) { return new S(f).test(this); }, k: 3 }; selfn.test = function (o) { return o.k === this.t; }; console.log(h.is(3), use(1).t, S.prototype === selfn);

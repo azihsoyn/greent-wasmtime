@@ -1,0 +1,1 @@
+const text = "2024-01-15, 2023-12-31"; console.log(text.replace(/(?<y>\d+)-(?<m>\d+)-(?<d>\d+)/g, (...a) => { const g = a.at(-1); return `${g.d}/${g.m}/${g.y}`; }), [...text.matchAll(/\d{4}/g)].map((m) => m.index), text.split(/[,\s-]+/));

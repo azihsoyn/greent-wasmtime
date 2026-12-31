@@ -527,7 +527,7 @@ fn babel(m: &mut ast::Module) -> Vec<String> {
     });
     for (name, new) in &found {
         m.body.retain(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) if *f.ident.sym == **name));
-        m.visit_mut_with(&mut super::nested::Global(name, new));
+        m.visit_mut_with(&mut super::nested::Global::one(name, new));
     }
     found.into_iter().map(|(_, new)| new.to_string()).collect()
 }
@@ -637,6 +637,94 @@ pub(super) fn called(m: &mut ast::Module) {
     m.visit_mut_with(&mut ErrorsAsThis);
     let functions = m.body.iter().filter_map(|i| i.as_stmt()).filter_map(declared_function).collect();
     m.visit_mut_with(&mut Spaces(functions));
+}
+
+/// Whether `e` is `Object.assign.bind(Object)`, perhaps only if there is an
+/// `Object.assign`, which there is.
+fn is_assign(e: &ast::Expr) -> bool {
+    let has = |e: &ast::Expr| matches!(open(e), ast::Expr::Member(m) if is_name(&m.obj, "Object") && matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *"assign"));
+    match open(e) {
+        ast::Expr::Call(c) => {
+            let ast::Callee::Expr(f) = &c.callee else { return false };
+            let ast::Expr::Member(m) = open(f) else { return false };
+            has(&m.obj) && matches!(&m.prop, ast::MemberProp::Ident(p) if *p.sym == *"bind") && matches!(&c.args[..], [a] if a.spread.is_none() && is_name(&a.expr, "Object"))
+        }
+        ast::Expr::Cond(c) => {
+            let test = match open(&c.test) {
+                ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq) => {
+                    has(&b.left) && (matches!(open(&b.right), ast::Expr::Lit(ast::Lit::Null(_))) || is_name(&b.right, "undefined"))
+                }
+                e => has(e),
+            };
+            test && is_assign(&c.cons)
+        }
+        ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalOr => has(&b.left) || is_assign(&b.left),
+        _ => false,
+    }
+}
+
+/// Calls of the variable `.0` as those of `Object.assign`.
+struct AssignCalls<'n>(&'n str);
+
+impl VisitMut for AssignCalls<'_> {
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        c.visit_mut_children_with(self);
+        let ast::Callee::Expr(f) = &mut c.callee else { return };
+        if is_name(f, self.0) {
+            let span = f.span();
+            let assign = ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(ident("Object", span))), prop: ast::MemberProp::Ident(ast::IdentName::new("assign".into(), span)) };
+            **f = ast::Expr::Member(assign);
+        }
+    }
+}
+
+/// `var extend = Object.assign.bind(Object); extend(a, b);` as
+/// `Object.assign(a, b)`, whose first argument other passes look at.
+pub(super) fn assign_calls(m: &mut ast::Module) {
+    /// Whether anything is called `Object` here.
+    #[derive(Default)]
+    struct Own(bool);
+    impl Visit for Own {
+        fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+            self.0 |= *b.id.sym == *"Object";
+        }
+        fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+            self.0 |= *f.ident.sym == *"Object";
+            f.visit_children_with(self);
+        }
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            self.0 |= *c.ident.sym == *"Object";
+            c.visit_children_with(self);
+        }
+        fn visit_import_decl(&mut self, i: &ast::ImportDecl) {
+            self.0 |= i.specifiers.iter().any(|s| *s.local().sym == *"Object");
+        }
+    }
+    let found: Vec<String> = m
+        .body
+        .iter()
+        .filter_map(|i| if let Some(ast::Stmt::Decl(ast::Decl::Var(v))) = i.as_stmt() { Some(v) } else { None })
+        .flat_map(|v| &v.decls)
+        .filter_map(|d| match (&d.name, &d.init) {
+            (ast::Pat::Ident(i), Some(e)) if is_assign(e) => Some(i.id.sym.to_string()),
+            _ => None,
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    let mut own = Own::default();
+    m.visit_with(&mut own);
+    let assigned = super::captures::assigned(m);
+    if own.0 {
+        return;
+    }
+    for name in found.iter().filter(|n| !assigned.contains(*n)) {
+        let new = format!("{name}%assign");
+        m.visit_mut_with(&mut super::nested::Global::one(name, &new));
+        m.visit_mut_with(&mut AssignCalls(&new));
+        m.visit_mut_with(&mut super::nested::Global::one(&new, name));
+    }
 }
 
 /// `var e = new Error(m); ... Object.setPrototypeOf(e, Object.getPrototypeOf(this)); ... return e;`

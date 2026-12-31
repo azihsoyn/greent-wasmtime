@@ -241,7 +241,7 @@ impl Held<'_> {
                         d.init = init;
                         let (span, own) = (d.span, format!("{}%d", self.name));
                         if found {
-                            d.name.visit_mut_with(&mut Global(self.name, &own));
+                            d.name.visit_mut_with(&mut Global::one(self.name, &own));
                         }
                         out.push(one(d));
                         if found {
@@ -409,7 +409,7 @@ impl Capture {
             }
             out.splice(at..=at, decls);
         }
-        out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(n, &new)));
+        out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(n, &new)));
         out.iter_mut().for_each(|s| s.visit_mut_with(&mut Held { name: &new, sure }));
         *stmts = out;
     }
@@ -438,7 +438,7 @@ impl Capture {
         first.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![made], ..Default::default() }))));
         let value = if written.is_some() { init } else { learned("late", &new, init, span) };
         stmts[at] = set(held(&new, span), value);
-        stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(n, &new)));
+        stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(n, &new)));
         stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Held { name: &new, sure: true }));
         true
     }
@@ -523,7 +523,7 @@ impl Capture {
             if is_fn && holds {
                 continue;
             }
-            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(n, &new)));
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(n, &new)));
             if is_fn {
                 self.names.push((new, n.clone()));
                 continue;
@@ -973,13 +973,13 @@ fn bind(stmts: &mut Vec<ast::Stmt>, name: &str, with: &HashSet<String>, params: 
     let (marked, bound) = (format!("{name}{OWN}"), format!("{name}{BOUND}"));
     let mut out = stmts.clone();
     // Locals can hide it.
-    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &marked)));
+    out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(name, &marked)));
     if typed.is_none() && made_by.is_some() {
         // The class hides its own name in itself.
         for s in &mut out {
             if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
                 if *c.ident.sym == *name || *c.ident.sym == *marked {
-                    c.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global(name, &marked)));
+                    c.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global::one(name, &marked)));
                 }
             }
         }

@@ -598,7 +598,17 @@ impl VisitMut for Methods<'_> {
                 None => {
                     // `if (A.prototype.m)` of a class without it.
                     let has = c.class.body.iter().any(|k| matches!(k, ast::ClassMember::Method(k) if prop_name(&k.key).as_deref() == Some(&*name.sym)));
-                    if !has && !super::by_name::has_method(&name.sym) {
+                    if !has && matches!(&*name.sym, "toString" | "toLocaleString" | "valueOf" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable") {
+                        // Every object has it, and the program can give the
+                        // prototype another one while it runs.
+                        let new = format!("{}%{}", name.sym, c.ident.sym);
+                        let id = ast::Ident::new_no_ctxt(new.as_str().into(), m.span);
+                        if !self.found.contains_key(&new) {
+                            let function = calls(&name.sym, self.found.len());
+                            self.found.insert(new, ast::FnDecl { ident: id.clone(), declare: false, function });
+                        }
+                        *e = ast::Expr::Ident(id);
+                    } else if !has && !super::by_name::has_method(&name.sym) {
                         *e = ident("undefined", m.span);
                     }
                     return;
@@ -937,7 +947,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     for c in &all {
         let name = c.ident.sym.to_string();
         let marked = format!("{name}{MARK}");
-        files.iter_mut().flatten().for_each(|s| s.visit_mut_with(&mut Global(&name, &marked)));
+        files.iter_mut().flatten().for_each(|s| s.visit_mut_with(&mut Global::one(&name, &marked)));
     }
     let own = |c: &ast::ClassDecl| {
         c.class.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None }).map(|k| {

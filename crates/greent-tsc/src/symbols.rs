@@ -379,7 +379,7 @@ pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span
     // Locals can hide them, so they have names of their own meanwhile.
     for (name, key) in &consts {
         let own = format!("{name}%symbol");
-        m.visit_mut_with(&mut super::nested::Global(name, &own));
+        m.visit_mut_with(&mut super::nested::Global::one(name, &own));
         symbols.keys.insert(own, key.clone());
     }
     m.visit_mut_with(&mut symbols);
@@ -463,7 +463,7 @@ pub(super) fn joined(body: &mut Vec<ast::ModuleItem>) {
     }
     let mut m = ast::Module { span: swc_common::DUMMY_SP, body: std::mem::take(body), shebang: None };
     for (name, own) in &hidden {
-        m.visit_mut_with(&mut super::nested::Global(name, own));
+        m.visit_mut_with(&mut super::nested::Global::one(name, own));
     }
     m.visit_mut_with(&mut Keyed(&symbols));
     m.visit_mut_with(&mut names);

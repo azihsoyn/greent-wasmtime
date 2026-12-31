@@ -1,0 +1,1 @@
+var S = function S(x) { this.t = x; }; var src = { toString: function () { return "T" + this.t; } }; Object.keys(src).forEach(function (k) { S.prototype[k] = src[k]; }); S.prototype.sel = S.prototype.toString; console.log(new S("a").sel(), String(new S(2)));

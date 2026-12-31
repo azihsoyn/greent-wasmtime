@@ -1861,7 +1861,11 @@ impl<'a> Compiler<'a> {
                 break;
             };
             let f = self.decls[&name];
-            out.push_str(&self.compile_fn(&name, f)?);
+            let state = self.compiling();
+            match self.compile_fn(&name, f) {
+                Ok(code) => out.push_str(&code),
+                Err(e) => self.leave_out(f.span, e, state)?,
+            }
             self.compile_instances(&mut out, &mut instances)?;
             done.insert(name);
         }
@@ -2189,6 +2193,25 @@ impl<'a> Compiler<'a> {
 
     fn impure(&mut self, func: &Func) {
         self.spec.impure.insert(func.name.clone());
+    }
+
+    /// What `leave_out` restores.
+    fn compiling(&self) -> (usize, usize, bool, bool, bool, bool) {
+        (self.type_env.borrow().len(), self.probing, self.in_javascript, self.beginning, self.moving, self.making_method)
+    }
+
+    /// After the error `e` in a function of the library at `span`: if it is
+    /// only that an instance of a generic class is new, the next compile has
+    /// that. This one goes on, to find others.
+    fn leave_out(&mut self, span: Span, e: String, state: (usize, usize, bool, bool, bool, bool)) -> R<()> {
+        if !e.contains(": a new instance of ") || !(self.at)(span).starts_with("library.ts:") {
+            return Err(e);
+        }
+        self.type_env.borrow_mut().truncate(state.0);
+        (self.probing, self.in_javascript, self.beginning, self.moving, self.making_method) = (state.1, state.2, state.3, state.4, state.5);
+        self.postponed.get_or_insert(e);
+        self.skipped += 1;
+        Ok(())
     }
 
     /// A function's versions: f64 (or plain), integer, and the wrapper.
@@ -4923,6 +4946,12 @@ impl<'a> Compiler<'a> {
             }
             return Ok(Ty::Int);
         }
+        // The remainder of an int32 has its sign, also when it is 0.
+        if let (B::Mod, Ty::Int, Some(by)) = (op, l, int_literal(right).filter(|by| *by != 0)) {
+            let x = func.temp(Ty::Int);
+            func.emit(&format!("local.tee {x}\ni32.const {by}\ni32.rem_s\nf64.convert_i32_s\nlocal.get {x}\nf64.convert_i32_s\nf64.copysign"));
+            return Ok(Ty::Num);
+        }
         if l == Ty::Num && matches!(right, ast::Expr::Lit(ast::Lit::Num(n)) if n.raw.as_deref() == Some(OLD)) {
             let old = func.temp(Ty::Num);
             func.emit(&format!("local.tee {old}"));
@@ -5030,6 +5059,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether `e` is an int32: also a variable or a field that only holds
+    /// them.
+    pub(crate) fn int_value(&mut self, func: &mut Func, e: &ast::Expr) -> bool {
+        let named = match strip(e) {
+            ast::Expr::Ident(_) => true,
+            ast::Expr::Member(m) => m.prop.is_ident(),
+            _ => false,
+        };
+        self.int_sum(func, e) && !matches!(strip(e), ast::Expr::Bin(b) if !bitwise(b.op)) || named && self.type_aside(func, e) == Ok(Ty::Int)
+    }
+
     /// `e` converted with ToInt32, as an i32 on the stack.
     fn operand32(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
         if let Some(v) = self.const_value(func, e) {
@@ -5051,6 +5091,12 @@ impl<'a> Compiler<'a> {
             }
             // `h * 31 + s.charCodeAt(i)`
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul) && self.sum_bits(func, e)?.is_some() => self.low_bits(func, e),
+            // `(i % 10) | 0`
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::Mod && int_literal(&b.right).is_some_and(|by| by != 0) && self.int_value(func, &b.left) => {
+                self.operand32(func, &b.left)?;
+                func.emit(&format!("i32.const {}\ni32.rem_s", int_literal(&b.right).expect("just checked")));
+                Ok(())
+            }
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Tilde && (!self.has_bigints(func) || self.only_numbers(func, e)) => {
                 self.operand32(func, &u.arg)?;
                 func.emit("i32.const -1\ni32.xor");

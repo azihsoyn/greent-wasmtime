@@ -1,0 +1,1 @@
+function inh(c, p) { c.super_ = p; } function A(x) { this.x = x; } A.make = function () { return new this(1); }; function B(x) { A.call(this, x); } inh(B, A); console.log(B.super_ === A, typeof B.super_, new B(1).x, A.make().x);

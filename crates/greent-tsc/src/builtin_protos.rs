@@ -291,6 +291,20 @@ fn getter(class: &str, name: &str) -> String {
     format!("function () {{ if (this === {own}) throw new TypeError(\"a getter of a prototype was read without an instance\"); return this[\"{name}\"]; }}")
 }
 
+/// What a getter gives if that is the same for all: `prototypes.rs` writes
+/// `P.prototype.x = 1` as one.
+fn same_for_all(f: &ast::Function, top: &HashSet<String>) -> Option<String> {
+    let [ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] = &f.body.as_ref()?.stmts[..] else { return None };
+    match strip(e) {
+        ast::Expr::Ident(i) if top.contains(&*i.sym) => Some(i.sym.to_string()),
+        ast::Expr::Lit(ast::Lit::Bool(b)) => Some(b.value.to_string()),
+        ast::Expr::Lit(ast::Lit::Null(_)) => Some("null".into()),
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(format!("{:?}", n.value)),
+        ast::Expr::Lit(ast::Lit::Str(s)) => s.value.as_str().filter(|s| s.chars().all(|c| c.is_ascii() && !c.is_ascii_control())).map(quoted),
+        _ => None,
+    }
+}
+
 /// `x.prototype` of an `x` that is not the name of a class.
 struct Read<'n> {
     classes: &'n HashSet<&'n str>,
@@ -492,16 +506,47 @@ fn values(files: &[Vec<ast::Stmt>], declared: &HashSet<String>) -> Vec<&'static 
 /// The names of properties that something other than `this` or a known
 /// prototype gets.
 #[derive(Default)]
-struct StoredNames(HashSet<String>);
+struct StoredNames {
+    names: HashSet<String>,
+    /// Those of functions in object literals, which an object gets if the
+    /// program copies them all.
+    literal: HashSet<String>,
+    copies: bool,
+}
+
+impl StoredNames {
+    fn all(self) -> HashSet<String> {
+        let mut all = self.names;
+        if self.copies {
+            all.extend(self.literal);
+        }
+        all
+    }
+}
 
 impl Visit for StoredNames {
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. })) = &a.left {
             if a.op == ast::AssignOp::Assign && !matches!(strip(obj), ast::Expr::This(_)) && prototype(obj).is_none() {
-                self.0.insert(p.sym.to_string());
+                self.names.insert(p.sym.to_string());
             }
         }
+        self.copies |= matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Computed(_), .. })));
         a.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        let known = matches!(c.args.first(), Some(a) if a.spread.is_none() && strip(&a.expr).is_object());
+        self.copies |= !known && ["assign", "defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n));
+        c.visit_children_with(self);
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        let key = match p {
+            ast::Prop::Method(m) => Some(&m.key),
+            ast::Prop::KeyValue(kv) if matches!(strip(&kv.value), ast::Expr::Fn(_) | ast::Expr::Arrow(_)) => Some(&kv.key),
+            _ => None,
+        };
+        self.literal.extend(key.and_then(super::objects::prop_name));
+        p.visit_children_with(self);
     }
 }
 
@@ -517,7 +562,7 @@ fn replaceable(name: &str, class: &mut ast::Class, stored: &HashSet<String>, rel
     for m in &mut class.body {
         let ast::ClassMember::Method(m) = m else { continue };
         let ast::PropName::Ident(key) = &mut m.key else { continue };
-        if m.is_static || m.kind != ast::MethodKind::Method || !stored.contains(&*key.sym) {
+        if m.is_static || m.kind != ast::MethodKind::Method || !stored.contains(&*key.sym) || key.sym.starts_with('@') && *key.sym != *"@iterator" {
             continue;
         }
         let x = key.sym.to_string();
@@ -531,7 +576,7 @@ fn replaceable(name: &str, class: &mut ast::Class, stored: &HashSet<String>, rel
             (String::new(), "...arguments".into())
         };
         let text = format!("class C {{ {x}({params}) {{ const f = __protoNow({}, {}); return f === undefined ? this.{x}{FIRST}({args}) : __callThis(f, this, [{args}]); }} }}\n", quoted(name), quoted(&x));
-        let mut stmts = parse("replaced.js", text.replace('%', RENAMED));
+        let mut stmts = parse("replaced.js", text.replace('%', RENAMED).replace('@', AT));
         stmts.visit_mut_with(&mut Renamed);
         let Some(ast::Stmt::Decl(ast::Decl::Class(c))) = stmts.pop() else { continue };
         for new in c.class.body {
@@ -575,6 +620,7 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
     if !whole.used.is_empty() {
         let mut stored = StoredNames::default();
         files.iter().for_each(|f| f.visit_with(&mut stored));
+        let stored = stored.all();
         for name in &whole.used {
             let (f, i) = all[name];
             let ast::Stmt::Decl(ast::Decl::Class(c)) = &mut files[f][i] else { continue };
@@ -589,7 +635,7 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
             };
             let above = line(name);
             let related: HashSet<&String> = methods.iter().filter(|(c, _)| *c != name && (above.contains(c) || line(c).contains(name))).flat_map(|(_, m)| &m.1).collect();
-            let names = replaceable(name, &mut c.class, &stored.0, &|x| related.contains(&x.to_string()), parse);
+            let names = replaceable(name, &mut c.class, &stored, &|x| related.contains(&x.to_string()), parse);
             whole.replaced.insert(name.clone(), names);
         }
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut whole));
@@ -600,6 +646,7 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
     if read {
         used.extend(all.keys().filter(|n| values.constructor || values.used.contains(*n)).cloned());
     }
+    let top: HashSet<String> = files.iter().flat_map(|f| super::nested::direct(f.iter())).collect();
     // Those that they extend, too.
     let mut out: Vec<(String, (usize, usize), Option<String>, String)> = Vec::new();
     let mut left: Vec<String> = used.into_iter().collect();
@@ -635,8 +682,8 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
             let own = if replaced.get(&name).is_some_and(|r| r.contains(&key)) { format!("{key}{FIRST}") } else { key.clone() };
             let (i, text) = match m.kind {
                 ast::MethodKind::Method if !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) => (0, format!("{name}.prototype.{own}")),
-                ast::MethodKind::Method => (0, format!("{name}.prototype[{k}]")),
-                ast::MethodKind::Getter => (1, getter(&name, &key)),
+                ast::MethodKind::Method => (0, format!("{name}.prototype[{}]", quoted(&own))),
+                ast::MethodKind::Getter => (1, same_for_all(&m.function, &top).map_or_else(|| getter(&name, &key), |x| format!("function () {{ return {x}; }}"))),
                 ast::MethodKind::Setter => (2, format!("function (v) {{ this[{k}] = v; }}")),
             };
             let at = members.iter().position(|m| m.0 == key).unwrap_or_else(|| {
@@ -759,23 +806,30 @@ fn made(files: &mut [Vec<ast::Stmt>], classes: &HashSet<String>, open: &BTreeSet
 /// which cannot be parsed.
 const RENAMED: &str = "$pc$";
 
+/// The same for the `@` of `@iterator`.
+const AT: &str = "$at$";
+
 struct Renamed;
+
+/// The name that `text` stands for, if that is another.
+fn renamed(text: &str) -> Option<String> {
+    (text.contains(RENAMED) || text.contains(AT)).then(|| text.replace(RENAMED, "%").replace(AT, "@"))
+}
 
 impl VisitMut for Renamed {
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
-        if i.sym.contains(RENAMED) {
-            i.sym = i.sym.replace(RENAMED, "%").into();
+        if let Some(x) = renamed(&i.sym) {
+            i.sym = x.into();
         }
     }
     fn visit_mut_ident_name(&mut self, i: &mut ast::IdentName) {
-        if i.sym.contains(RENAMED) {
-            i.sym = i.sym.replace(RENAMED, "%").into();
+        if let Some(x) = renamed(&i.sym) {
+            i.sym = x.into();
         }
     }
     fn visit_mut_str(&mut self, s: &mut ast::Str) {
-        let text = s.value.to_string_lossy();
-        if text.contains(RENAMED) {
-            s.value = text.replace(RENAMED, "%").into();
+        if let Some(x) = renamed(&s.value.to_string_lossy()) {
+            s.value = x.into();
             s.raw = None;
         }
     }

@@ -343,6 +343,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::error_options::rewrite(files);
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
+    super::prototypes::like_arrays(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts::default()));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
@@ -376,6 +377,10 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let infer = loop {
         let mut i = infer::infer(files, outside, &plainer.bare, &by_name, &new_fields);
         if i.stored_by_name.is_subset(&by_name) && i.onto.iter().all(|n| new_fields.contains(n)) {
+            // Their methods are functions like others now.
+            if plainer.this.literals(files, &i.growing()) {
+                continue;
+            }
             break i;
         }
         unowned.append(&mut i.unowned);
@@ -1022,6 +1027,22 @@ impl Types {
                     }
                 }
             }
+        }
+        // `for (var i = 0; ...) f();`, where an `f` before the loop uses `i`.
+        let mut before = Names::default();
+        for s in stmts.iter() {
+            let mut one = s;
+            while let ast::Stmt::Labeled(l) = one {
+                one = &l.body;
+            }
+            if let ast::Stmt::For(ast::ForStmt { init: Some(ast::VarDeclOrExpr::VarDecl(v)), .. }) = one {
+                let mut heads = Names::default();
+                v.decls.iter().for_each(|d| d.name.visit_with(&mut heads));
+                for s in seen.iter_mut().filter(|s| heads.0.iter().any(|i| i.sym == s.0.sym)) {
+                    s.1 |= before.0.iter().any(|i| i.sym == s.0.sym);
+                }
+            }
+            s.visit_with(&mut All(&mut before));
         }
         seen.retain(|s| s.1);
         if !seen.is_empty() {

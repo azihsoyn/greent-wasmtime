@@ -188,6 +188,12 @@ impl VisitMut for Values<'_> {
                         *e = ident(&static_name(PLAIN + i), m.span);
                         return;
                     }
+                    if &*o.sym == "console" && !CONSOLE.contains(&&*p.sym) && !self.declared.contains("console") {
+                        // What it does not have is `undefined`.
+                        let of = self.stands("console").expect("it is one of them");
+                        m.obj = Box::new(ident(&of, m.span));
+                        return;
+                    }
                     let known = is_global(&o.sym) && !self.declared.contains(&*o.sym) && !self.declared.contains(&*p.sym) && !self.stored.contains(&*p.sym);
                     if known && CLASSES.contains(&&*p.sym) {
                         *e = ident(&p.sym, m.span);
@@ -321,9 +327,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     for &i in &values.statics {
         let _ = writeln!(out, "const {} = ({}) => {};", static_name(i), STATICS[i].2, STATICS[i].3);
     }
-    let reflect = || STATICS.iter().filter(|s| s.0 == "Reflect" && said.names.contains(s.1)).map(|s| format!("{}: ({}) => {}", s.1, s.2, s.3)).collect::<Vec<_>>().join(", ");
+    let of = |of: &str| STATICS.iter().filter(|s| s.0 == of && said.names.contains(s.1)).map(|s| format!("{}: ({}) => {}", s.1, s.2, s.3)).collect::<Vec<_>>().join(", ");
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
-    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", given("console", &CONSOLE)), ("performance", "now: () => performance.now()".into()), ("Reflect", reflect())] {
+    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", [given("console", &CONSOLE), of("console")].join(", ")), ("performance", "now: () => performance.now()".into()), ("Reflect", of("Reflect"))] {
         if values.used.contains(name) {
             let _ = writeln!(out, "const {} = {{ {members} }};", value(name));
         }
@@ -350,7 +356,7 @@ pub(super) fn made_here(s: &ast::Stmt) -> bool {
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 50] = [
+const STATICS: [(&str, &str, &str, &str); 62] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -401,6 +407,18 @@ const STATICS: [(&str, &str, &str, &str); 50] = [
     ("Reflect", "set", "x, k, v", "Reflect.set(x, k, v)"),
     ("URL", "canParse", "x, y", "URL.canParse(x, y)"),
     ("URL", "parse", "x, y", "URL.parse(x, y)"),
+    ("console", "trace", "...a", "console.trace(...a)"),
+    ("console", "assert", "x, ...a", "console.assert(x, ...a)"),
+    ("console", "group", "...a", "console.group(...a)"),
+    ("console", "groupCollapsed", "...a", "console.groupCollapsed(...a)"),
+    ("console", "groupEnd", "", "console.groupEnd()"),
+    ("console", "time", "x", "console.time(x)"),
+    ("console", "timeEnd", "x", "console.timeEnd(x)"),
+    ("console", "timeLog", "x, ...a", "console.timeLog(x, ...a)"),
+    ("console", "count", "x", "console.count(x)"),
+    ("console", "countReset", "x", "console.countReset(x)"),
+    ("console", "table", "x, y", "console.table(x, y)"),
+    ("console", "dir", "x, y", "console.dir(x, y || {})"),
 ];
 /// Those of `Buffer`, where it is a value.
 const OF_BUFFER: [(&str, &str, &str, &str); 9] = [
@@ -680,7 +698,7 @@ impl Apart {
             if own.0.get(&n) == Some(&1) && !super::nested::changes(stmts, &n) {
                 self.made += 1;
                 let new = format!("{n}%u{}", self.made);
-                stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut super::nested::Global(&n, &new)));
+                stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut super::nested::Global::one(&n, &new)));
                 changed.push((n, new));
             }
         }
@@ -837,7 +855,7 @@ pub(super) fn generic_functions(body: &mut Vec<ast::ModuleItem>) {
     }
     for n in held {
         let new = format!("{n}%static");
-        body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global(&n, &new)));
+        body.iter_mut().for_each(|i| i.visit_mut_with(&mut super::nested::Global::one(&n, &new)));
     }
     let (mut counts, mut asked) = (Counts::default(), Classes::default());
     for i in &*body {
@@ -1209,7 +1227,7 @@ pub(super) fn aliases_in(module: &mut ast::Module) {
     for (n, mut i) in others {
         i.visit_mut_children_with(&mut apart);
         for (old, new) in &changed {
-            i.visit_mut_with(&mut super::nested::Global(old, new));
+            i.visit_mut_with(&mut super::nested::Global::one(old, new));
         }
         module.body.insert(n, i);
     }

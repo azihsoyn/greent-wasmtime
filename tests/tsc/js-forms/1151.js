@@ -1,0 +1,1 @@
+function set(reg, k) { function L(o) { reg.call(this, o); this.o = o; } L.prototype = Object.create(reg.prototype); L.prototype.stop = function () { return k; }; return L; } function A(o) { this.a = o; } A.prototype.go = function () { return 1; }; console.log(new (set(A, 4))(3).stop());

@@ -1,0 +1,1 @@
+var inherits = require("util").inherits; function Base(o) { this.o = o; } Base.prototype.show = function (p) { return p + this.o.n; }; function Sub(o) { Sub.super_.call(this, o); this.k = 1; } inherits(Sub, Base); Sub.prototype.show = function (p) { return "<" + Sub.super_.prototype.show.call(this, p) + ">"; }; console.log(new Sub({ n: 3 }).show("x"), new Sub({ n: 1 }));

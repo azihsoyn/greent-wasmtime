@@ -1,0 +1,1 @@
+class A { k() { return 1; } } class B extends A {} function up(x) { var l = []; for (var p = Object.getPrototypeOf(x); p; p = Object.getPrototypeOf(p)) l.push(p.constructor.name); return l.join(); } console.log(up(new B()), up({}), up(new A()), up([]));

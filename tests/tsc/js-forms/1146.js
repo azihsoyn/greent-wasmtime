@@ -1,0 +1,1 @@
+function set(reg) { var L = function L(o) { this.o = o; reg.call(this, o); }; L.prototype = Object.create(reg.prototype); var s2 = reg + ""; L.prototype.stop = function () { return typeof s2; }; return L; } function A(o) { this.a = o; } A.prototype.go = function () { return 1; }; console.log(new (set(A))(3).stop());

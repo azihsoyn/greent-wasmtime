@@ -290,6 +290,8 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   const shown = flag("enumerable"), free = flag("writable"), again = flag("configurable");
   const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
   //%z if (__isRecord(x) && __underOf(x) !== undefined) { (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
+  // An accessor that this instance got becomes a value.
+  //%6 { const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x); if (late !== undefined && late.__special && late.__defined(key) !== null) { late.__define(key, new __Defined(value, get, set, shown, free, again)); return x; } }
   if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
   if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
   //%g if (get === undefined && set === undefined && __kind(x) === 7 && !__isRecord(x)) {

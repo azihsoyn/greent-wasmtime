@@ -1549,7 +1549,7 @@ impl VisitMut for File {
                         "groupCollapsed" => "group",
                         m => m,
                     };
-                    if matches!(method, "group" | "groupEnd" | "time" | "timeEnd" | "timeLog" | "count" | "countReset" | "assert" | "table" | "dir") {
+                    if matches!(method, "group" | "groupEnd" | "time" | "timeEnd" | "timeLog" | "count" | "countReset" | "assert" | "table" | "dir" | "trace") {
                         **f = ident(&format!("__console_{method}"), p.span);
                     }
                 }

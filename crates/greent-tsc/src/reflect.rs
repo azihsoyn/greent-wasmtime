@@ -177,6 +177,9 @@ struct Accessors {
     name: Option<String>,
     /// Whether the program asks for descriptors.
     described: bool,
+    /// Whether objects can become the prototypes of others, whose `this` their
+    /// accessors then get.
+    inherited: bool,
 }
 
 impl VisitMut for Accessors {
@@ -227,6 +230,11 @@ impl VisitMut for Accessors {
             open |= accessor && super::objects::prop_name(key).is_some_and(|n| !n.starts_with('@') && ast::Ident::verify_symbol(&n).is_err());
             // Its functions can become those of another object.
             open |= self.described && accessor;
+            open |= self.inherited && matches!(p, ast::PropOrSpread::Prop(p) if match &**p {
+                ast::Prop::Getter(g) => super::this::takes(&g.function),
+                ast::Prop::Setter(s) => super::this::takes(&s.function),
+                _ => false,
+            });
             open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));
         }
         if open && has {
@@ -327,7 +335,58 @@ fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
         made = made.map(|m| on("defineProperty", vec![m, key, literal(about, span)], o.span));
     }
     close(&mut made, &mut plain);
-    made.expect("it was closed")
+    let made = made.expect("it was closed");
+    if steps(&made) > 5 { in_turn(made, o.span) } else { made }
+}
+
+/// How many calls `f(g({ .. }, a), b)` are in each other.
+fn steps(e: &ast::Expr) -> usize {
+    match e {
+        ast::Expr::Call(c) if c.span == e.span() && c.args.len() > 1 => 1 + steps(&c.args[0].expr),
+        _ => 0,
+    }
+}
+
+/// The calls of `in_steps` as `((o) => { g(o, a); f(o, b); return o; })({ .. })`:
+/// the type of each call is looked for before it is compiled, so with many in
+/// each other that takes too long.
+fn in_turn(e: ast::Expr, span: Span) -> ast::Expr {
+    struct Waits(bool);
+    impl Visit for Waits {
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    }
+    let mut waits = Waits(false);
+    e.visit_with(&mut waits);
+    if waits.0 {
+        return e;
+    }
+    let own = Span::new(span.lo, span.lo + swc_common::BytePos(1));
+    let made = ast::Ident::new("made%".into(), own, Default::default());
+    let mut calls = Vec::new();
+    let mut at = e;
+    while steps(&at) > 0 {
+        let ast::Expr::Call(mut c) = at else { unreachable!("it is a step") };
+        // The first one makes the object.
+        if matches!(&*c.args[0].expr, ast::Expr::Object(o) if o.props.is_empty()) {
+            at = ast::Expr::Call(c);
+            break;
+        }
+        at = std::mem::replace(&mut *c.args[0].expr, ast::Expr::Ident(made.clone()));
+        calls.push(ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: Box::new(ast::Expr::Call(c)) }));
+    }
+    calls.reverse();
+    calls.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Ident(made.clone()))) }));
+    let body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts: calls, ..Default::default() });
+    let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(made.into())], body: Box::new(body), ..Default::default() };
+    let callee = ast::Callee::Expr(Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(f)) })));
+    ast::Expr::Call(ast::CallExpr { span, callee, args: vec![arg(at)], ..Default::default() })
 }
 
 fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
@@ -408,7 +467,10 @@ fn describes(files: &[Vec<ast::Stmt>]) -> bool {
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], sets: bool) -> bool {
     in_prototypes(files);
-    let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None, described: describes(files) };
+    let mut uses = Uses { any: sets, creates: sets };
+    files.iter().for_each(|f| f.visit_with(&mut uses));
+    let inherited = uses.creates;
+    let mut accessors = Accessors { inherited, deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None, described: describes(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
     let mut uses = Uses { any: sets, creates: sets };
     files.iter().for_each(|f| f.visit_with(&mut uses));

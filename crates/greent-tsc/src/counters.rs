@@ -238,7 +238,7 @@ impl<'a> Compiler<'a> {
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Math", "imul") && c.args.len() == 2 => Some(32),
             e if code_of(e).is_some() => (self.type_aside(func, code_of(e).expect("just checked")) == Ok(Ty::Str)).then_some(21),
-            e => self.int_sum(func, e).then_some(32),
+            e => self.int_value(func, e).then_some(32),
         };
         Ok(bits.filter(|b| *b <= 53))
     }

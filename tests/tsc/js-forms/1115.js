@@ -1,0 +1,1 @@
+class K { constructor() { this.a = 1; } } const k = new K(); Object.defineProperty(k, "m", { configurable: true, get() { return "g"; }, set(value) { Object.defineProperty(this, "m", { value, writable: true }); } }); console.log(k.m); k.m = 4; console.log(k.m, k.a);

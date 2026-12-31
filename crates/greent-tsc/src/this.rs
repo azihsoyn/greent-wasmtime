@@ -338,6 +338,35 @@ impl Taken {
         }
     }
 
+    /// Makes the methods of the object literals that start at these places
+    /// take their `this`. Gives whether there were any.
+    pub(super) fn literals(&mut self, files: &mut [Vec<ast::Stmt>], at: &HashSet<u32>) -> bool {
+        struct Of<'t>(&'t mut Taken, &'t HashSet<u32>);
+        impl VisitMut for Of<'_> {
+            fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
+                o.visit_mut_children_with(self);
+                for p in o.props.iter_mut().filter(|_| self.1.contains(&o.span.lo.0)) {
+                    match p {
+                        ast::PropOrSpread::Prop(p) => match &mut **p {
+                            ast::Prop::Method(m) => self.0.function(&mut m.function),
+                            ast::Prop::KeyValue(kv) => match &mut *kv.value {
+                                ast::Expr::Fn(f) => self.0.function(&mut f.function),
+                                _ => {}
+                            },
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let before = self.at.len();
+        if !at.is_empty() {
+            files.iter_mut().for_each(|f| f.visit_mut_with(&mut Of(self, at)));
+        }
+        self.at.len() != before
+    }
+
     /// Whether some function of the program takes a `this`.
     pub(super) fn any(&self) -> bool {
         self.methods || !self.at.is_empty()

@@ -20,24 +20,74 @@ pub(super) fn is_open(f: &ast::Function) -> bool {
     f.body.as_ref().and_then(|b| b.stmts.first()).is_some_and(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(s)) if &*s.value.to_string_lossy() == OPEN)))
 }
 
-/// How often each name is declared, and the functions that a class extends.
+/// The names that a function declares for all of its body.
+fn own_names(params: HashSet<String>, body: &[ast::Stmt]) -> HashSet<String> {
+    let mut vars = super::nested::Vars::default();
+    body.visit_with(&mut vars);
+    params.into_iter().chain(vars.0 .0).chain(super::nested::direct(body)).collect()
+}
+
+/// How often each name is declared, and the functions that a class extends. The
+/// names of functions in these statements do not count: `Rewrite` leaves those
+/// functions alone.
 #[derive(Default)]
 struct Names {
+    /// In a function.
+    inner: bool,
     times: HashMap<String, usize>,
+    /// How often in `var f = function f() {}`, whose names are one function.
+    same: HashMap<String, usize>,
     extended: HashSet<String>,
 }
 
 impl Visit for Names {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Fn(f))) = (&d.name, d.init.as_deref().map(super::strip)) {
+            if f.ident.as_ref().is_some_and(|own| own.sym == i.id.sym) {
+                *self.same.entry(i.id.sym.to_string()).or_default() += 1;
+            }
+        }
+        d.visit_children_with(self);
+    }
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
-        *self.times.entry(i.id.sym.to_string()).or_default() += 1;
+        if !self.inner {
+            *self.times.entry(i.id.sym.to_string()).or_default() += 1;
+        }
     }
     fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
-        *self.times.entry(p.key.id.sym.to_string()).or_default() += 1;
+        if !self.inner {
+            *self.times.entry(p.key.id.sym.to_string()).or_default() += 1;
+        }
         p.visit_children_with(self);
     }
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
-        *self.times.entry(f.ident.sym.to_string()).or_default() += 1;
+        if !self.inner {
+            *self.times.entry(f.ident.sym.to_string()).or_default() += 1;
+        }
         f.visit_children_with(self);
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        let before = std::mem::replace(&mut self.inner, true);
+        f.visit_children_with(self);
+        self.inner = before;
+    }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        let before = std::mem::replace(&mut self.inner, true);
+        a.visit_children_with(self);
+        self.inner = before;
+    }
+    // A name of only a part of a function.
+    fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+        if self.inner {
+            super::nested::direct(&b.stmts).into_iter().for_each(|n| *self.times.entry(n).or_default() += 1);
+        }
+        b.visit_children_with(self);
+    }
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        if self.inner {
+            super::nested::heads(&c.param).into_iter().for_each(|n| *self.times.entry(n).or_default() += 1);
+        }
+        c.visit_children_with(self);
     }
     fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
         if let Some(i) = &f.ident {
@@ -46,7 +96,9 @@ impl Visit for Names {
         f.visit_children_with(self);
     }
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
-        *self.times.entry(c.ident.sym.to_string()).or_default() += 1;
+        if !self.inner {
+            *self.times.entry(c.ident.sym.to_string()).or_default() += 1;
+        }
         c.visit_children_with(self);
     }
     fn visit_class(&mut self, c: &ast::Class) {
@@ -139,9 +191,9 @@ impl Visit for Find<'_> {
     }
 }
 
-struct Rewrite<'n>(&'n HashSet<String>);
+struct Rewrite(HashSet<String>);
 
-impl Rewrite<'_> {
+impl Rewrite {
     fn is(&self, e: &ast::Expr) -> bool {
         matches!(super::strip(e), ast::Expr::Ident(i) if self.0.contains(&*i.sym))
     }
@@ -153,7 +205,27 @@ impl Rewrite<'_> {
     }
 }
 
-impl VisitMut for Rewrite<'_> {
+impl Rewrite {
+    fn without(&mut self, names: HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let hidden: Vec<String> = names.into_iter().filter(|n| self.0.remove(n)).collect();
+        visit(self);
+        self.0.extend(hidden);
+    }
+}
+
+impl VisitMut for Rewrite {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let own = own_names(super::nested::heads(&f.params), f.body.as_ref().map_or(&[], |b| &b.stmts));
+        self.without(own, |v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        let body = match &*a.body {
+            ast::ArrowFunctionBody::FunctionBody(b) => &b.stmts[..],
+            _ => &[],
+        };
+        let own = own_names(super::nested::heads(&a.params), body);
+        self.without(own, |v| a.visit_mut_children_with(v));
+    }
     fn visit_mut_fn_decl(&mut self, f: &mut ast::FnDecl) {
         f.visit_mut_children_with(self);
         if self.0.contains(&*f.ident.sym) {
@@ -178,6 +250,20 @@ impl VisitMut for Rewrite<'_> {
                     a.right.visit_mut_with(self);
                     *e = call("__giveProto", vec![f, (*a.right).clone()], span);
                     return;
+                }
+            }
+        }
+        if let ast::Expr::Call(c) = e {
+            // `util.inherits(F, Q)`
+            let inherits = ["util", "%util"].iter().any(|u| super::is_member(&c.callee, u, "inherits"));
+            if let (true, [f, q]) = (inherits, &c.args[..]) {
+                if self.is(&f.expr) {
+                    let of = |of: &ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(of.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
+                    let named = ast::AssignExpr { span, op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(of(&f.expr, "super_"))), right: q.expr.clone() };
+                    let set = ast::Callee::Expr(Box::new(ast::Expr::Member(of(&super::records::ident("Object", span), "setPrototypeOf"))));
+                    let args = [&f.expr, &q.expr].map(|x| super::records::arg(ast::Expr::Member(of(x, "prototype")))).to_vec();
+                    let set = ast::Expr::Call(ast::CallExpr { span, callee: set, args, ..Default::default() });
+                    *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(ast::Expr::Assign(named)), Box::new(set)] })) });
                 }
             }
         }
@@ -226,11 +312,14 @@ impl Visit for CallsWithThis<'_> {
 
 /// The open functions among those that `lists` declare. `nested`: these are
 /// the statements of a function.
-fn found(lists: &[&[ast::Stmt]], nested: bool, outside: &HashSet<String>) -> HashSet<String> {
+/// `more`: others that are open.
+fn found(lists: &[&[ast::Stmt]], nested: bool, outside: &HashSet<String>, (more, not): (HashSet<String>, HashSet<String>)) -> HashSet<String> {
     let all = || lists.iter().flat_map(|l| l.iter());
     let mut find = Find { found: HashSet::new(), created: Vec::new(), outside, inner: false, nested };
     all().for_each(|s| s.visit_with(&mut find));
     let mut open = find.found;
+    let has_more = !more.is_empty();
+    open.extend(more);
     // One that also calls `Q.call(this)` is a class that extends `Q`.
     for (f, q) in find.created {
         let extends = all().filter_map(function).any(|(i, g)| {
@@ -253,11 +342,15 @@ fn found(lists: &[&[ast::Stmt]], nested: bool, outside: &HashSet<String>) -> Has
     let mut names = Names::default();
     all().for_each(|s| s.visit_with(&mut names));
     let functions: HashSet<&str> = all().filter_map(function).map(|(i, _)| &*i.sym).collect();
-    let can = |f: &str| functions.contains(f) && names.times.get(f) == Some(&1) && !names.extended.contains(f);
+    let can = |f: &str| functions.contains(f) && names.times.get(f) == Some(&(1 + if has_more { names.same.get(f).copied().unwrap_or(0) } else { 0 })) && !names.extended.contains(f) && !not.contains(f);
     open.retain(|f| can(f));
     // What extends one of them.
     loop {
-        let more: Vec<String> = all().filter_map(parent_said).filter(|(p, q)| open.contains(q) && !open.contains(p) && can(p)).map(|(p, _)| p).collect();
+        let mut more: Vec<String> = all().filter_map(parent_said).filter(|(p, q)| open.contains(q) && !open.contains(p) && can(p)).map(|(p, _)| p).collect();
+        if has_more {
+            // What they extend is called with their `this`.
+            more.extend(all().filter_map(parent_said).filter(|(p, q)| open.contains(p) && !open.contains(q) && can(q)).map(|(_, q)| q));
+        }
         if more.is_empty() {
             return open;
         }
@@ -296,9 +389,9 @@ pub(super) fn in_functions(module: &mut ast::Module) {
             b.stmts.visit_with(&mut vars);
             let own: Vec<String> = vars.0 .0.into_iter().chain(super::nested::direct(b.stmts.iter())).collect();
             self.without(own, |v| {
-                let open = found(&[&b.stmts], true, &v.0);
+                let open = found(&[&b.stmts], true, &v.0, Default::default());
                 if !open.is_empty() {
-                    b.stmts.visit_mut_with(&mut Rewrite(&open));
+                    b.stmts.visit_mut_with(&mut Rewrite(open.clone()));
                 }
                 v.0.extend(literals(b.stmts.iter()));
                 b.visit_mut_children_with(v);
@@ -309,11 +402,252 @@ pub(super) fn in_functions(module: &mut ast::Module) {
     module.visit_mut_with(&mut Bodies(top.into_iter().collect()));
 }
 
+/// What a function says of functions in it, also in its blocks, but not in
+/// other functions.
+struct Within<'g> {
+    /// What only the running program knows: parameters, and variables with what
+    /// something gives.
+    given: &'g mut HashSet<String>,
+    /// Functions, with whether they call one of those with their `this`.
+    functions: HashMap<String, bool>,
+    /// Those with a prototype that something looks at.
+    asked: HashSet<String>,
+    /// `F` of `F.prototype = Object.create(q.prototype)` for such a `q`.
+    created: HashSet<String>,
+}
+
+impl Within<'_> {
+    fn calls(&self, f: &ast::Function) -> bool {
+        self.given.iter().any(|q| {
+            let mut calls = CallsWithThis(q, false);
+            f.body.visit_with(&mut calls);
+            calls.1
+        })
+    }
+}
+
+impl Visit for Within<'_> {
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+    fn visit_stmt(&mut self, s: &ast::Stmt) {
+        if let Some((i, f)) = function(s) {
+            let calls = self.calls(f);
+            self.functions.insert(i.sym.to_string(), calls);
+        }
+        s.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(e)) = (&d.name, d.init.as_deref()) {
+            let known = match super::strip(e) {
+                ast::Expr::Ident(from) => !self.given.contains(&*from.sym),
+                ast::Expr::Call(c) => !matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()),
+                _ => true,
+            };
+            if !known {
+                self.given.insert(i.id.sym.to_string());
+            }
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        self.asked.extend(prototype(&ast::Expr::Member(m.clone())).map(str::to_string));
+        m.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            let to = ast::Expr::Member(m.clone());
+            let from = match super::strip(&a.right) {
+                ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") && c.args.len() == 1 => prototype(super::strip(&c.args[0].expr)),
+                _ => None,
+            };
+            if let (Some(f), true) = (prototype(&to), from.is_some_and(|q| self.given.contains(q))) {
+                self.created.insert(f.to_string());
+            }
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// Functions in functions whose parent only the running program knows:
+/// `function make(P) { function F(x) { P.call(this, x); } F.prototype =
+/// Object.create(P.prototype); .. return F; }`. Those that `factories.rs` and
+/// `proto_helpers.rs` could copy to where they are called are gone by now.
+pub(super) fn with_given_parents(module: &mut ast::Module) {
+    struct Bodies(HashSet<String>);
+    impl VisitMut for Bodies {
+        fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+            // `(function (P) { ... })(Base)` runs here, so `P` is `Base`.
+            let ast::Callee::Expr(f) = &mut c.callee else { return c.visit_mut_children_with(self) };
+            let mut f = &mut **f;
+            while let ast::Expr::Paren(p) = f {
+                f = &mut p.expr;
+            }
+            let ast::Expr::Fn(f) = f else { return c.visit_mut_children_with(self) };
+            let before = self.0.clone();
+            for (i, p) in f.function.params.iter().enumerate() {
+                let given = matches!(c.args.get(i).map(|a| super::strip(&a.expr)), Some(ast::Expr::Ident(a)) if before.contains(&*a.sym));
+                for n in super::nested::heads(&p.pat) {
+                    if given {
+                        self.0.insert(n);
+                    } else {
+                        self.0.remove(&n);
+                    }
+                }
+            }
+            f.function.visit_mut_children_with(self);
+            self.0 = before;
+            c.args.visit_mut_with(self);
+        }
+        fn visit_mut_function(&mut self, f: &mut ast::Function) {
+            let before = self.0.clone();
+            self.0.extend(super::nested::heads(&f.params));
+            f.visit_mut_children_with(self);
+            self.0 = before;
+        }
+        fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+            let before = self.0.clone();
+            self.0.extend(super::nested::heads(&a.params));
+            a.visit_mut_children_with(self);
+            self.0 = before;
+        }
+        fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+            for n in super::nested::direct(b.stmts.iter()) {
+                self.0.remove(&n);
+            }
+            let mut within = Within { given: &mut self.0, functions: HashMap::new(), asked: HashSet::new(), created: HashSet::new() };
+            // Functions can come before the variables that they use.
+            b.stmts.visit_with(&mut within);
+            b.stmts.visit_with(&mut within);
+            let Within { functions, asked, created, .. } = within;
+            let mut open: HashSet<String> = functions.into_iter().filter(|(f, calls)| created.contains(f) || *calls && asked.contains(f)).map(|(f, _)| f).collect();
+            if !open.is_empty() {
+                let mut names = Names::default();
+                b.stmts.visit_with(&mut names);
+                open.retain(|f| names.times.get(f) == Some(&(1 + names.same.get(f).copied().unwrap_or(0))) && !names.extended.contains(f));
+                b.stmts.visit_mut_with(&mut Rewrite(open.clone()));
+            }
+            b.visit_mut_children_with(self);
+        }
+    }
+    module.visit_mut_with(&mut Bodies(HashSet::new()));
+}
+
+/// In a program with functions of `with_given_parents`: the functions with
+/// prototypes that are values, as they can be such a parent, and those that
+/// have to stay classes.
+fn parents(files: &[Vec<ast::Stmt>]) -> (HashSet<String>, HashSet<String>) {
+    /// Whether something creates the prototype of one of its functions.
+    struct Given(bool);
+    impl Visit for Given {
+        fn visit_function(&mut self, f: &ast::Function) {
+            struct Creates(bool);
+            impl Visit for Creates {
+                fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+                    self.0 |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__giveProto")) && matches!(c.args.get(1).map(|a| super::strip(&a.expr)), Some(ast::Expr::Call(c)) if super::is_member(&c.callee, "Object", "create") && c.args.first().is_some_and(|a| prototype(super::strip(&a.expr)).is_some()));
+                    c.visit_children_with(self);
+                }
+            }
+            let mut creates = Creates(false);
+            f.body.visit_with(&mut creates);
+            self.0 |= creates.0;
+        }
+    }
+    #[derive(Default)]
+    struct Values {
+        found: HashSet<String>,
+        /// Whether `Object.setPrototypeOf(c, p)` gives one the static members of
+        /// another one.
+        sets: bool,
+        /// Two or more given to one call: `inherits(B, A)`. If that does so,
+        /// they have to be classes.
+        pairs: HashSet<String>,
+    }
+    impl Visit for Values {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            let names: Vec<String> = c.args.iter().filter_map(|a| super::strip(&a.expr).as_ident()).map(|i| i.sym.to_string()).collect();
+            if super::is_member(&c.callee, "Object", "setPrototypeOf") {
+                self.sets |= names.len() == 2;
+            } else if names.len() > 1 {
+                self.pairs.extend(names);
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            match e {
+                ast::Expr::Ident(i) => _ = self.found.insert(i.sym.to_string()),
+                ast::Expr::New(n) if n.callee.is_ident() => n.args.visit_with(self),
+                ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && b.right.is_ident() => b.left.visit_with(self),
+                ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident()) => c.args.visit_with(self),
+                _ => e.visit_children_with(self),
+            }
+        }
+        // `inherits(F, Q)`
+        fn visit_stmt(&mut self, s: &ast::Stmt) {
+            let set = matches!(s, ast::Stmt::Expr(e) if matches!(super::strip(&e.expr), ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "setPrototypeOf")));
+            // Node's own `util.inherits` leaves static members alone.
+            let calls = matches!(s, ast::Stmt::Expr(e) if matches!(super::strip(&e.expr), ast::Expr::Call(c) if !super::is_member(&c.callee, "%util", "inherits")));
+            match parent_said(s) {
+                Some(_) if set => {
+                    let ast::Stmt::Expr(e) = s else { return };
+                    let ast::Expr::Call(c) = super::strip(&e.expr) else { return };
+                    self.sets |= c.args.iter().all(|a| super::strip(&a.expr).is_ident());
+                }
+                Some((f, q)) if calls => self.pairs.extend([f, q]),
+                Some(_) => {}
+                None => s.visit_children_with(self),
+            }
+        }
+        // `F.prototype.constructor = F` and `F.prototype = { constructor: F }`
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            let to = matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") && prototype(super::strip(&m.obj)).is_some());
+            a.left.visit_with(self);
+            if !(to && super::strip(&a.right).is_ident()) {
+                a.right.visit_with(self);
+            }
+        }
+        fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+            if !(matches!(&p.key, ast::PropName::Ident(k) if &*k.sym == "constructor") && super::strip(&p.value).is_ident()) {
+                p.visit_children_with(self);
+            }
+        }
+        // Also where something is stored.
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if m.obj.is_ident() {
+                m.prop.visit_with(self);
+            } else {
+                m.visit_children_with(self);
+            }
+        }
+        fn visit_prop(&mut self, p: &ast::Prop) {
+            if let ast::Prop::Shorthand(i) = p {
+                self.found.insert(i.sym.to_string());
+            }
+            p.visit_children_with(self);
+        }
+    }
+    let mut given = Given(false);
+    files.iter().for_each(|f| f.visit_with(&mut given));
+    if !given.0 {
+        return Default::default();
+    }
+    let mut values = Values::default();
+    files.iter().for_each(|f| f.visit_with(&mut values));
+    let mut asked = HashSet::new();
+    let mut within = HashSet::new();
+    let mut all = Within { given: &mut within, functions: HashMap::new(), asked: HashSet::new(), created: HashSet::new() };
+    files.iter().for_each(|f| f.visit_with(&mut all));
+    asked.extend(all.asked);
+    let more = all.functions.into_keys().filter(|f| values.found.contains(f) && asked.contains(f)).collect();
+    (more, if values.sets { values.pairs } else { HashSet::new() })
+}
+
 /// Those that files declare.
 pub(super) fn in_files(files: &mut [Vec<ast::Stmt>]) {
-    let open = found(&files.iter().map(|f| &f[..]).collect::<Vec<_>>(), false, &HashSet::new());
+    let more = parents(files);
+    let open = found(&files.iter().map(|f| &f[..]).collect::<Vec<_>>(), false, &HashSet::new(), more);
     if !open.is_empty() {
-        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Rewrite(&open)));
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Rewrite(open.clone())));
     }
 }
 

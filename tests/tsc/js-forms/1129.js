@@ -1,0 +1,1 @@
+function L() { this.length = 0; } L.prototype = Object.create(Array.prototype); L.prototype.add = function (x) { this.push(x); return this; }; var l = new L(); l.add(1).add(2); console.log(l.length, l[0], l.map(function (x) { return x + 1; }), Array.isArray(l), l.slice(1), l.join("-"), l.indexOf(2));

@@ -1,0 +1,1 @@
+var A = [{ name: "x", h: function (e, p) { return p.name + 1; } }]; var G = { a: A }; Object.keys(G).forEach(function (key) { G[key].forEach(function (p) { return p.groupKey = key; }); }); console.log(A[0].groupKey, A[0].h(1, { name: "q" }));

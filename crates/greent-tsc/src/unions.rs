@@ -557,6 +557,13 @@ impl<'a> Compiler<'a> {
                 func.emit("i32.const 0");
                 return Ok(Ty::Bool);
             }
+            // A browser's, for one: using the name is an error.
+            if self.is_absent(func, &c.sym) {
+                self.effect(func, &b.left)?;
+                self.absent(func, c.span, &c.sym)?;
+                func.emit("drop\ni32.const 0");
+                return Ok(Ty::Bool);
+            }
             return self.err(c.span, format!("`{}` is not a class", c.sym));
         };
         match self.expr_raw(func, &b.left)?.0 {

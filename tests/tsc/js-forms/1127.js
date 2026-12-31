@@ -1,0 +1,1 @@
+var El = function El(cy) { this.length = 1; this.cy = cy; }; var Co = function Co() { this.length = 7; }; var fn = El.prototype = Co.prototype = Object.create(Array.prototype); fn.size = function () { return this.length; }; console.log(new Co().size(), new El(3).size());

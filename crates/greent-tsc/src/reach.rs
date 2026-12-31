@@ -21,7 +21,13 @@ enum Value {
     Function(usize),
     /// The prototype of a class.
     Prototype(usize),
+    /// Any of the functions of places that have many.
+    Many,
 }
+
+/// How many functions a place has at most, before they count as one value.
+/// Large programs hand thousands of functions through the same places.
+const MANY: usize = 64;
 
 /// A call: what is called, its arguments and result, and whether by `new`.
 struct Call {
@@ -339,47 +345,78 @@ impl Reach {
     /// The classes of what reaches the targets, and those whose prototypes do
     /// or have something stored in them.
     fn solve(mut self) -> (HashSet<String>, HashSet<String>) {
-        loop {
-            let mut open: Vec<usize> = (0..self.values.len()).filter(|&at| !self.values[at].is_empty()).collect();
-            while let Some(at) = open.pop() {
-                for to in self.to[at].clone() {
-                    let before = self.values[to].len();
-                    let new: Vec<Value> = self.values[at].iter().copied().collect();
-                    self.values[to].extend(new);
-                    if self.values[to].len() > before {
-                        open.push(to);
+        // The functions of places that have many, and what these are called
+        // with, by position, and give.
+        let mut many: HashSet<usize> = HashSet::new();
+        let most = self.functions.iter().map(|f| f.params.len()).chain(self.calls.iter().map(|c| c.args.len())).max().unwrap_or(0);
+        let (taken, gives): (Vec<usize>, usize) = ((0..most).map(|_| self.place()).collect(), self.place());
+        // What is called, and whose prototypes are asked for, by place.
+        let mut called: Vec<Vec<usize>> = vec![Vec::new(); self.values.len()];
+        self.calls.iter().enumerate().for_each(|(n, c)| called[c.of].push(n));
+        let mut asked: Vec<Vec<usize>> = vec![Vec::new(); self.values.len()];
+        self.protos.iter().for_each(|&(of, gives)| asked[of].push(gives));
+        let mut ways = HashSet::new();
+        for (from, to) in self.to.iter_mut().enumerate() {
+            to.retain(|&to| ways.insert((from, to)));
+        }
+        // Each value goes on once from each place that it reaches.
+        let mut open: Vec<(usize, Value)> = self.values.iter().enumerate().flat_map(|(at, all)| all.iter().map(move |v| (at, *v))).collect();
+        fn put(values: &mut [BTreeSet<Value>], open: &mut Vec<(usize, Value)>, at: usize, v: Value) {
+            if values[at].insert(v) {
+                open.push((at, v));
+            }
+        }
+        let mut counts = vec![0; self.values.len()];
+        while let Some((at, v)) = open.pop() {
+            let mut new = Vec::new();
+            if let Value::Function(f) = v {
+                counts[at] += 1;
+                if counts[at] > MANY {
+                    if many.insert(f) {
+                        let f = &self.functions[f];
+                        new.extend(taken.iter().copied().zip(f.params.iter().copied()));
+                        new.push((f.gives, gives));
                     }
+                    put(&mut self.values, &mut open, at, Value::Many);
                 }
             }
-            let mut changed = false;
-            for call in std::mem::take(&mut self.calls) {
-                for v in self.values[call.of].clone() {
+            if !matches!(v, Value::Function(_) if counts[at] > MANY) {
+                for &to in &self.to[at] {
+                    put(&mut self.values, &mut open, to, v);
+                }
+                for &n in &called[at] {
+                    let call = &self.calls[n];
                     match v {
-                        Value::Class(c) => changed |= call.new && self.values[call.gives].insert(Value::Instance(c)),
-                        Value::Instance(_) | Value::Prototype(_) => {}
+                        Value::Class(c) if call.new => put(&mut self.values, &mut open, call.gives, Value::Instance(c)),
                         Value::Function(f) => {
                             let f = &self.functions[f];
-                            let more: Vec<(usize, usize)> = call.args.iter().copied().zip(f.params.iter().copied()).chain([(f.gives, call.gives)]).collect();
-                            for (from, to) in more {
-                                if from != to && !self.to[from].contains(&to) {
-                                    self.to[from].push(to);
-                                    changed = true;
-                                }
-                            }
+                            new.extend(call.args.iter().copied().zip(f.params.iter().copied()));
+                            new.push((f.gives, call.gives));
                         }
-                    }
-                }
-                self.calls.push(call);
-            }
-            for &(of, gives) in &self.protos {
-                for v in self.values[of].clone() {
-                    if let Value::Instance(c) | Value::Class(c) = v {
-                        changed |= self.values[gives].insert(Value::Prototype(c));
+                        Value::Many => {
+                            new.extend(call.args.iter().copied().zip(taken.iter().copied()));
+                            new.push((gives, call.gives));
+                        }
+                        _ => {}
                     }
                 }
             }
-            if !changed {
-                break;
+            for (from, to) in new {
+                if from != to && ways.insert((from, to)) {
+                    self.to[from].push(to);
+                    let all = self.values[from].contains(&Value::Many);
+                    for v in self.values[from].clone() {
+                        if all && matches!(v, Value::Function(f) if many.contains(&f)) {
+                            continue;
+                        }
+                        put(&mut self.values, &mut open, to, v);
+                    }
+                }
+            }
+            if let Value::Instance(c) | Value::Class(c) = v {
+                for &gives in &asked[at] {
+                    put(&mut self.values, &mut open, gives, Value::Prototype(c));
+                }
             }
         }
         let instance = |v: &Value| if let Value::Instance(c) = v { Some(self.names[*c].clone()) } else { None };

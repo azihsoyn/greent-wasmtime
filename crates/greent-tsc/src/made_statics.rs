@@ -245,7 +245,7 @@ fn of_itself(stmts: &[ast::Stmt], at: usize) -> Option<Vec<ast::Stmt>> {
     let (name, span) = (c.ident.sym.to_string(), c.class.span);
     let (marked, itself) = (format!("{name}%own"), format!("{name}%self"));
     let mut class = c.clone();
-    class.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global(&name, &marked)));
+    class.class.body.iter_mut().for_each(|m| m.visit_mut_with(&mut Global::one(&name, &marked)));
     // Static members have been moved, if they can be.
     if !super::captures::is_value(&[ast::Stmt::Decl(ast::Decl::Class(class.clone()))], &marked, &HashSet::new()) || class.class.body.iter().any(is_static) {
         return None;
@@ -298,7 +298,7 @@ impl Statics {
         }
         let marked = format!("{name}%own");
         let mut out = stmts.to_vec();
-        out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(&name, &marked)));
+        out.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(&name, &marked)));
         let is_value = super::captures::is_value(&out, &marked, &HashSet::new());
         if !is_value && !own_state {
             return None;

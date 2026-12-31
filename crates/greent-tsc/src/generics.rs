@@ -2486,11 +2486,15 @@ impl<'a> Compiler<'a> {
             let f: &'a ast::Function = self.generics[&*name];
             self.deepest = self.at_the_deepest(&name, &args);
             let env: HashMap<String, Ty> = Self::type_params(f).into_iter().zip(args).collect();
+            let state = self.compiling();
             self.type_env.borrow_mut().push(env);
             let code = self.compile_fn(&inst, f);
             self.deepest = false;
             self.type_env.borrow_mut().pop();
-            out.push_str(&code?);
+            match code {
+                Ok(code) => out.push_str(&code),
+                Err(e) => self.leave_out(f.span, e, state)?,
+            }
             *i += 1;
         }
         Ok(())

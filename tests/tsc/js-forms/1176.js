@@ -1,0 +1,1 @@
+function C(a) { this.b = a; } C.prototype.g = 1; function D(a) { this.a = a; } D.prototype = Object.create(C.prototype); D.prototype.constructor = D; var ps = [C.prototype, D.prototype, Object.create(D.prototype)]; for (const p of ps) console.log(p.constructor === C, p.constructor === D, Object.getPrototypeOf(p) === C.prototype);

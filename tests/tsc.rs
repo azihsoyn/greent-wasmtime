@@ -1925,6 +1925,13 @@ fn js_forms_30_matches_node() {
     run_file("js-forms-30", "js");
 }
 
+/// Classes whose parent only the running program knows, prototypes that borrow
+/// the methods of arrays, methods copied onto prototypes, and int32 arithmetic.
+#[test]
+fn js_forms_31_matches_node() {
+    run_file("js-forms-31", "js");
+}
+
 /// Files of CommonJS whose exports are one value, or are joined into one.
 #[test]
 fn whole_exports_match_node() {

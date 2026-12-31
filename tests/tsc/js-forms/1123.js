@@ -1,0 +1,1 @@
+function A(x) { this.x = x; } function B(x) { this.x = x + 1; } var p = A.prototype = B.prototype = { get: function () { return this.x; } }; p.two = function () { return this.x * 2; }; A.prototype.three = function () { return this.x * 3; }; console.log(new A(1).get(), new B(1).get(), new A(1).two(), new B(1).three(), new A(1) instanceof B, new B(1) instanceof A);

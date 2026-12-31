@@ -125,7 +125,7 @@ pub(super) fn rewrite(m: &mut ast::Module) {
                 }
             }
         }
-        m.body.iter_mut().filter(|i| !matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(_) | ast::ModuleDecl::Import(_)))).for_each(|i| i.visit_mut_with(&mut super::nested::Global(&name, &class.sym)));
+        m.body.iter_mut().filter(|i| !matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportNamed(_) | ast::ModuleDecl::Import(_)))).for_each(|i| i.visit_mut_with(&mut super::nested::Global::one(&name, &class.sym)));
         for of in out.drain(..) {
             let one = ast::ExportNamedSpecifier { span, orig: ast::ModuleExportName::Ident(class.clone()), exported: Some(ast::ModuleExportName::Ident(of)), is_type_only: false };
             let all = ast::NamedExport { span, specifiers: vec![ast::ExportSpecifier::Named(one)], src: None, type_only: false, with: None };

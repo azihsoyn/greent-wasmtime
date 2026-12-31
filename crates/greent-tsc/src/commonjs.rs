@@ -586,7 +586,7 @@ impl VisitMut for File<'_> {
             }
         }
         for (name, new) in names {
-            stmts.visit_mut_with(&mut super::nested::Global(&name, &new));
+            stmts.visit_mut_with(&mut super::nested::Global::one(&name, &new));
         }
         stmts.visit_mut_children_with(self);
     }
@@ -728,10 +728,11 @@ impl VisitMut for File<'_> {
             if self.declared.contains(&*i.sym) {
                 return;
             }
-            let whole = std::path::absolute(self.path).unwrap_or(self.path.to_path_buf());
+            // This asks the system, so not for every name.
+            let whole = || std::path::absolute(self.path).unwrap_or(self.path.to_path_buf());
             match &*i.sym {
-                "__filename" => *e = super::records::text(&whole.to_string_lossy(), span),
-                "__dirname" => *e = super::records::text(&whole.parent().unwrap_or(&whole).to_string_lossy(), span),
+                "__filename" => *e = super::records::text(&whole().to_string_lossy(), span),
+                "__dirname" => *e = super::records::text(&whole().parent().unwrap_or(&whole()).to_string_lossy(), span),
                 // `exports.rs` gets a try at the others first.
                 "require" | "module" | "exports" if super::lenient::on() && (self.last_try || &*i.sym == "require") => {}
                 "require" | "module" | "exports" => self.error(span, "this use of `require`, `module` or `exports` is not supported yet"),
@@ -1118,10 +1119,14 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     }
     let quiet = stmts.iter().all(quiet_stmt);
     let made = |(body, maybe)| (body, Made { maybe, quiet });
-    let mut plain = stmts.clone();
-    plain.visit_mut_with(&mut super::untyped::TopThis(true));
-    let (body, made) = match convert(plain, declared.clone(), path, entry, about, Vec::new()) {
-        Ok(done) if !about.whole && (!about.own_lazy || whole_first(&stmts)) => made(done),
+    let parts = !about.whole && (!about.own_lazy || whole_first(&stmts));
+    let first = parts.then(|| {
+        let mut plain = stmts.clone();
+        plain.visit_mut_with(&mut super::untyped::TopThis(true));
+        convert(plain, declared.clone(), path, entry, about, Vec::new())
+    });
+    let (body, made) = match first {
+        Some(Ok(done)) => made(done),
         _ => {
             stmts.visit_mut_with(&mut ThisExports);
             let (stmts, exports) = super::exports::rewrite(stmts, &declared);

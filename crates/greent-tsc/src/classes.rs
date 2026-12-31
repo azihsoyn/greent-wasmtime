@@ -1013,35 +1013,46 @@ impl<'a> Compiler<'a> {
                     self.skipped += 1;
                     continue;
                 }
+                let state = self.compiling();
                 self.type_env.borrow_mut().push(env);
-                let sig = self.classes[id].methods[&method].0.clone();
-                let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);
-                func.this = Some(id);
-                func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, &method)].name, method));
-                let mut params = vec![("$this".to_string(), Ty::Obj(id))];
-                for (i, p) in m.function.params.iter().enumerate() {
-                    let (pname, _) = self.binding(&p.pat)?;
-                    let wasm = format!("$p_{pname}");
-                    func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
-                    self.note_param(&mut func, &p.pat);
-                    params.push((wasm, sig.params[i]));
-                }
-                let stmts = self.keyed_body(&m.function, body);
-                self.begin_body(&mut func, &*stmts);
-                func.scopes.push(Default::default());
-                for s in stmts.iter() {
-                    self.stmt(&mut func, s)?;
-                    if func.dead {
-                        break;
+                match self.method_func(id, &name, &method, m, body) {
+                    Ok(code) => {
+                        out.push_str(&code);
+                        self.type_env.borrow_mut().pop();
                     }
+                    Err(e) => self.leave_out(m.span, e, state)?,
                 }
-                self.fall_off(&mut func);
-                out.push_str(&self.render("", &format!("m_{name}_{}", inside(&method)), &params, &func));
-                self.type_env.borrow_mut().pop();
             }
         }
         self.deepest = false;
         Ok(out)
+    }
+
+    /// Method `method` of class `id`, which is called `name` in the module.
+    fn method_func(&mut self, id: usize, name: &str, method: &str, m: &ast::ClassMethod, body: &ast::FunctionBody) -> R<String> {
+        let sig = self.classes[id].methods[method].0.clone();
+        let mut func = Func::new(&format!("{name}.{method}"), Kind::Plain, sig.ret);
+        func.this = Some(id);
+        func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, method)].name, method));
+        let mut params = vec![("$this".to_string(), Ty::Obj(id))];
+        for (i, p) in m.function.params.iter().enumerate() {
+            let (pname, _) = self.binding(&p.pat)?;
+            let wasm = format!("$p_{pname}");
+            func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
+            self.note_param(&mut func, &p.pat);
+            params.push((wasm, sig.params[i]));
+        }
+        let stmts = self.keyed_body(&m.function, body);
+        self.begin_body(&mut func, &*stmts);
+        func.scopes.push(Default::default());
+        for s in stmts.iter() {
+            self.stmt(&mut func, s)?;
+            if func.dead {
+                break;
+            }
+        }
+        self.fall_off(&mut func);
+        Ok(self.render("", &format!("m_{name}_{}", inside(method)), &params, &func))
     }
 
     /// The initializers of the fields the class declares.

@@ -1723,6 +1723,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return false;
 //%5 }
 function __constructorOf(x: unknown): any {
+  //%p if (x instanceof __Proxy && x.__made && __isRecord(x.__t) && (x.__t as Record<string, unknown>).__has("constructor")) return (x.__t as Record<string, unknown>).__get("constructor");
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
   //%p if (x instanceof __Prototype) return x.__of;
   if (__isRecord(x)) {
@@ -3001,16 +3002,18 @@ function __collection(x: unknown): string {
 //%z   let up = __underOf(x);
 //%z   if (up === null) return "[Object: null prototype]";
 //%z   while (up !== undefined && up !== null) {
-//%z     if (!__isRecord(up)) { const c: unknown = up instanceof __Prototype || up instanceof __Proxy ? undefined : __constructorOf(up); return __kind(c) === 5 ? __functionName(c) : ""; }
-//%z     const own = up as Record<string, unknown>, c = own.__has("constructor") ? own.__get("constructor") : undefined;
+//%z     const made = up instanceof __Proxy && up.__made;
+//%z     if (!__isRecord(up) && !(made && __isRecord((up as __Proxy).__t))) { const c: unknown = up instanceof __Proxy && !made ? undefined : __constructorOf(up); return __kind(c) === 5 ? __functionName(c) : ""; }
+//%z     const own = (made ? (up as __Proxy).__t : up) as Record<string, unknown>, c = own.__has("constructor") ? own.__get("constructor") : undefined;
 //%z     if (__kind(c) === 5 && __functionName(c) !== "") return __functionName(c);
-//%z     up = own.__under;
+//%z     up = made ? (up as __Proxy).__h : own.__under;
 //%z   }
 //%z   return "";
 //%z }
 function __objectName(name: string): string { return name === "" || name === "__Record" ? "Object" : name; }
 function __className(x: unknown): string {
   //%W if (x instanceof __Wrapped) return __className(x.__v);
+  //%p if (x instanceof __Prototype || (x instanceof __Proxy && x.__made)) { const c: unknown = __constructorOf(x); return __kind(c) === 5 ? __functionName(c) : "Object"; }
   const kind = __kind(x);
   return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? __functionKind(x) : kind === 6 ? "Array" : __objectName(__typeName(x));
 }
@@ -3501,6 +3504,11 @@ function __console_assert(ok: unknown, ...what: unknown[]): void {
   if (ok) return;
   if (what.length === 0) console.warn("Assertion failed");
   else console.warn("Assertion failed: " + __text(what[0]), ...what.slice(1));
+}
+
+function __console_trace(...what: unknown[]): void {
+  if (what.length === 0) console.error("Trace");
+  else console.error("Trace: " + __text(what[0]), ...what.slice(1));
 }
 
 function __console_dir(x: unknown, options: { depth?: number | null } = {}): void {
@@ -4803,6 +4811,8 @@ function __any_call(x: unknown, a: unknown[]): unknown { if (typeof x !== "funct
 function __any_bind(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("bind") + " is not a function"); return __bindThis(x, a[0], a.slice(1)); }
 function __any_apply(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("apply") + " is not a function"); return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
 // `a` is the key and the value.
+// Arrays have room for all of their elements, also for holes.
+function __notFar(more: number): void { if (more > 100000000) throw new RangeError("an array with a gap of " + more + " elements is not supported yet"); }
 function __any___put(x: unknown, a: unknown[]): unknown {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) { x.__write(__keyText(a[0]), a[1]); return undefined; }
@@ -4814,11 +4824,13 @@ function __any___put(x: unknown, a: unknown[]): unknown {
     const key = __keyText(k);
     if (key === "length") {
       for (let i = n; i > __asNumber(v); i--) __popOf(x);
+      __notFar(__asNumber(v) - n);
       for (let i = n; i < __asNumber(v); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       return undefined;
     }
     if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v === undefined ? undefined : v); return undefined; }
     if (__isIndex(key)) {
+      __notFar(Number(key) - n);
       for (let i = n; i < __small(key); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       __pushTo(x, v);
       return undefined;

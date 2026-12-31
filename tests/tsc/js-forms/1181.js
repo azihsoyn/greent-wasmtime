@@ -1,0 +1,1 @@
+function mk(P) { function L(o) { P.call(this, o); } L.prototype = Object.create(P.prototype); return L; } function E(o) { this.o = o; } E.prototype = { get a() { return this.o; }, m() { return this.a; } }; var K = [E].map(mk)[0]; console.log(new E(1).a, new E(2).m(), new K(3).a, new K(4).m());

@@ -1,0 +1,1 @@
+var El = function El(cy, p) { var r = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : true; if (cy === undefined) { console.log("bad"); return; } this.length = 1; this[0] = this; this._p = { cy: cy, r: r }; }; function mk(o) { return new El(o.cy, {}); } console.log(mk({ cy: 1 })._p.r, typeof El);
