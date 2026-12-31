@@ -18,13 +18,20 @@ use super::class_values::KNOWN;
 
 /// The names that patterns bind, and those that functions and classes in the
 /// body have, which programs can ask for.
-#[derive(Default)]
-struct Bound {
+struct Bound<'n> {
+    /// The variables of the file that hold modules.
+    modules: &'n HashSet<String>,
     names: HashSet<String>,
     shown: HashSet<String>,
 }
 
-impl Visit for Bound {
+impl<'n> Bound<'n> {
+    fn new(modules: &'n HashSet<String>) -> Bound<'n> {
+        Bound { modules, names: HashSet::new(), shown: HashSet::new() }
+    }
+}
+
+impl Visit for Bound<'_> {
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
         self.names.extend(Some(i.id.sym.to_string()).filter(|n| KNOWN.contains(&&**n)));
     }
@@ -33,9 +40,9 @@ impl Visit for Bound {
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         // `const { Buffer } = require("buffer")` is the one of the language.
-        let mut asks = Requires(false);
+        let mut asks = Requires(self.modules, false);
         d.init.visit_with(&mut asks);
-        if !asks.0 {
+        if !asks.1 {
             d.name.visit_with(self);
         }
     }
@@ -49,11 +56,11 @@ impl Visit for Bound {
     fn visit_expr(&mut self, _: &ast::Expr) {}
 }
 
-struct Requires(bool);
+struct Requires<'n>(&'n HashSet<String>, bool);
 
-impl Visit for Requires {
+impl Visit for Requires<'_> {
     fn visit_ident(&mut self, i: &ast::Ident) {
-        self.0 |= matches!(&*i.sym, "require" | "globalThis" | "global" | "self" | "window" | "root");
+        self.1 |= matches!(&*i.sym, "require" | "globalThis" | "global" | "self" | "window" | "root") && !self.0.contains(&*i.sym);
     }
 }
 
@@ -96,7 +103,7 @@ impl VisitMut for Rename<'_> {
     }
 }
 
-struct Functions;
+struct Functions(HashSet<String>);
 
 fn own(bound: Bound) -> Option<HashSet<String>> {
     let names: HashSet<String> = bound.names.difference(&bound.shown).cloned().collect();
@@ -105,7 +112,7 @@ fn own(bound: Bound) -> Option<HashSet<String>> {
 
 impl VisitMut for Functions {
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
-        let mut bound = Bound::default();
+        let mut bound = Bound::new(&self.0);
         f.params.visit_with(&mut bound);
         if let Some(b) = &f.body {
             b.stmts.visit_with(&mut bound);
@@ -116,7 +123,7 @@ impl VisitMut for Functions {
         f.visit_mut_children_with(self);
     }
     fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
-        let mut bound = Bound::default();
+        let mut bound = Bound::new(&self.0);
         f.params.visit_with(&mut bound);
         if let ast::ArrowFunctionBody::FunctionBody(b) = &*f.body {
             b.stmts.visit_with(&mut bound);
@@ -129,5 +136,17 @@ impl VisitMut for Functions {
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
-    m.visit_mut_with(&mut Functions);
+    let mut modules = HashSet::new();
+    for i in &m.body {
+        let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i else { continue };
+        for d in &v.decls {
+            // `var global = require("ext/global-this")`
+            if let (ast::Pat::Ident(i), Some(ast::Expr::Call(c))) = (&d.name, d.init.as_deref()) {
+                if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(r) if &*r.sym == "require")) {
+                    modules.insert(i.id.sym.to_string());
+                }
+            }
+        }
+    }
+    m.visit_mut_with(&mut Functions(modules));
 }

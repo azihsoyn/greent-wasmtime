@@ -1,0 +1,1 @@
+function UI(type) { Event.call(this, type); } UI.prototype = Object.create(Object.prototype, { constructor: { value: UI, writable: true, configurable: true }, init: { value: function (v) { this.view = v; } }, w: { get: function () { return this.view + 1; } } }); const u = Object.create(UI.prototype); u.init(3); console.log(u.view, u.w);

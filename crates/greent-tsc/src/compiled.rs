@@ -817,10 +817,88 @@ fn gives_inherits(e: &ast::Expr) -> Option<bool> {
     }
 }
 
+/// `inherits(T, stream.Transform)` with a name for `stream.Transform`, there
+/// and everywhere else in the file, where `stream` is a module.
+fn parents_of_modules(m: &mut ast::Module) {
+    /// `stream.Transform` as `stream` and `Transform`.
+    fn both(e: &ast::Expr) -> Option<(String, String)> {
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = open(e) else { return None };
+        Some((open(obj).as_ident()?.sym.to_string(), p.sym.to_string()))
+    }
+    #[derive(Default)]
+    struct Parents(Vec<(String, String)>);
+    impl Visit for Parents {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            c.visit_children_with(self);
+            let ast::Callee::Expr(f) = &c.callee else { return };
+            let named = matches!(open(f), ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "inherits") || is_name(f, "inherits");
+            if let (true, [a, b]) = (named, &c.args[..]) {
+                if let (true, Some(parent)) = (a.expr.is_ident(), both(&b.expr)) {
+                    if !self.0.contains(&parent) {
+                        self.0.push(parent);
+                    }
+                }
+            }
+        }
+    }
+    let mut parents = Parents::default();
+    m.visit_with(&mut parents);
+    if parents.0.is_empty() {
+        return;
+    }
+    let assigned = super::captures::assigned(m);
+    let mut names = HashMap::new();
+    let mut at = 0;
+    while at < m.body.len() {
+        let mut new = Vec::new();
+        for (of, member) in &parents.0 {
+            if assigned.contains(of) || names.contains_key(&(of.clone(), member.clone())) {
+                continue;
+            }
+            let name = format!("{member}$of${of}");
+            match &m.body[at] {
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) => {
+                    let whole = i.specifiers.iter().any(|s| !s.is_named() && *s.local().sym == **of);
+                    if whole && i.src.value.as_str().is_some_and(super::modules::is_node_module) {
+                        let named = ast::ImportNamedSpecifier { span: i.span, local: ident(&name, i.span), imported: Some(ast::ModuleExportName::Ident(ident(member, i.span))), is_type_only: false };
+                        new.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(ast::ImportDecl { specifiers: vec![ast::ImportSpecifier::Named(named)], ..i.clone() })));
+                        names.insert((of.clone(), member.clone()), name);
+                    }
+                }
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => {
+                    for d in &v.decls {
+                        let Some(init) = d.init.as_deref().filter(|e| required(e).is_some()) else { continue };
+                        if matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == **of) {
+                            let value = ast::Expr::Member(ast::MemberExpr { span: d.span, obj: Box::new(init.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(member.as_str().into(), d.span)) });
+                            let decls = vec![ast::VarDeclarator { span: d.span, name: ast::Pat::Ident(ident(&name, d.span).into()), init: Some(Box::new(value)), definite: false }];
+                            new.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: v.span, kind: v.kind, decls, ..Default::default() })))));
+                            names.insert((of.clone(), member.clone()), name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        at += 1 + new.len();
+        m.body.splice(at - new.len()..at - new.len(), new);
+    }
+    struct Named(HashMap<(String, String), String>);
+    impl VisitMut for Named {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            match both(e).and_then(|of| self.0.get(&of)) {
+                Some(name) => *e = ast::Expr::Ident(ident(name, e.span())),
+                None => e.visit_mut_children_with(self),
+            }
+        }
+    }
+    m.visit_mut_with(&mut Named(names));
+}
+
 /// Calls of `inherits(B, A)`, from the package `inherits` or from `util`, as
 /// `%util.inherits(B, A)`, which `prototypes.rs` knows, whatever the file calls
 /// `util`.
 fn inherits(m: &mut ast::Module) {
+    parents_of_modules(m);
     struct Calls {
         functions: HashSet<String>,
         objects: HashSet<String>,
@@ -1380,6 +1458,7 @@ fn to_esm(m: &mut ast::Module) -> bool {
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
+    super::described::rewrite(m);
     let esm = to_esm(m);
     enums(m);
     inherits(m);

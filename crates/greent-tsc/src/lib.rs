@@ -60,6 +60,7 @@ mod compiled;
 mod counters;
 mod cycles;
 mod ctors;
+mod described;
 mod desugar;
 mod error_classes;
 mod exports;
@@ -88,6 +89,7 @@ mod generics;
 mod global_this;
 mod node_forms;
 mod rest_overrides;
+mod global_classes;
 mod globals;
 mod grown;
 mod grown_literals;
@@ -210,6 +212,7 @@ mod own_statics;
 mod generator_methods;
 mod requires;
 mod gaps;
+mod one_name;
 mod own_names;
 mod error_options;
 mod known_keys;
@@ -580,10 +583,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         let called = c.library.iter().chain(c.instances.iter().map(|i| &i.0)).filter(|n| n.starts_with("__") && !n.starts_with("__uncaught"));
         c.spec.library.extend(called.cloned());
         c.spec.library.extend(c.wanted.take());
-        // Or the library names a class of its own that was left out.
+        // Or the library names a class of its own that was left out: also
+        // `AbortSignal`, in the options of `addEventListener`.
         if let Err(e) = &out {
             let name = e.to_string().split_once('`').and_then(|(_, m)| m.strip_suffix("` is not a type").map(str::to_string));
-            c.spec.library.extend(name.filter(|n| n.starts_with("__") && !n.contains('%')));
+            c.spec.library.extend(name.filter(|n| (n.starts_with("__") || e.to_string().starts_with("library.ts:")) && !n.contains('%')));
         }
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
@@ -1736,7 +1740,7 @@ impl<'a> Compiler<'a> {
                             // What it gives may have been found too early:
                             // `const f = async () => ...`.
                             let again = (1..=4).map(|n| format!("{name} again {n}")).find(|k| !self.spec.guesses.contains_key(k));
-                            if let (Some(again), false) = (again, self.in_javascript) {
+                            if let Some(again) = again {
                                 let key = self.ty_key(if ty == Ty::Int { Ty::Num } else { ty });
                                 self.spec.guesses.insert(again, key.clone());
                                 self.spec.guesses.insert(name.clone(), key);
@@ -2900,6 +2904,8 @@ impl<'a> Compiler<'a> {
                     (Some(e), Ty::Void) if matches!(strip(e), ast::Expr::Ident(i) if !self.in_javascript || i.sym.starts_with('%')) => self.effect(func, e)?,
                     // `return void f();`, `return ok ? f() : g();`
                     (Some(e), Ty::Void) if !self.in_javascript && matches!(strip(e), ast::Expr::Unary(u) if u.op == ast::UnaryOp::Void) || matches!(self.type_aside(func, e), Ok(Ty::Void | Ty::Undef)) => self.effect(func, e)?,
+                    // `each(([o]) => o.x = 3)`: what calls it takes nothing.
+                    (Some(e), Ty::Void) if self.in_javascript => self.effect(func, e)?,
                     (None, ret) if self.takes_undefined(ret) => func.emit(self.undefined_of(ret)),
                     (Some(e), ret) if ret != Ty::Void => {
                         let perhaps = matches!(strip(e), ast::Expr::Ident(i) if self.is_perhaps(func, &i.sym)) && self.takes_undefined(ret);

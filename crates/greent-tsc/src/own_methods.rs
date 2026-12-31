@@ -448,7 +448,13 @@ fn looks(m: &ast::ClassMethod, name: &str) -> ast::ClassMember {
             ast::Stmt::If(ast::IfStmt { span, test, cons: Box::new(ast::Stmt::Block(own)), alt: None }),
             stmt(call("__giveThis", vec![ident("%f", span), this()], span)),
         ];
-        body.stmts.extend(ends(calls(ident("%f", span), args)));
+        // One that is to give a boolean may give nothing: `t.push = (x) => { ... }`.
+        let boolean = f.return_type.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsBooleanKeyword));
+        let mut given = calls(ident("%f", span), args);
+        for _ in 0..if boolean { 2 } else { 0 } {
+            given = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(given) });
+        }
+        body.stmts.extend(ends(given));
     }
     ast::ClassMember::Method(m)
 }

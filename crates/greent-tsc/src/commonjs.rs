@@ -1121,7 +1121,7 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     let mut plain = stmts.clone();
     plain.visit_mut_with(&mut super::untyped::TopThis(true));
     let (body, made) = match convert(plain, declared.clone(), path, entry, about, Vec::new()) {
-        Ok(done) if !about.whole && !about.own_lazy => made(done),
+        Ok(done) if !about.whole && (!about.own_lazy || whole_first(&stmts)) => made(done),
         _ => {
             stmts.visit_mut_with(&mut ThisExports);
             let (stmts, exports) = super::exports::rewrite(stmts, &declared);
@@ -1135,6 +1135,29 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     };
     m.body = body;
     Ok(Some(made))
+}
+
+/// Whether a file starts with `module.exports = F` for a function `F` that it
+/// declares, and does nothing else to its exports. Then nobody can see them
+/// without it, also where the file runs later.
+fn whole_first(stmts: &[ast::Stmt]) -> bool {
+    let mut rest = stmts.iter().skip_while(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_)))));
+    let Some(ast::Stmt::Expr(e)) = rest.next() else { return false };
+    let ast::Expr::Assign(a) = &*e.expr else { return false };
+    let (Some(to), ast::Expr::Ident(f)) = (target(a), &*a.right) else { return false };
+    let hoisted = stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(d)) if d.ident.sym == f.sym));
+    let mut others = Exported(false);
+    rest.for_each(|s| s.visit_with(&mut others));
+    hoisted && all_exports(&to) && !is_name(&to, "exports") && !others.0 && !super::captures::assigned(&stmts.to_vec()).contains(&*f.sym)
+}
+
+/// Whether `module` or `exports` is used.
+struct Exported(bool);
+
+impl Visit for Exported {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= matches!(&*i.sym, "module" | "exports");
+    }
 }
 
 /// `this` outside functions as `exports`.

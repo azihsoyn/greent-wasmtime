@@ -1,0 +1,1 @@
+function ar(e) { let i = 0; e.forEach(s => { i += s.length; s.forEach(d => { d.y = i; }); }); } function vn(e) { ar(e), e.forEach(([t]) => t.x = 3); } const q = [[{}], [{}, {}]]; vn(q); console.log(q);

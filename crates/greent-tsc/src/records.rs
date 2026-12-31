@@ -1671,7 +1671,7 @@ impl<'a> Compiler<'a> {
         }
         // A method is there too, on the prototype.
         let method = !func.name.starts_with("__") && !matches!(strip(&b.left), ast::Expr::Lit(_)) && !self.is_tuple_or_list(ty);
-        let has = if method { "__inAny" } else if self.has_proxies() || self.late() { self.has_in() } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
+        let has = if method { "__inAny" } else if self.has_in() != "__hasKey" { self.has_in() } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
     }
 
@@ -1684,7 +1684,7 @@ impl<'a> Compiler<'a> {
     fn has_in(&self) -> &'static str {
         if self.has_proxies() {
             "__hasIn"
-        } else if self.late() {
+        } else if self.late() || self.decls.contains_key("__hasChains") {
             "__within"
         } else {
             "__hasKey"

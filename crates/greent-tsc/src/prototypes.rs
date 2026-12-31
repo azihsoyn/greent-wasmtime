@@ -343,16 +343,17 @@ fn members(o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
     Some(all)
 }
 
-/// The getter and setter in `Object.defineProperty(P.prototype, "x", { ... })`.
+/// The getter and setter in `Object.defineProperty(P.prototype, "x", { ... })`,
+/// or the function that is its value.
 fn defined(name: &str, o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
     let mut all = Vec::new();
     for p in &o.props {
         let ast::PropOrSpread::Prop(p) = p else { return None };
-        let (what, function) = match &**p {
+        let (what, mut function) = match &**p {
             ast::Prop::Method(m) => (super::objects::prop_name(&m.key)?, m.function.clone()),
             ast::Prop::KeyValue(kv) => match (&*kv.value, super::objects::prop_name(&kv.key)?) {
                 (ast::Expr::Fn(f), what) => (what, f.function.clone()),
-                (_, what) if matches!(&*what, "enumerable" | "configurable") => continue,
+                (_, what) if matches!(&*what, "enumerable" | "configurable" | "writable") => continue,
                 _ => return None,
             },
             _ => return None,
@@ -360,11 +361,24 @@ fn defined(name: &str, o: &ast::ObjectLit) -> Option<Vec<ast::ClassMember>> {
         let kind = match &*what {
             "get" => ast::MethodKind::Getter,
             "set" => ast::MethodKind::Setter,
+            "value" => ast::MethodKind::Method,
             _ => return None,
         };
+        // `set: function () {}`: a setter of a class has a parameter.
+        if kind == ast::MethodKind::Setter && function.params.is_empty() {
+            let at = function.span.lo + swc_common::BytePos(1);
+            let unused = ast::Ident::new_no_ctxt("%v".into(), Span::new(at, at));
+            function.params.push(ast::Param { span: function.span, decorators: Vec::new(), pat: ast::Pat::Ident(unused.into()) });
+        }
         all.push(method(key(name, p.span()), function, kind, false, p.span()));
     }
     Some(all)
+}
+
+/// Whether `s` only says what a class has or extends. It does nothing else
+/// that can be seen, so it can run before the rest of its file.
+pub(super) fn of_class(s: &ast::Stmt) -> bool {
+    matches!(says(s), Some((_, Says::Extends(_) | Says::Members(_) | Says::Nothing)))
 }
 
 /// The class that statement `s` is about, and what it says.
@@ -913,6 +927,8 @@ impl VisitMut for Makers<'_> {
 
 /// `classes` for all files, whose names differ.
 pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
+    super::set_protos::of_functions(files);
+    super::set_protos::counted(files);
     let extended = files.iter().flatten().filter_map(says).filter_map(|(_, s)| match s {
         Says::Extends(q) => Some(q),
         _ => None,

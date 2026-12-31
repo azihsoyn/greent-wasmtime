@@ -1,0 +1,1 @@
+var forEach = Array.prototype.forEach, splice = Array.prototype.splice; var rm = function (item) { forEach.call(arguments, function (x) { var i = this.indexOf(x); if (i !== -1) splice.call(this, i, 1); }, this); }; const a = [1, 2, 3]; rm.call(a, 2); console.log(a); rm.apply(a, [1, 3]); console.log(a);

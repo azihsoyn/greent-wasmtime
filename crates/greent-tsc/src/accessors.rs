@@ -213,7 +213,11 @@ fn of_function(s: &ast::Stmt, functions: &HashMap<String, Option<String>>, out: 
             return None;
         }
         let member = |obj: ast::Expr, name: &str| ast::MemberExpr { span, obj: Box::new(obj), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), span)) };
-        let e = match value {
+        // A method that `for (k in x)` does not show stays as it is, and
+        // `prototypes.rs` knows it.
+        let plain = super::prototypes::plain_value(&ast::Expr::Object(about.clone()));
+        let hidden = to.is_member() && matches!(plain, Some((ast::Expr::Fn(_), false)));
+        let e = match value.filter(|_| !hidden) {
             Some(right) => {
                 let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(member(to.clone(), &name)));
                 ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right })

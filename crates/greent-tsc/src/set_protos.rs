@@ -151,3 +151,64 @@ pub(super) fn plain(module: &mut ast::Module) {
     }
     module.visit_mut_with(&mut Rewrite(plain));
 }
+
+/// `Object.setPrototypeOf(P.prototype, Promise.prototype)` for a class `P`
+/// that extends nothing: its instances have what `P` has, and `x instanceof
+/// Promise` holds for them, too.
+pub(super) fn counted(files: &mut [Vec<ast::Stmt>]) {
+    const OF: [&str; 10] = ["Promise", "Error", "Array", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "EventTarget"];
+    let mut classes = HashSet::new();
+    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    for s in files.iter().flatten() {
+        match s {
+            ast::Stmt::Decl(ast::Decl::Class(c)) if c.class.super_class.is_none() => _ = classes.insert(c.ident.sym.to_string()),
+            ast::Stmt::Decl(ast::Decl::Class(c)) if OF.contains(&&*c.ident.sym) => return,
+            _ => {}
+        }
+    }
+    for s in files.iter().flatten() {
+        let ast::Stmt::Expr(e) = s else { continue };
+        let ast::Expr::Call(c) = super::strip(&e.expr) else { continue };
+        let Some((Some(p), Some(q))) = sets(c).map(|(a, b)| (of_prototype(a), of_prototype(b))) else { continue };
+        if classes.contains(&*p.sym) && OF.contains(&&*q.sym) {
+            all.entry(q.sym.to_string()).or_default().push(p.sym.to_string());
+        }
+    }
+    struct Asks(HashMap<String, Vec<String>>);
+    impl VisitMut for Asks {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Bin(b) = &*e else { return };
+            let classes = match (b.op, &*b.right) {
+                (ast::BinaryOp::InstanceOf, ast::Expr::Ident(q)) => self.0.get(&*q.sym),
+                _ => None,
+            };
+            let Some(classes) = classes else { return };
+            // The value is computed once.
+            let span = b.span;
+            let it = ident("%of", span);
+            let any = |all: ast::Expr, right: ast::Expr| {
+                let one = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: Box::new(it.clone()), right: Box::new(right) });
+                ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::LogicalOr, left: Box::new(all), right: Box::new(one) })
+            };
+            let first = ast::Expr::Bin(ast::BinExpr { left: Box::new(it.clone()), ..b.clone() });
+            let body = classes.iter().fold(first, |all, p| any(all, ident(p, span)));
+            let arrow = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![ast::Pat::Ident(ast::Ident::new_no_ctxt("%of".into(), span).into())], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() });
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(arrow) })));
+            *e = ast::Expr::Call(ast::CallExpr { span, callee, args: vec![ast::ExprOrSpread { spread: None, expr: b.left.clone() }], ..Default::default() });
+        }
+    }
+    if !all.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Asks(all.clone())));
+    }
+}
+
+/// Drops `Object.setPrototypeOf(make.prototype, Function.prototype)`, where
+/// `make` is no class: functions have what is there anyway.
+pub(super) fn of_functions(files: &mut [Vec<ast::Stmt>]) {
+    let nothing = |s: &ast::Stmt| match s {
+        ast::Stmt::Expr(e) => matches!(super::strip(&e.expr), ast::Expr::Call(c) if sets(c).is_some_and(|(a, b)| matches!(a, ast::Expr::Ident(i) if i.sym.contains("%prototype")) && of_prototype(b).is_some_and(|f| &*f.sym == "Function"))),
+        _ => false,
+    };
+    files.iter_mut().for_each(|f| f.retain(|s| !nothing(s)));
+}

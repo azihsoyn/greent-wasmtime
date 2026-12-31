@@ -10,6 +10,8 @@ pub(super) struct Package {
     /// The file for browsers.
     pub(super) browser: Option<String>,
     exports: Option<ast::Expr>,
+    /// What names such as `#colors` stand for in the package.
+    imports: Option<ast::Expr>,
 }
 
 fn text(e: &ast::Expr) -> Option<String> {
@@ -50,6 +52,18 @@ fn chosen(e: &ast::Expr, commonjs: bool) -> Option<String> {
     members(e)?.into_iter().filter(|(c, _)| holds(c)).find_map(|(_, e)| chosen(e, commonjs))
 }
 
+fn among(paths: &[(String, &ast::Expr)], wanted: &str, commonjs: bool) -> Option<String> {
+    if let Some((_, e)) = paths.iter().find(|(n, _)| *n == wanted) {
+        return chosen(e, commonjs);
+    }
+    // `"./lib/*": "./dist/*.js"`
+    paths.iter().find_map(|(n, e)| {
+        let (before, after) = n.split_once('*')?;
+        let part = wanted.strip_prefix(before)?.strip_suffix(after)?;
+        Some(chosen(e, commonjs)?.replace('*', part))
+    })
+}
+
 impl Package {
     pub(super) fn read(json: &str) -> Option<Package> {
         let json = format!("({json})");
@@ -58,7 +72,12 @@ impl Package {
         let ast::Expr::Paren(p) = &*e else { return None };
         let all = members(&p.expr)?;
         let get = |name: &str| all.iter().find(|(n, _)| n == name).map(|(_, e)| *e);
-        Some(Package { main: get("main").and_then(text), browser: get("browser").and_then(text), exports: get("exports").cloned() })
+        Some(Package { main: get("main").and_then(text), browser: get("browser").and_then(text), exports: get("exports").cloned(), imports: get("imports").cloned() })
+    }
+
+    /// What `imports` gives for `#name`: `./x.js`, or the name of a package.
+    pub(super) fn inside(&self, name: &str, commonjs: bool) -> Option<String> {
+        among(&members(self.imports.as_ref()?)?, name, commonjs)
     }
 
     /// The file that `exports` gives for `path` in the package.
@@ -67,14 +86,6 @@ impl Package {
         let paths = members(all).filter(|m| m.iter().any(|(n, _)| n.starts_with('.')));
         let Some(paths) = paths else { return chosen(all, commonjs).filter(|_| path.is_empty()) };
         let wanted = if path.is_empty() { ".".to_string() } else { format!("./{path}") };
-        if let Some((_, e)) = paths.iter().find(|(n, _)| *n == wanted) {
-            return chosen(e, commonjs);
-        }
-        // `"./lib/*": "./dist/*.js"`
-        paths.iter().find_map(|(n, e)| {
-            let (before, after) = n.split_once('*')?;
-            let part = wanted.strip_prefix(before)?.strip_suffix(after)?;
-            Some(chosen(e, commonjs)?.replace('*', part))
-        })
+        among(&paths, &wanted, commonjs)
     }
 }

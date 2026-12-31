@@ -1,0 +1,1 @@
+const k = Symbol.for("ind"); const a = JSON.parse("[1,2]"); a[k] = "x"; console.log(a[k], a, JSON.stringify(a)); const l = Symbol("loc"); const b = [3]; b[l] = 4; console.log(b[l], b.length, Object.getOwnPropertySymbols(b).length);

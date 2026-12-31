@@ -2974,6 +2974,7 @@ class __Inspector {
     const name = __typeName(x), size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     //%r const named = __onLists.get(x) as Record<string, unknown> | undefined, none: string[] = [], onX: string[] = named === undefined ? none : named.__keys();
+    //%r //%3 if (named !== undefined) for (const p of __symbolSlots(named)) onX.push(p[0]);
     //%r if (name === "RegExp" && onX.length > 0 && level <= this.most) return __text(x) + " " + this.value(named, level);
     if (name === "RegExp") return __text(x);
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
@@ -3105,9 +3106,11 @@ class __Inspector {
     //%t //%3 if (symbols.some((p) => p[0] === "@@:Symbol.toStringTag")) tag = "";
     //%t if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
     const fields: number[] = [];
+    //%3 const got: string[] = [], hows: string[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
       for (let i = 0; i < size; i++) {
         const key = __keyAt(x, i);
+        //%3 if (__isSymbolKey(key)) { got.push(key); hows.push(__accessorAt(x, i) === 1 ? "[Getter]" : __accessorAt(x, i) === 3 ? "[Setter]" : "[Getter/Setter]"); continue; }
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
     //%g const table_ = __moreOf(x); let grown: [string, unknown][] = []; if (table_ !== undefined) grown = __pairs(table_);
@@ -3156,7 +3159,7 @@ class __Inspector {
         const how = __accessorAt(x, i);
         out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : how === 3 ? "[Setter]" : "[Getter/Setter]"));
       }
-      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
+      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + (got.includes(p[0]) ? hows[got.indexOf(p[0])] : this.value(p[1], level + 1)));
     }
     //%O if (this.sorted && !isArray) out.sort();
     this.indent -= 2;
@@ -3231,6 +3234,7 @@ class __Inspector {
   }
 
   key(s: string): string {
+    //%3 if (__isSymbolKey(s)) return __symbolText(s);
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
       if (!(c === 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && c >= 48 && c <= 57))) return this.escaped(s, __quoteOf(s));
@@ -3728,6 +3732,8 @@ class __Record<V> {
   //%p }
   //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
   //%p __define(key: string, d: __Defined): void {
+  //%p //%w const late = this.__late, taken = this.__taken;
+  //%p //%w if (late !== null && taken !== null && !d.__accessor() && !taken.includes(key)) { late.__define(key, d); return; }
   //%p   if (this.__closed) __noNew(key);
   //%z   const under = this.__under;
   //%z   this.__under = undefined;
@@ -3999,6 +4005,7 @@ function __holder(x: unknown, key: string): unknown {
   return x;
 }
 // `key in x`
+//%z function __hasChains(): boolean { return true; }
 //%w // What `P.prototype` got in place of a method, or `undefined`.
 //%w function __protoNow(name: string, key: string): any { const t = __protos.get(name); return t === undefined || !t.__has(key) ? undefined : t.__get(key); }
 //%w // The names that `for...in` finds there.
@@ -4016,6 +4023,8 @@ function __holder(x: unknown, key: string): unknown {
 //%w }
 function __within(x: unknown, key: string): boolean {
   //%w if (__isLate(x, key)) return true;
+  //%z const over = (__kind(x) === 5 ? __ownOf(x) : __isRecord(x) ? x : null) as Record<string, unknown> | null;
+  //%z if (over !== null && over.__under !== undefined && over.__under !== null && __within(over.__under, key)) return true;
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return __hasIn(x, key);
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
@@ -4036,11 +4045,14 @@ function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
   if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  //%J if (key === "raw") for (const t of __templates) if (t[0] === x) return true;
   //%C if (key === "@iterator" && __kind(x) === 6) return true;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
+  //%g const more = __kind(x) === 7 ? __moreOf(x) : undefined;
+  //%g if (more !== undefined && more.__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
   if (__kind(x) === 5) return __functionHas(x, key);
   // Those that `Object.keys` does not give.
@@ -4631,7 +4643,7 @@ function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
 //%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
-//%d // `x[i]` for an `i` below 0, which programs can store in.
+//%d // `x[i]` for an `i` that is `NaN` or below 0, which programs can store in.
 //%d function __belowList(x: unknown, i: number): unknown { return __onList(x, __text(i)); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p x = __asProxy(x);
@@ -4743,7 +4755,7 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   throw new TypeError("cannot delete " + key + ": the object always has it");
 }
 function __indexed(x: unknown, k: unknown): unknown {
-  //%d if (typeof k === "number" && k < 0 && __kind(x) === 6) return __belowList(x, k);
+  //%d if (typeof k === "number" && !(k >= 0 && Math.floor(k) === k) && __kind(x) === 6) return __belowList(x, k);
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%L if (typeof k === "number" && __isListed(x)) { const l = __ownItems(x); if (l !== x) return k >= 0 && k < __size(l) && Math.floor(k) === k ? __valueAt(l, k) : undefined; }
@@ -4828,6 +4840,8 @@ function __restOf(x: unknown, ...names: string[]): unknown {
   //%3 for (const [k, v] of __symbolSlots(x)) if (!names.includes(k)) __setNamed(out, k, [v]);
   return out;
 }
+// The `x` of `{ ...x }`, where nothing has no properties.
+function __spreadable(x: unknown): unknown { return x === undefined || x === null ? {} : x; }
 function __spreadInto(to: unknown, x: unknown): void {
   if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
   //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
@@ -7867,6 +7881,8 @@ function __symbolsOf(x: unknown): any {
   if (__kind(x) === 7) {
     for (const [k] of __symbolSlots(x)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   }
+  //%r const named = __onLists.get(x);
+  //%r if (named !== undefined) for (const [k] of __symbolSlots(named)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   return out;
 }
 // `const {} = x` and `const { ...rest } = x`

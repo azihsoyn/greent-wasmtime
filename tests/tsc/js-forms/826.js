@@ -1,0 +1,1 @@
+function A() { this.x = 1; } A.prototype = Object.create(Object.prototype, { constructor: { value: A }, hi: { value: function () { return this.x; } }, nav: { value: { a: 1 } }, w: { get: function () { return 5; } } }); const a = new A(); console.log(a.hi(), a.nav.a, a.w);

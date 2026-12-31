@@ -17,7 +17,12 @@ const EACH: [&str; 10] = ["every", "filter", "find", "findIndex", "findLast", "f
 pub(super) fn rewrite(m: &mut ast::Module) {
     let mut own = Own(HashSet::new());
     m.visit_with(&mut own);
-    m.visit_mut_with(&mut Calls(own.0));
+    m.visit_mut_with(&mut Calls(own.0, true));
+}
+
+/// Only `forEach.call(xs, f, c)`, in JavaScript: the rest is done at run time.
+pub(super) fn borrowed(m: &mut ast::Module) {
+    m.visit_mut_with(&mut Calls(HashSet::new(), false));
 }
 
 /// The methods that the file declares.
@@ -47,17 +52,21 @@ impl Visit for Own {
     }
 }
 
-struct Calls(HashSet<String>);
+/// Second, whether calls such as `xs.forEach(f, c)` are looked at, too.
+struct Calls(HashSet<String>, bool);
 
 impl VisitMut for Calls {
     fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
         c.visit_mut_children_with(self);
         let ast::Callee::Expr(callee) = &c.callee else { return };
         let ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(name), .. }) = &**callee else { return };
-        if !EACH.contains(&&*name.sym) || self.0.contains(&*name.sym) {
+        // `Array.prototype.forEach.call(xs, f, c)`, and `forEach.call(xs, f, c)`
+        // where `forEach` has that value.
+        let called = &*name.sym == "call" && c.args.len() == 3 && c.args[0].spread.is_none() && of_arrays(callee);
+        if !called && (!self.1 || !EACH.contains(&&*name.sym) || self.0.contains(&*name.sym)) {
             return;
         }
-        let [ast::ExprOrSpread { spread: None, expr: f }, ast::ExprOrSpread { spread: None, expr: this }] = &mut c.args[..] else { return };
+        let [ast::ExprOrSpread { spread: None, expr: f }, ast::ExprOrSpread { spread: None, expr: this }] = &mut c.args[usize::from(called)..] else { return };
         // An arrow function has no use for it.
         if matches!(&**this, ast::Expr::Ident(i) if &*i.sym == "undefined") || matches!((&**f, &**this), (ast::Expr::Arrow(_), ast::Expr::This(_) | ast::Expr::Ident(_))) {
             c.args.pop();
@@ -89,6 +98,19 @@ impl VisitMut for Calls {
         };
         **f = ast::Expr::Arrow(arrow);
         c.args.pop();
+    }
+}
+
+/// Whether `e` is `f.call` for one of the methods.
+fn of_arrays(e: &ast::Expr) -> bool {
+    let ast::Expr::Member(m) = e else { return false };
+    match &*m.obj {
+        ast::Expr::Ident(i) => EACH.contains(&&*i.sym),
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => {
+            let prototype = matches!(&**obj, ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(a) if &*a.sym == "Array"));
+            EACH.contains(&&*p.sym) && (prototype || matches!(&**obj, ast::Expr::Array(a) if a.elems.is_empty()))
+        }
+        _ => false,
     }
 }
 

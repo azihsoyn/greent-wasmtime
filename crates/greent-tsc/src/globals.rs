@@ -335,6 +335,16 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     Some(out)
 }
 
+/// Whether `s` is one of those that `rewrite` made.
+pub(super) fn made_here(s: &ast::Stmt) -> bool {
+    let own = |e: &ast::Expr| matches!(e, ast::Expr::Ident(i) if *i.sym == *value("globalThis"));
+    match s {
+        ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().all(|d| matches!(&d.name, ast::Pat::Ident(i) if i.id.sym.starts_with("$$"))),
+        ast::Stmt::Expr(e) => matches!(&*e.expr, ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if own(&m.obj)) && own(&a.right)),
+        _ => false,
+    }
+}
+
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
 const STATICS: [(&str, &str, &str, &str); 48] = [

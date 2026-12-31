@@ -19,7 +19,7 @@ const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearI
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
 const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator screen CSS localStorage sessionStorage XMLHttpRequest \
-    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto WebAssembly";
+    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto WebAssembly UIEvent MouseEvent KeyboardEvent";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [
     ("Object", "keys values entries fromEntries freeze isFrozen seal isSealed preventExtensions isExtensible is assign hasOwn create setPrototypeOf defineProperty defineProperties getPrototypeOf \
@@ -188,6 +188,8 @@ impl Known<'_> {
         match strip(e) {
             ast::Expr::Lit(ast::Lit::Bool(b)) => Some(b.value),
             ast::Expr::Ident(i) if self.answers.contains_key(&*i.sym) => self.answers.get(&*i.sym).copied(),
+            // `globalThis.UIEvent ? globalThis.UIEvent : require("./UIEvent")`
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if matches!(&**obj, ast::Expr::Ident(g) if &*g.sym == "globalThis" && !(self.declared)("globalThis")) && p.sym.ends_with("Event") && self.has(ABSENT, &p.sym) => Some(false),
             e @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => self.type_of(e).filter(|t| *t != "undefined" && *t != "number").map(|_| true),
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.truth(&u.arg).map(|t| !t),
             ast::Expr::Bin(b) => match b.op {

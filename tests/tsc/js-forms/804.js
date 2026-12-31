@@ -1,0 +1,1 @@
+const p = { a: 1, get g() { return 2; } }; const o = Object.setPrototypeOf({ b: 2 }, p); const f = Object.setPrototypeOf(() => 1, p); for (const k of ["a", "b", "g", "no", "name"]) console.log(k, k in o, k in f); console.log("a" in o, "a" in f, "g" in f, "zz" in o, Object.keys(o));

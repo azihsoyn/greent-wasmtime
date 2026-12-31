@@ -1,0 +1,1 @@
+const E = globalThis.Event ? globalThis.Event : null; console.log(typeof E); const m = { E: E }; console.log(new m.E("q").type); class K extends E { constructor(t) { super(t); this.z = 1; } } console.log(new K("w").type);

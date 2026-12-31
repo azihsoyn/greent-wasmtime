@@ -1,0 +1,1 @@
+const d = { on: function (x) { return "on" + x; } }; const mix = (o) => { for (const k in d) Object.defineProperty(o, k, { value: d[k], writable: true, configurable: true }); return o; }; function My() { this.a = 1; } My.prototype.z = function () { return 1; }; mix(My.prototype); console.log(new My().on(2), new My().z());

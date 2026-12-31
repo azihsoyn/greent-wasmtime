@@ -502,6 +502,11 @@ struct Lists {
     stored: HashSet<String>,
     /// `Object.assign([], ...)`
     assigned: bool,
+    /// The variables that hold symbols, and the names in indices.
+    symbols: HashSet<String>,
+    /// The variables `x` in `x[k] = []`.
+    sorted: HashSet<String>,
+    indices: HashSet<String>,
     /// The variables that hold what a function gives, and whether some
     /// function gives a new `RegExp` or another of those that are no arrays.
     results: HashSet<String>,
@@ -613,6 +618,11 @@ impl Visit for Lists {
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
+            if let ast::Expr::Call(c) = plain(init) {
+                if matches!(&c.callee, ast::Callee::Expr(f) if matches!(plain(f), ast::Expr::Ident(s) if &*s.sym == "Symbol")) || super::is_member(&c.callee, "Symbol", "for") {
+                    self.symbols.insert(i.id.sym.to_string());
+                }
+            }
             self.given(Some(i.id.sym.to_string()), init);
         }
         if let ast::Pat::Object(o) = &d.name {
@@ -634,6 +644,17 @@ impl Visit for Lists {
                 if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym != "length") {
                     self.stored.extend(last_name(&m.obj));
                 }
+                // `x[symbol] = v`
+                self.assigned |= matches!((&m.prop, plain(&m.obj)), (ast::MemberProp::Ident(p), ast::Expr::Ident(_)) if p.sym.starts_with("@@:"));
+                if let (ast::MemberProp::Computed(k), ast::Expr::Ident(of)) = (&m.prop, plain(&m.obj)) {
+                    // `lists[k] || (lists[k] = [])`, where `k` can be `NaN`.
+                    if plain(&k.expr).is_ident() && plain(&a.right).is_array() {
+                        self.sorted.insert(of.sym.to_string());
+                    }
+                    if &*of.sym != "exports" {
+                        self.indices.extend(plain(&k.expr).as_ident().map(|i| i.sym.to_string()));
+                    }
+                }
             }
             _ => {}
         }
@@ -643,11 +664,14 @@ impl Visit for Lists {
 
 /// Whether arrays may have properties with names: the library keeps them in
 /// the lines that start with `//%r `.
-pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
+/// Second, whether an index may be `NaN`.
+pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> (bool, bool) {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
     let holds = |n: &String| found.arrays.contains(n) || found.gives && found.results.contains(n);
-    found.assigned || found.changing.iter().any(|f| found.called.contains(f)) || found.stored.iter().any(holds) || found.passed.iter().any(|(f, n)| found.changing.contains(f) && holds(n))
+    let odd = found.sorted.iter().any(|x| found.arrays.contains(x));
+    let any = odd || found.assigned || found.symbols.iter().any(|s| found.indices.contains(s)) || found.changing.iter().any(|f| found.called.contains(f)) || found.stored.iter().any(holds) || found.passed.iter().any(|(f, n)| found.changing.contains(f) && holds(n));
+    (any, odd)
 }
 
 /// Variables that start below 0, and the names in the indices that something

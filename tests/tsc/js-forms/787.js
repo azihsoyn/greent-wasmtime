@@ -1,0 +1,1 @@
+const F = Symbol.for("obj-stream.fin"); class Y { get [F]() { return 2; } } console.log(new Y()[F]); const o = { [F]: 1, get [Symbol.for("x-y")]() { return 7; } }; console.log(o[Symbol.for("x-y")], F in o, o);

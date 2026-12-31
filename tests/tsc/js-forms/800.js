@@ -1,0 +1,1 @@
+const make = (n) => { const c = (...s) => s.join(n); Object.setPrototypeOf(c, create.prototype); return c; }; function create(n) { return make(n); } Object.setPrototypeOf(create.prototype, Function.prototype); const m = create("-"); console.log(m("a", "b"));

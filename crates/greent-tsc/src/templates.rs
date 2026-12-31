@@ -34,6 +34,10 @@ impl Visit for Reads {
         self.raw |= is_raw(&m.prop);
         m.visit_children_with(self);
     }
+    fn visit_str(&mut self, s: &ast::Str) {
+        // `hasOwnProperty.call(strings, "raw")`
+        self.raw |= s.value.as_str() == Some("raw");
+    }
     fn visit_object_pat_prop(&mut self, p: &ast::ObjectPatProp) {
         self.raw |= match p {
             ast::ObjectPatProp::KeyValue(p) => super::objects::prop_name(&p.key).as_deref() == Some("raw"),

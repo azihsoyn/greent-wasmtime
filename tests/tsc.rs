@@ -1880,6 +1880,19 @@ fn js_forms_18_match_node() {
     run_file("js-forms-18", "js");
 }
 
+/// Prototypes made from descriptors, variables that hold classes of the
+/// language, proxies of instances, and named properties of arrays.
+#[test]
+fn js_forms_19_match_node() {
+    run_file("js-forms-19", "js");
+}
+
+/// Files of CommonJS that require each other, also from functions.
+#[test]
+fn cycles_of_files_match_node() {
+    run_file("js-cycles", "js");
+}
+
 /// Classes that functions of other files make, and classes of TypeScript that
 /// JavaScript takes from static fields.
 #[test]
@@ -1905,6 +1918,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-7", "mjs");
     run_file("js-modules-8", "mjs");
     run_file("js-modules-9", "mjs");
+    run_file("js-modules-10", "mjs");
     run_file("js-generator-jobs", "mjs");
 }
 

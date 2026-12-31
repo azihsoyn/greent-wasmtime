@@ -465,6 +465,10 @@ pub(super) fn of_node(spec: &str) -> bool {
     node_module(spec).is_some()
 }
 
+pub(super) fn is_node_module(spec: &str) -> bool {
+    node_module(spec).is_some()
+}
+
 fn node_module(spec: &str) -> Option<&'static str> {
     Some(match spec.strip_prefix("node:").unwrap_or(spec) {
         "fs" => include_str!("node/fs.ts"),
@@ -737,8 +741,11 @@ impl Joiner<'_> {
             // First, as it goes by the places of the names.
             super::early::rewrite(&mut module);
             super::own_statics::rewrite(&mut module);
+            super::global_classes::rewrite(&mut module);
             super::own_names::rewrite(&mut module);
             super::tdz::rewrite(&mut module, false);
+            super::one_name::rewrite(&mut module);
+            super::this_args::borrowed(&mut module);
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
         }
@@ -1176,7 +1183,7 @@ impl Joiner<'_> {
         }
         if (commonjs || late) && self.lazy.contains(path) {
             file.lazy = true;
-            file.stmts = super::lazy::wrap(std::mem::take(&mut file.stmts), |s| run(s).is_some(), !file.javascript);
+            file.stmts = super::lazy::wrap(std::mem::take(&mut file.stmts), |s| run(s).is_some() || file.javascript && super::prototypes::of_class(s), !file.javascript);
             self.export(&mut file, Span::default(), super::lazy::LOAD.into(), From::Local(super::lazy::LOAD.into()))?;
         }
         for s in &file.stmts {
@@ -1378,6 +1385,18 @@ impl Joiner<'_> {
     /// The paths that a package's name, such as `ms` or `@a/b/lib/c.js`, can
     /// stand for: in `node_modules` of the folders around the file.
     fn packages(&self, path: &Path, spec: &str, commonjs: bool) -> Vec<PathBuf> {
+        if spec.starts_with('#') {
+            let whole = std::path::absolute(path).unwrap_or(path.to_path_buf());
+            let own = path.ancestors().skip(1);
+            let above = whole.ancestors().skip(path.components().count()).skip(1);
+            let about = own.chain(above).find_map(|f| Some((f, (self.load)(&f.join("package.json"))?)));
+            let Some((folder, json)) = about else { return Vec::new() };
+            return match super::packages::Package::read(&json).and_then(|p| p.inside(spec, commonjs)) {
+                Some(to) if to.starts_with("./") => vec![normal(&folder.join(to))],
+                Some(to) if !to.starts_with('#') => self.packages(path, &to, commonjs),
+                _ => Vec::new(),
+            };
+        }
         let parts = if spec.starts_with('@') { 2 } else { 1 };
         let at = spec.match_indices('/').nth(parts - 1).map_or(spec.len(), |(i, _)| i);
         let (name, rest) = (&spec[..at], spec[at..].trim_start_matches('/'));
@@ -1407,7 +1426,7 @@ impl Joiner<'_> {
             }
             let paths = match (rest, about.and_then(|a| a.main)) {
                 ("", Some(main)) => [self.paths(normal(&base.join(main)), true), vec![base.join("index.js")]].concat(),
-                ("", None) => vec![base.join("index.js"), base.join("index.ts")],
+                ("", None) => vec![base.join("index.js"), base.join("index.ts"), base.join("index.json")],
                 (rest, _) => self.paths(normal(&base.join(rest)), true),
             };
             if paths.iter().any(|p| (self.load)(p).is_some()) {
@@ -2016,6 +2035,7 @@ impl Joiner<'_> {
         if scripts.is_empty() && super::by_name::finds_methods(&body) {
             let mut names = MethodNames::default();
             body.iter().for_each(|i| i.visit_with(&mut names));
+            names.of_proxies();
             names.choose();
             methods = names.find_in(&mut library_text);
         }
@@ -2044,6 +2064,7 @@ impl Joiner<'_> {
             }
             let mut names = MethodNames::default();
             scripts.iter().for_each(|s| s.visit_with(&mut names));
+            names.of_proxies();
             if !names.read.is_empty() {
                 let cases: String = names.read.iter().map(|n| (n, names.of_value(n))).filter(|n| !n.1.is_empty()).map(|(n, is)| format!(" case \"{n}\": return {is};")).collect();
                 let none = "function __hasMethod(x: any, key: string): boolean {";
@@ -2082,11 +2103,12 @@ impl Joiner<'_> {
                     library_text = library_text.replace("//%w ", "");
                 }
             }
-            let below = super::grown::below_lists(&scripts);
+            let (on_lists, odd) = super::grown::on_lists(&scripts);
+            let below = odd || super::grown::below_lists(&scripts);
             if below {
                 library_text = library_text.replace("//%d ", "");
             }
-            if below || super::grown::on_lists(&scripts) {
+            if below || on_lists {
                 library_text = library_text.replace("//%r ", "");
             }
             if reflects {
@@ -2132,8 +2154,12 @@ impl Joiner<'_> {
             wanted = names.0;
             own_locale = super::primitives::has_key(&scripts, "toLocaleString");
             // A file runs where the first statement that runs it is.
+            // The first file has what stands for `globalThis` and the like, and
+            // another one can run before it.
+            let (first, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut scripts[0]).into_iter().partition(super::globals::made_here);
+            scripts[0] = rest;
             let mut runs = Runs { files: places.iter().map(|p| p.1).zip(scripts).collect() };
-            let mut ready = Vec::new();
+            let mut ready = vec![(places.iter().map(|p| p.0).min().unwrap_or(0), first.into_iter().map(ast::ModuleItem::Stmt).collect())];
             for &(at, id) in places.iter().filter(|(_, id)| !required.contains(id)) {
                 let mut stmts = Vec::new();
                 runs.add(id, &mut stmts);
@@ -2250,6 +2276,9 @@ impl Joiner<'_> {
                 on_errors.push(x);
             }
         }
+        // Symbols are no names of fields.
+        let loose_errors = loose_errors || on_errors.iter().any(|x| x.starts_with('@'));
+        on_errors.retain(|x| !x.starts_with('@'));
         if loose_errors {
             // The same for names that are only known at run time.
             library_text = library_text.replace("//%g ", "").replacen("  cause?: unknown;\n", "  cause?: unknown; declare __more?: Record<string, unknown>;\n", 1);
@@ -2292,6 +2321,9 @@ impl Joiner<'_> {
         }
         if wanted.contains("__genSet") {
             library_text = library_text.replace("//%H ", "");
+        }
+        if wanted.contains("__template") {
+            library_text = library_text.replace("//%J ", "");
         }
         if wanted.contains("__symbolsOf") {
             library_text = library_text.replace("//%e ", "");
@@ -2549,6 +2581,8 @@ pub(super) struct MethodNames {
     read: BTreeSet<String>,
     /// Whether there is an `x[k]` or a `k in x` with a `k` that is computed.
     computed: bool,
+    /// The names of all properties that are read by name.
+    members: BTreeSet<String>,
 }
 
 /// Before the name of the function that stands for a method of the language.
@@ -2583,7 +2617,18 @@ impl MethodNames {
         }
     }
 
+    /// A proxy looks for `x` in `p.x` by its name.
+    fn of_proxies(&mut self) {
+        if self.used.contains("Proxy") {
+            self.all.append(&mut self.members);
+            self.computed = true;
+        }
+    }
+
     fn member(&mut self, m: &ast::MemberExpr) {
+        if let ast::MemberProp::Ident(p) = &m.prop {
+            self.members.insert(p.sym.to_string());
+        }
         self.computed |= matches!(&m.prop, ast::MemberProp::Computed(k) if !matches!(super::strip(&k.expr), ast::Expr::Lit(_) | ast::Expr::Update(_)));
         m.visit_children_with(self);
     }

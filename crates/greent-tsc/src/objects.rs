@@ -2885,6 +2885,12 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         func.scopes.push(HashMap::new());
         self.bind_local(func, &from, got);
+        Ok(Some(self.read_fields(fields, &from, span)))
+    }
+
+    /// `{ a: from["a"] as A, b: "b" in from ? from["b"] as B : undefined }`.
+    /// The caller ends the types.
+    fn read_fields(&mut self, fields: Vec<(String, Ty)>, from: &str, span: Span) -> ast::Expr {
         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
         let mut props = Vec::new();
         for (i, (name, ty)) in fields.into_iter().enumerate() {
@@ -2892,22 +2898,40 @@ impl<'a> Compiler<'a> {
             let ty = if ty == Ty::Int { Ty::Num } else { ty };
             env.insert(as_name.clone(), ty);
             let prop = ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::records::text(&name, span)) });
-            let read = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(&from, span)), prop });
+            let read = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(from, span)), prop });
             let mut value = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(read), type_ann: Box::new(super::library::type_named(&as_name, span)) });
             if self.takes_undefined(ty) {
-                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(super::records::text(&name, span)), right: Box::new(ident(&from, span)) });
+                let test = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(super::records::text(&name, span)), right: Box::new(ident(from, span)) });
                 value = ast::Expr::Cond(ast::CondExpr { span, test: Box::new(test), cons: Box::new(value), alt: Box::new(ident("undefined", span)) });
             }
             let key = ast::PropName::Str(ast::Str { span, value: name.as_str().into(), raw: None });
             props.push(ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key, value: Box::new(value) }))));
         }
         self.type_env.borrow_mut().push(env);
-        Ok(Some(ast::Expr::Object(ast::ObjectLit { span, props })))
+        ast::Expr::Object(ast::ObjectLit { span, props })
     }
 
     /// `...e` in a literal of type `id`: the fields that both have.
     fn spread_fields(&mut self, func: &mut Func, id: usize, e: &ast::Expr, values: &mut [Option<String>], over: &HashSet<String>, names: &mut Vec<String>, from: &mut Copied, methods: &mut Vec<(usize, ast::Expr)>) -> R<()> {
-        let got = self.expr(func, e)?;
+        let mut got = self.expr(func, e)?;
+        let fits = matches!(got, Ty::Obj(_)) && self.record_value(got).is_none();
+        if self.in_javascript && !fits && self.classes[id].object.is_some() && methods.is_empty() {
+            // Any value: what it has is found out as the program runs.
+            let unknown = self.unknown();
+            self.coerce(func, e.span(), unknown, got)?;
+            let span = e.span();
+            self.library_call(func, span, "__spreadable", unknown, Vec::new(), None)?;
+            let from = format!("%from{}", func.label_ids);
+            func.label_ids += 1;
+            func.scopes.push(HashMap::new());
+            self.bind_local(func, &from, unknown);
+            let fields = self.classes[id].fields.iter().filter(|(n, _)| accessor_of(n).is_none() && !n.starts_with("__") && n != CALL && !over.contains(n)).cloned().collect();
+            let literal = self.read_fields(fields, &from, span);
+            let r = self.expr_hint(func, &literal, Some(Ty::Obj(id)));
+            self.type_env.borrow_mut().pop();
+            func.scopes.pop();
+            got = r?;
+        }
         let Ty::Obj(c) = got else {
             return self.err(e.span(), format!("{} cannot be spread into an object yet", self.tn(got)));
         };

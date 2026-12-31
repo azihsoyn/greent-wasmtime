@@ -211,7 +211,11 @@ impl Compiler<'_> {
             let r = func.temp(ty);
             func.emit(&format!("local.set {r}"));
             func.code.push_str(&key);
-            func.emit(&format!("f64.const 0\nf64.lt\nif (result {})", self.wt(ty)));
+            func.emit("f64.const 0\nf64.ge");
+            func.code.push_str(&key);
+            func.emit("f64.trunc");
+            func.code.push_str(&key);
+            func.emit(&format!("f64.eq\ni32.and\ni32.eqz\nif (result {})", self.wt(ty)));
             func.scopes.push(Default::default());
             func.code.push_str(&key);
             let at = format!("%below{}", func.label_ids);
