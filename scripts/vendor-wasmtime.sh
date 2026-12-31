@@ -407,4 +407,10 @@ apply . cranelift-aarch64-add-loaded.patch
 # aarch64: the same for the results of 32-bit arithmetic
 # (GREENT_CRANELIFT_ADD_COMPUTED=0 turns it off).
 apply . cranelift-aarch64-add-computed.patch
+# A variable of a short loop without calls keeps its register through the whole
+# loop when its live range is split (GREENT_CRANELIFT_LOOP_VARS=0 turns it off).
+apply . cranelift-regalloc-loop-vars.patch
+# Only in loops of up to 80 instructions, and not for a value that a longer
+# loop around it carries too.
+apply . cranelift-regalloc-loop-vars-short.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
