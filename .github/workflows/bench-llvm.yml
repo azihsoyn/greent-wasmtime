@@ -149,10 +149,6 @@ jobs:
           - { os: ubuntu-24.04-arm, shard: 11 }
           - { os: ubuntu-24.04-arm, shard: 12 }
           - { os: ubuntu-24.04-arm, shard: 13 }
-          - { os: ubuntu-24.04-arm, shard: 14 }
-          - { os: ubuntu-24.04-arm, shard: 15 }
-          - { os: ubuntu-24.04-arm, shard: 16 }
-          - { os: ubuntu-24.04-arm, shard: 17 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     env:
@@ -212,10 +208,14 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          ROUNDS=10 COPIES=4 taskset -c 1 python3 exp/wasmer/switches.py off= again= llvm=SG_LLVM=1 | tee "$RUNNER_TEMP/prof/suite.log"
-          p=starlingmonkey/starlingmonkey-markdown.wasm
-          taskset -c 1 python3 exp/wasmer/count.py $p | tee "$RUNNER_TEMP/prof/count.log"
-          PROGRAM=$p RUNS=600 taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
+          if [ "$(uname -m)" = x86_64 ]; then P="libsodium/libsodium-hash3 hashset/benchmark tinygo/tinygo-regex"; else P="shootout/shootout-keccak hashset/benchmark"; fi
+          for p in $P; do
+            mkdir -p "$RUNNER_TEMP/prof"
+            taskset -c 1 python3 exp/wasmer/count.py $p.wasm | tee "$RUNNER_TEMP/prof/count.log"
+            PROGRAM=$p.wasm RUNS=200 taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
+            mv "$RUNNER_TEMP/prof" "$RUNNER_TEMP/prof-$(dirname $p)"
+          done
+          mkdir "$RUNNER_TEMP/prof"; mv "$RUNNER_TEMP"/prof-* "$RUNNER_TEMP/prof/"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
