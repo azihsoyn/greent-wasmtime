@@ -7,7 +7,7 @@ for w in sys.argv[1:]:
     run = {}
     for v, on in {"greent": {}, "llvm": {"SG_LLVM": "1"}}.items():
         subprocess.run([G, SG + w], env={**E, **on, "SG_DENSE": "1", "COMPILE_TO": f"{T}/{v}"}, check=True, capture_output=True)
-        run[v] = [G, SG + w], {**E, "SG_DENSE": "1", "CWASM": f"{T}/{v}"}, 1
+        run[v] = [G, SG + w], {**E, **on, "SG_DENSE": "1", "CWASM": f"{T}/{v}"}, 1
     for v, f in {"wasmer": ["--disable-non-volatile-memops"], "default": []}.items():
         subprocess.run([W + "/bin/wasmer", "compile", "--llvm", *f, SG + w, "-o", f"{T}/{v}.wasmu"], check=True, capture_output=True)
         run[v] = [W + "/run", SG + w, f"{T}/{v}.wasmu"], dict(E), 0
