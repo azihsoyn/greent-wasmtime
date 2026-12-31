@@ -752,6 +752,25 @@ fn node_modules_match_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Collections of only the young objects keep what old objects refer to:
+/// six threads change old trees, maps and arrays, and fill the old part. With
+/// a young part of 1 MiB, of the usual size, and without one.
+#[test]
+fn generations_keep_live_objects() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
+    for name in ["gc-old-to-young", "gc-generations"] {
+        let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+        let settings =
+            [("GREENT_GC_YOUNG", "1048576"), ("GREENT_GENERATIONAL_GC", "true"), ("GREENT_GENERATIONAL_GC", "false")];
+        for (key, value) in settings {
+            let mut greent = Command::new(env!("CARGO_BIN_EXE_greent"));
+            let out = greent.env(key, value).arg(dir.join(format!("{name}.ts"))).output().unwrap();
+            assert!(out.status.success(), "{key}={value}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name} {key}={value}");
+        }
+    }
+}
+
 /// `node:timers/promises`, `node:querystring` and `parseArgs` of `node:util`.
 #[test]
 fn more_node_modules_match_node() {

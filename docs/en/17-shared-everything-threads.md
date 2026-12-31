@@ -388,6 +388,19 @@ Measured on a guest shaped like `guests/wat/component-spawn-gc-live.wat` with 8 
 
 One thread is faster too: headers and sizes are read through raw pointers, with fewer `Result`s and bounds checks per object. gc-many, with few live objects, still takes 0.1–1 ms per collection.
 
+## Collecting the young objects alone (2027-01-01, `wasmtime-generational-gc.patch`)
+
+Every collection copied all live objects, so with a large live set a program that makes garbage spent half its time copying. Most objects die young, so a shared heap now has a young part, and most collections copy only what lives in it.
+
+- The young part is 128 MiB (`copying::YOUNG_MAX`) in front of the two semi-spaces, which are now the old part. Stores take their 64 KiB chunks from it. An object larger than 32 KiB goes to the old part directly.
+- When the young part is full, the threads stop as before. The roots and what old objects refer to are copied to the end of the active semi-space, and the young part is empty again. The whole heap is copied to the other semi-space only when the old part has little room left, or none for a large object.
+- **References from old objects to young ones** are found through a card table, one byte per 512 bytes of heap, mapped in front of the heap with a table of where the object covering each card starts. After storing a reference in an object that exists already, compiled code compares the field's and the value's address with the young part's end, and marks the card if the field is old and the value young. Initializing a new object needs no mark. The host marks the cards of every object it gets to write.
+- Copying threads leave gaps in the old part, which are filled with an object without references, so that a card's objects can be walked.
+- How much of the young part is used follows how much survives: a quarter of it when less than 1/32 survived (at least 8 MiB per thread, for 2 to 8 threads), which keeps it in the caches, and twice as much when more than 1/8 did. In a nearly full heap it is a third of the free room.
+- **Stopping the threads** patched every safepoint site in and out, about 0.6 ms per collection. Threads that allocate stop by themselves when they need a chunk, so the collecting thread now waits up to 50 us for that, and patches only if one has not stopped.
+- `GREENT_GENERATIONAL_GC=false` turns it off. `GREENT_GC_YOUNG=<bytes>` fixes how much of the young part is used, for tests.
+- Only shared heaps have a young part. A module without threads keeps a heap of its own with Wasmtime's collector.
+
 ## Modules that write shared tables (2026-12-13, `wasmtime-shared-table-writes.patch`)
 
 A C program (QuickJS) cannot keep a GC reference in linear memory, so it holds a shared struct by the index of a shared table's element (a handle). Making a handle writes the table with `table.grow` or `table.set`.
