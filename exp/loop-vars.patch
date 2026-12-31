@@ -1,5 +1,5 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..98c087c5 100644
+index bc583aa5..d23d14bd 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -683,11 +683,16 @@ impl<'a, F: Function> Env<'a, F> {
@@ -84,7 +84,7 @@ index bc583aa5..98c087c5 100644
                  );
                  trace!(
                      " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
-@@ -859,6 +877,64 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -859,6 +877,73 @@ impl<'a, F: Function> Env<'a, F> {
          covered
      }
  
@@ -132,7 +132,16 @@ index bc583aa5..98c087c5 100644
 +            }
 +            carried = Some((cfg.block_entry[first], cfg.block_entry[last + 1]));
 +        }
++        if loop_vars_mode() == 3 {
++            carried = carried.filter(|&c| !self.calls_between(c));
++        }
 +        carried
++    }
++
++    /// Whether an instruction between two points clobbers registers.
++    fn calls_between(&self, (from, to): (ProgPoint, ProgPoint)) -> bool {
++        (from.inst().index()..to.inst().index())
++            .any(|i| self.func.inst_clobbers(Inst::new(i)) != crate::PRegSet::empty())
 +    }
 +
 +    /// greent patch: whether all uses of `bundle` that need one register come
@@ -149,16 +158,19 @@ index bc583aa5..98c087c5 100644
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1593,6 +1669,18 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -1593,6 +1678,21 @@ impl<'a, F: Function> Env<'a, F> {
                      }
                  }
  
 +                // greent patch: a loop variable that has to be in one register
 +                // only after the loop, such as for a call or return there, can
 +                // stay in another one in the loop: split after the loop.
-+                if matches!(req, Requirement::FixedReg(_)) {
++                if loop_vars_mode() != 0 && matches!(req, Requirement::FixedReg(_)) {
 +                    match self.carried_through_loop(bundle, split_at_point) {
-+                        Some((_, exit)) if self.fixed_uses_after(bundle, exit) => {
++                        Some((head, exit))
++                            if self.fixed_uses_after(bundle, exit)
++                                && (loop_vars_mode() != 2 || !self.calls_between((head, exit))) =>
++                        {
 +                            split_at_point = exit;
 +                        }
 +                        _ => {}
@@ -168,7 +180,7 @@ index bc583aa5..98c087c5 100644
                  self.split_and_requeue_bundle(
                      bundle,
                      split_at_point,
-@@ -1701,3 +1789,19 @@ fn trim_outside_loops_enabled() -> bool {
+@@ -1701,3 +1801,30 @@ fn trim_outside_loops_enabled() -> bool {
  fn trim_outside_loops_enabled() -> bool {
      true
  }
@@ -187,4 +199,15 @@ index bc583aa5..98c087c5 100644
 +#[cfg(not(feature = "std"))]
 +fn loop_variables_max_insts() -> usize {
 +    128
++}
++
++#[cfg(feature = "std")]
++fn loop_vars_mode() -> usize {
++    extern crate std;
++    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *M.get_or_init(|| std::env::var("GREENT_CRANELIFT_LOOP_VARS_MODE").map_or(2, |v| v.parse().unwrap_or(2)))
++}
++#[cfg(not(feature = "std"))]
++fn loop_vars_mode() -> usize {
++    2
 +}
