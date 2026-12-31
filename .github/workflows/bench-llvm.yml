@@ -143,5 +143,5 @@ jobs:
       - run: |
           lscpu | grep 'Model name'
           cd exp/keccak-alloc
-          gcc -O2 -o "$RUNNER_TEMP/k" main.c orig.s re26.s re28.s llvm.s
+          gcc -O2 -o "$RUNNER_TEMP/k" main.c *.s
           for i in $(seq 12); do taskset -c 1 "$RUNNER_TEMP/k"; done

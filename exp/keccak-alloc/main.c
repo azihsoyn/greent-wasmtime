@@ -3,38 +3,41 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-extern void orig(void*, void*, void*, void*, uint64_t) __asm__("_orig");
-extern void re26(void*, void*, void*, void*, uint64_t) __asm__("_re26");
-extern void re28(void*, void*, void*, void*, uint64_t) __asm__("_re28");
-extern void llvm(void*, void*, uint64_t) __asm__("_llvm");
-static uint64_t ctx[64], store[8], m1[64];
+#define FORMS(X) X(orig) X(llvm) X(re26) X(h12) X(h40) X(h200) X(re28) X(l26) X(l26h40) X(l28)
+typedef void F(void *, void *, uint64_t, void *, uint64_t);
+#define DECL(n) extern F n __asm__("_" #n);
+FORMS(DECL)
+#define PTR(n) n,
+#define STR(n) #n,
+static F *const fn[] = {FORMS(PTR)};
+static const char *const name[] = {FORMS(STR)};
+enum { N = sizeof fn / sizeof *fn, R = 300 };
+static uint64_t ctx[64], store[8], a[N][8192];
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
+/* LLVM's form takes (vmctx, caller, address), Cranelift's vmctx in x2 and the address in x4. */
 static void call(int k, void *mem) {
     ctx[7] = (uint64_t)mem;
-    if (k == 0) orig(0, 0, ctx, 0, 0);
-    if (k == 1) re26(0, 0, ctx, 0, 0);
-    if (k == 2) re28(0, 0, ctx, 0, 0);
-    if (k == 3) llvm(ctx, ctx, 0);
+    if (name[k][0] == 'l') fn[k](ctx, ctx, 0, 0, 0);
+    else fn[k](0, 0, (uint64_t)ctx, 0, 0);
 }
 static int cmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
 int main(void) {
-    static uint64_t a[4][8192];
     ctx[1] = (uint64_t)store;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < N; k++) {
         for (int i = 0; i < 25; i++) a[k][i] = 0x9e3779b97f4a7c15ull * (i + 1);
         for (int i = 0; i < 100; i++) call(k, a[k]);
-        if (memcmp(a[0], a[k], sizeof a[0])) { printf("form %d differs\n", k); return 1; }
+        if (memcmp(a[0], a[k], sizeof a[0])) { printf("%s differs\n", name[k]); return 1; }
     }
-    static double t[4][400];
-    for (int r = 0; r < 400; r++)
-        for (int j = 0; j < 4; j++) {
-            int k = (j + r) % 4;
+    static double t[N][R];
+    for (int r = 0; r < R; r++)
+        for (int j = 0; j < N; j++) {
+            int k = (j + r) % N;
             double s = now();
-            for (int i = 0; i < 2000; i++) call(k, a[k]);
-            t[k][r] = (now() - s) / 2000;
+            for (int i = 0; i < 1000; i++) call(k, a[k]);
+            t[k][r] = (now() - s) / 1000;
         }
-    const char *n[] = {"orig", "re26", "re28", "llvm"};
-    for (int k = 0; k < 4; k++) qsort(t[k], 400, sizeof(double), cmp);
-    for (int k = 0; k < 4; k++) printf("%s %.1f ns %+.2f%%  ", n[k], t[k][40], (t[k][40] / t[0][40] - 1) * 100);
+    for (int k = 0; k < N; k++) qsort(t[k], R, sizeof(double), cmp);
+    printf("ROW");
+    for (int k = 0; k < N; k++) printf(" %s=%.2f", name[k], t[k][R / 10]);
     puts("");
 }

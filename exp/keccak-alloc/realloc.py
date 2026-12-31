@@ -1,11 +1,16 @@
 """Rewrites a straight arm64 function (Cranelift's disassembly) with furthest-next-use register allocation: realloc.py IN OUT.s NAME REGS."""
 import re, sys
 f, out, name, regs_arg = sys.argv[1:5]
+HOIST = int(sys.argv[5]) if len(sys.argv) > 5 else 0  # how far spills and reloads move up
 L = [l.split("//")[0].split("<")[0].strip() for l in open(f)]
 L = [l for l in L if l]
 subs = [i for i, l in enumerate(L) if re.match(r"sub\s+sp, sp", l)]
 adds = [i for i, l in enumerate(L) if re.match(r"add\s+sp, sp", l)]
-body = L[subs[1] + 1:adds[0]]
+if len(subs) > 1: body, FP = L[subs[1] + 1:adds[0]], None
+else:  # LLVM: x29 points into the frame
+    lo = next(i for i, l in enumerate(L) if l.startswith("b.lo"))
+    hi = next(i for i, l in enumerate(L) if i > lo and re.match(r"ldp\s+x20, x19, \[sp", l))
+    body, FP = L[lo + 1:hi], 0xc0
 cur, slots, ins, n = {}, {}, [], 0
 livein = {}
 def val(x):
@@ -14,10 +19,11 @@ def val(x):
     return cur[x]
 for l in body:
     op, a = l.split(None, 1)
-    m = re.search(r"\[sp(?:, #(0x[0-9a-f]+|\d+))?\]", a)
+    m = re.search(r"\[(sp|x29)(?:, #(-?0x[0-9a-f]+|\d+))?\]", a)
+    if m and m[1] == "x29" and FP is None: m = None
     if m:
         for i, x in enumerate(re.findall(r"\b[xqd](\d+)\b", a[:m.start()])):
-            x, s = int(x), int(m[1] or "0", 0) + 8 * i
+            x, s = int(x), int(m[2] or "0", 0) + (FP if m[1] == "x29" else 0) + 8 * i
             if op.startswith("st"): slots[s] = val(x)
             else: cur[x] = slots[s]
         continue
@@ -75,6 +81,24 @@ for i, (op, toks, u, d, t) in enumerate(ins):
         for p, v in d.items(): r = take(set(d.values()), i); reg[v] = r; toks[p] = toks[p][0] + str(r)
     res.append(op + " " + "".join(toks))
     dead(i, d.values())
+def hoist(code):
+    done = []
+    rs = lambda l: set(re.findall(r"\b[xw](\d+)\b", l))
+    for l in code:
+        m = re.fullmatch(r"(ldr|str) x(\d+), \[sp, #(\d+)\]", l)
+        k = len(done)
+        if m:
+            while k > 0 and len(done) - k < HOIST:
+                p = done[k - 1]
+                q = re.fullmatch(r"(ldr|str) x(\d+), \[sp, #(\d+)\]", p)
+                if q and (q[3] == m[3] and "str" in (q[1], m[1]) or q[1] == m[1]): break
+                if m[1] == "ldr" and m[2] in rs(p): break
+                # A store moves up to where its value is made.
+                if m[1] == "str" and (q and q[2] == m[2] or not q and not p.startswith("st") and p.split(None, 1)[1].replace("w", "x").startswith(f"x{m[2]},") or p.startswith("ldp") and m[2] in rs(p)): break
+                k -= 1
+        done.insert(k, l)
+    return done
+if HOIST: res = hoist(res)
 fr = (8 * hn + 15) // 16 * 16
 sv = [("x29", "x30"), ("x27", "x28"), ("x25", "x26"), ("x23", "x24"), ("x21", "x22"), ("x19", "x20")]
 P = ["sub sp, sp, #96"] + [f"stp {a}, {b}, [sp, #{16 * i}]" for i, (a, b) in enumerate(sv)] + [f"sub sp, sp, #{fr}"]
