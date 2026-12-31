@@ -1,5 +1,5 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..63c5ca47 100644
+index bc583aa5..d64eb2e4 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -683,11 +683,16 @@ impl<'a, F: Function> Env<'a, F> {
@@ -84,7 +84,7 @@ index bc583aa5..63c5ca47 100644
                  );
                  trace!(
                      " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
-@@ -859,6 +877,74 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -859,6 +877,76 @@ impl<'a, F: Function> Env<'a, F> {
          covered
      }
  
@@ -125,14 +125,16 @@ index bc583aa5..63c5ca47 100644
 +                last += 1;
 +            }
 +            if last + 1 == depth.len()
-+                || cfg.block_entry[last + 1].inst().index() - cfg.block_entry[first].inst().index()
-+                    > MAX_INSTS
 +                || !live(cfg.block_entry[first])
 +                || !live(cfg.block_entry[last + 1].prev())
 +            {
 +                break;
 +            }
-+            carried = Some((cfg.block_entry[first], cfg.block_entry[last + 1]));
++            let (from, to) = (cfg.block_entry[first], cfg.block_entry[last + 1]);
++            if to.inst().index() - from.inst().index() > MAX_INSTS {
++                return None;
++            }
++            carried = Some((from, to));
 +        }
 +        // A call takes most registers from the variable anyway.
 +        carried.filter(|&(from, to)| !self.clobbers_between(from, to))
@@ -159,7 +161,7 @@ index bc583aa5..63c5ca47 100644
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1593,6 +1679,18 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -1593,6 +1681,18 @@ impl<'a, F: Function> Env<'a, F> {
                      }
                  }
  
@@ -178,7 +180,7 @@ index bc583aa5..63c5ca47 100644
                  self.split_and_requeue_bundle(
                      bundle,
                      split_at_point,
-@@ -1701,3 +1799,19 @@ fn trim_outside_loops_enabled() -> bool {
+@@ -1701,3 +1801,19 @@ fn trim_outside_loops_enabled() -> bool {
  fn trim_outside_loops_enabled() -> bool {
      true
  }
