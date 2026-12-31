@@ -1,0 +1,167 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/inst.isle b/cranelift/codegen/src/isa/aarch64/inst.isle
+index 6bc8bdb1..f96bce4e 100644
+--- a/cranelift/codegen/src/isa/aarch64/inst.isle
++++ b/cranelift/codegen/src/isa/aarch64/inst.isle
+@@ -3328,6 +3328,14 @@
+ (attr add_extend (veri chain))
+ (decl add_extend (Type Reg ExtendedValue) Reg)
+ (rule (add_extend ty x y) (alu_rr_extend_reg (ALUOp.Add) ty x y))
++;; greent patch (on unless `GREENT_CRANELIFT_ADD_LOADED=0`): a 32-bit value that
++;; was just loaded is already zero-extended, and an `add` that doesn't extend
++;; takes one cycle instead of two on Neoverse.
++(rule 1 (add_extend $I64 x y)
++      (if-let r (loaded_u32 y))
++      (add $I64 x r))
++(decl pure partial loaded_u32 (ExtendedValue) Value)
++(extern constructor loaded_u32 loaded_u32)
+ 
+ (attr add_shift (veri chain))
+ (decl add_shift (Type Reg Reg ShiftOpAndAmt) Reg)
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index a562d5a9..0d3b70c8 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -685,6 +685,19 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         Some(ExtendedValue { val, extend })
+     }
+ 
++    /// greent patch: the value, if it is a zero-extended `i32` that a load gave.
++    /// Such a load clears the upper half of its register, and moves, spills and
++    /// reloads keep all 64 bits.
++    fn loaded_u32(&mut self, v: &ExtendedValue) -> Option<Value> {
++        if !matches!(v.extend, ExtendOp::UXTW) || !add_loaded_enabled() {
++            return None;
++        }
++        let dfg = self.lower_ctx.dfg();
++        let inst = dfg.value_def(v.val).inst()?;
++        let op = dfg.insts[inst].opcode();
++        matches!(op, Opcode::Load | Opcode::Uload8 | Opcode::Uload16).then_some(v.val)
++    }
++
+     fn put_extended_in_reg(&mut self, reg: &ExtendedValue) -> Reg {
+         self.put_in_reg(reg.val)
+     }
+@@ -1306,6 +1319,17 @@ fn mul_add_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn add_loaded_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ADD_LOADED").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn add_loaded_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn cssc_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/add-loaded.clif b/cranelift/filetests/filetests/isa/aarch64/add-loaded.clif
+new file mode 100644
+index 00000000..9346d55a
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/add-loaded.clif
+@@ -0,0 +1,68 @@
++test compile precise-output
++target aarch64
++
++;; greent patch: a 32-bit value that was loaded is added without extending it.
++function %chain(i64, i32) -> i32 {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  v4 = load.i32 v3+8
++  v5 = uextend.i64 v4
++  v6 = iadd v0, v5
++  v7 = uload16.i32 v6+4
++  v8 = uextend.i64 v7
++  v9 = iadd v8, v0
++  v10 = load.i32 v9+12
++  return v10
++}
++
++; VCode:
++; block0:
++;   add x8, x0, x1, UXTW
++;   ldr w8, [x8, #8]
++;   add x8, x0, x8
++;   ldrh w8, [x8, #4]
++;   add x8, x0, x8
++;   ldr w0, [x8, #12]
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add x8, x0, w1, uxtw
++;   ldr w8, [x8, #8] ; trap: heap_oob
++;   add x8, x0, x8
++;   ldrh w8, [x8, #4] ; trap: heap_oob
++;   add x8, x0, x8
++;   ldr w0, [x8, #0xc] ; trap: heap_oob
++;   ret
++
++;; A signed load or extension still needs its extension.
++function %signed(i64) -> i64, i64 {
++block0(v0: i64):
++  v1 = sload8.i32 v0
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  v4 = load.i32 v0
++  v5 = sextend.i64 v4
++  v6 = iadd v0, v5
++  return v3, v6
++}
++
++; VCode:
++; block0:
++;   ldrsb x5, [x0]
++;   add x5, x0, x5, UXTW
++;   ldr w6, [x0]
++;   add x1, x0, x6, SXTW
++;   mov x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   ldrsb x5, [x0] ; trap: heap_oob
++;   add x5, x0, w5, uxtw
++;   ldr w6, [x0] ; trap: heap_oob
++;   add x1, x0, w6, sxtw
++;   mov x0, x5
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/greent-add-loaded.clif b/cranelift/filetests/filetests/runtests/greent-add-loaded.clif
+new file mode 100644
+index 00000000..23f753db
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-add-loaded.clif
+@@ -0,0 +1,26 @@
++test interpret
++test run
++target aarch64
++target x86_64
++
++;; greent patch: a loaded 32-bit value is added without extending it.
++function %f(i32, i64) -> i64 {
++    ss0 = explicit_slot 8
++block0(v0: i32, v1: i64):
++  v2 = stack_addr.i64 ss0
++  store v0, v2
++  v3 = load.i32 v2
++  v4 = uextend.i64 v3
++  v5 = iadd v1, v4
++  v6 = uload16.i32 v2
++  v7 = uextend.i64 v6
++  v8 = iadd v7, v5
++  v9 = sload8.i32 v2
++  v10 = uextend.i64 v9
++  v11 = iadd v8, v10
++  return v11
++}
++; run: %f(0, 5) == 5
++; run: %f(1, 5) == 8
++; run: %f(0xffff_ffff, 1) == 0x2_0000_fffe
++; run: %f(0x8000_0080, 0) == 0x1_8000_0080

@@ -1139,6 +1139,29 @@ The gap to LLVM on starlingmonkey-markdown (about 7.5% on N2) hardly closed, so 
 
 x86_64 doesn't get this: the mean stayed within the noise, and kotlin-richards took 6 to 8% more on each of three EPYC 7763.
 
+## A loaded 32-bit value is added to an address without extending it (2026-12-31)
+
+`patches/cranelift-aarch64-add-loaded.patch`, `GREENT_CRANELIFT_ADD_LOADED` (`=0` turns it off), aarch64 only.
+
+Pointers in wasm are 32 bits, so following one means extending the value that was read to 64 bits and adding it to the address of the memory. Cranelift did both in one instruction, `add x0, x20, w0, uxtw`. In LLVM's CPU models that takes two cycles on Neoverse N2 and V3, and `add x0, x20, x0`, which doesn't extend, takes one. `ldr w`, `ldrh` and `ldrb` clear the upper 32 bits, so a value that was just loaded needs no extension. Moves between registers and spills keep all 64 bits. Signed loads are left alone.
+
+This came from comparing starlingmonkey-markdown with LLVM's code, which hardly has this form. 54,000 of its 108,000 such instructions change. The number of instructions stays the same, so no other code moves. Extending inside a load's address (`ldr w0, [x20, w0, uxtw]`) takes four cycles, the same as without, and stays as it was.
+
+The change in time on Sightglass's 29 programs:
+
+| | N2 (15 machines) | V3 (5) |
+| --- | --- | --- |
+| kotlin-richards | −3.3% | −4.3% |
+| richards | −3.2% | −2.4% |
+| dart-deltablue | −2.8% | −2.9% |
+| starlingmonkey-markdown | −0.7% | −0.7% |
+| rust-wasmprinter | −0.7% | −0.1% |
+| hoot-earley-boyer | −0.4% | −0.9% |
+| ocaml-raytrace | −0.5% | −0.7% |
+| Mean | −0.43% | −0.50% |
+
+Nothing gets slower beyond the noise.
+
 ## Two float comparisons as masks (2026-12-26)
 
 `patches/cranelift-x64-cmp-mask.patch`, `GREENT_CRANELIFT_CMP_MASK` (`=0` turns it off), x86_64 only.
