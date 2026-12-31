@@ -404,4 +404,7 @@ apply . cranelift-aarch64-reload-across.patch
 # aarch64: a 32-bit value that was loaded is added to an address without
 # extending it (GREENT_CRANELIFT_ADD_LOADED=0 turns it off).
 apply . cranelift-aarch64-add-loaded.patch
+# aarch64: the same for the results of 32-bit arithmetic
+# (GREENT_CRANELIFT_ADD_COMPUTED=0 turns it off).
+apply . cranelift-aarch64-add-computed.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

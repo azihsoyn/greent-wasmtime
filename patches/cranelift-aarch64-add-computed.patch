@@ -1,0 +1,372 @@
+diff --git a/cranelift/codegen/src/isa/aarch64/lower/isle.rs b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+index 0d3b70c8..0f690302 100644
+--- a/cranelift/codegen/src/isa/aarch64/lower/isle.rs
++++ b/cranelift/codegen/src/isa/aarch64/lower/isle.rs
+@@ -685,9 +685,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         Some(ExtendedValue { val, extend })
+     }
+ 
+-    /// greent patch: the value, if it is a zero-extended `i32` that a load gave.
+-    /// Such a load clears the upper half of its register, and moves, spills and
+-    /// reloads keep all 64 bits.
++    /// greent patch: the value, if it is a zero-extended `i32` that a load or a
++    /// 32-bit instruction gave (`GREENT_CRANELIFT_ADD_COMPUTED=0` leaves out
++    /// the latter). Those clear the upper half of the register, and moves,
++    /// spills and reloads keep all 64 bits.
+     fn loaded_u32(&mut self, v: &ExtendedValue) -> Option<Value> {
+         if !matches!(v.extend, ExtendOp::UXTW) || !add_loaded_enabled() {
+             return None;
+@@ -695,7 +696,20 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
+         let dfg = self.lower_ctx.dfg();
+         let inst = dfg.value_def(v.val).inst()?;
+         let op = dfg.insts[inst].opcode();
+-        matches!(op, Opcode::Load | Opcode::Uload8 | Opcode::Uload16).then_some(v.val)
++        let zeroed = match op {
++            Opcode::Load | Opcode::Uload8 | Opcode::Uload16 => true,
++            // These are 32-bit instructions for an `i32`.
++            Opcode::Iadd
++            | Opcode::Isub
++            | Opcode::Imul
++            | Opcode::Band
++            | Opcode::Bor
++            | Opcode::Bxor
++            | Opcode::Ishl
++            | Opcode::Ushr => add_computed_enabled(),
++            _ => false,
++        };
++        zeroed.then_some(v.val)
+     }
+ 
+     fn put_extended_in_reg(&mut self, reg: &ExtendedValue) -> Reg {
+@@ -1319,6 +1333,17 @@ fn mul_add_enabled() -> bool {
+     true
+ }
+ 
++#[cfg(feature = "std")]
++fn add_computed_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GREENT_CRANELIFT_ADD_COMPUTED").is_none_or(|v| v != "0"))
++}
++
++#[cfg(not(feature = "std"))]
++fn add_computed_enabled() -> bool {
++    true
++}
++
+ #[cfg(feature = "std")]
+ fn add_loaded_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+diff --git a/cranelift/filetests/filetests/isa/aarch64/add-computed.clif b/cranelift/filetests/filetests/isa/aarch64/add-computed.clif
+new file mode 100644
+index 00000000..e3f2b975
+--- /dev/null
++++ b/cranelift/filetests/filetests/isa/aarch64/add-computed.clif
+@@ -0,0 +1,192 @@
++test compile precise-output
++target aarch64
++
++;; greent patch: 32-bit instructions clear the upper half, so their results are
++;; added without extending them.
++function %iadd(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = iadd v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   add w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %isub(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = isub v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   sub w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   sub w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %imul(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = imul v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   madd w5, w1, w2, wzr
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   mul w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %band(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = band v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   and w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   and w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %bor(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = bor v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   orr w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   orr w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %bxor(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = bxor v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   eor w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   eor w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %ishl(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = ishl v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   lsl w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   lsl w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++function %ushr(i64, i32, i32) -> i64 {
++block0(v0: i64, v1: i32, v2: i32):
++  v3 = ushr v1, v2
++  v4 = uextend.i64 v3
++  v5 = iadd v0, v4
++  return v5
++}
++
++; VCode:
++; block0:
++;   lsr w5, w1, w2
++;   add x0, x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   lsr w5, w1, w2
++;   add x0, x0, x5
++;   ret
++
++;; Arguments, and signed values, are still extended.
++function %other(i64, i32) -> i64, i64 {
++block0(v0: i64, v1: i32):
++  v2 = uextend.i64 v1
++  v3 = iadd v0, v2
++  v4 = iadd v1, v1
++  v5 = sextend.i64 v4
++  v6 = iadd v0, v5
++  return v3, v6
++}
++
++; VCode:
++; block0:
++;   add x5, x0, x1, UXTW
++;   add w6, w1, w1
++;   add x1, x0, x6, SXTW
++;   mov x0, x5
++;   ret
++;
++; Disassembled:
++; block0: ; offset 0x0
++;   add x5, x0, w1, uxtw
++;   add w6, w1, w1
++;   add x1, x0, w6, sxtw
++;   mov x0, x5
++;   ret
++
+diff --git a/cranelift/filetests/filetests/runtests/greent-add-computed.clif b/cranelift/filetests/filetests/runtests/greent-add-computed.clif
+new file mode 100644
+index 00000000..d9339b19
+--- /dev/null
++++ b/cranelift/filetests/filetests/runtests/greent-add-computed.clif
+@@ -0,0 +1,110 @@
++test interpret
++test run
++target aarch64
++target x86_64
++
++;; greent patch: a 32-bit result is added without extending it. The arguments
++;; are the low halves of 64-bit values whose high halves are not zero.
++function %iadd(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = iadd v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %iadd(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x5
++; run: %iadd(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_8000_0001
++; run: %iadd(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x1
++
++function %isub(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = isub v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %isub(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x1_0000_0003
++; run: %isub(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_8000_0005
++; run: %isub(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0xffff_ffff
++
++function %imul(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = imul v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %imul(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x1_0000_0004
++; run: %imul(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_ffff_fffa
++; run: %imul(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x0
++
++function %band(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = band v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %band(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x6
++; run: %band(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_8000_0002
++; run: %band(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x0
++
++function %bor(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = bor v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %bor(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x1_0000_0004
++; run: %bor(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_ffff_ffff
++; run: %bor(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x1
++
++function %bxor(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = bxor v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %bxor(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x1_0000_0003
++; run: %bxor(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_7fff_fffd
++; run: %bxor(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x1
++
++function %ishl(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = ishl v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %ishl(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x1_0000_0003
++; run: %ishl(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_c000_0000
++; run: %ishl(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x0
++
++function %ushr(i64, i64, i64) -> i64 {
++block0(v0: i64, v1: i64, v2: i64):
++  v3 = ireduce.i32 v0
++  v4 = ireduce.i32 v1
++  v5 = ushr v3, v4
++  v6 = uextend.i64 v5
++  v7 = iadd v2, v6
++  return v7
++}
++; run: %ushr(0xdead_beef_ffff_ffff, 0x1234_5678_0000_0001, 0x5) == 0x8000_0004
++; run: %ushr(0xffff_ffff_8000_0003, 0xffff_ffff_ffff_fffe, 0x1_0000_0000) == 0x1_0000_0002
++; run: %ushr(0x1_0000_0000, 0x7_0000_0001, 0x0) == 0x0

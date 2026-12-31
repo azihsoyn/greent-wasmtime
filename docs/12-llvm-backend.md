@@ -1162,6 +1162,23 @@ Sightglass の 29 本の時間の変化。
 
 計測の揺れを超えて遅くなるものは無い。
 
+### 計算の結果も広げずに足す
+
+`patches/cranelift-aarch64-add-computed.patch`、`GREENT_CRANELIFT_ADD_COMPUTED`（`=0` で切る）。32 ビットの `iadd`・`isub`・`imul`・`band`・`bor`・`bxor`・`ishl`・`ushr` は、どれも上の 32 ビットを 0 にする 32 ビットの命令になるので、その結果も広げずに足す。starlingmonkey-markdown に残っていた 5.4 万個の半分が変わる。引数・関数の戻り値・`select` の結果は対象外。
+
+上の変更からの、時間の変化。
+
+| | N2（14 台） | V3（6 台） |
+| --- | --- | --- |
+| richards | −0.8% | −1.0% |
+| dart-deltablue | −0.6% | −0.8% |
+| ocaml-raytrace | −0.2% | −0.8% |
+| starlingmonkey-markdown | −0.2% | −0.5% |
+| tinygo-regex | −0.4% | −0.2% |
+| 29 本の平均 | −0.11% | −0.19% |
+
+hex-simd だけは、測り直すと N2 で 0.26%（48 台）、V3 で 0.43%（12 台）遅い（中央値。同じ機械語どうしで 0.1% 出る）。計測する関数で変わったのはループの外の 1 命令だけで、理由は分かっていない。
+
 ## 小数の比較 2 つをまとめる（2026-12-26）
 
 `patches/cranelift-x64-cmp-mask.patch`、`GREENT_CRANELIFT_CMP_MASK`（`=0` で切る）。x86_64 だけ。
