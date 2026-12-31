@@ -914,6 +914,26 @@ Sightglass on 20 arm64 GitHub runners. Change in run time where greent really pu
 - On x86_64 (4 runners) there was no clear effect, so it stays as it was.
 - The code from LLVM is placed the same way. That was not measured separately.
 
+## A loop variable keeps its register through the loop (2026-12-31)
+
+`patches/cranelift-regalloc-loop-vars.patch` and `patches/cranelift-regalloc-loop-vars-short.patch`, `GREENT_CRANELIFT_LOOP_VARS` (`=0` turns it off).
+
+The change below keeps a value in its register through a loop only if a single live range covers the loop. A loop variable has several: its value goes from range to range through block parameters. When its live range was split, for example because a call after the loop needs it in a certain register, it was cut at its last use inside the loop. The loop that rehashes hashset's table then ran two moves and one more jump in every iteration. Now it is cut outside the loop, and if a certain register is needed only after the loop, the split goes there too.
+
+Sightglass on 20 GitHub runners, change in run time (%, median over the runners):
+
+| | N2 (7) | V3 (2) | EPYC 7763 (6) | EPYC 9V45 (2) | Intel (3 models, 1 each) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hashset | −1.7 | −0.2 | −1.0 | −0.6 | −1.1 to −1.6 |
+| dotnet-raytracer | +0.5 | +0.2 | +0.7 | −0.3 | −0.4 to −0.8 |
+| mean of 29 programs | −0.03 | −0.01 | −0.11 | −0.01 | −0.65 to +0.65 |
+
+- dotnet-raytracer was slower on all runners with an N2 or an EPYC 7763. The cause is not known: on N2 the functions that take most of its time have the same code at the same addresses.
+- On V3, hashset gained between 0 and 4% in earlier runs with the same code for its two hot functions.
+- Loops of any length: tinygo-regex takes 1.3% more time on N2, and xchacha20 3.4% more on V3.
+- Loops of up to 128 instructions: xchacha20 takes 3.3% more time on Intel 6975P and 1.6% more on EPYC 9V74. Its loop has more values than there are registers.
+- Loops with calls too: rust-wasmprinter takes about 1% less time on x86_64, but dotnet-raytracer 1.1 to 1.5% and rust-protobuf 0.8% more on Intel.
+
 ## Moving a value back to a register outside the loop (2026-12-22, added on 2026-12-23)
 
 `patches/cranelift-regalloc-trim.patch`, `GREENT_CRANELIFT_REGALLOC_TRIM` (`=0` turns it off).
