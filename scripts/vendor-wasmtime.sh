@@ -413,4 +413,7 @@ apply . cranelift-regalloc-loop-vars.patch
 # Only in loops of up to 80 instructions, and not for a value that a longer
 # loop around it carries too.
 apply . cranelift-regalloc-loop-vars-short.patch
+# aarch64: a loop computes the next value of a float or vector variable after the
+# last use of the current one (GREENT_CRANELIFT_NEXT_VALUE=0 turns it off).
+apply . wasmtime-next-value.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

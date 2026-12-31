@@ -125,7 +125,8 @@ SWITCHES = {
                 "FULL_TABLE", "BRANCH_VALUES",
                 "OR_SUM", "LEAF_FRAME", "ADDP", "CSSC",
                 "LOOP_CONST", "TABLE_BASE", "SHORT_CONST", "ALL_BITS",
-                "WIDE_SHL", "RELOAD_ACROSS", "RELOAD_MERGE", "ADD_LOADED", "ADD_COMPUTED", "LOOP_VARS"],
+                "WIDE_SHL", "RELOAD_ACROSS", "RELOAD_MERGE", "ADD_LOADED", "ADD_COMPUTED", "LOOP_VARS",
+                "NEXT_VALUE"],
 }
 
 
