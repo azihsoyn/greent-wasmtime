@@ -1,5 +1,5 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..3a2fed34 100644
+index bc583aa5..a6c445fd 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
 @@ -683,11 +683,13 @@ impl<'a, F: Function> Env<'a, F> {
@@ -78,7 +78,7 @@ index bc583aa5..3a2fed34 100644
                  );
                  trace!(
                      " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
-@@ -859,6 +871,56 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -859,6 +871,59 @@ impl<'a, F: Function> Env<'a, F> {
          covered
      }
  
@@ -93,7 +93,8 @@ index bc583aa5..3a2fed34 100644
 +    ) -> Option<(ProgPoint, ProgPoint)> {
 +        let ranges = &self.ctx.bundles[bundle].ranges;
 +        // One range is what `loops_covered` looks at.
-+        if ranges.len() < 2 || !keep_loop_variables_enabled() {
++        let max_insts = loop_variables_max_insts();
++        if ranges.len() < 2 || max_insts == 0 {
 +            return None;
 +        }
 +        let uses = |entry: &LiveRangeListEntry| &self.ctx.ranges[entry.index].uses;
@@ -122,6 +123,8 @@ index bc583aa5..3a2fed34 100644
 +                last += 1;
 +            }
 +            if last + 1 == depth.len()
++                || cfg.block_entry[last + 1].inst().index() - cfg.block_entry[first].inst().index()
++                    > max_insts
 +                || !live(cfg.block_entry[first])
 +                || !live(cfg.block_entry[last + 1].prev())
 +            {
@@ -135,23 +138,23 @@ index bc583aa5..3a2fed34 100644
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1701,3 +1763,19 @@ fn trim_outside_loops_enabled() -> bool {
+@@ -1701,3 +1766,19 @@ fn trim_outside_loops_enabled() -> bool {
  fn trim_outside_loops_enabled() -> bool {
      true
  }
 +
-+/// greent patch: whether a loop variable keeps its register through the whole
-+/// loop when its bundle is split. `GREENT_CRANELIFT_LOOP_VARS=0` turns it off.
++/// greent patch: the most instructions in a loop whose variables keep their
++/// register through the whole loop when their bundle is split.
 +#[cfg(feature = "std")]
-+fn keep_loop_variables_enabled() -> bool {
++fn loop_variables_max_insts() -> usize {
 +    extern crate std;
-+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ON.get_or_init(|| {
-+        std::env::var_os("GREENT_CRANELIFT_LOOP_VARS").map_or(true, |v| v != "0")
++    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *MAX.get_or_init(|| {
++        std::env::var("GREENT_CRANELIFT_LOOP_VARS").map_or(128, |v| v.parse().unwrap_or(128))
 +    })
 +}
 +
 +#[cfg(not(feature = "std"))]
-+fn keep_loop_variables_enabled() -> bool {
-+    true
++fn loop_variables_max_insts() -> usize {
++    128
 +}
