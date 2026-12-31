@@ -188,6 +188,7 @@ jobs:
           # The vendored code on greent main.
           git -C vendor/wasmtime-src fetch -q --depth 1 origin 5803a465e0ae79886751fde962654103f9bddd2f
           git -C vendor/wasmtime-src checkout -q 5803a465e0ae79886751fde962654103f9bddd2f
+          git -C vendor/wasmtime-src apply "$PWD/exp/pad.patch"
           cp exp/sg/Cargo.lock.new exp/sg/Cargo.lock
           (cd exp/sg && cargo build --release --locked)
 
@@ -206,9 +207,7 @@ jobs:
           export SGBIN="$PWD/exp/sg/target/release/sgup" SIGHTGLASS="$RUNNER_TEMP/sightglass" PROGRAM=shootout/shootout-heapsort.wasm
           mkdir -p "$RUNNER_TEMP/prof"
           lscpu | grep 'Model name'
-          p=rust-json/benchmark.wasm
-          taskset -c 1 python3 exp/wasmer/count.py $p | tee "$RUNNER_TEMP/prof/count.log"
-          PROGRAM=$p RUNS=200 taskset -c 1 python3 exp/wasmer/funcs.py | tee "$RUNNER_TEMP/prof/funcs.log"
+          for o in rust-json hashset tinygo-regex; do ONLY=$o ROUNDS=16 COPIES=3 taskset -c 1 python3 exp/wasmer/switches.py c0=GREENT_PAD=0 l0=SG_LLVM=1,GREENT_PAD=0 c16=GREENT_PAD=16 l16=SG_LLVM=1,GREENT_PAD=16 c32=GREENT_PAD=32 l32=SG_LLVM=1,GREENT_PAD=32 c48=GREENT_PAD=48 l48=SG_LLVM=1,GREENT_PAD=48 c528=GREENT_PAD=528 l528=SG_LLVM=1,GREENT_PAD=528 c1040=GREENT_PAD=1040 l1040=SG_LLVM=1,GREENT_PAD=1040 c2080=GREENT_PAD=2080 l2080=SG_LLVM=1,GREENT_PAD=2080 c2832=GREENT_PAD=2832 l2832=SG_LLVM=1,GREENT_PAD=2832 | tee -a "$RUNNER_TEMP/prof/suite.log"; done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
