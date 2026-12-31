@@ -894,6 +894,29 @@ impl VisitMut for Bind<'_> {
     }
 }
 
+/// Puts `C%bound` with its class in `bound`, if `s` declares it.
+pub(super) fn bound_in(s: &ast::Stmt, bound: &mut HashMap<String, String>) {
+    let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { return };
+    for d in &v.decls {
+        let (Some(id), Some(ast::Expr::Arrow(a))) = (d.name.as_ident(), d.init.as_deref()) else { continue };
+        let ast::ArrowFunctionBody::Expr(e) = &*a.body else { continue };
+        let ast::Expr::New(n) = &**e else { continue };
+        if let Some(c) = n.callee.as_ident().filter(|_| id.id.sym.ends_with(BOUND)) {
+            bound.insert(id.id.sym.to_string(), c.sym.to_string());
+        }
+    }
+}
+
+/// `C%bound` and its class, if `s` is `%of.f = C%bound`.
+pub(super) fn given(s: &ast::Stmt, bound: &HashMap<String, String>) -> Option<(ast::Ident, String)> {
+    let ast::Stmt::Expr(e) = s else { return None };
+    let a = e.expr.as_assign()?;
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return None };
+    m.obj.as_ident().filter(|m| m.sym.starts_with("%of"))?;
+    let f = a.right.as_ident()?;
+    Some((f.clone(), bound.get(&*f.sym)?.clone()))
+}
+
 /// The uses of class `name` as a value in the members of `c`, as `new`.
 pub(super) fn bind_values(c: &mut ast::Class, name: &str, new: &str) {
     c.body.visit_mut_with(&mut Bind(name, new));

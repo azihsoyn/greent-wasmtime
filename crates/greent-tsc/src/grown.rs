@@ -436,6 +436,7 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
     let held: Vec<String> = found.stored.iter().filter_map(|x| found.held.get(x)).flatten().cloned().collect();
     found.grown.extend(held);
     found.grown.extend(given.iter().cloned());
+    found.grown.extend(super::reach::defined(files));
     // Typed arrays have elements only.
     super::typed::names().filter(|n| !found.parents.contains_key(*n)).for_each(|n| _ = found.grown.remove(n));
     // Whether a class that `name` extends is one of them.

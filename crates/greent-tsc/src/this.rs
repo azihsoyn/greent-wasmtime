@@ -136,7 +136,7 @@ impl Visit for Uses {
             // Another object is the `this` of the methods of these.
             self.others |= !super::is_member(&c.callee, "Object", "assign") && c.args.iter().any(|a| matches!(super::strip(&a.expr), ast::Expr::Object(_)));
         }
-        self.keys |= ["keys", "entries", "getOwnPropertyNames"].iter().any(|n| super::is_member(&c.callee, "Object", n));
+        self.keys |= ["keys", "entries", "getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"].iter().any(|n| super::is_member(&c.callee, "Object", n));
         c.visit_children_with(self);
     }
     fn visit_for_in_stmt(&mut self, s: &ast::ForInStmt) {

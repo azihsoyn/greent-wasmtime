@@ -344,6 +344,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts));
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
+    super::js_statics::with_this(files);
     super::same_methods::rewrite(files);
     super::overrides::rewrite(files);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
@@ -354,7 +355,10 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::lists::rewrite(files);
     super::grown::left(files);
     prototypes(files);
-    let reflects = super::reflect::rewrite(files, super::set_protos::any(files));
+    let reflects = super::reflect::rewrite(files, super::set_protos::any(files) || super::open_functions::any(files));
+    super::set_protos::instances(files);
+    super::late_accessors::rewrite(files);
+    super::bases::method_values(files);
     super::mixins::forward(files);
     super::templates::keep_raw(files);
     super::class_values::statics(files);
@@ -1264,7 +1268,7 @@ impl Types {
         if !own && name.is_some_and(|n| self.grown.protos.contains(n)) {
             // The field is there, and what it holds stays.
             let more = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span: c.span })), prop: ast::MemberProp::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)) });
-            let value = super::this::call("__moreTo", vec![more, super::records::text(&line, c.span)], c.span);
+            let value = super::this::call("__moreTo", vec![more, super::records::text(&line, c.span), ast::Expr::This(ast::ThisExpr { span: c.span })], c.span);
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
                 value: Some(Box::new(value)),
@@ -1276,7 +1280,7 @@ impl Types {
         if own {
             let table = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span);
             // What `P.prototype[k] = f` stores is found from there.
-            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|_| super::this::call("__moreOn", vec![super::records::text(&line, c.span)], c.span));
+            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|_| super::this::call("__moreOn", vec![super::records::text(&line, c.span), ast::Expr::This(ast::ThisExpr { span: c.span })], c.span));
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
                 declare: on.is_none(),

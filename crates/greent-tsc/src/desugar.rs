@@ -918,6 +918,8 @@ impl File {
                         let found = || stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym) && super::own_name::used_inside(s, &b.id.sym));
                         match t {
                             None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
+                            // In JavaScript it can be anything.
+                            None if !self.typed && init.is_some() => found().map(|at| (at, Some(ann(keyword(ast::TsKeywordTypeKind::TsAnyKeyword, b.id.span))), b.id.clone(), init.as_deref().cloned())),
                             t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),
                         }
                     }

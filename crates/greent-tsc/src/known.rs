@@ -203,6 +203,14 @@ impl Known<'_> {
                     (Some(false), r) => r,
                     _ => None,
                 },
+                // `"captureStackTrace" in Error`
+                ast::BinaryOp::In => match (strip(&b.left), strip(&b.right)) {
+                    (ast::Expr::Lit(ast::Lit::Str(s)), of @ ast::Expr::Ident(_)) => {
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new(s.value.as_str()?.into(), b.span));
+                        member(&ast::Expr::Member(ast::MemberExpr { span: b.span, obj: Box::new(of.clone()), prop }), self.declared).map(|_| true)
+                    }
+                    _ => None,
+                },
                 ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => self.equal(&b.left, &b.right),
                 ast::BinaryOp::NotEqEq | ast::BinaryOp::NotEq => self.equal(&b.left, &b.right).map(|t| !t),
                 _ => None,

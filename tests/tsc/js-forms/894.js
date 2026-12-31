@@ -1,0 +1,1 @@
+class A { constructor(n) { this.n = n; } hi() { return "A" + this.n; } } const f = (q) => (X) => class extends X { hi() { return q + super.hi(); } }; const ps = [f("p"), f("q")]; let c = A; for (const p of ps) c = p(c); console.log(new c(1).hi());

@@ -1887,6 +1887,31 @@ fn js_forms_19_match_node() {
     run_file("js-forms-19", "js");
 }
 
+/// Classes whose parent is known only at run time, prototypes given at run
+/// time, and getters defined on instances and errors.
+#[test]
+fn js_forms_20_match_node() {
+    run_file("js-forms-20", "js");
+}
+
+/// More of them.
+#[test]
+fn js_forms_21_match_node() {
+    run_file("js-forms-21", "js");
+}
+
+/// Classes that extend what a function is given. A class is copied for at most
+/// 24 parents, so they are in several programs.
+#[test]
+fn js_forms_22_to_27_match_node() {
+    run_file("js-forms-22", "js");
+    run_file("js-forms-23", "js");
+    run_file("js-forms-24", "js");
+    run_file("js-forms-25", "js");
+    run_file("js-forms-26", "js");
+    run_file("js-forms-27", "js");
+}
+
 /// Files of CommonJS that require each other, also from functions.
 #[test]
 fn cycles_of_files_match_node() {
@@ -1919,6 +1944,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-8", "mjs");
     run_file("js-modules-9", "mjs");
     run_file("js-modules-10", "mjs");
+    run_file("js-modules-11", "mjs");
     run_file("js-generator-jobs", "mjs");
 }
 

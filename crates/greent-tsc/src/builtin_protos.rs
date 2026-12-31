@@ -571,6 +571,7 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
     let mut whole = Whole { classes: &all, methods: &methods, replaced: HashMap::new(), used: BTreeSet::new() };
     let read = read(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut whole));
+    whole.used.extend(super::reach::opened(files).into_iter().filter(|c| all.contains_key(c)));
     if !whole.used.is_empty() {
         let mut stored = StoredNames::default();
         files.iter().for_each(|f| f.visit_with(&mut stored));
@@ -600,14 +601,16 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
         used.extend(all.keys().filter(|n| values.constructor || values.used.contains(*n)).cloned());
     }
     // Those that they extend, too.
-    let mut out: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut out: Vec<(String, (usize, usize), Option<String>, String)> = Vec::new();
     let mut left: Vec<String> = used.into_iter().collect();
+    let mut done = HashSet::new();
     while let Some(name) = left.pop() {
         let at = all[&name];
-        if out.contains_key(&(at.0, at.1 + 1)) {
+        if !done.insert(name.clone()) {
             continue;
         }
         let ast::Stmt::Decl(ast::Decl::Class(c)) = &files[at.0][at.1] else { continue };
+        let parent = c.class.super_class.as_deref().and_then(|p| strip(p).as_ident()).map(|p| p.sym.to_string()).filter(|p| all.contains_key(p));
         let under = match c.class.super_class.as_deref().map(strip) {
             None => "Object.prototype".into(),
             Some(ast::Expr::Ident(p)) if all.contains_key(&*p.sym) => {
@@ -665,9 +668,91 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
             let taken: Vec<String> = taken.iter().filter(|n| !replaced.get(&name).is_some_and(|r| r.contains(*n))).map(|n| quoted(n)).collect();
             text += &format!("{}({}, {}, [{}]);\n", super::grown::OPEN, quoted(&name), stands(&name), taken.join(", "));
         }
-        out.insert((at.0, at.1 + 1), text.replace('%', RENAMED));
+        out.push((name, (at.0, at.1 + 1), parent, text.replace('%', RENAMED)));
     }
-    out.into_iter().map(|((f, i), t)| (f, i, t)).collect()
+    made(files, &done, &open);
+    // The prototype of a parent that comes later, as the copies of `bases.rs`
+    // can have, is made first.
+    let mut texts: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut at: HashMap<String, (usize, usize)> = HashMap::new();
+    while !out.is_empty() {
+        let before = out.len();
+        out.retain(|(name, own, parent, text)| {
+            let place = match parent {
+                Some(p) => match at.get(p) {
+                    Some(&p) => p.max(*own),
+                    None => return true,
+                },
+                None => *own,
+            };
+            texts.entry(place).or_default().push_str(text);
+            at.insert(name.clone(), place);
+            false
+        });
+        if out.len() == before {
+            break;
+        }
+    }
+    texts.into_iter().map(|((f, i), t)| (f, i, t)).collect()
+}
+
+/// A class in a function has a prototype for each that the function makes, where
+/// `captures.rs` keeps the class of an instance: after `%of.f = C%bound`, and
+/// in the constructors of those that are `open`.
+fn made(files: &mut [Vec<ast::Stmt>], classes: &HashSet<String>, open: &BTreeSet<String>) {
+    struct Made<'a> {
+        classes: &'a HashSet<String>,
+        /// The class that each `C%bound` makes.
+        bound: HashMap<String, String>,
+    }
+    fn assigned(s: &ast::Stmt) -> Option<&ast::AssignExpr> {
+        match s {
+            ast::Stmt::Expr(e) => e.expr.as_assign(),
+            _ => None,
+        }
+    }
+    /// `() => name`: that of a copy whose parent comes later is not there yet.
+    fn late(name: &str, span: swc_common::Span) -> ast::Expr {
+        let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(super::records::ident(name, span))));
+        ast::Expr::Arrow(ast::ArrowExpr { span, body, ..Default::default() })
+    }
+    impl VisitMut for Made<'_> {
+        fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+            stmts.iter().for_each(|s| super::captures::bound_in(s, &mut self.bound));
+            let mut at = 0;
+            while at < stmts.len() {
+                let class = super::captures::given(&stmts[at], &self.bound).filter(|c| self.classes.contains(&c.1));
+                at += 1;
+                if let Some((bound, class)) = class {
+                    let span = bound.span;
+                    let args = vec![ast::Expr::Ident(bound), late(&stands(&class), span), super::records::text(&class, span)];
+                    stmts.insert(at, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(super::this::call("__protoMade", args, span)) }));
+                    at += 1;
+                }
+            }
+            stmts.visit_mut_children_with(self);
+        }
+    }
+    let mut makes = Made { classes, bound: HashMap::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut makes));
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        if !open.contains(&*c.ident.sym) {
+            continue;
+        }
+        for m in &mut c.class.body {
+            let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), .. }) = m else { continue };
+            let of = b.stmts.iter().enumerate().find_map(|(i, s)| {
+                let of = assigned(s)?.right.as_ident().filter(|m| m.sym.starts_with("%of"))?;
+                Some((i, of.clone()))
+            });
+            if let Some((i, of)) = of {
+                let span = of.span;
+                let args = vec![ast::Expr::This(ast::ThisExpr { span }), ast::Expr::Ident(of)];
+                b.stmts.insert(i + 1, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(super::this::call("__protoOn", args, span)) }));
+            }
+        }
+    }
 }
 
 /// For `%` in the names of classes that share theirs with another file's,

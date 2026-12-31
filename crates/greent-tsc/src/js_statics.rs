@@ -10,7 +10,7 @@
 //!
 //! With the parentheses, `(A).n` is a member of the value.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
@@ -103,13 +103,128 @@ fn define(class: &str, key: &str, mut about: Vec<ast::PropOrSpread>, span: Span)
     expr(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(callee))), args: args.into_iter().map(super::records::arg).collect(), ..Default::default() }), span)
 }
 
+/// The same for method `m` of the class, whose function has its name.
+fn method(class: &str, key: &str, m: ast::ClassMethod) -> ast::Stmt {
+    let span = m.span;
+    let method = ast::Prop::Method(ast::MethodProp { key: m.key, function: m.function });
+    let object = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(method))] });
+    let f = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(object), prop: ast::MemberProp::Ident(ast::IdentName::new(key.into(), span)) });
+    let writable = pair("writable", ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true })), span);
+    define(class, key, vec![pair("value", f, span), writable], span)
+}
+
+/// What cannot be moved, but with `this` as it is.
+struct Kept<'a, 'n>(&'a mut This<'n>);
+
+impl VisitMut for Kept<'_, '_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        self.0 .1 |= matches!(e, ast::Expr::MetaProp(_));
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_super(&mut self, _: &mut ast::Super) {
+        self.0 .1 = true;
+    }
+    fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    fn visit_mut_class(&mut self, _: &mut ast::Class) {}
+}
+
+/// Whether a function has a `this` of its own, and whether it can be moved.
+struct OwnThis {
+    this: bool,
+    stays: bool,
+}
+
+impl Visit for OwnThis {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.this = true;
+    }
+    fn visit_super(&mut self, _: &ast::Super) {
+        self.stays = true;
+    }
+    fn visit_private_name(&mut self, _: &ast::PrivateName) {
+        self.stays = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
+impl OwnThis {
+    fn of(f: &ast::Function) -> OwnThis {
+        let mut this = OwnThis { this: false, stays: false };
+        f.visit_children_with(&mut this);
+        this
+    }
+    fn is_in(f: &ast::Function) -> bool {
+        OwnThis::of(f).this
+    }
+}
+
+/// When all files are joined: the static methods with `this` that a class in a
+/// function has from others, or that were not moved above, become members of
+/// each class that the function makes. There `this` is that class, which has
+/// the variables of the function, and in the class itself it is not.
+pub(super) fn with_this(files: &mut [Vec<ast::Stmt>]) {
+    let mut own: HashMap<String, (Option<String>, Vec<(String, Option<ast::ClassMethod>)>)> = HashMap::new();
+    let mut made = false;
+    for s in files.iter().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        made |= super::captures::taken(&c.class) > 0;
+        let statics = c.class.body.iter().filter(|m| is_static(m)).filter_map(|m| match m {
+            ast::ClassMember::Method(m) => {
+                let this = OwnThis::of(&m.function);
+                let moves = this.this && !this.stays && m.kind == ast::MethodKind::Method;
+                Some((prop_name(&m.key)?, moves.then(|| m.clone())))
+            }
+            ast::ClassMember::ClassProp(p) => Some((prop_name(&p.key)?, None)),
+            _ => None,
+        });
+        let parent = c.class.super_class.as_deref().and_then(|p| super::strip(p).as_ident()).map(|p| p.sym.to_string());
+        own.insert(c.ident.sym.to_string(), (parent, statics.collect()));
+    }
+    if !made || own.values().all(|c| c.1.iter().all(|m| m.1.is_none())) {
+        return;
+    }
+    let of = |class: &str| {
+        let (mut at, mut seen, mut out) = (Some(class), HashSet::new(), Vec::new());
+        while let Some((parent, statics)) = at.and_then(|c| own.get(c)).filter(|_| seen.len() < 10000) {
+            for (name, m) in statics {
+                if seen.insert(name.clone()) {
+                    out.extend(m.iter().map(|m| (name.clone(), m.clone())));
+                }
+            }
+            at = parent.as_deref().filter(|p| *p != class);
+        }
+        out
+    };
+    struct Put<'a>(&'a dyn Fn(&str) -> Vec<(String, ast::ClassMethod)>, HashMap<String, String>);
+    impl VisitMut for Put<'_> {
+        fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+            let mut at = 0;
+            while at < stmts.len() {
+                super::captures::bound_in(&stmts[at], &mut self.1);
+                let class = super::captures::given(&stmts[at], &self.1);
+                at += 1;
+                if let Some((bound, class)) = class {
+                    let new: Vec<ast::Stmt> = (self.0)(&class).into_iter().map(|(name, m)| method(&bound.sym, &name, m)).collect();
+                    let n = new.len();
+                    stmts.splice(at..at, new);
+                    at += n;
+                }
+            }
+            stmts.visit_mut_children_with(self);
+        }
+    }
+    let mut put = Put(&of, HashMap::new());
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut put));
+}
+
 /// The statements that class `at` of `stmts` becomes with the others, or
 /// `None` if its members can stay.
 fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>> {
     let ast::Stmt::Decl(ast::Decl::Class(c)) = &stmts[at] else { return None };
     let name = c.ident.sym.to_string();
     let (statics, rest): (Vec<_>, Vec<_>) = c.class.body.iter().cloned().partition(is_static);
-    let uses = |m: &ast::ClassMember| free(m).iter().any(|n| *n == name || n.contains(captured));
+    let uses = |m: &ast::ClassMember| free(m).iter().any(|n| *n == name || n.contains(captured)) || matches!(m, ast::ClassMember::Method(m) if OwnThis::is_in(&m.function));
     if !statics.iter().any(|m| matches!(m, ast::ClassMember::ClassProp(_) | ast::ClassMember::StaticBlock(_)) || uses(m)) {
         return None;
     }
@@ -126,7 +241,10 @@ fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>
     };
     let all: HashSet<String> = statics.iter().map(of_static).collect::<Option<_>>()?;
     // A function has those of its own.
-    if ["name", "length", "prototype", "caller", "arguments"].iter().any(|n| all.contains(*n)) || c.class.super_class.is_some() {
+    if ["name", "length", "prototype", "caller", "arguments"].iter().any(|n| all.contains(*n)) {
+        return None;
+    }
+    if c.class.super_class.as_deref().is_some_and(|p| !matches!(p, ast::Expr::Ident(i) if i.sym.starts_with(super::bases::BASE))) {
         return None;
     }
     let marked = format!("{name}%own");
@@ -148,19 +266,20 @@ fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>
         let mut this = This(&marked, false);
         match m {
             ast::ClassMember::Method(mut m) => {
-                m.function.visit_mut_children_with(&mut this);
+                if m.kind == ast::MethodKind::Method {
+                    // It is called with the class, which can be one that
+                    // extends this one.
+                    m.function.visit_mut_children_with(&mut Kept(&mut this));
+                } else {
+                    m.function.visit_mut_children_with(&mut this);
+                }
                 let span = m.span;
                 if m.kind != ast::MethodKind::Method {
                     let kind = if m.kind == ast::MethodKind::Getter { "get" } else { "set" };
                     let f = ast::Expr::Fn(ast::FnExpr { ident: None, function: m.function });
                     accessors.entry(key).or_default().push(pair(kind, f, span));
                 } else {
-                    // The function has the name of the method.
-                    let method = ast::Prop::Method(ast::MethodProp { key: m.key, function: m.function });
-                    let object = ast::Expr::Object(ast::ObjectLit { span, props: vec![ast::PropOrSpread::Prop(Box::new(method))] });
-                    let f = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(object), prop: ast::MemberProp::Ident(ast::IdentName::new(key.as_str().into(), span)) });
-                    let writable = pair("writable", ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true })), span);
-                    new.push(define(&marked, &key, vec![pair("value", f, span), writable], span));
+                    new.push(method(&marked, &key, m));
                 }
             }
             ast::ClassMember::ClassProp(mut p) => {

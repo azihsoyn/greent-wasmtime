@@ -4,9 +4,9 @@
 //! `var about = { a: { configurable: true } }; about.a.get = function () {}`,
 //! which is what Bublé makes of getters. Also the classes that Babel makes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use swc_common::Spanned;
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -166,6 +166,30 @@ fn created(s: &ast::Stmt, out: &mut Vec<ast::Stmt>) -> Option<()> {
     Some(())
 }
 
+/// Gives `f` the statements of a file, and what it imports and exports. This
+/// stays between the statements where it is: as an empty one with its number.
+pub(super) fn statements(m: &mut ast::Module, f: impl FnOnce(Vec<ast::Stmt>, &mut dyn Iterator<Item = &ast::ModuleItem>) -> Vec<ast::Stmt>) {
+    let mut others = Vec::new();
+    let body = std::mem::take(&mut m.body).into_iter().map(|i| match i {
+        ast::ModuleItem::Stmt(s) => s,
+        i => {
+            others.push(i);
+            ast::Stmt::Empty(ast::EmptyStmt { span: Span::new(HELD, HELD + BytePos(others.len() as u32)) })
+        }
+    });
+    let body = body.collect();
+    let stmts = f(body, &mut others.iter());
+    let mut others: Vec<_> = others.into_iter().map(Some).collect();
+    let back = |s| match s {
+        ast::Stmt::Empty(e) if e.span.lo == HELD => others[(e.span.hi - HELD).0 as usize - 1].take().expect("each is there once"),
+        s => ast::ModuleItem::Stmt(s),
+    };
+    m.body = stmts.into_iter().map(back).collect();
+}
+
+/// Where nothing of the source is.
+const HELD: BytePos = BytePos(u32::MAX - 1_000_000);
+
 pub(super) struct Accessors;
 
 /// `Object.defineProperties(F, { a: { get() {} }, b: { value: 1 } })` for a
@@ -268,7 +292,8 @@ impl Visit for Prototypes {
     }
 }
 
-fn rewrite(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
+/// `others` are the names that something besides `stmts` uses.
+fn rewrite(stmts: Vec<ast::Stmt>, others: &HashSet<String>) -> Vec<ast::Stmt> {
     let defining = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if ["defineProperty", "defineProperties"].iter().any(|n| super::is_member(&c.callee, "Object", n))));
     let all = if stmts.iter().any(defining) { stmts.clone() } else { Vec::new() };
     let mut functions = None;
@@ -283,7 +308,8 @@ fn rewrite(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
     if !stmts.iter().any(|s| defines(s).is_some()) {
         return stmts;
     }
-    let built = built(&stmts);
+    let mut built = built(&stmts);
+    built.retain(|n, _| !others.contains(n));
     let mut out = Vec::with_capacity(stmts.len());
     for mut s in stmts {
         if part(&s).is_some_and(|p| built.contains_key(&p.0)) {
@@ -311,14 +337,15 @@ fn rewrite(stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
 
 impl VisitMut for Accessors {
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
-        *stmts = rewrite(std::mem::take(stmts));
+        *stmts = rewrite(std::mem::take(stmts), &HashSet::new());
         stmts.visit_mut_children_with(self);
     }
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
-        if m.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
-            let stmts = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
-            m.body = rewrite(stmts).into_iter().map(ast::ModuleItem::Stmt).collect();
-        }
+        statements(m, |stmts, others| {
+            let mut used = super::modules::Idents::default();
+            others.for_each(|i| i.visit_with(&mut used));
+            rewrite(stmts, &used.0)
+        });
         m.visit_mut_children_with(self);
     }
 }

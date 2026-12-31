@@ -186,6 +186,7 @@ function __hasIn(x: unknown, key: string): boolean {
   //%z const under = __underOf(x);
   //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
   //%w if (__isLate(x, key)) return true;
+  //%z if (__kind(x) === 7 && !__isRecord(x) && __methodNamed(x, key) !== undefined) return true;
   return __kind(x) > 1 && __hasKey(x, key);
 }
 // Whether a prototype has a setter for `key`, which is then called.
@@ -240,6 +241,11 @@ function __create(proto: unknown, about: unknown): unknown {
       return about === undefined ? e : __defineAll(e, about);
     }
   }
+  //%z if (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy") {
+  //%z   const o: Record<string, unknown> = {};
+  //%z   o.__under = proto;
+  //%z   return about === undefined ? o : __defineAll(o, about);
+  //%z }
   if (kind === 5 || kind === 6 || (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy")) throw new TypeError("Object.create with this prototype is not supported yet");
   const own: Record<string, unknown> = {};
   if (kind === 0) own.__bare = true;
@@ -294,6 +300,7 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   //%g }
   // Its fields can always be listed and set again.
   if (get === undefined && set === undefined && x instanceof Error) { __any___put(x, [key, value]); return x; }
+  //%6 if (__lateDefined(x, key, new __Defined(value, get, set, shown, free, again))) return x;
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;
@@ -312,6 +319,8 @@ function __describe(x: unknown, k: unknown): any {
     const of: any = { value: __property(x, key), writable: false, enumerable: false, configurable: true };
     return of;
   }
+  //%6 const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x);
+  //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};
@@ -352,9 +361,39 @@ function __asPrototype(c: unknown, under: unknown, all: unknown[][]): any {
   }
   own.__closed = true;
   const p = under === undefined ? own : new __Proxy(own, under, true);
+  __protoParts.set(p, [under, all]);
   __prototypes.set(__isNative(c) ? "of " + __functionName(c) : c, p);
   return p;
 }
+const __protoParts = new Map<unknown, unknown[]>();
+// The prototype of a class `c` that a function has just made. `base` stands for
+// those of all that the same source makes, which has the name `name`.
+const __protoWaits = new Map<unknown, [() => unknown, string]>();
+function __protoMade(c: unknown, base: () => unknown, name: string): void { __protoWaits.set(c, [base, name]); }
+function __protoNew(c: unknown, base: unknown, name: string): unknown {
+  const parts = __protoParts.get(base)!;
+  let under = parts[0];
+  //%Q const table = __ownOf(c), up: unknown = table === null ? undefined : table.__up;
+  //%Q if (up !== undefined) under = __prototype(up);
+  const p = __asPrototype(c, under, parts[1] as unknown[][]);
+  //%w const own = (p instanceof __Proxy ? p.__t : p) as Record<string, unknown>, from = (base instanceof __Proxy ? base.__t : base) as Record<string, unknown>;
+  //%w if (from.__taken !== null) {
+  //%w   const t: Record<string, unknown> = {}, above = __lateOf(under);
+  //%w   t.__behind = above === null ? __protoTable(name) : above;
+  //%w   own.__late = t;
+  //%w   own.__taken = from.__taken;
+  //%w }
+  return p;
+}
+//%w function __lateOf(p: unknown): Record<string, unknown> | null {
+//%w   const own: any = p instanceof __Proxy ? p.__t : p;
+//%w   return __isRecord(own) ? (own as Record<string, unknown>).__late : null;
+//%w }
+// `x` is an instance of the class that `of` holds.
+//%w function __protoOn(x: unknown, of: any): void {
+//%w   const more = __moreOf(x), late = __lateOf(__prototype(of.f));
+//%w   if (more !== undefined && late !== null) more.__behind = late;
+//%w }
 // The prototype of a class of the language is kept by its name, as there may be
 // no value for the class.
 function __prototype(c: unknown): unknown {
@@ -365,6 +404,8 @@ function __prototype(c: unknown): unknown {
     if (key !== c && old instanceof __Prototype && (typeof old.__of === "string" || __classNumber(old.__of) < 0)) old.__of = c;
     return old;
   }
+  const wait = __protoWaits.get(c);
+  if (wait !== undefined) { __protoWaits.delete(c); return __protoNew(c, wait[0](), wait[1]); }
   const p = new __Prototype(c);
   if (c === "of Object") p.__plain = true;
   __prototypes.set(key, p);
@@ -401,6 +442,8 @@ function __protoOf(x: unknown, c: unknown): unknown {
   // `Object.prototype`
   if (__isRecord(x) && (x as Record<string, unknown>).__closed) return null;
   //%z if (__underOf(x) !== undefined) return __underOf(x);
+  //%5 // A prototype has a `constructor` of its own, which did not make it.
+  //%5 if (__isRecord(x)) return __protoNamed("Object");
   if (x instanceof __Prototype) return __protoAbove(x.__of);
   if (__kind(x) === 5) {
     const n = __classNumber(x), up: unknown = n < 0 ? undefined : __classMember(n, "%parent"), above: unknown = n < 0 ? undefined : __classMember(n, "%extends");

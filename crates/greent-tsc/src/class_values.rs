@@ -61,14 +61,23 @@ impl Visit for This {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
-/// `this` in a static method of the class.
-struct Is<'c>(&'c ast::Ident);
+/// `this` in a static method of the class. `.1` is whether the constructor
+/// takes variables of a function, so that the class alone is not the value.
+struct Is<'c>(&'c ast::Ident, bool);
 
 impl VisitMut for Is<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::This(t) = e {
-            *e = ast::Expr::Ident(ast::Ident::new_no_ctxt(self.0.sym.clone(), t.span));
+            let span = t.span;
+            *e = if self.1 { super::this::call("__lostThis", Vec::new(), span) } else { ast::Expr::Ident(ast::Ident::new_no_ctxt(self.0.sym.clone(), span)) };
             return;
+        }
+        if let ast::Expr::Member(m) = e {
+            if let ast::Expr::This(t) = &*m.obj {
+                *m.obj = ast::Expr::Ident(ast::Ident::new_no_ctxt(self.0.sym.clone(), t.span));
+                m.prop.visit_mut_with(self);
+                return;
+            }
         }
         e.visit_mut_children_with(self);
     }
@@ -344,9 +353,10 @@ fn set_in_blocks(c: &mut ast::ClassDecl) {
         }
     }
     let mut sets = Sets(&c.ident.sym, Vec::new());
+    let takes = super::captures::taken(&c.class) > 0;
     for m in &mut c.class.body {
         if let ast::ClassMember::StaticBlock(b) = m {
-            b.body.visit_mut_with(&mut Is(&c.ident));
+            b.body.visit_mut_with(&mut Is(&c.ident, takes));
             b.body.visit_with(&mut sets);
         }
     }
@@ -403,13 +413,14 @@ pub(super) fn statics(files: &mut [Vec<ast::Stmt>]) {
             }
             (at, far) = (p, far + 1);
         }
+        let takes = super::captures::taken(&c.class) > 0;
         for m in &mut c.class.body {
             match m {
                 ast::ClassMember::Method(m) if m.is_static => {
-                    m.function.params.visit_mut_with(&mut Is(&c.ident));
-                    m.function.body.visit_mut_children_with(&mut Is(&c.ident));
+                    m.function.params.visit_mut_with(&mut Is(&c.ident, takes));
+                    m.function.body.visit_mut_children_with(&mut Is(&c.ident, takes));
                 }
-                ast::ClassMember::ClassProp(p) if p.is_static => p.value.visit_mut_with(&mut Is(&c.ident)),
+                ast::ClassMember::ClassProp(p) if p.is_static => p.value.visit_mut_with(&mut Is(&c.ident, takes)),
                 _ => {}
             }
         }
@@ -451,6 +462,8 @@ struct Methods<'c> {
     classes: &'c HashMap<String, ast::ClassDecl>,
     /// The functions that are needed, by their names.
     found: BTreeMap<String, ast::FnDecl>,
+    /// Methods that classes get besides, with the class and the name.
+    added: BTreeMap<(String, String), ast::ClassMethod>,
 }
 
 /// Whether a method uses `super` or something private.
@@ -548,6 +561,7 @@ impl VisitMut for Methods<'_> {
                 let mut bound = Bound::default();
                 method.function.visit_with(&mut bound);
                 let mut free = None;
+                let mut called = name.sym.to_string();
                 if bound.0 {
                     let mut function = method.function.clone();
                     if let Some(parent) = c.class.super_class.as_deref().and_then(|p| p.as_ident()) {
@@ -558,14 +572,18 @@ impl VisitMut for Methods<'_> {
                     if !bound.0 {
                         free = Some(function);
                     } else if self.overridden(&c.ident.sym, &name.sym) {
-                        // `this.m()` would call the other one.
-                        return;
+                        // `this.m()` would call the other one, so the class
+                        // has this one under another name, too.
+                        called = format!("{}%by%{}", name.sym, c.ident.sym);
+                        let mut own = method.clone();
+                        own.key = ast::PropName::Ident(ast::IdentName::new(called.as_str().into(), method.key.span()));
+                        self.added.insert((c.ident.sym.to_string(), called.clone()), own);
                     }
                 }
-                let new = format!("{}%{}", name.sym, c.ident.sym);
+                let new = format!("{}%{}", super::names::inside(&name.sym), c.ident.sym);
                 let ident = ast::Ident::new_no_ctxt(new.as_str().into(), m.span);
                 if !self.found.contains_key(&new) {
-                    let function = if let Some(f) = free { f } else if bound.0 { calls(&name.sym, self.found.len()) } else { method.function.clone() };
+                    let function = if let Some(f) = free { f } else if bound.0 { calls(&called, self.found.len()) } else { method.function.clone() };
                     self.found.insert(new.clone(), ast::FnDecl { ident: ident.clone(), declare: false, function: function.clone() });
                     // It can use others.
                     let mut function = function;
@@ -595,10 +613,17 @@ impl VisitMut for Methods<'_> {
 /// their names, each with the method's.
 pub(super) fn methods(files: &mut [Vec<ast::Stmt>]) -> Vec<(String, String)> {
     let all: HashMap<String, ast::ClassDecl> = classes(files).map(|c| (c.ident.sym.to_string(), c.clone())).collect();
-    let mut methods = Methods { classes: &all, found: BTreeMap::new() };
+    let mut methods = Methods { classes: &all, found: BTreeMap::new(), added: BTreeMap::new() };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut methods));
+    if !methods.added.is_empty() {
+        for s in files.iter_mut().flatten() {
+            let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+            let own = methods.added.iter().filter(|m| m.0 .0 == *c.ident.sym).map(|m| ast::ClassMember::Method(m.1.clone()));
+            c.class.body.extend(own);
+        }
+    }
     if let Some(f) = files.first_mut() {
-        let names = methods.found.keys().map(|n| (n.clone(), n.split('%').next().unwrap_or_default().to_string())).collect();
+        let names = methods.found.keys().map(|n| (n.clone(), super::names::outside(n.split('%').next().unwrap_or_default()))).collect();
         f.extend(methods.found.into_values().map(|f| ast::Stmt::Decl(ast::Decl::Fn(f))));
         return names;
     }
@@ -652,6 +677,8 @@ struct Values {
     constructor: bool,
     /// Whether there is a `new x.constructor(...)`.
     makes: bool,
+    /// Whether the name of a constructor is only known at run time.
+    renamed: bool,
     /// The static members that each class has, if all that it extends is
     /// known. Others are asked of its value: they can have been stored with a
     /// computed name, or are `undefined`.
@@ -816,7 +843,7 @@ impl VisitMut for Values {
                 *e = call("__constructorOf", vec![(*m.obj).clone()], span);
             }
             // `x.constructor.name` needs no class.
-            ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Member(c), ast::MemberProp::Ident(p)) if &*p.sym == "name" && matches!(&c.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor")) => {
+            ast::Expr::Member(m) if !self.renamed && matches!((&*m.obj, &m.prop), (ast::Expr::Member(c), ast::MemberProp::Ident(p)) if &*p.sym == "name" && matches!(&c.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor")) => {
                 if let ast::Expr::Member(c) = &mut *m.obj {
                     c.obj.visit_mut_with(self);
                 }
@@ -929,7 +956,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let mut bound = Makers::default();
     files.iter().for_each(|f| f.visit_with(&mut bound));
     let open = members_of(&all);
-    let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false, makes: false };
+    let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false, makes: false, renamed: super::set_protos::renamed(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
     if values.makes {
@@ -974,6 +1001,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let mut names = used.clone();
     let (mut text, mut is, mut member, mut store_in, mut numbers) = (String::new(), String::new(), String::new(), String::new(), Vec::new());
     let prototypes = super::builtin_protos::read(files);
+    let by_base = super::bases::asks(files);
     for (n, name) in used.iter().enumerate() {
         let (line, foreign) = line(name);
         // The constructor that it has, or has from another class.
@@ -1053,6 +1081,9 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         let from = line.get(1).map(|c| c.ident.sym.to_string()).or(foreign);
         let parent = from.as_ref().and_then(|p| used.iter().position(|u| u == p)).map_or(String::new(), |k| format!(" case \"%parent\": return __class{k};"));
         let mut keys = from.map_or(String::new(), |p| format!("case \"%extends\": return \" extends {}\";", shown(&p))) + &parent + &prototype;
+        if by_base {
+            let _ = write!(keys, " case \"%name\": return {name:?};");
+        }
         if let Some(s) = line.first().and_then(|c| source(c.class.span)) {
             let _ = write!(keys, " case \"%source\": return {s:?};");
         }

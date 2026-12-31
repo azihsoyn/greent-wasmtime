@@ -1,0 +1,53 @@
+true false _ { d: 1 } [ 'd' ] true
+_ { d: { z: _ { d: [Array] } } } [ _ { d: { z: [_] } } ] _ { d: undefined }
+[object Object] {"d":{"z":{"d":[{"d":1}]}}} _ true true false
+{ a: 1 } [Object: null prototype] { b: 1 } 1
+K { c: 1 } 1 true
+{ parent: 'pp' } true
+5 true
+5 true
+5 true
+4
+4
+4
+4
+4
+2
+2
+in
+de
+got function
+defined
+function false true
+m5 Error: m5 true
+mz
+mz
+m1 Error: m1
+a!
+2 Q { a: 1 }
+7
+true mm mm
+false true
+false true 0
+2
+10 9 [ 'v' ]
+v
+T { v: 9 } {"v":9}
+uaa b1 b1 undefined
+function true false
+true [ true, false ]
+yes
+true function /z
+hi1 5
+hi1 5
+1
+*x
+*x b*y
+x *y
+1 Z [ 1 ]
+1 Z
+run 2 stop
+run 2 stop
+stop stop true [ 'run' ]
+function true function
+function true stop

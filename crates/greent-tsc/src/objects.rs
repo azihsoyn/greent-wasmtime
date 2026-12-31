@@ -2008,7 +2008,7 @@ impl<'a> Compiler<'a> {
     fn accessor_arm(&mut self, id: usize, name: &str, given: Option<Ty>, want: Ty, locals: &mut String) -> R<String> {
         self.infer_method(id, name)?;
         let (mut s, sig, call) = if let Some((sig, d)) = self.classes[id].methods.get(name).cloned() {
-            (format!("local.get $o\nref.cast (ref ${})\n", self.cname(d)), sig, format!("call $m_{}_{name}\n", self.classes[d].name))
+            (format!("local.get $o\nref.cast (ref ${})\n", self.cname(d)), sig, format!("call $m_{}_{}\n", self.classes[d].name, super::names::inside(&name)))
         } else {
             let Some((idx, Ty::Fn(f))) = self.field(id, name) else { unreachable!("there is one") };
             let t = format!("$fn{f}");
@@ -2299,7 +2299,7 @@ impl<'a> Compiler<'a> {
                     let copy = self.copied(c, *got, *t);
                     let _ = write!(s, "local.get $a{i}\n{}", copy.unwrap_or_else(|| self.convert(*got, *t)));
                 }
-                let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
+                let _ = writeln!(s, "call $m_{}_{}", self.classes[d].name, super::names::inside(&name));
                 match (result, sig.ret) {
                     (Ty::Void, Ty::Void) => {}
                     (Ty::Void, _) => s.push_str("drop\n"),

@@ -1,0 +1,1 @@
+function mk(){const L=function(o){this.o=o;}; const lp=L.prototype=Object.create({ stop() { return "stop"; } }); lp.run=function(){return "run "+this.o.k}; console.log(lp.stop(), L.prototype.stop(), L.prototype === lp, Object.keys(lp)); return L} mk();

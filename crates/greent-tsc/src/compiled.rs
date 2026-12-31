@@ -678,12 +678,41 @@ fn without_effect(s: &ast::Stmt) -> bool {
 }
 
 /// `Error.captureStackTrace(o)` stores a stack in what is no error; an error
-/// has its own.
+/// has its own. As a value it is a function that does so.
 struct Captured;
 
+/// `o instanceof Error || (o.stack = new Error().stack)`
+fn captured(of: Box<ast::Expr>, span: Span) -> ast::Expr {
+    let name = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
+    let stack = |obj| ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new("stack".into(), span)) };
+    let new = ast::Expr::New(ast::NewExpr { span, callee: name("Error"), args: Some(Vec::new()), ..Default::default() });
+    let store = ast::Expr::Assign(ast::AssignExpr {
+        span,
+        op: ast::AssignOp::Assign,
+        left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(stack(of.clone()))),
+        right: Box::new(ast::Expr::Member(stack(Box::new(new)))),
+    });
+    let store = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(store) }));
+    let is = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: of, right: name("Error") }));
+    ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::LogicalOr, left: is, right: store })
+}
+
 impl VisitMut for Captured {
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        if !super::is_member(c, "Error", "captureStackTrace") {
+            c.visit_mut_children_with(self);
+        }
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
+        if let ast::Expr::Member(m) = &*e {
+            if is_name(&m.obj, "Error") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "captureStackTrace") {
+                let (span, of) = (m.span, ast::Ident::new_no_ctxt("%o".into(), m.span));
+                let nothing = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Void, arg: Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(captured(Box::new(ast::Expr::Ident(of.clone())), span)) })) });
+                *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![ast::Pat::Ident(of.into())], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(nothing))), ..Default::default() })) });
+            }
+            return;
+        }
         let ast::Expr::Call(c) = &*e else { return };
         if !super::is_member(&c.callee, "Error", "captureStackTrace") {
             return;
@@ -693,19 +722,7 @@ impl VisitMut for Captured {
         if !matches!(&**of, ast::Expr::Ident(i) if &*i.sym != "_this") {
             return;
         }
-        let (span, of) = (c.span, of.clone());
-        let name = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));
-        let stack = |obj| ast::MemberExpr { span, obj, prop: ast::MemberProp::Ident(ast::IdentName::new("stack".into(), span)) };
-        let new = ast::Expr::New(ast::NewExpr { span, callee: name("Error"), args: Some(Vec::new()), ..Default::default() });
-        let store = ast::Expr::Assign(ast::AssignExpr {
-            span,
-            op: ast::AssignOp::Assign,
-            left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(stack(of.clone()))),
-            right: Box::new(ast::Expr::Member(stack(Box::new(new)))),
-        });
-        let store = Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(store) }));
-        let is = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: of, right: name("Error") }));
-        *e = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::LogicalOr, left: is, right: store });
+        *e = captured(of.clone(), c.span);
     }
 }
 

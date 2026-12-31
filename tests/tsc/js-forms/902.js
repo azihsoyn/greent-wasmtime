@@ -1,0 +1,1 @@
+function mk(name, zp) { function I(d) { this.def = d; this.constr = _; } I.prototype = zp; function _(def) { this.z = new I(def); } Object.defineProperty(_, "name", { value: name }); return _; } const A = mk("A", { get k() { return this.def; } }), B = mk("B", {}); console.log(new A(1).z.k, new B(2).z.k, new A(3).z.constr === A, A.name);

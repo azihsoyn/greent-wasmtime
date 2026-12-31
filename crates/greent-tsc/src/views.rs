@@ -518,7 +518,7 @@ impl<'a> Compiler<'a> {
                 Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match of(c) {
                     Some((sig, d)) => {
                         let to = unions::to_union_code(sig.ret).replace('\n', " ");
-                        format!("(return (call $m_{}_{method} (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
+                        format!("(return (call $m_{}_{} (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, super::names::inside(method), self.cname(*d))
                     }
                     None => String::new(),
                 });
@@ -550,7 +550,7 @@ impl<'a> Compiler<'a> {
             let n = this.cname(c);
             let (code, sig) = if let Some((sig, d)) = this.made_method(c, name) {
                 let given = if sig.params.is_empty() { "" } else { arg };
-                (format!("(call $m_{}_{name} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, this.cname(*d)), sig.clone())
+                (format!("(call $m_{}_{} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, super::names::inside(&name), this.cname(*d)), sig.clone())
             } else {
                 let Some((i, Ty::Fn(f))) = this.field(c, name) else { return None };
                 let sig = this.sig_of(f);

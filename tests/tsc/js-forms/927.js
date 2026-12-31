@@ -1,0 +1,1 @@
+const t = { get de() { console.log("called"); return 1; } }; function f(o) { console.log("in"); for (const k in o) { console.log(k); const d = Object.getOwnPropertyDescriptor(o, k); console.log("got", typeof d.get); const q = {}; Object.defineProperty(q, k, d); console.log("defined"); } } f(t);

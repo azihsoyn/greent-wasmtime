@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
+use super::names::inside;
 use super::objects::field_name;
 use super::records::Missing;
 use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
@@ -1035,7 +1036,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 self.fall_off(&mut func);
-                out.push_str(&self.render("", &format!("m_{name}_{}", method), &params, &func));
+                out.push_str(&self.render("", &format!("m_{name}_{}", inside(&method)), &params, &func));
                 self.type_env.borrow_mut().pop();
             }
         }
@@ -1147,7 +1148,7 @@ impl<'a> Compiler<'a> {
         self.this(func, s.span)?;
         let key = format!("{}.{}", self.classes[self.method_root(p, &name)].name, name);
         self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
-        func.emit(&format!("call $m_{}_{name}", self.classes[d].name));
+        func.emit(&format!("call $m_{}_{}", self.classes[d].name, inside(&name)));
         Ok(sig.ret)
     }
 
@@ -3372,7 +3373,7 @@ local.set $x
                 if !self.subclass(cid, *d) {
                     func.emit(&format!("ref.cast (ref null ${})", self.cname(*d)));
                 }
-                format!("m_{}_{}", self.classes[*d].name, name)
+                format!("m_{}_{}", self.classes[*d].name, inside(&name))
             }
             _ => {
                 self.dispatch.insert((cid, name.clone()));
@@ -3383,7 +3384,7 @@ local.set $x
                         self.take_number(want);
                     }
                 }
-                format!("d_{}_{}", self.classes[cid].name, name)
+                format!("d_{}_{}", self.classes[cid].name, inside(&name))
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
@@ -3438,7 +3439,7 @@ local.set $x
     pub(super) fn dispatcher(&mut self, c: usize, name: &str) -> String {
         let sig = self.classes[c].methods[name].0.clone();
         let cn = self.classes[c].name.clone();
-        let mut out = format!("(func $d_{cn}_{name} (param $this {})", self.wt(Ty::Obj(c)));
+        let mut out = format!("(func $d_{cn}_{} (param $this {})", inside(&name), self.wt(Ty::Obj(c)));
         for (i, t) in sig.params.iter().enumerate() {
             let _ = write!(out, " (param $a{i} {})", self.wt(*t));
         }
@@ -3481,7 +3482,7 @@ local.set $x
                     }
                 }
             }
-            let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
+            let _ = writeln!(s, "call $m_{}_{}", self.classes[d].name, inside(&name));
             match (sig.ret, own.ret) {
                 (want, got) if want == got => {}
                 (Ty::Void, _) => s.push_str("drop\n"),

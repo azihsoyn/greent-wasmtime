@@ -1,0 +1,1 @@
+const o = {}; Object.defineProperty(o, "g", { get() { console.log("called"); return 1; }, enumerable: true, configurable: true }); console.log([o], { o }, Object.values(o)); delete o.g; console.log(o);

@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i.c = _; i.d = d; return i; } return _; } const A = mk(); const a = new A(1); console.log(Object.getPrototypeOf(a) === a.c.prototype, "hi" in a, "hi" in Object.getPrototypeOf(a));

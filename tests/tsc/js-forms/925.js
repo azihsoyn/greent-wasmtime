@@ -1,0 +1,1 @@
+const reg = { get(s) { return s._z; } }; const t = { get de() { return reg.get(this)?.length; } }; const q = { _z: "ab" }; Object.defineProperty(q, "de", Object.getOwnPropertyDescriptor(t, "de")); console.log(q.de);

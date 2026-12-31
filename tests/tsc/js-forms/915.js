@@ -1,0 +1,1 @@
+const p = { hi() { return 1; } }; const o = { a: 1 }; Object.setPrototypeOf(o, p); const q = { b: 1 }; Object.setPrototypeOf(q, null); console.log(o, q, o.hi()); class K { k = 1; } const r = { c: 1 }; Object.setPrototypeOf(r, new K()); console.log(r, r.k, r instanceof K);

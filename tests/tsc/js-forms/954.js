@@ -1,0 +1,1 @@
+function P(o, i) { this.i = i; } Object.defineProperties(P.prototype, { left: { get() { return this.i.length; } } }); P.ext = function () { let c = this; for (const f of arguments) c = f(c); return c; }; const f = (m) => (B) => class extends B { constructor(o, i) { super(o, i); this.m = m; } }; const C = P.ext(f(1), f(2)); const c = new C({}, "abc"); console.log(c.left, c.m);

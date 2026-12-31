@@ -160,7 +160,7 @@ impl<'a> Compiler<'a> {
         self.dynamic.members.insert((name.to_string(), n));
         self.views = true;
         self.site(func, span);
-        func.emit(&format!("call $dm_{name}_{n}"));
+        func.emit(&format!("call $dm_{}_{n}", super::names::inside(&name)));
         Ok(self.unknown())
     }
 
@@ -221,7 +221,7 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, unknown, obj)?;
                 self.impure(func);
                 self.views = true;
-                func.emit(&format!("call $dm_{get}_0"));
+                func.emit(&format!("call $dm_{}_0", super::names::inside(&get)));
                 self.dynamic.members.insert((get, 0));
                 return Ok(unknown);
             }
@@ -886,7 +886,7 @@ impl<'a> Compiler<'a> {
 
     /// `$dm_<name>_<n>`.
     fn any_member_func(&mut self, name: &str, n: usize) -> R<String> {
-        let shown = format!("dm_{name}_{n}");
+        let shown = format!("dm_{}_{n}", super::names::inside(&name));
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));

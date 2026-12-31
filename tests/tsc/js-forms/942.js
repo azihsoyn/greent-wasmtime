@@ -1,0 +1,1 @@
+class T { constructor() { this.v = 1; } a() { return "a"; } } class U extends T { a() { return "ua" + super.a(); } } const t = new U(); Object.getPrototypeOf(t).b = function () { return "b" + this.v; }; console.log(t.a(), t.b(), new U().b(), typeof new T().b);

@@ -201,7 +201,7 @@ impl Change {
 
     /// Method `name` that looks in the table of the instance first.
     ///
-    /// One that overrides a method of `Map` or `Set` (`builtin`) has the same
+    /// One that overrides a method of `Map`, `Set` or `Error` (`builtin`) has the same
     /// parameters.
     fn finds(&self, name: &str, m: &ast::ClassMethod, builtin: bool) -> ast::ClassMember {
         let span = m.span;
@@ -268,7 +268,9 @@ impl VisitMut for Change {
             let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && self.changed(&class, n)) else { continue };
             if self.found.first(&class, &name).as_ref() == Some(&class) {
                 let builtin = matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(p)) if matches!(&*p.sym, "Map" | "Set")) && matches!(&*name, "get" | "set" | "add" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach" | "@iterator");
-                more.push(self.finds(&name, m, builtin));
+                // `Error` has a `toString()` too.
+                let of_error = name == "toString" && self.found.line(&class).last().is_some_and(|c| c.ends_with("Error") && !self.found.classes.contains_key(c));
+                more.push(self.finds(&name, m, builtin || of_error));
             }
             m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
         }

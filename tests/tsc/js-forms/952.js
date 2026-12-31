@@ -1,0 +1,1 @@
+class A { constructor(a) { this.a = a; } hi() { return this.a; } static make(a) { return new this(a).hi(); } } const f = (m) => class B extends A { hi() { return m + super.hi(); } }; const B = f("*"); console.log(A.make("x"), B.make("y"));

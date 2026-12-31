@@ -481,6 +481,19 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
     }
 }
 
+/// Whether statement `s` says something of a class.
+pub(super) fn says_any(s: &ast::Stmt) -> bool {
+    says(s).is_some()
+}
+
+/// `P` and `Q` if `s` says that `P` extends `Q`.
+pub(super) fn parent_said(s: &ast::Stmt) -> Option<(String, String)> {
+    match says(s)? {
+        (p, Says::Extends(q)) => Some((p, q)),
+        _ => None,
+    }
+}
+
 /// `if (!(this instanceof P)) return new P(x)`
 fn guard(s: &ast::Stmt, p: &str) -> bool {
     fn open(e: &ast::Expr) -> &ast::Expr {
@@ -593,7 +606,12 @@ pub(super) fn with_new(items: &mut Vec<ast::ModuleItem>, class: &str) {
 }
 
 /// The function `P` that a statement declares.
-fn function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
+pub(super) fn function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
+    let found = declared_function(s);
+    found.filter(|(_, f)| !super::open_functions::is_open(f))
+}
+
+fn declared_function(s: &ast::Stmt) -> Option<(&ast::Ident, &ast::Function)> {
     match s {
         ast::Stmt::Decl(ast::Decl::Fn(f)) if !f.function.is_async && !f.function.is_generator => Some((&f.ident, &f.function)),
         ast::Stmt::Decl(ast::Decl::Var(v)) => {
@@ -927,6 +945,7 @@ impl VisitMut for Makers<'_> {
 
 /// `classes` for all files, whose names differ.
 pub(super) fn classes_of_all(files: &mut [Vec<ast::Stmt>]) {
+    super::open_functions::in_files(files);
     super::set_protos::of_functions(files);
     super::set_protos::counted(files);
     let extended = files.iter().flatten().filter_map(says).filter_map(|(_, s)| match s {
@@ -1578,8 +1597,8 @@ impl Visit for Quoted {
     fn visit_class_method(&mut self, m: &ast::ClassMethod) {
         match &m.key {
             ast::PropName::Str(s) => self.add(&s.value.to_string_lossy()),
-            // It was one before.
-            ast::PropName::Ident(i) if i.sym.contains(|c: char| "@/:-+*~!?=<>&|^#".contains(c)) => self.add(&i.sym),
+            // It was one before (`quoted.rs`).
+            ast::PropName::Ident(i) if i.sym.contains(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '%')) => _ = self.0.insert(i.sym.to_string()),
             _ => {}
         }
         m.visit_children_with(self);

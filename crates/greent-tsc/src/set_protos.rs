@@ -212,3 +212,46 @@ pub(super) fn of_functions(files: &mut [Vec<ast::Stmt>]) {
     };
     files.iter_mut().for_each(|f| f.retain(|s| !nothing(s)));
 }
+
+/// Whether `x.constructor.name` can be another name than that of the class of
+/// `x` in the program: prototypes are given, or `Object.defineProperty(C,
+/// "name", ...)` names classes.
+pub(super) fn renamed(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Names(bool);
+    impl Visit for Names {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= super::is_member(&c.callee, "Object", "defineProperty") && matches!(c.args.get(1).map(|a| super::strip(&a.expr)), Some(ast::Expr::Lit(ast::Lit::Str(s))) if &*s.value.to_string_lossy() == "name");
+            c.visit_children_with(self);
+        }
+    }
+    let mut names = Names(false);
+    files.iter().for_each(|f| f.visit_with(&mut names));
+    names.0 || any(files) || super::open_functions::any(files)
+}
+
+/// `x instanceof C` as `__endOfChain(x) instanceof C`, where objects can have an
+/// instance of a class as their prototype: they are also instances of it.
+pub(super) fn instances(files: &mut [Vec<ast::Stmt>]) {
+    struct Classes(HashSet<String>);
+    impl Visit for Classes {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            self.0.insert(c.ident.sym.to_string());
+            c.class.visit_with(self);
+        }
+    }
+    struct Asks(HashSet<String>);
+    impl VisitMut for Asks {
+        fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+            b.visit_mut_children_with(self);
+            if b.op == ast::BinaryOp::InstanceOf && matches!(&*b.right, ast::Expr::Ident(c) if self.0.contains(&*c.sym)) {
+                b.left = Box::new(super::this::call("__endOfChain", vec![(*b.left).clone()], b.span));
+            }
+        }
+    }
+    if any(files) || super::open_functions::any(files) {
+        let mut classes = Classes(HashSet::new());
+        files.iter().for_each(|f| f.visit_with(&mut classes));
+        let mut asks = Asks(classes.0);
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut asks));
+    }
+}

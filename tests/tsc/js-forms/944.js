@@ -1,0 +1,1 @@
+const f = (B) => { return class extends B { hi() { return "hi"; } }; }; class P { z() { return 1; } } const C = f(P); const c = new C(); function put(x) { Object.defineProperty(Object.getPrototypeOf(x), "q", { get() { return 5; } }); } put(c); console.log(c.hi(), c.q);

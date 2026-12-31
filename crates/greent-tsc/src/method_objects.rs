@@ -135,13 +135,13 @@ impl<'a> Compiler<'a> {
     /// The function that gives the one for method `name` of class `c`, given
     /// an instance.
     fn method_maker(&mut self, c: usize, name: &str) -> R<(Ty, String)> {
-        let own = format!("$method_{}_{name}", self.classes[c].name);
+        let own = format!("$method_{}_{}", self.classes[c].name, super::names::inside(&name));
         let key = (c, name.to_string());
         if let Some(&(ty, _)) = self.method_objects.get(&key) {
             return Ok((ty, own));
         }
         // `C.prototype.m` is a value in the program, too (`class_values::methods`).
-        let lifted = format!("{name}%{}", self.classes[c].name);
+        let lifted = format!("{}%{}", super::names::inside(name), self.classes[c].name);
         if self.fns.contains_key(&*lifted) {
             let mut func = Func::new(&own, Kind::Plain, Ty::Void);
             func.scopes.push(HashMap::new());
@@ -230,7 +230,7 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         let key = format!("{}.{}", self.classes[self.method_root(d, name)].name, name);
         self.args(func, c.span, &c.args[1..], &sig.params, sig.rest, key)?;
-        func.emit(&format!("call $m_{}_{name}", self.classes[d].name));
+        func.emit(&format!("call $m_{}_{}", self.classes[d].name, super::names::inside(&name)));
         Ok(Some(sig.ret))
     }
 

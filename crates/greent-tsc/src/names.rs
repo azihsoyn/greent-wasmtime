@@ -244,3 +244,37 @@ impl Visit for UnderSymbols<'_> {
         m.visit_children_with(self);
     }
 }
+
+/// The name that `inside` gave this for.
+pub(super) fn outside(name: &str) -> String {
+    let mut parts = name.split('^');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    let rest: Vec<&str> = parts.collect();
+    let mut i = 0;
+    while i < rest.len() {
+        // A character and what follows it.
+        match u32::from_str_radix(rest[i], 16).ok().and_then(char::from_u32).filter(|_| i + 1 < rest.len()) {
+            Some(c) => {
+                out.push(c);
+                out.push_str(rest[i + 1]);
+                i += 2;
+            }
+            None => {
+                out.push('^');
+                out.push_str(rest[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The name of a method as a part of a name in the module, where `x y` has a
+/// character that cannot be there.
+pub(super) fn inside(name: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-./:<=>?@\\^_`|~".contains(c);
+    if name.chars().all(plain) {
+        return name.into();
+    }
+    name.chars().map(|c| if plain(c) && c != '^' { c.to_string() } else { format!("^{:x}^", c as u32) }).collect::<String>().into()
+}

@@ -1,0 +1,1 @@
+const f = (m) => { class A { constructor(a) { this.a = a; } hi() { return m + this.a; } static make(a) { return new this(a).hi(); } } class B extends A { hi() { return "b" + super.hi(); } } return [A, B]; }; const [A, B] = f("*"); console.log(A.make("x"), B.make("y"));

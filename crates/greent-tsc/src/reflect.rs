@@ -175,6 +175,8 @@ struct Accessors {
     stored: super::this::Stored,
     /// The variable that gets the next expression.
     name: Option<String>,
+    /// Whether the program asks for descriptors.
+    described: bool,
 }
 
 impl VisitMut for Accessors {
@@ -200,6 +202,7 @@ impl VisitMut for Accessors {
         let mut open = super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
         let mut has = false;
         for p in &o.props {
+            let accessor = matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_) | ast::Prop::Setter(_)));
             let key = match p {
                 ast::PropOrSpread::Spread(_) => {
                     open = true;
@@ -220,6 +223,10 @@ impl VisitMut for Accessors {
                 },
             };
             open |= matches!(key, ast::PropName::Ident(k) if self.deleted.contains(&*k.sym));
+            // `get "a b"() {}` cannot be the name of an accessor of a class.
+            open |= accessor && super::objects::prop_name(key).is_some_and(|n| !n.starts_with('@') && ast::Ident::verify_symbol(&n).is_err());
+            // Its functions can become those of another object.
+            open |= self.described && accessor;
             open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));
         }
         if open && has {
@@ -228,13 +235,13 @@ impl VisitMut for Accessors {
     }
 }
 
-/// An object literal whose methods use `this` has a type of its own. Where
+/// An object literal with methods can have a type of its own. Where
 /// properties are defined later, `Object.assign({}, literal)` makes a table.
 fn in_table(e: &mut ast::Expr) {
     let ast::Expr::Object(o) = e else { return };
     let takes = |p: &ast::PropOrSpread| match p {
         ast::PropOrSpread::Prop(p) => match &**p {
-            ast::Prop::Method(m) => super::this::takes(&m.function),
+            ast::Prop::Method(_) => true,
             ast::Prop::KeyValue(kv) => matches!(super::strip(&kv.value), ast::Expr::Fn(f) if super::this::takes(&f.function)),
             _ => false,
         },
@@ -383,11 +390,25 @@ fn in_prototypes(files: &mut [Vec<ast::Stmt>]) {
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut rewrite));
 }
 
+/// Whether the program asks for descriptors, which have the getters.
+fn describes(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Asks(bool);
+    impl Visit for Asks {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= matches!(on_object(c), Some("getOwnPropertyDescriptor" | "getOwnPropertyDescriptors"));
+            c.visit_children_with(self);
+        }
+    }
+    let mut asks = Asks(false);
+    files.iter().for_each(|f| f.visit_with(&mut asks));
+    asks.0
+}
+
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], sets: bool) -> bool {
     in_prototypes(files);
-    let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None };
+    let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None, described: describes(files) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
     let mut uses = Uses { any: sets, creates: sets };
     files.iter().for_each(|f| f.visit_with(&mut uses));

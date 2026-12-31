@@ -186,11 +186,10 @@ impl VisitMut for Stored {
 /// `stored` for a file.
 pub(super) fn functions(m: &mut ast::Module) {
     m.visit_mut_with(&mut Stored);
-    if m.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
-        let mut stmts = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
+    super::accessors::statements(m, |mut stmts, _| {
         stored(&mut stmts);
-        m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
-    }
+        stmts
+    });
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {

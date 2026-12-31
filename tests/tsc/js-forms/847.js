@@ -1,0 +1,1 @@
+const mk = (f, p) => { const C = function (n) { this.n = n; }; for (const k in p) Object.defineProperty(C.prototype, k, Object.getOwnPropertyDescriptor(p, k)); return C; }; const C = mk(1, { get "~s"() { return this.n; }, set "~s"(v) { this.n = v; }, }); const c = new C(4); console.log(c["~s"]); c["~s"] = 9; console.log(c.n);

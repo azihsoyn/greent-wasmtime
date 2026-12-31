@@ -1,0 +1,1 @@
+class P { constructor(i) { this.i = i; } static ext(...p) { let c = this; for (const f of p) c = f(c); return c; } } const f = (m) => (B) => class extends B { constructor(i) { super(i); this.m = m; } }; const C = P.ext(f(1), f(2)); const c = new C("abc"); console.log(c.i, c.m);

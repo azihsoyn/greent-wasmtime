@@ -1,0 +1,1 @@
+function mk(params) { const Parent = params?.Parent ?? Object; class Def extends Parent { } return Def; } const a = new (mk({ Parent: Error }))("boo"); console.log(a instanceof Error, a.message); const b = new (mk())(); console.log(b, b instanceof Error);

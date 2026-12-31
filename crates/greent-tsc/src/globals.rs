@@ -347,7 +347,7 @@ pub(super) fn made_here(s: &ast::Stmt) -> bool {
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 48] = [
+const STATICS: [(&str, &str, &str, &str); 50] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -396,6 +396,8 @@ const STATICS: [(&str, &str, &str, &str); 48] = [
     ("Reflect", "has", "x, k", "Reflect.has(x, k)"),
     ("Reflect", "ownKeys", "x", "Reflect.ownKeys(x)"),
     ("Reflect", "set", "x, k, v", "Reflect.set(x, k, v)"),
+    ("URL", "canParse", "x, y", "URL.canParse(x, y)"),
+    ("URL", "parse", "x, y", "URL.parse(x, y)"),
 ];
 /// Those of `Buffer`, where it is a value.
 const OF_BUFFER: [(&str, &str, &str, &str); 9] = [

@@ -548,6 +548,8 @@ struct Joiner<'a> {
     small: &'a std::cell::Cell<bool>,
     /// All of them, and those of the file that `parse` reads next.
     copies: &'a Copies,
+    /// The classes that extend what is known only when the program runs.
+    bases: &'a std::cell::RefCell<super::bases::Bases>,
     copied: std::cell::RefCell<Vec<super::mixins::Wanted>>,
     /// Whether there is a `%j`, which `console.log` writes as JSON.
     formats_json: std::cell::Cell<bool>,
@@ -624,15 +626,19 @@ pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Lo
     let load: Load = &|path| bundles.read(path);
     let (streams, small) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
     let copies = Copies::default();
+    let bases = Default::default();
     loop {
         let known = (whole.len(), lazy.len(), copies.borrow().len());
         let (more, later): (std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>) = Default::default();
-        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small), &copies);
+        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small), (&copies, &bases));
         if streams.get() && small.replace(false) {
             continue;
         }
         whole.extend(more.take());
         lazy.extend(later.take());
+        if bases.borrow_mut().grown() {
+            continue;
+        }
         if done.is_ok() || (whole.len(), lazy.len(), copies.borrow().len()) == known {
             return done;
         }
@@ -650,8 +656,8 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// `join`, with the files of CommonJS whose exports are used as one value, and
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
-fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), copies: &Copies) -> R<Joined> {
-    let mut j = Joiner { copies, copied: Default::default(), streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new() };
+fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), (copies, bases): (&Copies, &std::cell::RefCell<super::bases::Bases>)) -> R<Joined> {
+    let mut j = Joiner { copies, bases, copied: Default::default(), streams, small, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new() };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -684,6 +690,19 @@ fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (
         orders[file.of].push(id);
     }
     j.finish(&orders)
+}
+
+/// The first passes for a file of JavaScript, which go by the places of names.
+fn begin(module: &mut ast::Module) {
+    super::early::rewrite(module);
+    super::own_statics::rewrite(module);
+    super::global_classes::rewrite(module);
+    super::own_names::rewrite(module);
+    super::tdz::rewrite(module, false);
+    super::one_name::rewrite(module);
+    super::this_args::borrowed(module);
+    super::open_functions::in_functions(module);
+    super::bases::of_object(module);
 }
 
 /// Whether `e` is a literal, a function, or an object or array of these.
@@ -739,13 +758,7 @@ impl Joiner<'_> {
         }
         if javascript {
             // First, as it goes by the places of the names.
-            super::early::rewrite(&mut module);
-            super::own_statics::rewrite(&mut module);
-            super::global_classes::rewrite(&mut module);
-            super::own_names::rewrite(&mut module);
-            super::tdz::rewrite(&mut module, false);
-            super::one_name::rewrite(&mut module);
-            super::this_args::borrowed(&mut module);
+            begin(&mut module);
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
         }
@@ -763,6 +776,16 @@ impl Joiner<'_> {
                 super::mixins::typed(&mut module, &names);
             }
             self.lifted.borrow_mut().extend(names);
+            if javascript {
+                let mut whole = || {
+                    let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
+                    self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
+                    let mut module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().ok()?;
+                    begin(&mut module);
+                    Some((module, fm.start_pos, fm.end_pos))
+                };
+                super::bases::expand(&mut module, fm.start_pos, name, &mut self.bases.borrow_mut(), &mut whole);
+            }
         }
         if javascript {
             let own = super::undeclared::declared_in(&module);
@@ -1717,6 +1740,18 @@ impl Joiner<'_> {
             };
             methods = super::builtin_protos::rewrite(scripts, &old, &mut parse);
         };
+        if self.bases.borrow().any() {
+            let place = |span: Span| {
+                let at = self.cm.lookup_byte_offset(span.lo);
+                match &*at.sf.name {
+                    FileName::Custom(name) => Some((name.clone(), at.pos.0)),
+                    _ => None,
+                }
+            };
+            let old = |n: &str| renamed.iter().find(|(new, _)| new == n).map_or(n.into(), |(_, old)| old.clone());
+            super::bases::find(scripts, &mut self.bases.borrow_mut(), &place, &old);
+            super::bases::resolve(scripts, &self.bases.borrow(), &place);
+        }
         let super::untyped::Added { taken, gives_this, by_name, on_values, reflects, in_functions, on_errors, mut names } = super::untyped::add_types(scripts, outside, of_node, &mut prototypes);
         if let Some(e) = wrong {
             return Err(e);
@@ -2077,6 +2112,8 @@ impl Joiner<'_> {
                 let named: Vec<String> = others.classes.into_iter().filter(|n| !n.starts_with(['#', '@']) && !n.starts_with("__") && names.named(n)).collect();
                 names.classes.extend(named);
             }
+            // What an object has from a prototype that is an instance.
+            let by_name = by_name || super::set_protos::any(&scripts) || super::open_functions::any(&scripts);
             // `x[k]` and `k in x` of an `x` that can be anything: only the
             // methods whose names are among the strings.
             let some = !by_name && names.computed && names.classes.iter().any(|n| names.named(n));
@@ -2125,6 +2162,16 @@ impl Joiner<'_> {
             }
             if in_functions {
                 library_text = library_text.replace("//%q ", "");
+            }
+            if let Some(names) = super::late_accessors::names(&scripts) {
+                let empty = super::late_accessors::NAMES;
+                library_text = library_text.replace("//%6 ", "").replace("//%g ", "").replacen(empty, &format!("{empty}{names}"), 1);
+            }
+            if super::open_functions::any(&scripts) {
+                library_text = library_text.replace("//%5 ", "").replace("//%z ", "").replace("//%q ", "");
+            }
+            if super::bases::asks(&scripts) {
+                library_text = library_text.replace("//%Q ", "").replace("//%q ", "");
             }
             let primitives = super::primitives::defined(&scripts);
             if !primitives.is_empty() {
@@ -2663,7 +2710,7 @@ impl MethodNames {
                 let own = own.map_or(String::new(), |o| format!(" {{ const own: unknown = x.{NAMED}{o}; if (own !== undefined) return own; }}"));
                 format!("{own} return x.{NAMED}{i};")
             });
-            format!(" case \"{n}\":{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
+            format!(" case {n:?}:{}{}", value.unwrap_or_default(), of_class.unwrap_or(" return undefined;".into()))
         };
         // By their lengths first, which takes one comparison.
         let mut lengths: std::collections::BTreeMap<usize, String> = Default::default();
@@ -2958,7 +3005,7 @@ pub(super) fn declared(d: &ast::Decl, names: &mut HashSet<String>) {
 
 /// Every identifier, but no property names.
 #[derive(Default)]
-struct Idents(HashSet<String>);
+pub(super) struct Idents(pub(super) HashSet<String>);
 
 impl Visit for Idents {
     fn visit_ident(&mut self, i: &ast::Ident) {

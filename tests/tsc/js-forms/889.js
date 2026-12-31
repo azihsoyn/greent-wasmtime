@@ -1,0 +1,1 @@
+function mk(reg){const L=function(o){this.o=o;}; const lp=Object.create(reg.prototype); L.prototype=lp; return L} class R { stop() { return "stop"; } } const L=mk(R); const l=new L({k:2}); console.log(l.stop(), l instanceof R);

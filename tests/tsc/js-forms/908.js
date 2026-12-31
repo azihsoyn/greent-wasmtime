@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i.c = _; return i; } Object.defineProperty(_, Symbol.hasInstance, { value: (x) => x?.c === _ }); return _; } const A = mk(), B = mk(); const a = new A(1); console.log(a instanceof A, a instanceof B);

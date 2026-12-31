@@ -12,6 +12,7 @@ class Error {
     if (options !== undefined) this.cause = options.cause;
   }
   toString(): string {
+    //%6 { const of: any = this, name = __text(__property(of, "name")), text = __text(__property(of, "message")); return text === "" ? name : name + ": " + text; }
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
   // Where it was made is not known.
@@ -1648,6 +1649,7 @@ function __construct(f: unknown, a: unknown[]): any {
   //%p const p = __asProxy(f);
   //%p if (p instanceof __Proxy) return __constructFor(p, a, f);
   if (__kind(f) !== 5) throw new TypeError((__siteText() || __show(f)) + " is not a constructor");
+  //%5 if (__opens(f)) return __constructOpen(f, a);
   return __call(f, a);
 }
 function __plainObject(): unknown { const o: Record<string, unknown> = {}; return o; }
@@ -1655,6 +1657,7 @@ function __plainObject(): unknown { const o: Record<string, unknown> = {}; retur
 function __givenPrototype(f: unknown): unknown {
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("prototype")) return own.__get("prototype");
+  //%5 if (__opens(f)) return __ownProto(f);
   throw new TypeError("the prototype of a function that is no class is not supported yet");
 }
 function __isInstance(x: unknown, f: unknown): boolean {
@@ -1665,13 +1668,47 @@ function __isInstance(x: unknown, f: unknown): boolean {
   //%p //%q const own = n < 0 ? __ownOf(f) : null, p = own === null ? undefined : own.__get("prototype");
   //%p //%q const c: any = p instanceof __Prototype ? p.__of : p === undefined || p === null ? undefined : __property(p, "constructor");
   //%p //%q if (c !== f && __kind(c) === 5 && __prototype(c) === p) return __isInstance(x, c);
+  //%5 if (__opens(f)) return __isOpen(x, f);
+  //%z x = __endOfChain(x);
   return __classIs(n, x, f);
 }
+//%5 // `open_functions.rs`: a function that `new` makes a plain object for.
+//%5 function __opens(f: unknown): boolean { return __classNumber(f) < 0 && (__fnKind(f) & 524288) !== 0 && !__isNative(f); }
+//%5 function __ownProto(f: unknown): any {
+//%5   if (!__opens(f)) return __givenPrototype(f);
+//%5   const own = __ownOf(f);
+//%5   if (own !== null && own.__has("prototype")) return own.__get("prototype");
+//%5   const p: Record<string, unknown> = {};
+//%5   p.__define("constructor", new __Defined(f, undefined, undefined, false, true, true));
+//%5   return __giveProto(f, p);
+//%5 }
+//%5 function __giveProto(f: unknown, p: unknown): any {
+//%5   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%5   const own = __ownOf(f);
+//%5   if (own !== null) own.__define("prototype", new __Defined(p, undefined, undefined, false, false, true));
+//%5   return p;
+//%5 }
+//%5 function __constructOpen(f: unknown, a: unknown[]): any {
+//%5   const o: Record<string, unknown> = {}, p: unknown = __ownProto(f);
+//%5   if (__kind(p) === 0 || __kind(p) >= 5) o.__under = p;
+//%5   const r: unknown = __callThis(f, o, a);
+//%5   return __kind(r) >= 5 ? r : o;
+//%5 }
+//%5 function __isOpen(x: unknown, f: unknown): boolean {
+//%5   const own = __ownOf(f), has: unknown = own === null ? undefined : own.__get("@hasInstance");
+//%5   if (__kind(has) === 5) return !!__callThis(has, f, [x]);
+//%5   if (__kind(x) < 5) return false;
+//%5   const p: unknown = __ownProto(f);
+//%5   for (let up: unknown = __protoOf(x, __constructorOf(x)); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === p) return true;
+//%5   return false;
+//%5 }
 function __constructorOf(x: unknown): any {
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
   //%p if (x instanceof __Prototype) return x.__of;
   if (__isRecord(x)) {
     if ((x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
+    //%5 const under = __underOf(x);
+    //%5 if (under !== undefined) return under === null ? undefined : __readFor(under, "constructor", x);
     if (!__recordInherits(x, "constructor")) return undefined;
   }
   const c = __classOf(x);
@@ -1717,6 +1754,29 @@ function __typeofConstructor(x: unknown): string {
 //%q   const own = __ownOf(f);
 //%q   return own !== null && own.__putNear(key, name, v);
 //%q }
+//%Q // `bases.rs`: whether `f` is the class with this name, what its constructor
+//%Q // takes besides its own arguments, and what a class cannot extend.
+//%Q function __isBase(f: unknown, name: string): boolean { const n = __classNumber(f); return n >= 0 && __classMember(n, "%name") === name; }
+function __lostThis(): any { throw new TypeError("`this` in a static method of a class in a function is not supported here yet"); }
+//%Q function __giveEnv(f: unknown, env: unknown[]): void {
+//%Q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%Q   const own = __ownOf(f);
+//%Q   if (own !== null) own.__env = env;
+//%Q }
+//%Q function __giveUp(f: unknown, up: unknown): void {
+//%Q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%Q   const own = __ownOf(f);
+//%Q   if (own !== null) own.__up = up;
+//%Q }
+//%Q function __envOf(f: unknown, i: number): any {
+//%Q   const own = __ownOf(f), env = own === null ? null : own.__env;
+//%Q   if (env === null) throw new TypeError("a class that uses variables of a function is not supported here");
+//%Q   return env[i];
+//%Q }
+//%Q function __noBase(f: unknown): any {
+//%Q   if (__kind(f) !== 5) throw new TypeError("Class extends value " + __show(f) + " is not a constructor or null");
+//%Q   throw new TypeError("a class that extends `" + __functionName(f) + "`, which is known only as the program runs, is not supported yet");
+//%Q }
 function __functionLength(f: unknown): number {
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("length")) return __valueToNumber(own.__get("length"));
@@ -2836,6 +2896,7 @@ function __text(x: unknown): string {
   //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
   //%q if (kind === 5) { const own = __ownOf(x), to: any = own !== null && own.__has("toString") ? own.__get("toString") : undefined; if (typeof to === "function") return __text(to()); }
   if (kind === 5) return __sourceOf(x);
+  //%6 if (__lateHas(x, "toString")) return __text(__lateCall(x, "toString", []));
   if (kind === 6) {
     let s = "";
     const n = __size(x);
@@ -2908,6 +2969,24 @@ function __collection(x: unknown): string {
 }
 
 // `x.constructor.name`.
+//%z // The last object in the chain of plain objects that starts with `x`.
+//%z function __endOfChain(x: unknown): any {
+//%z   const up = __underOf(x);
+//%z   return !__isRecord(x) || up === undefined || up === null ? x : __endOfChain(up);
+//%z }
+//%z // What `console.log` calls a plain object whose prototype was given: by the
+//%z // first `constructor` in the chain, or "" for `Object`.
+//%z function __underName(x: unknown): string {
+//%z   let up = __underOf(x);
+//%z   if (up === null) return "[Object: null prototype]";
+//%z   while (up !== undefined && up !== null) {
+//%z     if (!__isRecord(up)) { const c: unknown = up instanceof __Prototype || up instanceof __Proxy ? undefined : __constructorOf(up); return __kind(c) === 5 ? __functionName(c) : ""; }
+//%z     const own = up as Record<string, unknown>, c = own.__has("constructor") ? own.__get("constructor") : undefined;
+//%z     if (__kind(c) === 5 && __functionName(c) !== "") return __functionName(c);
+//%z     up = own.__under;
+//%z   }
+//%z   return "";
+//%z }
 function __objectName(name: string): string { return name === "" || name === "__Record" ? "Object" : name; }
 function __className(x: unknown): string {
   //%W if (x instanceof __Wrapped) return __className(x.__v);
@@ -3094,9 +3173,12 @@ class __Inspector {
       hashes = __valueAt(table, 1);
       if (collection === "Map") items = __valueAt(x, 1);
     } else if (name === "__Record") {
+      //%p const special = __isRecord(x) && (x as Record<string, unknown>).__special, of = x as Record<string, unknown>;
+      //%p if (special) for (const k of of.__keys()) { const d = of.__defined(k); pairs.push([k, d !== null && d.__accessor() ? d : of.__get(k)]); }
+      //%p if (!special)
       pairs = __pairs(x);
       //%b if (__valueAt(x, 3) === true) open = "[Object: null prototype] {";
-      //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; for (const p of pairs) { const d = r.__defined(p[0]); if (d !== null && d.__accessor()) p[1] = d; } }
+      //%z if (__underName(x) !== "") open = __underName(x) + " {";
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
     } else if (name !== "") open = name + " {";
@@ -3117,6 +3199,7 @@ class __Inspector {
     //%g for (let i = 0; i < grown.length; i++) if (__isIndex(grown[i][0])) pairs.push(grown[i]); else fields.push(-1 - i);
     //%3 if (symbols.length === 0)
     if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
+    //%z if (level > this.most && name === "__Record" && __underName(x) !== "") return "[" + __underName(x) + "]";
     if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
     this.seen.push(x);
     this.depth = level;
@@ -3723,16 +3806,27 @@ class __Record<V> {
   //%w __taken: string[] | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
   //%z __under: unknown = undefined;
+  // What the constructor of the class that has this table takes first.
+  //%Q __env: unknown[] | null = null;
+  // The class that it extends, if that has static members of its own.
+  //%Q __up: unknown = undefined;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
   //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
+  // The instance whose table this is.
+  //%6 __self: unknown = undefined;
+  //%w //%6 __readBehind(key: string, of: unknown): unknown { let at: any = this; while (at !== null) { if (at.__has(key)) return at.__read(key, of); at = at.__behind; } return undefined; }
   //%p __read(key: string, of: unknown): unknown {
+  //%6 if (this.__self !== undefined && of === this) of = this.__self;
   //%p //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
   //%z   if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
   //%p   const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []);
   //%p }
-  //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
+  //%p __setter(key: string, of: unknown, v: unknown): boolean {
+  //%6 if (this.__self !== undefined && of === this) of = this.__self;
+  //%p   const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
   //%p __define(key: string, d: __Defined): void {
   //%p //%w const late = this.__late, taken = this.__taken;
+  //%p //%w //%6 if (late !== null && taken !== null && d.__accessor() && !taken.includes(key)) { late.__define(key, d); return; }
   //%p //%w if (late !== null && taken !== null && !d.__accessor() && !taken.includes(key)) { late.__define(key, d); return; }
   //%p   if (this.__closed) __noNew(key);
   //%z   const under = this.__under;
@@ -3750,6 +3844,7 @@ class __Record<V> {
     return -1;
   }
   __get(key: string): V | undefined {
+    //%w //%6 if (this.__behind !== null && !this.__has(key)) return this.__behind.__readBehind(key, this.__self) as V | undefined;
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
     //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
@@ -3761,6 +3856,7 @@ class __Record<V> {
   }
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
+    //%w //%6 if (this.__behind !== null && !this.__has(key)) return this.__behind.__readBehind(key, this.__self) as V | undefined;
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
     //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
@@ -3974,13 +4070,17 @@ function __namesOf(x: unknown): string[] {
 function __keysOf(x: unknown): string[] {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__keys();
-  //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
+  //%p // Those of the language's classes are not enumerable.
+  //%p if (x instanceof __Prototype && (x.__plain || typeof x.__of === "string" || __isNative(x.__of))) return [];
+  //%p if (x instanceof __Prototype) throw new TypeError("the methods of the prototype of `" + (__kind(x.__of) === 5 ? __functionName(x.__of) : __text(x.__of)) + "` cannot be listed yet");
   if (__kind(x) === 5) {
     const fields = __classNumber(x) < 0 ? undefined : __classMember(__classNumber(x), "%fields");
     //%q const own = __ownOf(x);
     //%q if (own !== null) return fields === undefined ? own.__keys() : __keysOf(fields).concat(own.__keys());
     return fields === undefined ? [] : __keysOf(fields);
   }
+  //%p // Without a call of any getter.
+  //%p if (__isRecord(x) && (x as Record<string, unknown>).__special) return (x as Record<string, unknown>).__keys();
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
   //%r const named = __onLists.get(x);
   //%a if (x instanceof __Typed) x = __ownItems(x);
@@ -4654,6 +4754,8 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%z if (__kind(x) === 5 && __inheritedSet(x, key, x, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   //%B if (key === "stack" && x instanceof Error) { x.stack = __text(a[0]); return undefined; }
+  //%6 const late = __kind(x) === 7 ? __moreOf(x) : undefined;
+  //%6 if (late !== undefined && late.__special && late.__has(key)) { late.__put(key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
     //%g let table = -1;
@@ -4672,6 +4774,41 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%r if (__opaque(x)) { __putOnList(x, key, a[0]); return undefined; }
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
+//%6 // `late_accessors.rs`: the names whose every use asks for getters.
+//%6 const __lateNames = "";
+//%6 function __lateGet(x: unknown, key: string): any { const v = __property(x, key); return v === undefined && __kind(x) === 7 ? __methodNamed(x, key) : v; }
+//%6 function __lateSet(x: unknown, key: string, v: unknown): any {
+//%w //%6 if (__lateHas(x, key) && !__hasSlot(x, key) && !(__moreOf(x) as Record<string, unknown>).__has(key)) for (let at = (__moreOf(x) as Record<string, unknown>).__behind; at !== null; at = at.__behind) if (at.__has(key)) { if (at.__setter(key, x, v)) return v; break; }
+//%6   __any___put(x, [key, v]);
+//%6   return v;
+//%6 }
+//%6 function __hasSlot(x: unknown, key: string): boolean { const n = __size(x); for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return true; return false; }
+//%6 // Whether `x`, an instance of a class, or its prototype got `key` as the
+//%6 // program ran, and the call of a method for which that is so.
+//%6 function __lateHas(x: unknown, key: string): boolean {
+//%6   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%6   const more = __moreOf(x);
+//%w //%6 if (more !== undefined && __isLate(x, key)) return true;
+//%6   return more !== undefined && more.__has(key);
+//%6 }
+//%6 function __lateCall(x: unknown, key: string, a: unknown[]): any {
+//%6   const f = __lateGet(x, key);
+//%6   if (typeof f !== "function") throw new TypeError("x." + key + " is not a function");
+//%6   return __callThis(f, x, a);
+//%6 }
+//%6 // Whether `x`, an instance of a class, got the getter or setter.
+//%6 function __lateDefined(x: unknown, key: string, d: __Defined): boolean {
+//%6   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%6   const n = __size(x);
+//%6   let table = -1, own = false;
+//%6   for (let i = 0; i < n; i++) { const slot = __slotAt(x, i); if (slot === "__more") table = i; if (slot === key) own = true; }
+//%6   if (table < 0 || (own && !__lateNames.includes("," + key + ","))) return false;
+//%6   if (__valueAt(x, table) === undefined) __putAt(x, table, new __Record<unknown>());
+//%6   const more = __valueAt(x, table) as Record<string, unknown>;
+//%6   more.__define(key, d);
+//%6   more.__self = x;
+//%6   return true;
+//%6 }
 //%g // The properties that an object has besides those of its class.
 //%g function __moreOf(x: unknown): Record<string, unknown> | undefined { const more = __tableOf(x); return more === undefined ? undefined : more as Record<string, unknown>; }
 //%w // The methods that `P.prototype[k] = f` gave the class with each name.
@@ -4688,8 +4825,13 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w   return t;
 //%w }
 //%w const __protoLines: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
-//%w function __moreOn(line: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoLine(line); return t; }
-//%w function __moreTo(t: Record<string, unknown> | undefined, line: string): Record<string, unknown> { if (t === undefined) return __moreOn(line); t.__behind = __protoLine(line); return t; }
+//%w function __moreOn(line: string, x: unknown): Record<string, unknown> { const t: Record<string, unknown> = {}; return __moreTo(t, line, x); }
+//%w function __moreTo(t: Record<string, unknown> | undefined, line: string, x: unknown): Record<string, unknown> {
+//%w   if (t === undefined) return __moreOn(line, x);
+//%w   t.__behind = __protoLine(line);
+//%w //%6 t.__self = x;
+//%w   return t;
+//%w }
 //%w // Lets the program store in what stands for `P.prototype`, but not what the
 //%w // class has already.
 //%w function __protoOpen(name: string, p: any, taken: string[]): void {
@@ -4885,11 +5027,16 @@ function __property(x: unknown, key: string): unknown {
   //%q const own = kind === 5 ? __ownOf(x) : null;
   //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
+  //%Q if (own !== null && own.__up !== undefined && key !== "name" && key !== "length" && key !== "prototype" && __classMember(__classNumber(x), key) === undefined) return __property(own.__up, key);
+  //%5 if (kind === 5 && key === "prototype" && __opens(x)) return __ownProto(x);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);
+  //%6 const late = __moreOf(x);
+  //%6 if (late !== undefined && late.__special && late.__has(key)) return late.__read(key, x);
+  //%w //%6 if (__lateHas(x, key) && !__hasSlot(x, key)) return __moreOf(x)!.__get(key);
   if (name !== "__Record") {
     if ((key === "length" || __isIndex(key)) && name !== "ArrayBuffer") {
       // A match, or a typed array.

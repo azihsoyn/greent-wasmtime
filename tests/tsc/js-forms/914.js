@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i.d = d; return i; } _.prototype.hi = 1; return _; } const A = mk(); const a = new A({ z: new A([new A(1)]) }); console.log(a, [a], new A()); console.log(String(a), JSON.stringify(a), a.constructor.name, a.toString === Object.prototype.toString, "hi" in a, a.hasOwnProperty("hi"));

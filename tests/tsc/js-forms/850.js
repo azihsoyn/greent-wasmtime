@@ -1,0 +1,1 @@
+function mk(name) { const zp = {}; const I = function (d) { this.def = d; this.n = name; }; I.prototype = zp; zp.hi = function () { return this.n + this.def; }; return (d) => new I(d); } const a = mk("a")(1); console.log(a.hi());

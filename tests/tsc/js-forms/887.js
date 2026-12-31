@@ -1,0 +1,1 @@
+function P(i) { this.input = i; } Object.defineProperties(P.prototype, { left: { get() { return this.input.length; } } }); P.extend = function (f) { return f(this); }; const f = (B) => class extends B { constructor(i) { super(i); this.k = 1; } }; const L = P.extend(f); const o = new L("abc"); console.log(o.left, Object.getPrototypeOf(o) === L.prototype);

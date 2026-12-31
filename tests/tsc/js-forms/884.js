@@ -1,0 +1,1 @@
+const f = (m) => function (B) { return class extends B { constructor(a) { super(a); this.m = m; } hi() { return [m, super.hi()]; } }; }; class P { hi() { return 1; } } const C = f(3)(P); const c = new C(); console.log(c.hi(), Object.getPrototypeOf(c) === C.prototype);
