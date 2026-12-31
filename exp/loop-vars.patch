@@ -1,12 +1,15 @@
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
-index bc583aa5..a6c445fd 100644
+index bc583aa5..98c087c5 100644
 --- a/regalloc2/src/ion/process.rs
 +++ b/regalloc2/src/ion/process.rs
-@@ -683,11 +683,13 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -683,11 +683,16 @@ impl<'a, F: Function> Env<'a, F> {
  
      /// Moves what follows the last use in `bundle` to its spill bundle.
      fn trim_end_into_spill_bundle(&mut self, bundle: LiveBundleIndex) {
-+        let carried = self.carried_through_loop(bundle, /* last_use = */ true);
++        let ranges = &self.ctx.bundles[bundle].ranges;
++        let uses = |r: &LiveRangeListEntry| self.ctx.ranges[r.index].uses.last().map(|u| u.pos);
++        let last_use = ranges.iter().rev().find_map(uses);
++        let carried = last_use.and_then(|u| self.carried_through_loop(bundle, u));
          while let Some(entry) = self.ctx.bundles[bundle].ranges.last().cloned() {
              let end = entry.range.to;
              let vreg = self.ctx.ranges[entry.index].vreg;
@@ -17,7 +20,7 @@ index bc583aa5..a6c445fd 100644
                  let spill = self
                      .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
                      .unwrap();
-@@ -702,9 +704,13 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -702,9 +707,13 @@ impl<'a, F: Function> Env<'a, F> {
                  self.ctx.ranges[entry.index].bundle = spill;
                  continue;
              }
@@ -34,15 +37,18 @@ index bc583aa5..a6c445fd 100644
              if split < end {
                  let spill = self
                      .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
-@@ -744,6 +750,7 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -744,6 +753,10 @@ impl<'a, F: Function> Env<'a, F> {
  
      /// Moves what precedes the first use in `bundle` to its spill bundle.
      fn trim_start_into_spill_bundle(&mut self, bundle: LiveBundleIndex) {
-+        let carried = self.carried_through_loop(bundle, /* last_use = */ false);
++        let ranges = &self.ctx.bundles[bundle].ranges;
++        let uses = |r: &LiveRangeListEntry| self.ctx.ranges[r.index].uses.first().map(|u| u.pos);
++        let first_use = ranges.iter().find_map(uses);
++        let carried = first_use.and_then(|u| self.carried_through_loop(bundle, u));
          while let Some(entry) = self.ctx.bundles[bundle].ranges.first().cloned() {
              if self.ctx.ranges[entry.index].has_flag(LiveRangeFlag::StartsAtDef) {
                  break;
-@@ -751,7 +758,8 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -751,7 +764,8 @@ impl<'a, F: Function> Env<'a, F> {
              let start = entry.range.from;
              let vreg = self.ctx.ranges[entry.index].vreg;
              let first_use = self.ctx.ranges[entry.index].uses.first().map(|u| u.pos);
@@ -52,7 +58,7 @@ index bc583aa5..a6c445fd 100644
                  let spill = self
                      .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
                      .unwrap();
-@@ -766,9 +774,13 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -766,9 +780,13 @@ impl<'a, F: Function> Env<'a, F> {
                  self.ctx.ranges[entry.index].bundle = spill;
                  continue;
              }
@@ -69,7 +75,7 @@ index bc583aa5..a6c445fd 100644
              if split > start {
                  let spill = self
                      .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
-@@ -800,7 +812,7 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -800,7 +818,7 @@ impl<'a, F: Function> Env<'a, F> {
                      " -> bundle {:?} range {:?}: first use implies split point {:?}",
                      bundle,
                      entry.index,
@@ -78,18 +84,18 @@ index bc583aa5..a6c445fd 100644
                  );
                  trace!(
                      " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
-@@ -859,6 +871,59 @@ impl<'a, F: Function> Env<'a, F> {
+@@ -859,6 +877,64 @@ impl<'a, F: Function> Env<'a, F> {
          covered
      }
  
 +    /// greent patch: like `loops_covered` for a loop variable, whose value goes
 +    /// from range to range through block parameters: the start and end of the
-+    /// outermost loop around the last or first use in `bundle` that carries the
-+    /// value from its end to its start.
++    /// outermost loop around `point` that carries the value of `bundle` from its
++    /// end to its start.
 +    fn carried_through_loop(
 +        &self,
 +        bundle: LiveBundleIndex,
-+        last_use: bool,
++        point: ProgPoint,
 +    ) -> Option<(ProgPoint, ProgPoint)> {
 +        let ranges = &self.ctx.bundles[bundle].ranges;
 +        // One range is what `loops_covered` looks at.
@@ -97,12 +103,6 @@ index bc583aa5..a6c445fd 100644
 +        if ranges.len() < 2 || max_insts == 0 {
 +            return None;
 +        }
-+        let uses = |entry: &LiveRangeListEntry| &self.ctx.ranges[entry.index].uses;
-+        let point = if last_use {
-+            ranges.iter().rev().find_map(|r| uses(r).last())?.pos
-+        } else {
-+            ranges.iter().find_map(|r| uses(r).first())?.pos
-+        };
 +        let start = ranges.first().unwrap().range.from;
 +        let end = ranges.last().unwrap().range.to;
 +        let live = |at: ProgPoint| {
@@ -135,10 +135,40 @@ index bc583aa5..a6c445fd 100644
 +        carried
 +    }
 +
++    /// greent patch: whether all uses of `bundle` that need one register come
++    /// after `point`.
++    fn fixed_uses_after(&self, bundle: LiveBundleIndex, point: ProgPoint) -> bool {
++        self.ctx.bundles[bundle]
++            .ranges
++            .iter()
++            .flat_map(|r| &self.ctx.ranges[r.index].uses)
++            .filter(|u| matches!(u.operand.constraint(), OperandConstraint::FixedReg(_)))
++            .all(|u| u.pos >= point)
++    }
++
      /// Does `bundle` have live ranges in both cold and non-cold blocks?
      fn bundle_spans_hot_and_cold(&self, bundle: LiveBundleIndex) -> bool {
          if !self.ctx.cfginfo.any_cold {
-@@ -1701,3 +1766,19 @@ fn trim_outside_loops_enabled() -> bool {
+@@ -1593,6 +1669,18 @@ impl<'a, F: Function> Env<'a, F> {
+                     }
+                 }
+ 
++                // greent patch: a loop variable that has to be in one register
++                // only after the loop, such as for a call or return there, can
++                // stay in another one in the loop: split after the loop.
++                if matches!(req, Requirement::FixedReg(_)) {
++                    match self.carried_through_loop(bundle, split_at_point) {
++                        Some((_, exit)) if self.fixed_uses_after(bundle, exit) => {
++                            split_at_point = exit;
++                        }
++                        _ => {}
++                    }
++                }
++
+                 self.split_and_requeue_bundle(
+                     bundle,
+                     split_at_point,
+@@ -1701,3 +1789,19 @@ fn trim_outside_loops_enabled() -> bool {
  fn trim_outside_loops_enabled() -> bool {
      true
  }
