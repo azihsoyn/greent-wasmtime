@@ -419,4 +419,6 @@ apply . wasmtime-next-value.patch
 # A shared GC heap has a young part, and most collections copy only the live
 # objects of that (GREENT_GENERATIONAL_GC=false turns it off).
 apply . wasmtime-generational-gc.patch
+# While more than half of the young objects survive, the young part is not used.
+apply . wasmtime-generational-gc-survival.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
