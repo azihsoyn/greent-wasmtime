@@ -1,3 +1,17 @@
+diff --git a/crates/cranelift/src/obj.rs b/crates/cranelift/src/obj.rs
+index a7c151dc..0457d68c 100644
+--- a/crates/cranelift/src/obj.rs
++++ b/crates/cranelift/src/obj.rs
+@@ -151,6 +151,9 @@ impl<'a> ModuleTextBuilder<'a> {
+     ) -> (Option<SymbolId>, Range<u64>) {
+         let body = compiled_func.buffer.data();
+         let body_len = body.len() as u64;
++        if self.end == 0 {
++            self.append_padding(std::env::var("GREENT_PAD").map_or(0, |v| v.parse().unwrap()));
++        }
+         let mut alignment = compiled_func.alignment;
+         if matches!(
+             self.compiler.triple().architecture,
 diff --git a/regalloc2/src/ion/process.rs b/regalloc2/src/ion/process.rs
 index bc583aa5..d23d14bd 100644
 --- a/regalloc2/src/ion/process.rs
