@@ -1,0 +1,178 @@
+AssertionError ERR_ASSERTION 1 2
+msg
+ok
+[ 'ok', 'ok', 'ok', 'ok' ]
+nope is not defined
+Reduce of empty array with no initial value
+RangeError Invalid array length
+true 1 @@observable undefined
+{"a":1} function
+[ [ 1 ], undefined ]
+2 3.141592653589793 2
+[ 'a' ] { b: 2 } undefined
+true [ 'a', 'b' ]
+true 9007199254740991
+[ 'q' ] true
+a 1
+true
+[ 'a' ] undefined
+2 undefined
+own1true P1 own3true
+1
+own r2 proto r own 12
+on
+k
+run
+true true m
+a 1
+a 1
+a 1
+a 1
+a 1
+a 1
+a 1
+a 1
+a 1
+6
+10 [ 'v', 'd' ]
+2
+9
+6
+10 [ 'v', 'd' ]
+6
+10 [ 'v' ]
+5 { value: 5, writable: false, enumerable: false, configurable: true }
+7 [ 'v', 'd' ]
+4 7
+Cannot redefine property: d
+1
+5 7 true [ 'V' ]
+basesub sub base true
+2 V
+b
+1 0 true false true false
+true false false true true false
+true true true true true true
+true false true true false false false
+true true
+true true false
+go12
+own go21 go32
+go12
+own go21 go32
+go12 go21 true
+emit 2
+5 undefined
+emit 1
+false
+w 1 a
+got a
+w 2 b
+got b
+e 1
+got c
+pipe
+true
+ABC
+d 5
+true [ Symbol(d) ] 1
+D 1
+2
+false true
+D 0
+undefined
+on D symbol
+D!
+false false a
+{ a: 1 } a
+2 a
+2 a
+true true true false false true
+ERR_INVALID_ARG_TYPE The "channel" argument must be one of type string or symbol. Received type number (5)
+a{} b{"z":1,"y":2} c{"z":1}
+x3
+x3 q3 1
+x3 q3 1 w5
+2 6
+3 1
+[ Symbol(k), Symbol(s) ] 5 Symbol(n) 3 2
+12 4 Symbol(k) 1
+true false
+2
+2
+4 5
+4
+[ Symbol(k) ]
+[ 1 ] AA
+[ Symbol(k), Symbol(s) ]
+[ Symbol(k), Symbol(s) ] 5 Symbol(n) 2
+[ Symbol(k), Symbol(s) ] 5 3 2
+[ Symbol(k), Symbol(s) ] Symbol(n) 3 2
+[ Symbol(k), Symbol(s) ] 5 3 2
+[ Symbol(z) ] [ 'b', Symbol(z) ] A { b: 2, Symbol(z): 1 } [ 'b' ]
+[ Symbol(q) ] 1 A { Symbol(q): 1 }
+[ Symbol(q) ] 3 A { x: 1, Symbol(q): 3 } { x: 1, Symbol(q): 3 }
+A { x: 1, y: 4, Symbol(q): 3 } [ 'x', 'y', Symbol(q) ] {"x":1,"y":4} { x: 1, y: 4, Symbol(q): 3 } true [ [ 'x', 1 ], [ 'y', 4 ] ]
+x
+y
+A { x: 1, y: 4 }
+function [ 1 ] [ 2, M { x: 1 } ]
+1 Map(0) {}
+1 Map(0) {}
+Map(0) {}
+1 Map(0) {}
+1 [ Map(0) {}, 5 ]
+1 [ Map(0) {}, 5 ]
+Map(0) {}
+Map(0) {}
+Map(0) {}
+6 7 false
+6 8
+[ 7, -5 ]
+5 5 5
+y function
+function
+/a
+/a /b
+1 function
+number function
+true 0 function null
+true
+function true
+2
+2 3
+2
+Y { a: 1 }
+no
+2 [ 'z' ] [class Y] { z: 2 } true
+3 undefined 3
+5
+5 5
+4 5
+3 7
+3 10 [ 2 ]
+z.c is not a function
+[ 1, 1, 2, 3 ] [ 1, 5 ]
+3
+3
+3 1
+3 6
+ri ri { b: 2 } true 2
+function Pt { a: r {} }
+17 22
+1
+ABC
+true
+1
+1
+1
+1
+1
+1
+7
+3
+4 3
+string
+true
+true
+3 3

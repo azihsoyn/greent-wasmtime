@@ -538,6 +538,24 @@ fn methods(files: &[Vec<ast::Stmt>]) -> bool {
             m.visit_children_with(self);
         }
     }
+    /// `Writable.prototype.pipe` of a class of a module of Node.
+    struct Prototypes(bool);
+    impl Visit for Prototypes {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if let (ast::Expr::Member(of), true) = (super::strip(&m.obj), m.prop.is_ident()) {
+                let prototype = matches!(&of.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype");
+                self.0 |= prototype && matches!(&*of.obj, ast::Expr::Ident(i) if !super::undeclared::of_node(&i.sym));
+            }
+            m.visit_children_with(self);
+        }
+        // What is stored there is found elsewhere.
+        fn visit_simple_assign_target(&mut self, _: &ast::SimpleAssignTarget) {}
+    }
+    let mut prototypes = Prototypes(false);
+    files.iter().for_each(|f| f.visit_with(&mut prototypes));
+    if prototypes.0 {
+        return true;
+    }
     let mut all = Methods(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut all));
     let mut reads = Reads::default();

@@ -1,0 +1,11 @@
+[ 'constructor', 'm', 'q', Symbol(@x/any) ] { v: 1 } {
+  value: { v: 1 },
+  writable: true,
+  enumerable: true,
+  configurable: true
+}
+AssertionError Missing expected exception (My).
+ok
+ERR_ASSERTION Missing expected exception (TypeError).
+end
+rej

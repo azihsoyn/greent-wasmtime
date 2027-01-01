@@ -1,0 +1,1 @@
+class A { constructor() { this.k = 1; } go(x) { return "go" + x + this.k; } } const a = new A(); const base = Object.getPrototypeOf(a); const c = {}; for (const k of Reflect.ownKeys(base)) Object.defineProperty(c, k, Object.getOwnPropertyDescriptor(base, k)); const o = Object.create(c); o.k = 2; console.log(o.go(1), a.go(2), Object.getPrototypeOf(o) === c);

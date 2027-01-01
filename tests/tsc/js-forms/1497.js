@@ -1,0 +1,1 @@
+const C = { symbols: { any: Symbol.for("@x/any") } }; const I = {}; I.B = class { m() { return 1; } }; I.B.prototype[C.symbols.any] = { v: 1 }; I.B.prototype.q = true; const b = new I.B(); const p = Object.getPrototypeOf(b); console.log(Reflect.ownKeys(p), b[C.symbols.any], Object.getOwnPropertyDescriptor(p, C.symbols.any));

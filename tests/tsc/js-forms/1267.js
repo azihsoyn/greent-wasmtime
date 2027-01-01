@@ -1,0 +1,1 @@
+function J(k) { class A { constructor(n) { this.n = n; } like(x) { return new x.constructor(k); } } return A; } const a = new (J(5))(1); console.log(a.like(a).n, a.like(new Date(0)).getTime(), a.like([]).length);

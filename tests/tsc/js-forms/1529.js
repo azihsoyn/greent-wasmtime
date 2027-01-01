@@ -1,0 +1,1 @@
+function Index() { if (!(this instanceof Index)) throw new SyntaxError("new"); this.d = []; for (var i = 0; i < arguments.length; i++) this.d.push(arguments[i]); } Index.create = function (r) { var x = new Index(); Index.apply(x, r); return x; }; console.log(Index.create([1, 2]), new Index(3));

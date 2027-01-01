@@ -395,11 +395,121 @@ impl Visit for Computed {
     }
 }
 
+/// `(() => typeof Symbol === "function" && Symbol.observable || "@@observable")()`
+/// and the like, which packages name members with, as what it gives.
+struct Symbolic {
+    /// What the constants of the file say about globals:
+    /// `const doIter = global._NO_ITERATORS_ !== "1"`.
+    holds: HashSet<String>,
+}
+
+/// `global._NO_ITERATORS_ !== "1"`, where the names of the kind are for the
+/// one who runs the program: nothing sets them here.
+fn unset_global(e: &ast::Expr) -> bool {
+    let ast::Expr::Bin(b) = super::strip(e) else { return false };
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(&b.left) else { return false };
+    b.op == ast::BinaryOp::NotEqEq && b.right.is_lit() && (obj.is_ident_ref_to("global") || obj.is_ident_ref_to("globalThis")) && p.sym.starts_with('_')
+}
+
+impl Symbolic {
+    /// What `e` gives, of which only this is known: `Some(None)` for
+    /// `undefined`, and a part of `e` otherwise.
+    fn value<'e>(&self, e: &'e ast::Expr) -> Option<Option<&'e ast::Expr>> {
+        let e = super::strip(e);
+        match e {
+            ast::Expr::Lit(ast::Lit::Str(s)) => (!s.value.is_empty()).then_some(Some(e)),
+            ast::Expr::Member(m) if m.obj.is_ident_ref_to("Symbol") => match &m.prop {
+                ast::MemberProp::Ident(p) if &*p.sym == "observable" => Some(None),
+                ast::MemberProp::Ident(p) if matches!(&*p.sym, "iterator" | "asyncIterator" | "toStringTag" | "toPrimitive" | "hasInstance") => Some(Some(e)),
+                _ => None,
+            },
+            ast::Expr::Bin(b) => match b.op {
+                ast::BinaryOp::LogicalAnd if self.holds(&b.left) => self.value(&b.right),
+                ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing => match self.value(&b.left)? {
+                    None => self.value(&b.right),
+                    left => Some(left),
+                },
+                _ => None,
+            },
+            ast::Expr::Cond(c) if self.holds(&c.test) => self.value(&c.cons),
+            ast::Expr::Call(c) if c.args.is_empty() => {
+                let ast::Callee::Expr(f) = &c.callee else { return None };
+                let body = match super::strip(f) {
+                    ast::Expr::Arrow(a) if a.params.is_empty() && !a.is_async => match &*a.body {
+                        ast::ArrowFunctionBody::Expr(e) => return self.value(e),
+                        ast::ArrowFunctionBody::FunctionBody(b) => &b.stmts,
+                    },
+                    ast::Expr::Fn(f) if f.function.params.is_empty() && !f.function.is_async && !f.function.is_generator => &f.function.body.as_ref()?.stmts,
+                    _ => return None,
+                };
+                match &body[..] {
+                    [ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })] => self.value(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    /// `typeof Symbol === "function"`, also with `Symbol.x` after it.
+    fn holds(&self, e: &ast::Expr) -> bool {
+        if matches!(super::strip(e), ast::Expr::Ident(i) if self.holds.contains(&*i.sym)) {
+            return true;
+        }
+        let ast::Expr::Bin(b) = super::strip(e) else { return matches!(self.value(e), Some(Some(_))) };
+        match b.op {
+            ast::BinaryOp::LogicalAnd => self.holds(&b.left) && self.holds(&b.right),
+            ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => [(&b.left, &b.right), (&b.right, &b.left)].iter().any(|(of, is)| {
+                matches!(super::strip(of), ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && u.arg.is_ident_ref_to("Symbol")) && matches!(super::strip(is), ast::Expr::Lit(ast::Lit::Str(s)) if &*s.value.to_string_lossy() == "function")
+            }),
+            ast::BinaryOp::NotEqEq => unset_global(e),
+            _ => false,
+        }
+    }
+    fn settle(&self, e: &mut Box<ast::Expr>) {
+        if matches!(super::strip(e), ast::Expr::Bin(_) | ast::Expr::Call(_) | ast::Expr::Cond(_)) {
+            if let Some(Some(v)) = self.value(e) {
+                *e = Box::new(v.clone());
+            }
+        }
+    }
+}
+
+impl VisitMut for Symbolic {
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        d.init.iter_mut().for_each(|e| self.settle(e));
+    }
+    fn visit_mut_computed_prop_name(&mut self, c: &mut ast::ComputedPropName) {
+        c.visit_mut_children_with(self);
+        self.settle(&mut c.expr);
+    }
+}
+
+/// Whether something is stored in `Symbol.observable`, or `Symbol` is another.
+struct Observable(bool);
+
+impl Visit for Observable {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        self.0 |= matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if m.obj.is_ident_ref_to("Symbol"));
+        a.visit_children_with(self);
+    }
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.0 |= &*i.id.sym == "Symbol";
+    }
+}
+
 fn names_of_members(m: &mut ast::Module) {
     let mut computed = Computed::default();
     m.visit_with(&mut computed);
     if !computed.0 {
         return;
+    }
+    let mut observable = Observable(false);
+    m.visit_with(&mut observable);
+    if !observable.0 {
+        let consts = m.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i { Some(v) } else { None }).filter(|v| v.kind == ast::VarDeclKind::Const);
+        let holds = consts.flat_map(|v| &v.decls).filter(|d| d.init.as_deref().is_some_and(unset_global)).filter_map(|d| Some(d.name.as_ident()?.id.sym.to_string())).collect();
+        m.visit_mut_with(&mut Symbolic { holds });
     }
     let mut texts = Texts::default();
     m.visit_with(&mut texts);

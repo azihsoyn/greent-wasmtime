@@ -62,6 +62,11 @@ impl Set {
         self.bits & !(NULL | UNDEF) == ARR && self.class.is_none() && self.fns.is_empty()
     }
 
+    /// Whether it is nothing but numbers, which are no names of a function's own.
+    fn only_numbers(&self) -> bool {
+        self.bits == NUM && self.class.is_none() && self.fns.is_empty()
+    }
+
     fn classes(&self) -> impl Iterator<Item = usize> + '_ {
         self.class.into_iter().chain(self.more.iter().copied())
     }
@@ -1147,7 +1152,8 @@ impl Infer {
 
     fn write(&mut self, of: &Set, x: &str, v: &Set) {
         let v = self.kept(v);
-        self.in_functions |= !of.fns.is_empty() && !super::function_props::OF_ALL.contains(&x);
+        // What any value is can be a function, too.
+        self.in_functions |= (!of.fns.is_empty() || of.bits & ANY != 0) && !super::function_props::OF_ALL.contains(&x);
         if !self.with_functions.is_empty() {
             for one in of.classes().filter(|c| self.is_shape(*c)).map(|c| self.one(c)).collect::<Vec<_>>() {
                 if self.grown_with.insert((one, x.to_string())) {
@@ -1397,6 +1403,8 @@ impl Infer {
                     return just(BOOL);
                 }
                 if let ("Object", "assign" | "defineProperty" | "defineProperties", Some(to)) = (&*i.sym, name, args.0.first()) {
+                    // A function can be among those of any type.
+                    self.in_functions |= !to.fns.is_empty() || name == "assign" && to.bits & ANY != 0;
                     if name == "assign" {
                         self.named_from_outside(to);
                     }
@@ -1627,6 +1635,8 @@ impl Infer {
             ast::Expr::Ident(i) if self.lookup(&i.sym).is_none() => {
                 let args = self.arguments(c);
                 self.give(&i.sym, "", c);
+                // `f.prototype = p` of what a variable holds.
+                self.in_functions |= &*i.sym == "__giveProtoTo";
                 args.0.iter().for_each(|a| self.escape(a));
                 return just(match &*i.sym {
                     "Number" | "parseInt" | "parseFloat" => NUM,
@@ -1713,7 +1723,7 @@ impl Infer {
                     return self.write(&of, &x, v);
                 }
                 let key = self.eval(&k.expr);
-                self.in_functions |= !of.fns.is_empty();
+                self.in_functions |= !of.fns.is_empty() || of.bits & ANY != 0 && !key.only_numbers();
                 if self.keyed(&of) {
                     return self.escape(v);
                 }

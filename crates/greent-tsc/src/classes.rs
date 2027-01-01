@@ -1189,7 +1189,9 @@ impl<'a> Compiler<'a> {
         // Any array spread into these parameters in JavaScript, where the
         // inference took them to be of any type.
         let mut all = None;
-        if self.loose_arrays(func) && !rest && args.iter().any(|a| a.spread.is_some()) {
+        // Those before a rest parameter; what is left goes there.
+        let fixed = params.len() - rest as usize;
+        if self.loose_arrays(func) && args.iter().position(|a| a.spread.is_some()).is_some_and(|at| !rest || at < fixed) {
             let name = format!("%s{}", func.label_ids);
             func.label_ids += 1;
             let unknown = self.unknown();
@@ -1201,7 +1203,14 @@ impl<'a> Compiler<'a> {
                 obj: Box::new(super::records::ident(&name, span)),
                 prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }),
             });
-            all = Some((0..params.len()).map(|i| super::records::arg(element(i))).collect::<Vec<_>>());
+            let mut each: Vec<ast::ExprOrSpread> = (0..fixed).map(|i| super::records::arg(element(i))).collect();
+            if rest {
+                let slice = ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span));
+                let of = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(super::records::ident(&name, span)), prop: slice });
+                let left = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(of)), args: vec![super::records::arg(super::library::number(fixed as f64, span))], ..Default::default() };
+                each.push(ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Call(left)) });
+            }
+            all = Some(each);
         }
         // An array that TypeScript knows as a tuple: `this.set(...this.get())`.
         if let (None, false, false, Some((last, before))) = (&all, rest, self.in_javascript, args.split_last()) {
@@ -1244,6 +1253,11 @@ impl<'a> Compiler<'a> {
             };
             if super::leaves_int(*want, got) {
                 self.spec.num_params.insert((key.clone(), i));
+            }
+            // What the methods of the language do with what is no function.
+            if self.loose_arrays(func) && super::dynamic::checks(&key) {
+                self.for_language(func, a.span(), &key, *want, got)?;
+                continue;
             }
             if key.starts_with("__") || (rest && i + 1 == params.len()) || !self.wide_copy_for(func, a.span(), (&key, i), (*want, got))? {
                 self.pass(func, a.span(), *want, got)?;
@@ -2375,6 +2389,9 @@ impl<'a> Compiler<'a> {
         if let Some(v) = self.static_value(func, m) {
             return Ok(Self::number(func, v));
         }
+        if let Some(ty) = self.node_method(func, m)? {
+            return Ok(ty);
+        }
         let key = self.member_path(func, m).map(|(k, _)| k);
         // Something is asked of what this reads.
         let asked = func.receiver == super::opt::of_member(m);
@@ -3283,6 +3300,12 @@ local.set $x
             let ty = if self.loose_arrays(func) { self.match_items(func, obj) } else { self.accessor(func, c.span, obj, "__strings", Vec::new())? };
             let Ty::Arr(k) = ty else { unreachable!("as declared") };
             return self.array_method(func, c, k, p);
+        }
+        if self.loose_arrays(func) && self.takes_this() && !self.classes[cid].methods.contains_key(&*p.sym) && self.classes[cid].methods.contains_key(&format!("get.{}", p.sym)) {
+            // What a getter gives has the object as its `this`, too.
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_method(func, c.span, &p.sym, &c.args);
         }
         if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
             // A field that holds a function, perhaps one of a union.

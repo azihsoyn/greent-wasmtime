@@ -1,0 +1,1 @@
+class B { m() { return 1; } } function put(o, k, f) { o[k] = f; } const p = Object.getPrototypeOf(new B()); put(p, "zz", () => 5); p.yy = 3; console.log(Reflect.ownKeys(p), Object.keys(p), p, Object.getOwnPropertyDescriptor(p, "zz"), Object.hasOwn(p, "yy")); const l = []; for (const k in new B()) l.push(k); console.log(l);

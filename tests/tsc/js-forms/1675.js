@@ -1,0 +1,1 @@
+const assert = require("assert"); function F() {} F.prototype.a = 1; const f = () => { throw new F(); }; assert.throws(f, F); assert.rejects(Promise.reject(new RangeError("x")), RangeError).then(() => console.log("r"));

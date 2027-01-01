@@ -1,0 +1,1 @@
+class C { a() { return 1; } b() { return this.a() + 1; } } const mk = () => { C.prototype.a = function () { return 5; }; return C; }; const o = new C(); console.log(o.a(), o.b()); mk(); console.log(o.a(), o.b(), new C().b());

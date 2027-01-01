@@ -1,0 +1,1 @@
+const J = (E) => { var R = class { g() { return new Rt(3); } }; E.P = R; var Ct = class { constructor() { this.root = 1; } }; var Rt = class extends Ct { }; E.Q = Rt; }; const e = {}; J(e); console.log(new e.P().g(), e.Q.name);

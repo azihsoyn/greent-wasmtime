@@ -1,0 +1,1 @@
+var K = Symbol("k"), S = Symbol.for("s"), n = 2; class A { constructor() { this[K] = 1; this[S] = 2; } } function f() { var K = 5; return K; } console.log(Object.getOwnPropertySymbols(new A()), f(), { [K]: 3 }[K], n);

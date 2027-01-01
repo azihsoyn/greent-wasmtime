@@ -12,11 +12,15 @@ use super::strip;
 
 /// What `process.env.NODE_ENV === "text"` and the like give if it is not set.
 fn unset(test: &ast::Expr) -> Option<bool> {
+    without(test, &|name| name == "NODE_ENV")
+}
+
+/// The same for the variables whose names are `of`.
+fn without(test: &ast::Expr, of: &dyn Fn(&str) -> bool) -> Option<bool> {
     let ast::Expr::Bin(b) = strip(test) else { return None };
-    let named = |e: &ast::Expr, name: &str| matches!(e, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == name));
     let env = |e: &ast::Expr| {
         let e = strip(e);
-        named(e, "NODE_ENV") && matches!(e, ast::Expr::Member(m) if super::is_member(&ast::Callee::Expr(m.obj.clone()), "process", "env"))
+        matches!(e, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if of(&p.sym))) && matches!(e, ast::Expr::Member(m) if super::is_member(&ast::Callee::Expr(m.obj.clone()), "process", "env"))
     };
     let text = |e: &ast::Expr| matches!(strip(e), ast::Expr::Lit(ast::Lit::Str(_)));
     if !(env(&b.left) && text(&b.right) || text(&b.left) && env(&b.right)) {
@@ -26,6 +30,34 @@ fn unset(test: &ast::Expr) -> Option<bool> {
         ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => Some(false),
         ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => Some(true),
         _ => None,
+    }
+}
+
+/// `if (process.env.X === "text" && y) { module.exports = a; } else { ... }` at
+/// the top of a file as what is after `else`: a program that runs where the
+/// test is true stops with an error. For `NODE_ENV` both sides are there.
+pub(super) fn exports(stmts: &mut Vec<ast::Stmt>) {
+    let mut at = 0;
+    while at < stmts.len() {
+        at += 1;
+        let ast::Stmt::If(i) = &stmts[at - 1] else { continue };
+        let first = match strip(&i.test) {
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::LogicalAnd && super::decided::quiet(&b.right) => &b.left,
+            _ => &i.test,
+        };
+        let (Some(false), Some(ast::Stmt::Block(alt))) = (without(first, &|name| name != "NODE_ENV"), i.alt.as_deref()) else { continue };
+        let sets = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if super::commonjs::all_exports(&ast::Expr::Member(m.clone())))
+            || matches!(&*e.expr, ast::Expr::Assign(a) if matches!(strip(&a.right), ast::Expr::Assign(_)))));
+        if !matches!(&*i.cons, ast::Stmt::Block(b) if b.stmts.iter().any(sets)) || !alt.stmts.iter().all(ast::Stmt::is_expr) {
+            continue;
+        }
+        let span = i.span;
+        let why = super::records::text("the program was compiled for environment variables that are not set, and needs another module here", span);
+        let error = ast::NewExpr { span, callee: Box::new(super::records::ident("Error", span)), args: Some(vec![super::records::arg(why)]), ..Default::default() };
+        let throw = ast::Stmt::Throw(ast::ThrowStmt { span, arg: Box::new(ast::Expr::New(error)) });
+        let check = ast::Stmt::If(ast::IfStmt { span, test: i.test.clone(), cons: Box::new(throw), alt: None });
+        let rest = alt.stmts.clone();
+        stmts.splice(at - 1..at, std::iter::once(check).chain(rest));
     }
 }
 

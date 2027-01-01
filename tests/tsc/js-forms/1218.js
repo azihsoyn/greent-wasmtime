@@ -1,0 +1,1 @@
+const inP = (c, x) => { for (let p = x; (p = Object.getPrototypeOf(p)) !== null;) if (p === c) return true; return false; }; class A {} class B extends A {} class C extends B {} class E extends TypeError {} console.log(inP(A, C), inP(A, A), inP(Error, E), inP(Error, TypeError), inP(A, {}), inP(A, () => 1), inP(Error, A));

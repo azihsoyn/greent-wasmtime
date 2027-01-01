@@ -1,0 +1,1 @@
+class B { m() { return 1; } } const p = Object.getPrototypeOf(new B()); Object.defineProperty(p, "g", { get() { return 4; }, configurable: true }); console.log(Object.getOwnPropertyNames(p), Object.keys(p), typeof Object.getOwnPropertyDescriptor(p, "g").get, new B().g);

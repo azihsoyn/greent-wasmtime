@@ -1,0 +1,1 @@
+const f = (...x) => parseInt(...x); console.log(f("12"), f("12", 3)); const g = (...x) => JSON.stringify(...x); console.log(g({ a: 1 }), g({ a: 1 }, null, 2), g([1], (k, v) => k === "0" ? 5 : v)); const h = (...x) => Object.assign(...x); console.log(h({}, { a: 1 }, { b: 2 })); const p = (...x) => JSON.parse(...x); console.log(p("[1]"), p("[1]", (k, v) => v));

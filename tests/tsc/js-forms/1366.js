@@ -1,0 +1,1 @@
+const g = Symbol("g"); const p = { get [Symbol.toStringTag]() { return "Pino"; }, get level() { return this[g](); }, [g]: function () { return this.k; } }; const f = () => Object.create(p); const i = { k: 2, [Symbol("z")]: 3 }; Object.setPrototypeOf(i, f()); console.log(i.level, String(i));

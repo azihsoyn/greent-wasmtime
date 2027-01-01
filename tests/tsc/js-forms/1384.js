@@ -1,0 +1,1 @@
+const S = require("stream"); function W() { S.call(this); } require("util").inherits(W, S); W.prototype.pipe = function () { this.emit("error", new Error("not readable")); }; const w = new W(); w.on("error", (e) => console.log(e.message)); w.pipe();

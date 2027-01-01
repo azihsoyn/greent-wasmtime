@@ -1,0 +1,1 @@
+class A { m(a, ...r) { return [a, r]; } go(...x) { return this.m(...x); } } const t = new A(); console.log(t.go(), t.go(1), t.go(1, 2, 3)); t.m = function (...z) { return z.length; }; console.log(t.go(), t.go(1, 2)); console.log(t.m(...[1], ...[2, 3]), new A().m(...[1], ...[2, 3]), new A().m(...new Set([1, 2])));

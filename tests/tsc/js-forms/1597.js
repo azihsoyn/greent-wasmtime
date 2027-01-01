@@ -1,0 +1,1 @@
+function C(re) { this.re = re; } C.prototype.abs = function () { return this.re; }; const mk = () => { Object.defineProperty(C, "name", { value: "Complex" }); return C; }; const K = mk(); console.log(K.name, new K(2));

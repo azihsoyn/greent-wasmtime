@@ -1,0 +1,1 @@
+class X { w(a) { return a + 1; } } const x = new X(); function patch(C, n, t) { const old = C.prototype[n]; C.prototype[n] = function (...a) { console.log(t, a); return old.apply(this, a); }; } console.log(x.w(1)); patch(X, "w", "p"); console.log(x.w(2)); patch(X, "w", "q"); console.log(x.w(3)); console.log(X.prototype.w === x.w, x.w.length);

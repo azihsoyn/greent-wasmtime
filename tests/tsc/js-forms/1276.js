@@ -1,0 +1,1 @@
+var J = (w) => { var ni = (r) => r, Y = class mt { static #t = !1; static create() { mt.#t = !0; return ni(mt.#t); } }, Z = class ri { #b; constructor() { this.#b = Y.create; } get b() { return this.#b; } }; w.L = Z; }; const R = {}; J(R); console.log(typeof new R.L().b, new R.L().b());

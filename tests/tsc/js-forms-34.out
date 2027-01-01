@@ -1,0 +1,104 @@
+1
+3
+1
+2
+1
+2
+6 y6
+call w [ 2 ]
+call w [ 2 ]
+7 y7
+call w [ 3 ]
+call w [ 3 ]
+call w [ 3 ]
+8 y8
+2
+p [ 2 ]
+3
+q [ 3 ]
+p [ 3 ]
+4
+true 0
+2
+7
+2
+p [ 2 ]
+p [ 2 ]
+7 y7
+y2
+ynew2
+y2
+newy3
+2
+new2 2
+object undefined false false 65536 false
+undefined true null false
+{ v: 2 }
+{ v: 3 }
+true
+true
+true
+true
+Pt { a: 1 } [class Pt extends Ct] Pt
+Pt { a: 2 } [class Pt extends Ct] Pt
+Rt { root: 1 }
+Rt { root: 1 } Rt
+1 2 1 [ 'z' ] [class Y] { z: 2 } { z: 2 } [["z",2]] false
+AssertionError The error is expected to be an instance of "RangeError". Received "TypeError"
+
+Error message:
+
+a
+ok
+false D
+5 5
+Rt { z: 1 }
+Rt { z: 1 }
+R Rt Rt { z: 1 } Rt
+Rt Rt { z: 1 }
+Rt Rt { z: 1 }
+Rt 2 Rt { z: 1 }
+h [class h]
+B { v: 103, f: 4 } 7
+3 0
+RangeError Invalid array length
+RangeError Invalid array length
+Invalid array length
+[ 'a' ] [ <2 empty items> ] [ [ 1 ] ]
+---
+ext 52 ext 13
+ext 52 ext 13
+q7
+ext 52 new3
+ext 52 new3
+ext 52 ext 13 a b
+8
+[ 'constructor', 'm', 'g' ]
+[ 'constructor', 'n', 'constructor', 'm' ] [ 'q' ]
+3
+function function false 5
+3 3
+3
+3
+3
+3
+true 3
+function true 3
+3
+3
+true
+3
+3
+9
+3
+9
+9 9
+9 1
+9 9 1
+9
+1
+9 9
+[ [], [ 2 ] ]
+Uint8Array(2) [ 195, 169 ] hi
+2 utf-8 utf-8 true
+true true

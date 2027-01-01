@@ -1,0 +1,1 @@
+var o = {}; Object.defineProperty(o, "d", { get: function () { return 1; } }); try { Object.defineProperty(o, "d", { get: function () { return 2; } }); } catch (e) { console.log(e.message); } Object.defineProperty(o, "d", { enumerable: false }); console.log(o.d);

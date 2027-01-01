@@ -18,7 +18,7 @@ pub(super) fn is_function(name: &str) -> bool {
 }
 
 /// Functions, and their parameters as values.
-const FUNCTIONS: [(&str, &str); 20] = [
+const FUNCTIONS: [(&str, &str); 21] = [
     ("setTimeout", "f, ms, ...a"),
     ("setInterval", "f, ms, ...a"),
     ("setImmediate", "f, ...a"),
@@ -39,6 +39,7 @@ const FUNCTIONS: [(&str, &str); 20] = [
     ("unescape", "x"),
     ("atob", "x"),
     ("btoa", "x"),
+    ("eval", "x"),
 ];
 
 const MATH: [&str; 34] = [
@@ -51,11 +52,11 @@ const CONSTANTS: &str = "random: () => Math.random(), E: 2.718281828459045, LN10
     PI: 3.141592653589793, SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951";
 const CONSOLE: [&str; 5] = ["log", "info", "debug", "warn", "error"];
 /// The classes that can be values (`class_values.rs`).
-const CLASSES: [&str; 19] = ["Symbol", "Proxy", "String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
+pub(super) const CLASSES: [&str; 19] = ["Symbol", "Proxy", "String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise"];
 
 /// The name that JavaScript gives the function in such a variable.
 pub(super) fn shown(name: &str) -> String {
-    let Some(own) = name.strip_prefix("$$") else { return name.into() };
+    let Some(own) = name.strip_prefix("$$") else { return super::modules::without_numbers(name.into()) };
     match own.split_once('_') {
         Some((of, method)) if STATICS.iter().any(|s| s.0 == of && s.1 == method) => method.into(),
         _ if super::known::is_function(own) => own.into(),
@@ -145,7 +146,7 @@ impl Values<'_> {
         let known = if is_global(name) {
             "globalThis"
         } else {
-            let all = ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
+            let all = ["Math", "JSON", "console", "performance", "Reflect", "Atomics"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0));
             all.into_iter().find(|n| *n == name)?
         };
         self.used.insert(known);
@@ -307,7 +308,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     }
     let mut members = Vec::new();
     if values.used.contains("globalThis") {
-        for n in ["Math", "JSON", "console", "performance", "Reflect"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
+        for n in ["Math", "JSON", "console", "performance", "Reflect", "Atomics"].into_iter().chain(FUNCTIONS.iter().map(|f| f.0)) {
             if said.names.contains(n) {
                 values.used.insert(n);
                 members.push(format!("{n}: {}", value(n)));
@@ -318,8 +319,10 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     let mut out = String::new();
     for (name, params) in FUNCTIONS.iter().filter(|f| values.used.contains(f.0)) {
         let call = match *name {
-            "setTimeout" | "setInterval" => format!("{name}(() => f(...a), ms)"),
-            "setImmediate" => format!("{name}(() => f(...a))"),
+            "setTimeout" | "setInterval" => format!("(__asJob(f), {name}(() => f(...a), ms))"),
+            // As a value, which packages only look at.
+            "eval" => "__noEval(x)".into(),
+            "setImmediate" => format!("(__asJob(f), {name}(() => f(...a)))"),
             _ => format!("{name}({params})"),
         };
         let _ = writeln!(out, "const {} = ({params}) => {call};", value(name));
@@ -329,7 +332,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<Str
     }
     let of = |of: &str| STATICS.iter().filter(|s| s.0 == of && said.names.contains(s.1)).map(|s| format!("{}: ({}) => {}", s.1, s.2, s.3)).collect::<Vec<_>>().join(", ");
     let given = |of: &str, names: &[&str]| names.iter().filter(|n| said.names.contains(**n)).map(|n| format!("{n}: {of}.{n}")).collect::<Vec<_>>().join(", ");
-    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", [given("console", &CONSOLE), of("console")].join(", ")), ("performance", "now: () => performance.now()".into()), ("Reflect", of("Reflect"))] {
+    for (name, members) in [("Math", format!("{CONSTANTS}, {}", given("Math", &MATH))), ("JSON", given("JSON", &["parse", "stringify"])), ("console", [given("console", &CONSOLE), of("console")].join(", ")), ("performance", "now: () => performance.now()".into()), ("Reflect", of("Reflect")), ("Atomics", of("Atomics"))] {
         if values.used.contains(name) {
             let _ = writeln!(out, "const {} = {{ {members} }};", value(name));
         }
@@ -356,7 +359,7 @@ pub(super) fn made_here(s: &ast::Stmt) -> bool {
 
 /// Static methods as functions: the class, the name, the parameters and the
 /// body. The last ones are not values elsewhere (`untyped.rs`).
-const STATICS: [(&str, &str, &str, &str); 62] = [
+const STATICS: [(&str, &str, &str, &str); 89] = [
     ("Object", "keys", "x", "Object.keys(x)"),
     ("Object", "values", "x", "Object.values(x)"),
     ("Object", "entries", "x", "Object.entries(x)"),
@@ -387,7 +390,7 @@ const STATICS: [(&str, &str, &str, &str); 62] = [
     ("Promise", "race", "x", "Promise.race([...x])"),
     ("Promise", "any", "x", "Promise.any([...x])"),
     ("Object", "getPrototypeOf", "x", "Object.getPrototypeOf(x)"),
-    ("Object", "create", "x, p", "p === undefined ? Object.create(x) : Object.create(x, p)"),
+    ("Object", "create", "x, p", "p === undefined ? x === null ? Object.create(null) : Object.create(x) : Object.create(x, p)"),
     ("Object", "defineProperty", "x, k, p", "Object.defineProperty(x, k, p)"),
     ("Object", "getOwnPropertyNames", "x", "Object.getOwnPropertyNames(x)"),
     ("Object", "getOwnPropertySymbols", "x", "Object.getOwnPropertySymbols(x)"),
@@ -419,6 +422,33 @@ const STATICS: [(&str, &str, &str, &str); 62] = [
     ("console", "countReset", "x", "console.countReset(x)"),
     ("console", "table", "x, y", "console.table(x, y)"),
     ("console", "dir", "x, y", "console.dir(x, y || {})"),
+    ("Object", "getOwnPropertyDescriptor", "x, k", "Object.getOwnPropertyDescriptor(x, k)"),
+    ("Object", "getOwnPropertyDescriptors", "x", "Object.getOwnPropertyDescriptors(x)"),
+    ("Object", "defineProperties", "x, p", "Object.defineProperties(x, p)"),
+    ("Object", "isFrozen", "x", "Object.isFrozen(x)"),
+    ("Object", "isSealed", "x", "Object.isSealed(x)"),
+    ("Object", "isExtensible", "x", "Object.isExtensible(x)"),
+    ("Object", "seal", "x", "Object.seal(x)"),
+    ("Object", "preventExtensions", "x", "Object.preventExtensions(x)"),
+    ("Object", "groupBy", "x, f", "Object.groupBy(x, f)"),
+    ("Map", "groupBy", "x, f", "Map.groupBy(x, f)"),
+    ("ArrayBuffer", "isView", "x", "ArrayBuffer.isView(x)"),
+    ("Reflect", "setPrototypeOf", "x, p", "Reflect.setPrototypeOf(x, p)"),
+    ("Reflect", "isExtensible", "x", "Reflect.isExtensible(x)"),
+    ("Reflect", "preventExtensions", "x", "Reflect.preventExtensions(x)"),
+    ("Promise", "withResolvers", "", "Promise.withResolvers()"),
+    ("Atomics", "load", "t, i", "Atomics.load(t, i)"),
+    ("Atomics", "store", "t, i, v", "Atomics.store(t, i, v)"),
+    ("Atomics", "add", "t, i, v", "Atomics.add(t, i, v)"),
+    ("Atomics", "sub", "t, i, v", "Atomics.sub(t, i, v)"),
+    ("Atomics", "and", "t, i, v", "Atomics.and(t, i, v)"),
+    ("Atomics", "or", "t, i, v", "Atomics.or(t, i, v)"),
+    ("Atomics", "xor", "t, i, v", "Atomics.xor(t, i, v)"),
+    ("Atomics", "exchange", "t, i, v", "Atomics.exchange(t, i, v)"),
+    ("Atomics", "compareExchange", "t, i, v, w", "Atomics.compareExchange(t, i, v, w)"),
+    ("Atomics", "wait", "t, i, v, n", "Atomics.wait(t, i, v, n)"),
+    ("Atomics", "notify", "t, i, n", "Atomics.notify(t, i, n)"),
+    ("Atomics", "isLockFree", "n", "Atomics.isLockFree(n)"),
 ];
 /// Those of `Buffer`, where it is a value.
 const OF_BUFFER: [(&str, &str, &str, &str); 9] = [

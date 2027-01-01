@@ -104,6 +104,7 @@ impl Visit for Classes {
                 ast::ClassMember::Method(m) if m.is_override && !m.is_static => {
                     // `%x` is a value that instances can hide (`proto_values.rs`).
                     let own = |n: String| if m.kind == ast::MethodKind::Getter { n.strip_prefix('%').map_or(n.clone(), str::to_string) } else { n };
+                    let own = |n: String| own(n.strip_suffix(super::own_methods::OWN).map_or(n.clone(), str::to_string));
                     super::objects::prop_name(&m.key).map(own).filter(|n| !n.starts_with(['@', '%']))
                 }
                 ast::ClassMember::Empty(e) if e.span == DUMMY_SP => Some("constructor".to_string()),

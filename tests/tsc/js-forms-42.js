@@ -1,0 +1,9 @@
+require("./js-forms/1672");
+require("./js-forms/1673");
+require("./js-forms/1674");
+require("./js-forms/1676");
+require("./js-forms/1677");
+require("./js-forms/1678");
+require("./js-forms/1679");
+require("./js-forms/1680");
+require("./js-forms/1681");

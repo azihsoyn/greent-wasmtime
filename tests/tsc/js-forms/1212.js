@@ -1,0 +1,1 @@
+const I = {}; I.V = class { constructor(a) { this.a = a; } static of(x) { return new I.V(x); } }; I.V.prototype.k = 5; I.V.prototype.go = function () { return this.a + this.k; }; console.log(new I.V(1).k, I.V.of(2).go(), I.V.name === "", Object.keys(I));

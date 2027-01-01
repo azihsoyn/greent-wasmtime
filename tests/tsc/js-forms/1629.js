@@ -1,0 +1,1 @@
+const ONE = 1; function F(a) { if (a) this.s = ONE; } F.prototype = { s: ONE }; function D(v) { this.s = 1; } const T = (y) => { y.s *= 2; y.s += "q"; return y.s; }; console.log(T(new F(1)), T(new D(2)), T(new F(0)), new F(0).s);

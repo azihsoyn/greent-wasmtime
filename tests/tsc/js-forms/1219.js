@@ -1,0 +1,1 @@
+class A {} class E extends TypeError {} console.log(Object.getPrototypeOf(E) === TypeError, Object.getPrototypeOf(TypeError) === Error); function f(c, x) { return Object.getPrototypeOf(x) === c; } console.log(f(TypeError, E), f(Error, TypeError), f(Error, E));

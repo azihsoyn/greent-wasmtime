@@ -788,7 +788,23 @@ impl<'a> Compiler<'a> {
         if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.in_javascript && !func.name.starts_with("__") {
             self.spec.blanks = true;
         }
-        self.index(func, &args[0].expr)?;
+        // `new Array(x)`, which is `[x]` unless `x` is a number
+        if self.in_javascript && self.is_unknown(self.elem(k)) && !func.name.starts_with("__") {
+            match self.type_aside(func, &args[0].expr)? {
+                Ty::Int | Ty::Num => {}
+                t if self.is_unknown(t) || matches!(t, Ty::Union(_) | Ty::Opt) => return self.expr_hint(func, &super::this::call("__arrayOfOne", vec![(*args[0].expr).clone()], n.span), Some(ty)),
+                _ => return self.expr_hint(func, &array_lit(args, n.span), Some(ty)),
+            }
+        }
+        let given = !func.name.starts_with("__") && !(self.at)(n.span).starts_with("library.ts:");
+        let fine = matches!(super::strip(&args[0].expr), ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value == f64::from(n.value as u32))
+            || matches!(super::strip(&args[0].expr), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "length" | "size")));
+        if given && !fine && matches!(self.type_aside(func, &args[0].expr)?, Ty::Int | Ty::Num) {
+            let checked = super::this::call("__arrayLength", vec![(*args[0].expr).clone()], n.span);
+            self.index(func, &checked)?;
+        } else {
+            self.index(func, &args[0].expr)?;
+        }
         let len = func.temp(Ty::Int);
         // Strings are never null.
         let zero = if self.elem(k) == Ty::Str {

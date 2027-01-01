@@ -1,0 +1,1 @@
+const s = Symbol("any"); class B { m() { return 1; } } B.prototype[s] = { v: 1 }; const b = new B(); const p = Object.getPrototypeOf(b); console.log(Reflect.ownKeys(p), Object.getOwnPropertySymbols(p).length, b[s], p[s]);

@@ -882,6 +882,19 @@ impl VisitMut for Captured {
     }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
+        // `Error.stackTraceLimit`, which only the program itself asks for
+        let limit = |m: &ast::MemberExpr| is_name(&m.obj, "Error") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "stackTraceLimit");
+        match e {
+            ast::Expr::Member(m) if limit(m) => {
+                *e = super::this::call("__stackTraceLimit", Vec::new(), m.span);
+                return;
+            }
+            ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if limit(m)) => {
+                *e = super::this::call("__setStackTraceLimit", vec![(*a.right).clone()], a.span);
+                return;
+            }
+            _ => {}
+        }
         if let ast::Expr::Member(m) = &*e {
             if is_name(&m.obj, "Error") && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "captureStackTrace") {
                 let (span, of) = (m.span, ast::Ident::new_no_ctxt("%o".into(), m.span));

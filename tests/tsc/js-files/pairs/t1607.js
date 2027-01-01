@@ -1,0 +1,1 @@
+const f = (k) => { function M() { if (!(this instanceof M)) throw new SyntaxError("x"); } M.prototype.size = function () { return k; }; M.prototype[k] = function () { return 5; }; return M; }; const D = f("zz"), E = f("size"); console.log(new D().size(), new E().size(), new D().zz());

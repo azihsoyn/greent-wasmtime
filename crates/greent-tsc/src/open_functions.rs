@@ -398,8 +398,9 @@ pub(super) fn in_functions(module: &mut ast::Module) {
             });
         }
     }
-    let top = literals(module.body.iter().filter_map(|i| i.as_stmt()));
-    module.visit_mut_with(&mut Bodies(top.into_iter().collect()));
+    // Not those of the file: `F.prototype = P` in a function of it gives every
+    // `F` that the function makes the same object.
+    module.visit_mut_with(&mut Bodies(HashSet::new()));
 }
 
 /// What a function says of functions in it, also in its blocks, but not in
@@ -760,4 +761,96 @@ pub(super) fn creates(files: &mut [Vec<ast::Stmt>]) {
     if any(files) {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut Given(HashSet::new())));
     }
+}
+
+/// `var B = make(); B.prototype = Object.create(B.prototype);`, where `make`
+/// gives a function that it made: what `B` holds gets another prototype.
+pub(super) fn of_values(module: &mut ast::Module) {
+    #[derive(Default)]
+    struct Found {
+        times: HashMap<String, usize>,
+        called: HashSet<String>,
+        given: HashSet<String>,
+    }
+    impl Visit for Found {
+        fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+            if let (ast::Pat::Ident(i), Some(ast::Expr::Call(_))) = (&d.name, d.init.as_deref().map(super::strip)) {
+                self.called.insert(i.id.sym.to_string());
+            }
+            d.visit_children_with(self);
+        }
+        fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+            *self.times.entry(i.id.sym.to_string()).or_default() += 1;
+        }
+        fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+            *self.times.entry(p.key.id.sym.to_string()).or_default() += 1;
+            p.visit_children_with(self);
+        }
+        fn visit_decl(&mut self, d: &ast::Decl) {
+            let name = match d {
+                ast::Decl::Fn(f) => Some(&f.ident),
+                ast::Decl::Class(c) => Some(&c.ident),
+                _ => None,
+            };
+            name.into_iter().for_each(|i| *self.times.entry(i.sym.to_string()).or_default() += 1);
+            d.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign => {
+                    self.given.extend(prototype(&ast::Expr::Member(m.clone())).map(str::to_string));
+                }
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => *self.times.entry(i.id.sym.to_string()).or_default() += 1,
+                _ => {}
+            }
+            a.visit_children_with(self);
+        }
+    }
+    struct Given(HashSet<String>);
+    impl Given {
+        fn of(&self, e: &ast::Expr) -> Option<ast::Expr> {
+            let ast::Expr::Member(m) = super::strip(e) else { return None };
+            prototype(super::strip(e)).filter(|n| self.0.contains(*n)).map(|_| (*m.obj).clone())
+        }
+    }
+    impl VisitMut for Given {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let span = e.span();
+            match e {
+                ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => {
+                    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
+                    let Some(f) = self.of(&ast::Expr::Member(m.clone())) else { return };
+                    *e = call("__giveProtoTo", vec![f, (*a.right).clone()], span);
+                }
+                // `Object.create(B.prototype)`
+                ast::Expr::Call(c) => {
+                    for a in &mut c.args {
+                        if let Some(f) = self.of(&a.expr) {
+                            a.expr = Box::new(call("__protoIn", vec![f], span));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn within(n: &mut (impl VisitWith<Found> + VisitMutWith<Given>)) {
+        let mut found = Found::default();
+        n.visit_with(&mut found);
+        let Found { times, called, given } = found;
+        let values: HashSet<String> = given.into_iter().filter(|n| called.contains(n) && times.get(n) == Some(&1)).collect();
+        if !values.is_empty() {
+            n.visit_mut_with(&mut Given(values));
+        }
+    }
+    struct Bodies;
+    impl VisitMut for Bodies {
+        fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
+            b.visit_mut_children_with(self);
+            within(b);
+        }
+    }
+    module.visit_mut_with(&mut Bodies);
+    within(module);
 }

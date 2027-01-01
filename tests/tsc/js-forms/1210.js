@@ -1,0 +1,1 @@
+var o = { v: 3, d: 1 }; const f = (x, k) => { Object.defineProperty(x, k, { get: () => 7, configurable: true }); Object.defineProperty(x, k, { set: (n) => { x.v = n; } }); }; f(o, "d"); console.log(o.d, Object.keys(o)); o.d = 4; console.log(o.v, o.d);

@@ -1,0 +1,1 @@
+var J = (E) => { var R = class { }; var At = class r extends R { }; var Ct = class { }; var Pt = class extends Ct { constructor() { super(); this.a = new At(); } }; var ae = class extends Pt { constructor() { super(); } }; E.P = Math.random() > 2 ? ae : Pt; }; const w = {}; J(w); console.log(typeof w.P, new w.P());

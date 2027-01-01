@@ -1,0 +1,1 @@
+function F() {} F.prototype = { isArray: Array.isArray, max: Math.max }; F.prototype.num = Number; F.prototype.p = parseInt; console.log(new F().isArray(3), new F().max(1, 2), new F().num("4"), new F().p("5x"));

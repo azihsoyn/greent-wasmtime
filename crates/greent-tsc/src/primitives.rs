@@ -114,7 +114,8 @@ impl Visit for Tags {
     /// `Object.defineProperty(P.prototype, Symbol.toStringTag, { ... })`
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if super::is_member(&c.callee, "Object", "defineProperty") {
-            self.1 |= c.args.get(1).and_then(|k| super::symbols::key_of(&k.expr)).is_some_and(|k| k == self.0);
+            let key = c.args.get(1).map(|k| super::strip(&k.expr));
+            self.1 |= key.and_then(super::symbols::key_of).is_some_and(|k| k == self.0) || matches!(key, Some(ast::Expr::Lit(ast::Lit::Str(s))) if s.value == *self.0);
         }
         c.visit_children_with(self);
     }

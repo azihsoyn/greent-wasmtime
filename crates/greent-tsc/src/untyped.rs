@@ -182,7 +182,7 @@ pub(super) fn on_errors(files: &[Vec<ast::Stmt>]) -> Vec<String> {
 }
 
 /// What errors have.
-pub(super) const OF_ERRORS: [&str; 4] = ["name", "message", "stack", "cause"];
+pub(super) const OF_ERRORS: [&str; 5] = ["constructor", "name", "message", "stack", "cause"];
 
 /// Whether the files make or catch errors that a variable holds.
 fn held_errors(files: &[Vec<ast::Stmt>]) -> bool {
@@ -337,6 +337,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::known::first_of_two(files);
     super::open_functions::mark(files);
     super::arguments::rewrite(files);
     super::apply_lists::rewrite(files);
@@ -344,12 +345,13 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::assigns::rewrite(files);
     super::prototypes::quoted(files);
     super::prototypes::like_arrays(files);
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::grown::Puts::default()));
+    super::grown::puts(files);
     super::by_name::rewrite(files, &super::undeclared::declared(files));
     super::prototypes::classes_of_all(files);
     super::js_statics::with_this(files);
     super::same_methods::rewrite(files);
     super::overrides::rewrite(files);
+    super::rest_overrides::of_node(files, &of_node.shapes);
     let mut new_fields: Vec<_> = super::protos::forwarded(files).into_iter().collect();
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut super::prototypes::OnThis::default()));
     super::own_methods::rewrite(files, of_node);
@@ -359,7 +361,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     super::grown::left(files);
     prototypes(files);
     super::open_functions::creates(files);
-    let reflects = super::reflect::rewrite(files, super::set_protos::any(files) || super::open_functions::any(files));
+    let reflects = super::reflect::rewrite(files, super::set_protos::any(files) || super::open_functions::any(files) || super::builtin_protos::read(files));
     super::set_protos::instances(files);
     super::late_accessors::rewrite(files);
     super::bases::method_values(files);
@@ -585,6 +587,10 @@ fn dictionary(span: Span) -> Box<ast::TsType> {
     let k = ast::BindingIdent { id: ast::Ident::new_no_ctxt("k".into(), span), type_ann: ann(ast::TsKeywordTypeKind::TsStringKeyword, span) };
     let index = ast::TsIndexSignature { span, params: vec![ast::TsFnParam::Ident(k)], type_ann: any(span), readonly: false, is_static: false };
     Box::new(ast::TsType::TsTypeLit(ast::TsTypeLit { span, members: vec![ast::TsTypeElement::TsIndexSignature(index)] }))
+}
+
+pub(super) fn as_dictionary(e: ast::Expr, span: Span) -> ast::Expr {
+    ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(e), type_ann: dictionary(span) })) })
 }
 
 fn generic(name: &str, span: Span) -> Box<ast::TsType> {
@@ -1305,7 +1311,9 @@ impl Types {
         if own {
             let table = or_nothing(&Set { bits: UNDEF, ..Set::default() }, dictionary(c.span), c.span);
             // What `P.prototype[k] = f` stores is found from there.
-            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|_| super::this::call("__moreOn", vec![super::records::text(&line, c.span), ast::Expr::This(ast::ThisExpr { span: c.span })], c.span));
+            // A function can store before it calls its parent: `this[k] = 1; P.call(this);`.
+            let more = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span: c.span })), prop: ast::MemberProp::Ident(ast::IdentName::new(super::grown::MORE.into(), c.span)) });
+            let on = name.filter(|n| self.grown.protos.contains(*n)).map(|_| super::this::call("__moreTo", vec![more, super::records::text(&line, c.span), ast::Expr::This(ast::ThisExpr { span: c.span })], c.span));
             fields.push(ast::ClassMember::ClassProp(ast::ClassProp {
                 span: c.span,
                 declare: on.is_none(),
@@ -1768,8 +1776,8 @@ impl VisitMut for Parents<'_> {
             }
         }
         let has = |c: &ast::Class, name: &str| c.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if !m.is_static && member_name(&m.key).as_deref() == Some(name)));
-        if root.ends_with("Error") && (has(c, "message") || has(c, "get.message")) && !has(c, "toString") {
-            // The one of `Error` does not ask `get message()`.
+        if root.ends_with("Error") && ["message", "name"].iter().any(|x| has(c, x)) && !has(c, "toString") {
+            // The one of `Error` asks no getters.
             let span = c.span;
             let this = |name: &str| {
                 let prop = ast::MemberProp::Ident(ast::IdentName::new(name.into(), span));
@@ -1854,6 +1862,49 @@ impl Plainer {
             },
             _ => None,
         }
+    }
+
+    /// `Array.isArray(...xs)` as `Array.isArray([...xs][0])`: such functions
+    /// of the language are compiled with each of their arguments.
+    fn each_of(&self, c: &ast::CallExpr) -> Option<ast::Expr> {
+        let ast::Callee::Expr(f) = &c.callee else { return None };
+        if !c.args.iter().any(|a| a.spread.is_some()) {
+            return None;
+        }
+        if super::is_member(&c.callee, "Object", "assign") && !self.declared.contains("Object") && c.args[0].spread.is_some() {
+            let span = c.span;
+            // `Object.assign(xs[0], ...xs.slice(1))`, whose objects are known.
+            if let ([a], ast::Expr::Ident(xs)) = (&c.args[..], super::strip(&c.args[0].expr)) {
+                let of = |prop: ast::MemberProp| ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(xs.clone())), prop });
+                let first = of(ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(0.0, span)) }));
+                let slice = ast::Callee::Expr(Box::new(of(ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span)))));
+                let left = ast::Expr::Call(ast::CallExpr { span, callee: slice, args: vec![super::records::arg(super::library::number(1.0, span))], ..Default::default() });
+                let args = vec![super::records::arg(first), ast::ExprOrSpread { expr: Box::new(left), ..a.clone() }];
+                return Some(ast::Expr::Call(ast::CallExpr { args, ..c.clone() }));
+            }
+            let all = ast::Expr::Array(ast::ArrayLit { span: c.span, elems: c.args.iter().cloned().map(Some).collect() });
+            return Some(super::this::call("__assignList", vec![all], c.span));
+        }
+        let n = match &**f {
+            ast::Expr::Ident(i) if self.declared.contains(&*i.sym) => return None,
+            ast::Expr::Ident(i) if matches!(&*i.sym, "String" | "Number" | "Boolean" | "BigInt" | "Symbol") => 1,
+            f if super::is_member(&c.callee, "JSON", "stringify") && self.takes(f).is_some() => 3,
+            f if super::is_member(&c.callee, "JSON", "parse") && self.takes(f).is_some() => 2,
+            f if super::is_member(&c.callee, "Array", "from") && !self.declared.contains("Array") && f.is_member() => 2,
+            f => self.takes(f).filter(|n| *n > 0)?,
+        };
+        let span = c.span;
+        let all = ast::Expr::Array(ast::ArrayLit { span, elems: c.args.iter().cloned().map(Some).collect() });
+        let quiet = c.args.iter().all(|a| matches!(super::strip(&a.expr), ast::Expr::Ident(_) | ast::Expr::Lit(_)));
+        // The list is made once for each.
+        if n > 1 && !quiet {
+            return None;
+        }
+        // `String()` is not `String(undefined)`.
+        let bare = matches!(&**f, ast::Expr::Ident(i) if matches!(&*i.sym, "String" | "Number"));
+        let at = |i: usize| super::this::call(if bare { "__firstOr" } else { "__nthOf" }, vec![all.clone(), if bare { super::records::text(&f.as_ident().expect("just checked").sym, span) } else { super::library::number(i as f64, span) }], span);
+        let args = (0..n).map(|i| super::records::arg(at(i))).collect();
+        Some(ast::Expr::Call(ast::CallExpr { args, ..c.clone() }))
     }
 
     /// `f.call(t, 1)` as `f(1)`, `f.apply(t, xs)` as `f(...xs)`, and
@@ -2186,6 +2237,11 @@ impl VisitMut for Plainer {
         while let ast::Expr::Call(c) = e {
             let Some(new) = self.with_this(c) else { break };
             *e = new;
+        }
+        if let ast::Expr::Call(c) = e {
+            if let Some(new) = self.each_of(c) {
+                *e = new;
+            }
         }
         // `Math.max` as `(...a) => Math.max(...a)`, and `parseInt` as
         // `(a, b) => parseInt(a, b)`.

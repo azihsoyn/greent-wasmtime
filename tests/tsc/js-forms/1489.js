@@ -1,0 +1,1 @@
+class A { m() { return 1; } go() { return this.m(); } } function spy(o, k) { const f = o[k]; const calls = []; o[k] = function (...a) { calls.push(a); return f.apply(this, a); }; return calls; } const a = new A(); const c = spy(a, "m"); a.go(1); a.m(2); console.log(c);

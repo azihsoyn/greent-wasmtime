@@ -392,6 +392,13 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 }
                 let mut args = c.args.clone();
+                // It is looked at now and not when its time comes.
+                if self.loose_arrays(func) && args[0].spread.is_none() && !matches!(strip(&args[0].expr), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+                    let ty = self.type_aside(func, &args[0].expr)?;
+                    if !matches!(ty, Ty::Fn(_)) {
+                        *args[0].expr = call(ident("__asJob", span), vec![args[0].clone()], span);
+                    }
+                }
                 let mut bound = vec![args[0].clone()];
                 bound.extend(args.drain(plain..));
                 if bound.len() > 4 || bound.iter().any(|a| a.spread.is_some()) {

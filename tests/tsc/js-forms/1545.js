@@ -1,0 +1,1 @@
+function P(x) { this.x = x; } P.prototype.go = function () { return this.x; }; P.of = function (x) { var p = Object.create(P.prototype); P.call(p, x); return p; }; function Q(x) { P.call(this, x); this.q = 1; } Q.prototype = Object.create(P.prototype); Q.prototype.constructor = Q; console.log(P.of(3).go(), new Q(4).go(), new Q(5), P.length);

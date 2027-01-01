@@ -227,6 +227,13 @@ pub(super) struct Puts {
     /// Parameters, and variables with what a function gives, are no classes:
     /// what they hold is known when the program runs (`open_functions.rs`).
     unknown: HashSet<String>,
+    /// The class that each `C%bound` makes (`captures.rs`).
+    bound: HashMap<String, String>,
+    /// The classes that functions make, with what their constructors get for
+    /// the function: each that is made has its own methods.
+    makers: HashMap<String, String>,
+    /// Those of these that got a method so.
+    made: HashSet<String>,
 }
 
 impl Puts {
@@ -243,7 +250,53 @@ const PUT: &str = "__protoPut";
 /// stands for `P.prototype`.
 pub(super) const OPEN: &str = "__protoOpen";
 
+/// The parameter of the constructor of `c` that stands for the function around.
+fn maker(c: &ast::Class) -> Option<String> {
+    c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None })?.params.iter().find_map(|p| match p {
+        ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Ident(i), .. }) if i.id.sym.starts_with("%of") => Some(i.id.sym.to_string()),
+        _ => None,
+    })
+}
+
+/// `P.prototype[k] = f` in all files.
+pub(super) fn puts(files: &mut [Vec<ast::Stmt>]) {
+    let mut puts = Puts::default();
+    let mut times: HashMap<String, usize> = HashMap::new();
+    for s in files.iter().flatten() {
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+            if let Some(of) = maker(&c.class) {
+                *times.entry(of.clone()).or_default() += 1;
+                puts.makers.insert(c.ident.sym.to_string(), of);
+            }
+        }
+    }
+    puts.makers.retain(|_, of| times[of] == 1);
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut puts));
+    if puts.made.is_empty() {
+        return;
+    }
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        if !puts.made.contains(&*c.ident.sym) {
+            continue;
+        }
+        let of = &puts.makers[&*c.ident.sym];
+        for m in &mut c.class.body {
+            let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), span, .. }) = m else { continue };
+            let args = vec![ast::Expr::This(ast::ThisExpr { span: *span }), super::records::ident(of, *span)];
+            let above = b.stmts.iter().position(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)))));
+            let held = b.stmts.iter().position(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if a.right.is_ident_ref_to(of))));
+            let at = above.max(held).map_or(0, |at| at + 1);
+            b.stmts.insert(at, ast::Stmt::Expr(ast::ExprStmt { span: *span, expr: Box::new(super::this::call("__protoHere", args, *span)) }));
+        }
+    }
+}
+
 impl VisitMut for Puts {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.iter().for_each(|s| super::captures::bound_in(s, &mut self.bound));
+        stmts.visit_mut_children_with(self);
+    }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         self.with(super::nested::heads(&f.params).into_iter().collect(), |v| f.visit_mut_children_with(v));
     }
@@ -265,8 +318,14 @@ impl VisitMut for Puts {
         if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() || self.unknown.contains(&*class.sym) {
             return;
         }
+        let class = ast::Ident { sym: self.bound.get(&*class.sym).map_or(class.sym.clone(), |c| c.as_str().into()), ..class.clone() };
         let name = super::records::text(&class.sym, class.span);
-        *e = super::this::call(PUT, vec![name, (*k.expr).clone(), (*a.right).clone()], a.span);
+        let mut args = vec![name, (*k.expr).clone(), (*a.right).clone()];
+        if let Some(of) = self.makers.get(&*class.sym) {
+            self.made.insert(class.sym.to_string());
+            args.push(super::records::ident(of, class.span));
+        }
+        *e = super::this::call(PUT, args, a.span);
     }
 }
 
@@ -274,6 +333,8 @@ impl VisitMut for Puts {
 /// that has no such member: as `__protoPut("P", "x", v)`.
 struct Left<'c> {
     classes: &'c HashMap<String, (Option<String>, HashSet<String>)>,
+    /// Those with `P.prototype.constructor = P`.
+    constructors: HashSet<String>,
 }
 
 impl Left<'_> {
@@ -298,6 +359,12 @@ impl VisitMut for Left<'_> {
         let ast::Expr::Assign(a) = e else { return };
         let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
         let (Some(class), ast::MemberProp::Ident(x)) = (super::prototypes::prototype(&m.obj), &m.prop) else { return };
+        // That is so already.
+        if a.op == ast::AssignOp::Assign && &*x.sym == "constructor" && self.classes.contains_key(class) && matches!(super::strip(&a.right), ast::Expr::Ident(i) if *i.sym == *class) {
+            self.constructors.insert(class.to_string());
+            *e = (*a.right).clone();
+            return;
+        }
         if a.op != ast::AssignOp::Assign || &*x.sym == "constructor" || !self.lacks(class, &x.sym) {
             return;
         }
@@ -318,7 +385,16 @@ pub(super) fn left(files: &mut [Vec<ast::Stmt>]) {
         let parent = c.class.super_class.as_deref().map(|p| p.as_ident().map_or(String::new(), |i| i.sym.to_string()));
         classes.insert(c.ident.sym.to_string(), (parent, names.collect()));
     }
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Left { classes: &classes }));
+    let mut left = Left { classes: &classes, constructors: HashSet::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut left));
+    let constructors = left.constructors;
+    for s in files.iter_mut().flatten() {
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+            if constructors.contains(&*c.ident.sym) {
+                c.class.body.push(super::shown::constructor());
+            }
+        }
+    }
 }
 
 /// The class in `__protoPut("P", ...)`.
@@ -347,6 +423,50 @@ impl Visit for AnyPut {
 /// Whether the program has a `__protoPut`.
 pub(super) fn protos(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = AnyPut(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
+/// Whether a prototype can get a `toJSON` with a `__protoPut`.
+pub(super) fn late_json(files: &[Vec<ast::Stmt>]) -> bool {
+    #[derive(Default)]
+    struct Found {
+        named: bool,
+        computed: bool,
+        word: bool,
+    }
+    impl Visit for Found {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let (true, [_, k, ..]) = (matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to(PUT) || f.is_ident_ref_to(OPEN)), &c.args[..]) {
+                match super::strip(&k.expr) {
+                    ast::Expr::Lit(ast::Lit::Str(s)) => self.named |= s.value == *"toJSON",
+                    _ => self.computed = true,
+                }
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_ident_name(&mut self, i: &ast::IdentName) {
+            self.word |= &*i.sym == "toJSON";
+        }
+        fn visit_str(&mut self, s: &ast::Str) {
+            self.word |= s.value == *"toJSON";
+        }
+    }
+    let mut found = Found::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.named || found.computed && found.word
+}
+
+/// The classes in whose prototypes the program stores with a `__protoPut`.
+pub(super) fn put(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    struct Put(HashSet<String>);
+    impl Visit for Put {
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            self.0.extend(put_in(e));
+            e.visit_children_with(self);
+        }
+    }
+    let mut found = Put(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut found));
     found.0
 }
@@ -509,7 +629,17 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
         }
         above.insert(name.clone(), line);
     }
-    Grown { all, own, protos: found.protos, above }
+    // A class whose methods instances can replace (`own_methods.rs`) hides what
+    // the prototypes above it got, so it is in the line of these, too.
+    let replaced = |m: &ast::ClassMember| matches!(m, ast::ClassMember::Method(m) if super::objects::prop_name(&m.key).is_some_and(|n| n.ends_with(super::own_methods::OWN)));
+    let mut protos = found.protos;
+    let hiding = files.iter().flatten().filter_map(|s| match s {
+        ast::Stmt::Decl(ast::Decl::Class(c)) if c.class.body.iter().any(replaced) => Some(c.ident.sym.to_string()),
+        _ => None,
+    });
+    let hiding: Vec<String> = hiding.filter(|c| above.get(c).is_some_and(|l| l.iter().any(|p| protos.contains(p)))).collect();
+    protos.extend(hiding);
+    Grown { all, own, protos, above }
 }
 
 /// The statements of a constructor before the first that stores such a name,

@@ -1,0 +1,1 @@
+function C(re) { this.re = re; } C.prototype.abs = function () { return this.re; }; const mk = () => { C.prototype.constructor = C; return C; }; const K = mk(); console.log(new K(3), new K(2).constructor === C);

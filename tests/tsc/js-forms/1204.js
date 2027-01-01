@@ -1,0 +1,1 @@
+var EventEmitter = require("events").EventEmitter; class L extends EventEmitter { constructor() { super(); var self = this; self.once = function (name, f) { self.on(name, f); }; self.once("a", function (x) { console.log("a", x); }); } } var l = new L(); l.emit("a", 1); l.emit("a", 1);

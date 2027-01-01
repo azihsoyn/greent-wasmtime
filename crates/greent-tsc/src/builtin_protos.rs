@@ -74,8 +74,8 @@ impl Find for Whole<'_> {
         }
         let mut at = class;
         for _ in 0..1000 {
-            // One of the language.
-            let Some((parent, methods)) = self.methods.get(at) else { return false };
+            // One of the language, or of a module of Node (`method_objects.rs`).
+            let Some((parent, methods)) = self.methods.get(at) else { return at != class && !CLASSES.contains(&at) && !super::undeclared::of_node(at) };
             match parent {
                 _ if methods.contains(name) => return true,
                 Some(p) => at = p,
@@ -311,7 +311,25 @@ struct Read<'n> {
     found: bool,
 }
 
+/// "prototype"
+fn names_it(e: &ast::Expr) -> bool {
+    matches!(strip(e), ast::Expr::Lit(ast::Lit::Str(s)) if s.value.as_str() == Some("prototype"))
+}
+
 impl Visit for Read<'_> {
+    /// `['String', 'prototype', 'slice']`, whose parts something reads in turn.
+    /// Lists of names to refuse have "__proto__", too.
+    fn visit_array_lit(&mut self, a: &ast::ArrayLit) {
+        let all = || a.elems.iter().flatten().map(|e| strip(&e.expr));
+        let refused = all().any(|e| matches!(e, ast::Expr::Lit(ast::Lit::Str(s)) if matches!(s.value.as_str(), Some("__proto__" | "constructor"))));
+        self.found |= !refused && all().any(names_it);
+        a.visit_children_with(self);
+    }
+    /// `const p = "prototype";`
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        self.found |= d.init.as_deref().is_some_and(names_it);
+        d.visit_children_with(self);
+    }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype") {
             self.found |= !matches!(strip(&m.obj), ast::Expr::Ident(i) if self.classes.contains(&*i.sym) || CLASSES.contains(&&*i.sym));
@@ -616,7 +634,8 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
     let mut whole = Whole { classes: &all, methods: &methods, replaced: HashMap::new(), used: BTreeSet::new() };
     let read = read(files);
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut whole));
-    whole.used.extend(super::reach::opened(files).into_iter().filter(|c| all.contains_key(c)));
+    let (opened, listed) = super::reach::opened(files);
+    whole.used.extend(opened.into_iter().filter(|c| all.contains_key(c)));
     if !whole.used.is_empty() {
         let mut stored = StoredNames::default();
         files.iter().for_each(|f| f.visit_with(&mut stored));
@@ -642,7 +661,10 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
     }
     let replaced = std::mem::take(&mut whole.replaced);
     let mut used = whole.used;
-    let open = used.clone();
+    // Those that get something with a computed name: `C.prototype[s] = x`.
+    let mut open = used.clone();
+    open.extend(super::grown::put(files));
+    used.extend(listed.into_iter().filter(|c| all.contains_key(c)));
     if read {
         used.extend(all.keys().filter(|n| values.constructor || values.used.contains(*n)).cloned());
     }
@@ -679,7 +701,16 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
                 continue;
             }
             let k = quoted(&key);
-            let own = if replaced.get(&name).is_some_and(|r| r.contains(&key)) { format!("{key}{FIRST}") } else { key.clone() };
+            // The one that the class has, where instances can have others
+            // (`own_methods.rs`): `this` can be something else here.
+            let behind = format!("{key}{}", super::own_methods::OWN);
+            let own = if c.class.body.iter().any(|m| matches!(m, ast::ClassMember::Method(m) if !m.is_static && super::objects::prop_name(&m.key).is_some_and(|k| k == behind))) {
+                behind
+            } else if replaced.get(&name).is_some_and(|r| r.contains(&key)) {
+                format!("{key}{FIRST}")
+            } else {
+                key.clone()
+            };
             let (i, text) = match m.kind {
                 ast::MethodKind::Method if !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) => (0, format!("{name}.prototype.{own}")),
                 ast::MethodKind::Method => (0, format!("{name}.prototype[{}]", quoted(&own))),
@@ -717,6 +748,12 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
         }
         out.push((name, (at.0, at.1 + 1), parent, text.replace('%', RENAMED)));
     }
+    let early = early(files, &out);
+    for (name, own, ..) in &mut out {
+        if let Some(at) = early.get(name) {
+            own.1 = own.1.min(*at);
+        }
+    }
     made(files, &done, &open);
     // The prototype of a parent that comes later, as the copies of `bases.rs`
     // can have, is made first.
@@ -741,6 +778,43 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
         }
     }
     texts.into_iter().map(|((f, i), t)| (f, i, t)).collect()
+}
+
+/// The first statement that uses the prototype of a class, or of one that
+/// extends it, where that comes before the class: a function can stand below.
+fn early(files: &[Vec<ast::Stmt>], all: &[(String, (usize, usize), Option<String>, String)]) -> HashMap<String, usize> {
+    struct Uses<'n> {
+        names: HashMap<String, &'n str>,
+        found: HashSet<&'n str>,
+    }
+    impl Visit for Uses<'_> {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.found.extend(self.names.get(&*i.sym));
+        }
+    }
+    let mut out: HashMap<String, usize> = HashMap::new();
+    for (n, file) in files.iter().enumerate() {
+        let here: HashMap<&str, (usize, Option<&str>)> = all.iter().filter(|c| c.1.0 == n).map(|c| (&*c.0, (c.1.1, c.2.as_deref()))).collect();
+        let last = here.values().map(|c| c.0).max().unwrap_or(0);
+        let mut uses = Uses { names: here.keys().map(|c| (stands(c), *c)).collect(), found: HashSet::new() };
+        for (i, s) in file.iter().enumerate().take(last) {
+            if matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_) | ast::Decl::Class(_))) {
+                continue;
+            }
+            s.visit_with(&mut uses);
+            for name in uses.found.drain() {
+                let mut at = Some(name);
+                for _ in 0..1000 {
+                    let Some((own, parent)) = at.and_then(|c| here.get(c)) else { break };
+                    if i < *own {
+                        out.entry(at.expect("it is there").into()).or_insert(i);
+                    }
+                    at = *parent;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A class in a function has a prototype for each that the function makes, where
@@ -784,7 +858,7 @@ fn made(files: &mut [Vec<ast::Stmt>], classes: &HashSet<String>, open: &BTreeSet
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut makes));
     for s in files.iter_mut().flatten() {
         let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
-        if !open.contains(&*c.ident.sym) {
+        if !open.contains(&*c.ident.sym) || !classes.contains(&*c.ident.sym) {
             continue;
         }
         for m in &mut c.class.body {
@@ -796,7 +870,9 @@ fn made(files: &mut [Vec<ast::Stmt>], classes: &HashSet<String>, open: &BTreeSet
             if let Some((i, of)) = of {
                 let span = of.span;
                 let args = vec![ast::Expr::This(ast::ThisExpr { span }), ast::Expr::Ident(of)];
-                b.stmts.insert(i + 1, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(super::this::call("__protoOn", args, span)) }));
+                // The constructor of the parent gives the table of its own class.
+                let above = b.stmts.iter().position(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)))));
+                b.stmts.insert(above.map_or(i, |at| at.max(i)) + 1, ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(super::this::call("__protoOn", args, span)) }));
             }
         }
     }

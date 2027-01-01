@@ -1,0 +1,1 @@
+const o = { s: String }; const g = (path) => { let v = o[path[0]]; for (const k of path.slice(1)) { v = v[k]; } return v; }; console.log(g(["s", "prototype", "slice"]), g(["s", "prototype", "indexOf"]));

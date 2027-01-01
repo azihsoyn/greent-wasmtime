@@ -69,10 +69,12 @@ mod exports;
 mod factories;
 mod accessors;
 mod keys;
+mod kept_classes;
 mod kinds;
 mod known;
 mod last_uses;
 mod late_accessors;
+mod emitters;
 mod empties;
 mod lazy;
 mod lenient;
@@ -93,6 +95,7 @@ mod global_this;
 mod node_forms;
 mod rest_overrides;
 mod global_classes;
+mod given_prototypes;
 mod globals;
 mod grown;
 mod grown_literals;
@@ -126,6 +129,7 @@ mod names;
 mod namespaces;
 mod again;
 mod given_back;
+mod named_makers;
 mod natives;
 mod peg;
 mod given;
@@ -157,6 +161,7 @@ mod quoted;
 mod reach;
 mod read_only;
 mod overloads;
+mod patched;
 mod private;
 mod declared_classes;
 mod published;
@@ -203,6 +208,7 @@ mod unions;
 mod import_meta;
 mod import_types;
 mod infer;
+mod init_calls;
 mod js_enums;
 mod json;
 mod set_protos;
@@ -399,7 +405,8 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
     let mut relearn = false;
     let mut stopping = 0;
     let no_class = ast::Class::default();
-    let nowhere = undeclared::names(module);
+    let mut nowhere = undeclared::names(module);
+    nowhere.extend(needs.undeclared.iter().cloned());
     let null_names = begun::nulls(module);
     let keys = keys::of(module);
     let members = generic_members::functions(module);
@@ -943,9 +950,11 @@ thread_local! {
 /// As `compile_with`, but a statement of JavaScript that does not compile ends
 /// the program when it gets there. Gives the errors of these, too.
 pub fn compile_leniently(filename: &str, source: &str, load: Load) -> Result<(Vec<u8>, Vec<String>), String> {
-    compile_with(filename, source, load).map(|wasm| (wasm, Vec::new())).or_else(|e| {
+    compile_with(filename, source, load).map(|wasm| (wasm, Vec::new())).or_else(|_| {
         let out = lenient::with(|| compile_with(filename, source, load));
-        out.map(|wasm| (wasm, STOPS.take())).map_err(|_| e)
+        // What stops this one is the reason. The other error may be only that of
+        // a statement.
+        out.map(|wasm| (wasm, STOPS.take()))
     })
 }
 
@@ -3385,6 +3394,22 @@ impl<'a> Compiler<'a> {
         }
         let ty = self.aside(func, &m.obj)?.0;
         if !matches!(ty, Ty::Obj(c) if self.has_accessor(c, &set)) {
+            // It can be `undefined`, which JavaScript does not check.
+            let sure = self.in_javascript && !matches!(strip(&m.obj), ast::Expr::TsNonNull(_)) && matches!(self.non_nullish(ty), Ty::Obj(c) if self.has_accessor(c, &set));
+            if sure {
+                let at = m.obj.span();
+                if matches!(strip(&m.obj), ast::Expr::Ident(_) | ast::Expr::Member(_)) {
+                    let none = Box::new(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: at })));
+                    let test = Box::new(ast::Expr::Bin(ast::BinExpr { span: at, op: ast::BinaryOp::EqEq, left: m.obj.clone(), right: none }));
+                    let undefined = || ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), at));
+                    let cons = Box::new(this::call("__noThis", vec![records::text(&p.sym, at), undefined()], at));
+                    if self.expr(func, &ast::Expr::Cond(ast::CondExpr { span: at, test, cons, alt: Box::new(undefined()) }))? != Ty::Void {
+                        func.emit("drop");
+                    }
+                }
+                let obj = Box::new(ast::Expr::TsNonNull(ast::TsNonNullExpr { span: at, expr: m.obj.clone() }));
+                return self.set_accessor(func, span, &ast::MemberExpr { obj, ..m.clone() }, op, right, keep);
+            }
             return Ok(None);
         }
         let ident = |n: &str| Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.into(), span)));

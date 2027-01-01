@@ -1,0 +1,1 @@
+const assert = require("assert"); try { assert.strictEqual(1, 2); } catch (e) { console.log(e.name, e.code, e.actual, e.expected); } try { assert.deepStrictEqual({ a: 1 }, { a: 1 }); assert(0, "msg"); } catch (e) { console.log(e.message); } assert.throws(() => { throw new TypeError("q"); }, TypeError); console.log("ok");

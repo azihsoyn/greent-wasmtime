@@ -1,0 +1,1 @@
+const q = { a: 1 }; const p = { get [Symbol.toStringTag]() { return "Pino"; } }; Object.setPrototypeOf(p, q); const c = Object.create(p); console.log(String(p), String(c)); const i = { k: 2 }; Object.setPrototypeOf(i, c); console.log(String(i), i.a);

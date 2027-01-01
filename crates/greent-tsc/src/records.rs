@@ -1933,7 +1933,7 @@ impl<'a> Compiler<'a> {
             let ast::Expr::Call(c) = super::this::call("__setProto", args, c.span) else { unreachable!() };
             return self.call(func, &c).map(Some);
         }
-        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && (c.args.iter().all(|a| a.spread.is_none()) || self.takes_any_field(func, c)?) {
+        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && (c.args.iter().all(|a| a.spread.is_none()) || self.loose_arrays(func) && c.args[0].spread.is_none() || self.takes_any_field(func, c)?) {
             if let Some(ty) = self.assign_fields(func, c)? {
                 return Ok(Some(ty));
             }
@@ -2185,8 +2185,10 @@ impl<'a> Compiler<'a> {
             return self.expr(func, &ast::Expr::Object(ast::ObjectLit { span: c.span, props })).map(Some);
         }
         if javascript {
-            let mut known = matches!(ty, Ty::Obj(_));
-            for f in from {
+            // `...xs` gives objects of any type.
+            let mut known = matches!(ty, Ty::Obj(_)) && from.iter().all(|f| f.spread.is_none());
+            let all = if known { from } else { &[] };
+            for f in all {
                 let f = self.aside(func, &f.expr)?.0;
                 known &= matches!(f, Ty::Obj(_)) && self.record_value(f).is_some() == self.record_value(ty).is_some();
             }

@@ -1,0 +1,1 @@
+class Z { get b() { return () => 1; } } class Y extends Z { } class X extends Z { get b() { return () => 2; } } class W { b() { return 3; } } console.log([new Z(), new Y(), new X(), new W()].map((z) => z.b()), [new Y(), { get b() { return () => 5; } }].map((z) => z.b?.()));

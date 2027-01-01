@@ -42,7 +42,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), right, .. }) = &*s.as_expr()?.expr else { return None };
         prototype(&m.obj)?;
         let x = m.prop.as_ident()?;
-        right.as_ident().filter(|i| constants.contains(&*i.sym))?;
+        right.as_ident().filter(|i| constants.contains(&*i.sym) || i.sym.starts_with(super::bigint::LITERAL))?;
         Some((x.sym.to_string(), m.clone(), (**right).clone()))
     };
     let named = |s: &ast::Stmt| values(s).map(|(_, x)| x.to_string()).or_else(|| of_constant(s).map(|c| c.0));
@@ -54,6 +54,9 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
         files.iter().flatten().filter(|s| named(s).is_none()).for_each(|s| s.visit_with(&mut stores));
         names.retain(|x| stores.stored.contains(x) && !stores.others.contains(x));
         methods = stores.methods;
+        if !names.is_empty() {
+            files.iter_mut().for_each(|f| f.visit_mut_with(&mut Open(&names)));
+        }
     }
     for s in files.iter_mut().flatten() {
         let hidden = named(s).filter(|x| names.contains(x)).map(|x| hidden(&x));
@@ -110,10 +113,33 @@ fn plain(e: &ast::Expr) -> bool {
     }
 }
 
+/// Whether `o.x *= v` can be `o.x = o.x * v`.
+fn opens(a: &ast::AssignExpr) -> bool {
+    use ast::AssignOp::{AndAssign, Assign, NullishAssign, OrAssign};
+    !matches!(a.op, Assign | AndAssign | OrAssign | NullishAssign) && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if plain(&m.obj))
+}
+
+/// Writes such assignments to these names so.
+struct Open<'n>(&'n HashSet<String>);
+
+impl VisitMut for Open<'_> {
+    fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
+        a.visit_mut_children_with(self);
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
+        if !opens(a) || !matches!(&m.prop, ast::MemberProp::Ident(p) if self.0.contains(&*p.sym)) {
+            return;
+        }
+        let left = Box::new(ast::Expr::Member(m.clone()));
+        let op = a.op.to_update().expect("it has one");
+        *a.right = ast::Expr::Bin(ast::BinExpr { span: a.span, op, left, right: a.right.clone() });
+        a.op = ast::AssignOp::Assign;
+    }
+}
+
 impl Visit for Stores {
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. })) = &a.left {
-            let of = if a.op == ast::AssignOp::Assign { &mut self.stored } else { &mut self.others };
+            let of = if a.op == ast::AssignOp::Assign || opens(a) { &mut self.stored } else { &mut self.others };
             of.insert(p.sym.to_string());
             // A prototype that gets it elsewhere.
             if matches!(strip(obj), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) {

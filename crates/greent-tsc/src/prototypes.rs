@@ -199,6 +199,9 @@ fn constant(prop: &str, value: &ast::Expr, span: Span) -> ast::ClassMember {
     method(key(prop, span), Box::new(function), ast::MethodKind::Getter, false, span)
 }
 
+/// The member of a class whose prototype got another `constructor`.
+pub(super) const CONSTRUCTOR: &str = "$$constructor";
+
 /// `P` and `x` in `P.prototype.x = 1;`
 pub(super) fn values(s: &ast::Stmt) -> Option<(&str, &str)> {
     let ast::Stmt::Expr(e) = s else { return None };
@@ -419,6 +422,8 @@ fn says(s: &ast::Stmt) -> Option<(String, Says)> {
                 let what = match value {
                     ast::Expr::Fn(f) => Says::Members(vec![method(key(prop, span), f.function.clone(), ast::MethodKind::Method, false, span)]),
                     v if prop == "constructor" && name(v) == Some(p) => Says::Members(vec![super::shown::constructor()]),
+                    // `P.prototype = new RangeError(); P.prototype.constructor = RangeError;`
+                    ast::Expr::Ident(_) if prop == "constructor" => Says::Members(vec![super::shown::constructor(), constant(CONSTRUCTOR, value, span)]),
                     // `P.prototype.name = "P"`
                     ast::Expr::Lit(_) => Says::Members(vec![constant(prop, value, span)]),
                     _ => return None,

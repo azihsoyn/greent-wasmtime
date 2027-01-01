@@ -1,0 +1,1 @@
+const { from, nope } = Array; console.log(from("ab"), nope); const { ownKeys, zip } = Reflect; console.log(zip); const { resolve } = Promise; console.log(typeof resolve); const { fromCharCode, raw } = String; console.log(fromCharCode(65), typeof raw);

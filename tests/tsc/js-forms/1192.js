@@ -1,0 +1,1 @@
+const sym = (() => typeof Symbol === "function" && Symbol.observable || "@@observable")(); class A { [sym]() { return this; } k() { return 1; } } const a = new A(); console.log(a[sym]() === a, a["@@observable"]().k(), sym, typeof a[Symbol.observable]);

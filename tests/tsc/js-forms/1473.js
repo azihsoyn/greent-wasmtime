@@ -1,0 +1,1 @@
+class A { m() { return this.v; } constructor() { this.v = 3; } } function bindAll(o) { for (const k of Reflect.ownKeys(Object.getPrototypeOf(o))) { if (k !== "constructor" && typeof o[k] === "function") o[k] = o[k].bind(o); } return o; } const a = bindAll(new A()); const { m } = a; console.log(m());

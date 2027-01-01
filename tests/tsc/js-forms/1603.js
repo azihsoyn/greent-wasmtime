@@ -1,0 +1,1 @@
+function C(re) { this.re = re; } C.prototype = { valueOf: function () { return 9; }, toString: function () { return "s" + this.re; } }; const mk = () => { C.prototype.valueOf = C.prototype.toString; return C; }; const o = new C(1); console.log(+o); const K = mk(); console.log(new K(3).valueOf(), new K(3) + "", o.valueOf());

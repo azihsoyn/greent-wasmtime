@@ -1,0 +1,1 @@
+const a = [[1, 2], 3]; console.log(Array.isArray(...a), Array.isArray.apply(null, [3]), Array.isArray.call(null, [3]), Object.keys(...[{ q: 1 }, 2]), Math.floor(...[2.5, 3]), Number.isInteger(...[3, 4]), isNaN(...["x"]), parseInt(...["ff", 16]), JSON.stringify(...[{ a: [1] }, null, 1]), String(...[5]), Number(...["6", 1]), Boolean(...[0]));

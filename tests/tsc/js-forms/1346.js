@@ -1,0 +1,1 @@
+const { EventEmitter } = require("events"); const p = { hi() { return this.n; } }; Object.setPrototypeOf(p, EventEmitter.prototype); const o = Object.create(p); o.n = 4; console.log(o.hi(), typeof o.on, o instanceof EventEmitter); o.on("x", (v) => console.log("x", v)); o.emit("x", 3);

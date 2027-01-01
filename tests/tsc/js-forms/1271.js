@@ -1,0 +1,1 @@
+const f = () => { var F = require("node:url"); return class { constructor(x) { this.u = (x instanceof URL || x.startsWith("file://")) ? (0, F.fileURLToPath)(x) : x; } }; }; console.log(new (f())("file:///a").u, new (f())("/b").u);

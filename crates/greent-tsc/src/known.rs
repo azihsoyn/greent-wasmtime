@@ -3,7 +3,7 @@
 //! `if (Error.captureStackTrace)`. Published code does so to run in old
 //! browsers. What is not chosen is dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -160,6 +160,7 @@ impl Known<'_> {
     fn type_of(&self, e: &ast::Expr) -> Option<&'static str> {
         match strip(e) {
             ast::Expr::Ident(i) if self.has(CLASSES, &i.sym) || self.has(FUNCTIONS, &i.sym) => Some("function"),
+            ast::Expr::Ident(i) if self.has("eval", &i.sym) => Some("function"),
             ast::Expr::Ident(i) if self.has(OBJECTS, &i.sym) => Some("object"),
             ast::Expr::Ident(i) if self.has(ABSENT, &i.sym) => Some("undefined"),
             e @ ast::Expr::Member(m) => {
@@ -421,9 +422,33 @@ impl Known<'_> {
     }
 }
 
+/// `Util.TextEncoder || TextEncoder`, once the imports are resolved: the first
+/// of the two, which every program has.
+pub(super) fn first_of_two(files: &mut [Vec<ast::Stmt>]) {
+    struct First(HashSet<String>);
+    impl VisitMut for First {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing, left, .. }) = strip(e) else { return };
+            let class = |i: &ast::Ident| i.sym.starts_with(|c: char| c.is_ascii_uppercase()) && !self.0.contains(&*i.sym) && kind(&i.sym) == Some("function");
+            if matches!(strip(left), ast::Expr::Ident(i) if class(i)) {
+                *e = strip(left).clone();
+            }
+        }
+        fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+            n.visit_mut_children_with(self);
+            if let ast::Expr::Ident(c) = strip(&n.callee) {
+                *n.callee = ast::Expr::Ident(c.clone());
+            }
+        }
+    }
+    let mut first = First(super::undeclared::declared(files));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut first));
+}
+
 /// Whether the language has a function or class with this name.
 pub(super) fn is_function(name: &str) -> bool {
-    CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
+    name == "eval" || CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
 }
 
 /// Whether something asks for the `typeof` of a name of the language.

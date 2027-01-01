@@ -434,10 +434,19 @@ impl Visit for Stored {
     }
 }
 
+/// Whether the parent is a name, or a member of one: `events.EventEmitter`.
+fn known_parent(c: &ast::Class) -> bool {
+    match c.super_class.as_deref() {
+        None | Some(ast::Expr::Ident(_)) => true,
+        Some(ast::Expr::Member(m)) => m.obj.is_ident() && m.prop.is_ident(),
+        _ => false,
+    }
+}
+
 /// Whether making the class once is the same as making it each time.
 fn once(c: &ast::Class, stored: &HashSet<String>) -> bool {
     let constant = |value: Option<&ast::Expr>, name: Option<String>| matches!(value, Some(ast::Expr::Lit(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_))) && name.is_some_and(|n| !stored.contains(&n));
-    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+    known_parent(c)
         && c.body.iter().all(|m| match m {
             ast::ClassMember::ClassProp(p) if p.is_static => constant(p.value.as_deref(), super::objects::prop_name(&p.key)),
             ast::ClassMember::PrivateProp(p) if p.is_static => constant(p.value.as_deref(), Some(p.key.name.to_string())),
@@ -490,7 +499,7 @@ fn once_here(c: &ast::Class, name: &str) -> bool {
         value.into_iter().for_each(|v| v.visit_with(&mut does));
         of_own || !does.0
     };
-    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+    known_parent(c)
         && c.body.iter().all(|m| match m {
             ast::ClassMember::ClassProp(p) if p.is_static => quiet(p.value.as_deref()),
             ast::ClassMember::PrivateProp(p) if p.is_static => quiet(p.value.as_deref()),
@@ -655,12 +664,26 @@ impl VisitMut for Expressions {
     }
     fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
         let name = if let ast::Pat::Ident(i) = &d.name { i.id.sym.to_string() } else { String::new() };
+        // `const C%c1%v = { v: class { ... } }`, where other classes use `C`
+        if let (Some(c), Some(ast::Expr::Object(o))) = (super::captures::in_object(&name), d.init.as_deref_mut()) {
+            for p in &mut o.props {
+                match p {
+                    ast::PropOrSpread::Prop(p) if p.is_key_value() => self.stored(c.into(), &mut p.as_mut_key_value().expect("just checked").value),
+                    p => p.visit_mut_with(self),
+                }
+            }
+            return;
+        }
         if let Some(e) = &mut d.init {
             self.stored(name, e);
         }
     }
     fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
-        let name = if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left { i.id.sym.to_string() } else { String::new() };
+        let name = match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => i.id.sym.to_string(),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => m.obj.as_ident().and_then(|o| super::captures::in_object(&o.sym)).unwrap_or_default().into(),
+            _ => String::new(),
+        };
         self.stored(name, &mut a.right);
     }
     fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
@@ -1450,6 +1473,9 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
 }
 
 fn lift_all(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    if javascript {
+        m.visit_mut_with(&mut super::private::OfCalls(false));
+    }
     m.visit_mut_with(&mut super::private::Outer(Vec::new(), javascript));
     let mut bare = super::prototypes::Bare::default();
     let mut inside = Inside::default();

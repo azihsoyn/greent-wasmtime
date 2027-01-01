@@ -1,0 +1,1 @@
+const EE = require("events"); class Q extends EE {} const e = new Q(); const f = (o, v) => { try { o.on("a", v); console.log("ok"); } catch (x) { console.log(x.name, x.code, x.message); } }; f(e, {}); f(e, undefined); f(e, () => 1); console.log(e.listenerCount("a"));

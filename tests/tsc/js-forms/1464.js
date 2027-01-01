@@ -1,0 +1,1 @@
+const f = (n) => new Array(n).fill(0).length; console.log(f(3), f(0)); try { f(-1); } catch (e) { console.log(e.name, e.message); } try { f(1.5); } catch (e) { console.log(e.name, e.message); } try { f(NaN); } catch (e) { console.log(e.message); }

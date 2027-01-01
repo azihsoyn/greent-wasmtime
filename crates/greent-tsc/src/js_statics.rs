@@ -244,7 +244,7 @@ fn take(stmts: &[ast::Stmt], at: usize, captured: &str) -> Option<Vec<ast::Stmt>
     if ["name", "length", "prototype", "caller", "arguments"].iter().any(|n| all.contains(*n)) {
         return None;
     }
-    if c.class.super_class.as_deref().is_some_and(|p| !matches!(p, ast::Expr::Ident(i) if i.sym.starts_with(super::bases::BASE))) {
+    if c.class.super_class.as_deref().is_some_and(|p| !matches!(p, ast::Expr::Ident(_) | ast::Expr::Member(_))) {
         return None;
     }
     let marked = format!("{name}%own");

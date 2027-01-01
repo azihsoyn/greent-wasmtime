@@ -1,0 +1,1 @@
+const I = { V: null }; I.V = class V { go() { return 1; } }; I.V.prototype.go2 = function () { return this.go() + 1; }; function f() { return new I.V().go2(); } console.log(f(), I.V.name); I.W = class { }; I.W = class { b() { return "b"; } }; console.log(new I.W().b());

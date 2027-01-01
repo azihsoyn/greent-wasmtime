@@ -1,0 +1,1 @@
+const E = require("events"); const o = { a: 1 }; Object.setPrototypeOf(o, E.prototype); o.on("x", function (v) { console.log(this === o, v); }); console.log(o.emit("x", 1), o instanceof E, Object.keys(o).includes("a"));

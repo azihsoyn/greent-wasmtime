@@ -281,14 +281,18 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   //%q   return x;
   //%q }
   if (__kind(x) === 5) throw new TypeError("Object.defineProperty of a function is not supported here");
-  const old = __describe(x, key), get = about.get, set = about.set;
-  if (old !== undefined && !__truthy(old.configurable) && (get !== undefined || set !== undefined || !__truthy(old.writable))) throw new TypeError("Cannot redefine property: " + key);
+  const old = __describe(x, key), data = __hasKey(about, "value") || __hasKey(about, "writable");
+  // What `about` does not name stays, of an accessor too.
+  const get = data || old === undefined || __hasKey(about, "get") ? about.get : old.get, set = data || old === undefined || __hasKey(about, "set") ? about.set : old.set;
+  const accessor = old !== undefined && (old.get !== undefined || old.set !== undefined);
+  const changes = (): boolean => accessor ? data || !Object.is(get, old.get) || !Object.is(set, old.set) : get !== undefined || set !== undefined || !__truthy(old.writable) && (__truthy(about.writable) || __hasKey(about, "value") && !Object.is(about.value, old.value));
+  if (old !== undefined && !__truthy(old.configurable) && (changes() || __truthy(about.configurable) || __hasKey(about, "enumerable") && __truthy(about.enumerable) !== __truthy(old.enumerable))) throw new TypeError("Cannot redefine property: " + key);
   const flag = (name: string): boolean => {
     const given = __property(about, name);
     return given !== undefined || __hasKey(about, name) ? __truthy(given) : old !== undefined && __truthy(__property(old, name));
   };
   const shown = flag("enumerable"), free = flag("writable"), again = flag("configurable");
-  const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
+  const value = __hasKey(about, "value") || __hasKey(about, "get") || __hasKey(about, "set") || old === undefined ? about.value : old.value;
   //%z if (__isRecord(x) && __underOf(x) !== undefined) { (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   // An accessor that this instance got becomes a value.
   //%6 { const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x); if (late !== undefined && late.__special && late.__defined(key) !== null) { late.__define(key, new __Defined(value, get, set, shown, free, again)); return x; } }
@@ -458,6 +462,16 @@ function __protoOf(x: unknown, c: unknown): unknown {
   const p = __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);
   if (plain && p instanceof __Prototype) p.__plain = true;
   return p;
+}
+// `C.isPrototypeOf(x)` of a class.
+function __isAbove(c: unknown, x: unknown): boolean {
+  if (__kind(c) !== 5) { const f: any = c; return f.isPrototypeOf(x); }
+  let n = 0;
+  for (let p: unknown = x; __kind(p) === 5 && n < 1000; n++) {
+    p = __protoOf(p, undefined);
+    if (p === c) return true;
+  }
+  return false;
 }
 function __getFor(x: unknown, k: unknown, of: unknown): unknown { return __readFor(x, __keyText(k), of); }
 function __setOf(x: unknown, k: unknown, v: unknown): boolean { __any___put(x, [k, v]); return true; }

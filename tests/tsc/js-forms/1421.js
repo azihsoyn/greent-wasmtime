@@ -1,0 +1,1 @@
+function S() {} require("util").inherits(W, S); function W(o) { this._write = o.write; S.call(this); } W.prototype._write = function () { console.log("own"); }; const k = ["_write"]; for (const x of k) console.log(typeof W.prototype[x]); new W({ write() { console.log("w"); } })._write();

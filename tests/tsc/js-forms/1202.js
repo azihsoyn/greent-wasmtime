@@ -1,0 +1,1 @@
+var EventEmitter = require("events").EventEmitter; var util = require("util"); function L(em) { EventEmitter.call(this); var self = this; self.once = function (name, f) { self.on(name, f); }; } util.inherits(L, EventEmitter); var l = new L(); l.once("a", function (x) { console.log("a", x); }); l.emit("a", 1);  l.emit("a", 1);

@@ -333,6 +333,8 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
                     k => matches!(k, ast::Expr::Ident(_)),
                 };
                 self.1 |= matches!(to, Some(ast::Expr::Ident(_))) && c.args.get(1).is_some_and(word);
+                // `Object.defineProperty(C, "name", ...)` of a class.
+                self.1 |= c.args.get(1).is_some_and(|a| matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"name"));
             }
             c.visit_children_with(self);
         }

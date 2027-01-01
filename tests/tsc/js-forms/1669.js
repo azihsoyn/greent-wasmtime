@@ -1,0 +1,1 @@
+function wrap(o) { o.Mop = function Mop(a) { if (!(this instanceof Mop)) return new Mop(a); this.a = a; }; o.Mop.prototype.g = function () { return this.a; }; return o; } const o = wrap({}); console.log(o.Mop(4).g(), new o.Mop(3), new o.Mop(1) instanceof o.Mop);

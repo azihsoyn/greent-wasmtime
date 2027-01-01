@@ -64,6 +64,10 @@ struct Reach {
     protos: Vec<(usize, usize)>,
     /// The objects in which something is stored.
     stored: Vec<usize>,
+    /// Those whose members are listed: `Reflect.ownKeys(x)`.
+    listed: Vec<usize>,
+    /// What is stored in which object by name, or `None` for a computed name.
+    puts: Vec<(usize, Option<String>, u32)>,
 }
 
 impl Reach {
@@ -178,7 +182,14 @@ impl Reach {
                     return gives;
                 }
                 match &m.prop {
-                    ast::MemberProp::Ident(p) => self.prop(&p.sym),
+                    ast::MemberProp::Ident(p) => {
+                        // `Object.getPrototypeOf(x).isNode`
+                        let named = matches!(strip(&m.obj), ast::Expr::Member(o) if matches!(&o.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype"));
+                        if !named && &*p.sym != "constructor" {
+                            self.listed.push(of);
+                        }
+                        self.prop(&p.sym)
+                    }
                     ast::MemberProp::PrivateName(p) => self.prop(&p.name),
                     // An element is like the list.
                     ast::MemberProp::Computed(c) => {
@@ -198,6 +209,8 @@ impl Reach {
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd | ast::BinaryOp::NullishCoalescing) => self.any([&*b.left, &*b.right]),
             ast::Expr::Array(a) => self.any(a.elems.iter().flatten().map(|e| &*e.expr)),
             ast::Expr::Await(a) => self.value(&a.arg),
+            // What `captures.rs` gives for a class: `new D(k) as any`.
+            ast::Expr::TsAs(a) => self.value(&a.expr),
             ast::Expr::Seq(s) => s.exprs.iter().map(|e| self.value(e)).last().unwrap_or(0),
             ast::Expr::Assign(a) => {
                 let from = self.value(&a.right);
@@ -209,6 +222,15 @@ impl Reach {
                     ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
                         let of = self.value(&m.obj);
                         self.stored.push(of);
+                        match &m.prop {
+                            ast::MemberProp::Ident(p) => self.puts.push((of, Some(p.sym.to_string()), m.span.lo.0)),
+                            ast::MemberProp::Computed(c) => match strip(&c.expr) {
+                                ast::Expr::Lit(ast::Lit::Str(s)) => self.puts.push((of, Some(s.value.to_string_lossy().into_owned()), m.span.lo.0)),
+                                ast::Expr::Lit(_) => {}
+                                _ => self.puts.push((of, None, m.span.lo.0)),
+                            },
+                            ast::MemberProp::PrivateName(_) => {}
+                        }
                         let to = match &m.prop {
                             ast::MemberProp::Ident(p) => self.prop(&p.sym),
                             ast::MemberProp::PrivateName(p) => self.prop(&p.name),
@@ -228,6 +250,12 @@ impl Reach {
                 if super::is_member(&c.callee, "Object", "defineProperty") || super::is_member(&c.callee, "Object", "defineProperties") {
                     let args: Vec<usize> = c.args.iter().map(|a| self.value(&a.expr)).collect();
                     self.targets.extend(args.first());
+                    self.puts.extend(args.first().map(|&a| (a, None, c.span.lo.0)));
+                    return args.first().copied().unwrap_or(0);
+                }
+                if super::is_member(&c.callee, "Object", "assign") {
+                    let args: Vec<usize> = c.args.iter().map(|a| self.value(&a.expr)).collect();
+                    self.puts.extend(args.first().map(|&a| (a, None, c.span.lo.0)));
                     return args.first().copied().unwrap_or(0);
                 }
                 if ["Object", "Reflect"].iter().any(|o| super::is_member(&c.callee, o, "getPrototypeOf")) {
@@ -235,6 +263,12 @@ impl Reach {
                     let gives = self.place();
                     self.protos.extend(args.first().map(|&of| (of, gives)));
                     return gives;
+                }
+                let lists = |o: &str, of: &[&str]| of.iter().any(|n| super::is_member(&c.callee, o, n));
+                if lists("Object", &["getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"]) || lists("Reflect", &["ownKeys", "getOwnPropertyDescriptor"]) {
+                    let args: Vec<usize> = c.args.iter().map(|a| self.value(&a.expr)).collect();
+                    self.listed.extend(args.first());
+                    return self.place();
                 }
                 match &c.callee {
                     ast::Callee::Expr(f) => self.call(f, &c.args, false),
@@ -344,7 +378,7 @@ impl Reach {
 
     /// The classes of what reaches the targets, and those whose prototypes do
     /// or have something stored in them.
-    fn solve(mut self) -> (HashSet<String>, HashSet<String>) {
+    fn solve(mut self) -> Solved {
         // The functions of places that have many, and what these are called
         // with, by position, and give.
         let mut many: HashSet<usize> = HashSet::new();
@@ -422,7 +456,10 @@ impl Reach {
         let instance = |v: &Value| if let Value::Instance(c) = v { Some(self.names[*c].clone()) } else { None };
         let proto = |v: &Value| if let Value::Prototype(c) = v { Some(self.names[*c].clone()) } else { None };
         let protos = self.targets.iter().chain(&self.stored).flat_map(|&t| self.values[t].iter().filter_map(proto)).collect();
-        (self.targets.iter().flat_map(|&t| self.values[t].iter().filter_map(instance)).collect(), protos)
+        let listed = self.listed.iter().flat_map(|&t| self.values[t].iter().filter_map(proto)).collect();
+        let defined = self.targets.iter().flat_map(|&t| self.values[t].iter().filter_map(instance)).collect();
+        let puts = self.puts.iter().flat_map(|(t, name, at)| self.values[*t].iter().filter_map(instance).map(|c| (c, name.clone(), *at))).collect();
+        Solved { defined, opened: protos, listed, puts }
     }
 }
 
@@ -525,18 +562,31 @@ impl Visit for Reach {
     }
 }
 
+/// See `Solved::puts`.
+type Put = (String, Option<String>, u32);
+
+/// The names of classes.
+#[derive(Default)]
+struct Solved {
+    /// Whose instances `Object.defineProperty` is called with.
+    defined: HashSet<String>,
+    /// Whose prototypes, as `Object.getPrototypeOf(x)` gives them, get something.
+    opened: HashSet<String>,
+    /// Whose prototypes' members are listed.
+    listed: HashSet<String>,
+    /// Whose instances get a property, with its name if it is not computed, and
+    /// where.
+    puts: HashSet<Put>,
+}
+
 /// The names of these classes.
 pub(super) fn defined(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
-    solved(files, false).0
+    if asks(files) { solved(files).defined } else { Default::default() }
 }
 
 /// The classes whose prototypes, as `Object.getPrototypeOf(x)` gives them, get
-/// something.
-pub(super) fn opened(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
-    solved(files, true).1
-}
-
-fn solved(files: &[Vec<ast::Stmt>], protos: bool) -> (HashSet<String>, HashSet<String>) {
+/// something, and those whose prototypes' members are listed.
+pub(super) fn opened(files: &[Vec<ast::Stmt>]) -> (HashSet<String>, HashSet<String>) {
     struct Gets(bool);
     impl Visit for Gets {
         fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
@@ -544,6 +594,25 @@ fn solved(files: &[Vec<ast::Stmt>], protos: bool) -> (HashSet<String>, HashSet<S
             m.visit_children_with(self);
         }
     }
+    let mut gets = Gets(false);
+    files.iter().for_each(|f| f.visit_with(&mut gets));
+    if !gets.0 {
+        return Default::default();
+    }
+    let all = solved(files);
+    (all.opened, all.listed)
+}
+
+/// The classes whose instances get properties, with the names of these, or
+/// `None` for one that is computed, and where; and the classes whose
+/// prototypes' members are listed.
+pub(super) fn puts(files: &[Vec<ast::Stmt>]) -> (HashSet<Put>, HashSet<String>) {
+    let all = solved(files);
+    (all.puts, all.listed)
+}
+
+/// Whether something other than `this` or a literal gets a described property.
+fn asks(files: &[Vec<ast::Stmt>]) -> bool {
     struct Asks(bool);
     impl Visit for Asks {
         fn visit_call_expr(&mut self, c: &ast::CallExpr) {
@@ -554,16 +623,10 @@ fn solved(files: &[Vec<ast::Stmt>], protos: bool) -> (HashSet<String>, HashSet<S
     }
     let mut asks = Asks(false);
     files.iter().for_each(|f| f.visit_with(&mut asks));
-    if !asks.0 && !protos {
-        return Default::default();
-    }
-    if protos {
-        let mut gets = Gets(false);
-        files.iter().for_each(|f| f.visit_with(&mut gets));
-        if !gets.0 {
-            return Default::default();
-        }
-    }
+    asks.0
+}
+
+fn solved(files: &[Vec<ast::Stmt>]) -> Solved {
     let mut reach = Reach { scopes: vec![HashMap::new()], ..Default::default() };
     reach.place();
     for f in files {

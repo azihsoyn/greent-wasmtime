@@ -1,0 +1,1 @@
+const z = require("zlib"); console.log(z.Z_FINISH, z.constants.Z_SYNC_FLUSH, z.Z_MIN_CHUNK, z.constants.GZIP); const i = z.createInflate({ chunkSize: 100 }); console.log(i._chunkSize, i instanceof z.Inflate, i.constructor.name); const o = []; i.on("data", (d) => o.push(d.length)); i.on("end", () => console.log(o)); i.end(z.deflateSync(Buffer.alloc(250, "ab")));

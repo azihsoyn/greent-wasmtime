@@ -1,0 +1,1 @@
+function J(k) { class A { constructor(n) { this.n = n; } go() { return k + this.n; } more() { return new this.constructor(this.n + 1); } } return A; } const a = new (J(5))(1); console.log(a.go(), a.more().go(), a.more() instanceof J(5));

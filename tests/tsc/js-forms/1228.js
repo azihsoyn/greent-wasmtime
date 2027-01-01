@@ -1,0 +1,1 @@
+const { EventEmitter } = require("events"); const D = Symbol("d"); class M extends EventEmitter { on(ev, f) { if (ev === D) console.log("on D", typeof ev); return super.on(ev, f); } } const m = new M(); m.on("x", (a) => console.log(a)); m.on(D, () => console.log("D!")); m.emit(D);

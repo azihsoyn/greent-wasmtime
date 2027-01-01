@@ -114,7 +114,9 @@ impl VisitMut for Rename<'_> {
     }
 }
 
-struct Functions(HashSet<String>);
+/// The variables of the file that hold modules, and the names that the file
+/// declares itself.
+struct Functions(HashSet<String>, HashSet<String>);
 
 fn own(bound: Bound) -> Option<HashSet<String>> {
     let names: HashSet<String> = bound.names.difference(&bound.shown).cloned().collect();
@@ -122,6 +124,15 @@ fn own(bound: Bound) -> Option<HashSet<String>> {
 }
 
 impl VisitMut for Functions {
+    /// `{ Array: function Array(x) { ... } }`: only that function can use the
+    /// name, which it still has.
+    fn visit_mut_fn_expr(&mut self, f: &mut ast::FnExpr) {
+        f.visit_mut_children_with(self);
+        let Some(name) = f.ident.as_ref().map(|i| i.sym.to_string()) else { return };
+        if KNOWN.contains(&&*name) && !self.1.contains(&name) {
+            f.visit_mut_with(&mut Rename(&HashSet::from([name]), "%c0"));
+        }
+    }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         let mut bound = Bound::new(&self.0);
         f.params.visit_with(&mut bound);
@@ -159,7 +170,11 @@ pub(super) fn rewrite(m: &mut ast::Module) {
             }
         }
     }
-    m.visit_mut_with(&mut Functions(modules));
+    let none = HashSet::new();
+    let mut top = Bound::new(&none);
+    m.body.iter().for_each(|i| i.visit_with(&mut top));
+    let names = top.names.into_iter().chain(top.shown).collect();
+    m.visit_mut_with(&mut Functions(modules, names));
 }
 
 /// Gives the classes of `APART` other names, each with the one to show.

@@ -1,0 +1,1 @@
+const un = (f) => (t, ...a) => Function.prototype.call.apply(f, [t, ...a]); console.log(un("".indexOf)("abc", "c")); const ap = Function.prototype.apply; console.log(ap.call(Math.max, null, [1, 2]), Function.apply.call(Math.max, null, [1, 5]));

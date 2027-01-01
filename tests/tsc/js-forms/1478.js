@@ -1,0 +1,1 @@
+class A { m() { return this.v; } constructor() { this.v = 3; } } function b(o) { const k = ["m"][0]; const f = o[k].bind(o); console.log(f()); o[k] = f; console.log(o[k] === f, o[k]()); return o; } const a = b(new A()); const m = a.m; console.log(typeof m, m === a.m, m());

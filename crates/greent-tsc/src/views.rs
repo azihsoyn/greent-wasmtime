@@ -327,6 +327,41 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|c| if c.object.is_some() { String::new() } else { c.generic.as_ref().map_or(c.shown.clone(), |g| if g.0 == super::records::PROXIED { "__Record".into() } else { g.0.clone() }) })
             .map(|n| self.own.get(&n).cloned().unwrap_or(n))
+            .zip(&self.classes)
+            .map(|(n, c)| {
+                // `P.prototype.constructor = Q`
+                let given = c.decl.body.iter().find_map(|m| match m {
+                    ast::ClassMember::Method(m) if super::objects::prop_name(&m.key).as_deref() == Some(super::prototypes::CONSTRUCTOR) => match m.function.body.as_ref()?.stmts.first()? {
+                        ast::Stmt::Return(ast::ReturnStmt { arg: Some(q), .. }) => q.as_ident().map(|q| q.sym.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let n = given.map_or(n, |q| {
+                    // Node only takes one that the object is an instance of.
+                    let mut above = c.parent;
+                    while let Some(p) = above.filter(|p| self.classes[*p].shown != q) {
+                        above = self.classes[p].parent;
+                    }
+                    above.map_or(String::new(), |_| self.own.get(&q).cloned().unwrap_or(q))
+                });
+                // `exports.Q = function () { ... }` has the name of its parent.
+                let (mut n, mut at, unnamed) = (n.clone(), c, n.is_empty());
+                while let (true, true, Some(p)) = (n.is_empty(), at.object.is_none(), at.parent) {
+                    at = &self.classes[p];
+                    if at.shown.starts_with(super::lists::LIST) {
+                        // An array is shown without its name.
+                        break;
+                    }
+                    // `Map` and not `Map<unknown, unknown>`.
+                    let shown = at.generic.as_ref().map_or(&at.shown, |g| &g.0);
+                    n = self.own.get(shown).cloned().unwrap_or(shown.clone());
+                }
+                let known = !unnamed && super::class_values::KNOWN.contains(&&*n) && !n.ends_with("Error");
+                // `__objectName` takes the mark away.
+                let own = known && !["library.ts:", "node:"].iter().any(|f| (self.at)(c.decl.span).starts_with(f));
+                if own { n + "%" } else { n }
+            })
             .collect();
         let mut lits: Vec<usize> = names.iter().map(|n| self.lit_index(n.encode_utf16().collect())).collect();
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| format!("(return (call $lit{}))", lits[c]));

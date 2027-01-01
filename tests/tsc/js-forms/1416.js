@@ -1,0 +1,1 @@
+class S {} class R extends S {} function f() { R.from = 3; } f(); console.log(R.from);

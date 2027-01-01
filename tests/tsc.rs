@@ -12,7 +12,10 @@ fn run_file(name: &str, extension: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
     let file = dir.join(format!("{name}.{extension}"));
     let source = std::fs::read_to_string(&file).unwrap();
-    let wasm = greent_tsc::compile(file.to_str().unwrap(), &source).unwrap_or_else(|e| panic!("{e}"));
+    // As the command does it, but no statement may be left out.
+    let load = |path: &Path| std::fs::read_to_string(path).ok();
+    let (wasm, stops) = greent_tsc::compile_leniently(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{e}"));
+    assert!(stops.is_empty(), "{stops:?}");
     let path = std::env::temp_dir().join(format!("greent-tsc-{}-{}.wasm", name.replace('/', "-"), std::process::id()));
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
@@ -1932,6 +1935,91 @@ fn js_forms_31_matches_node() {
     run_file("js-forms-31", "js");
 }
 
+/// Errors and names of the language, and functions of classes as values.
+#[test]
+fn js_forms_32_matches_node() {
+    run_file("js-forms-32", "js");
+}
+
+/// Prototypes of Node's classes as values, and listeners.
+#[test]
+fn js_forms_33_matches_node() {
+    run_file("js-forms-33", "js");
+}
+
+/// Prototypes that are replaced, filled by key, or stored in from functions.
+#[test]
+fn js_forms_34_matches_node() {
+    run_file("js-forms-34", "js");
+}
+
+/// Numbers of any size made by constructors, and `toJSON` of prototypes.
+#[test]
+fn js_forms_35_matches_node() {
+    run_file("js-forms-35", "js");
+}
+
+/// Static properties that functions store.
+#[test]
+fn js_forms_36_matches_node() {
+    run_file("js-forms-36", "js");
+}
+
+/// Names and prototypes of classes that functions make.
+#[test]
+fn js_forms_37_matches_node() {
+    run_file("js-forms-37", "js");
+}
+
+/// Classes whose parent is a parameter, one of the language's errors.
+#[test]
+fn js_forms_38_matches_node() {
+    run_file("js-forms-38", "js");
+}
+
+/// The same with methods of symbols and brackets.
+#[test]
+fn js_forms_39_matches_node() {
+    run_file("js-forms-39", "js");
+}
+
+/// Classes that functions extend with what they are given.
+#[test]
+fn js_forms_40_matches_node() {
+    run_file("js-forms-40", "js");
+}
+
+/// Classes in functions with variables around them.
+#[test]
+fn js_forms_41_matches_node() {
+    run_file("js-forms-41", "js");
+}
+
+/// What timers, promises and emitters do with what is no function.
+#[test]
+fn js_forms_42_matches_node() {
+    run_file("js-forms-42", "js");
+}
+
+/// Programs of several files of CommonJS and of modules.
+#[test]
+fn programs_of_several_files_match_node() {
+    run_file("js-files", "mjs");
+}
+
+/// Files by their descriptors, in JavaScript.
+#[test]
+fn file_descriptors_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/descriptors.js");
+    let dir = std::env::temp_dir().join(format!("greent-node-descriptors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
 /// Files of CommonJS whose exports are one value, or are joined into one.
 #[test]
 fn whole_exports_match_node() {
@@ -1971,6 +2059,7 @@ fn js_modules_2_match_node() {
     run_file("js-modules-9", "mjs");
     run_file("js-modules-10", "mjs");
     run_file("js-modules-11", "mjs");
+    run_file("js-modules-12", "mjs");
     run_file("js-generator-jobs", "mjs");
 }
 

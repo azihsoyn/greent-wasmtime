@@ -1,0 +1,1 @@
+const EE = require("events"); const e = new EE(); const f = (v) => { try { e.once("a", v); console.log("ok"); } catch (x) { console.log(x.name, x.code, x.message); } }; f({}); f(null); f("s"); f(() => 1);

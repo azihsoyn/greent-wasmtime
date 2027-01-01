@@ -1,5 +1,6 @@
 import { same } from "greent:same";
 
+export { TextEncoder, TextDecoder };
 export function inspect(x: unknown, options?: any): string {
   const to = new __Inspector();
   if (typeof options === "object" && options !== null) {
@@ -168,3 +169,17 @@ export const types = {
   isGeneratorObject: (x: unknown): boolean => __typeName(x) === "Generator" || __typeName(x) === "AsyncGenerator",
 };
 const TYPED: string[] = ["Buffer", "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];
+// There are no positions in the source while a program runs: this list is as
+// empty as the `stack` of errors.
+export function getCallSites(count?: number): any[] { return []; }
+interface DebugLog { (...args: any[]): void; enabled: boolean }
+// `NODE_DEBUG=name,other` turns the messages of those names on.
+export function debuglog(section: string, done?: (f: any) => void): any {
+  const name = section.toUpperCase();
+  const asked = (process.env.NODE_DEBUG ?? "").toUpperCase().split(",").map((s) => s.trim());
+  const enabled = asked.some((s) => s === name || s === "*" || s.endsWith("*") && name.startsWith(s.slice(0, -1)));
+  const log: DebugLog = Object.assign((...args: any[]): void => { if (enabled) console.error(name + " " + process.pid + ": " + format(...args)); }, { enabled });
+  if (done !== undefined) done(log);
+  return log;
+}
+export const debug: any = debuglog;

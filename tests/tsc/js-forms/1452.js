@@ -1,0 +1,1 @@
+const assert = require("assert"); const f = () => { throw new TypeError("a"); }; assert.throws(f, TypeError); assert.throws(f, Error); try { assert.throws(f, RangeError); } catch (e) { console.log(e.name, e.message); } console.log("ok");

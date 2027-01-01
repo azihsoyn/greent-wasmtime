@@ -1,0 +1,1 @@
+class Z { #n = 1; get b() { return function (k) { return this.#n + k; }; } get c() { return 4; } get map() { return (f) => f(9); } static has(o) { return #n in o; } } const f = (z) => z.b(2), g = (z) => z.map((x) => x + 1); console.log(f(new Z()), g(new Z()), g([1])); try { ((z) => z.c())(new Z()); ((z) => z.c())({ c() { return 1; } }); } catch (e) { console.log(e.message); }

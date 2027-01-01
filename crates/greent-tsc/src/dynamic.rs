@@ -598,6 +598,8 @@ impl<'a> Compiler<'a> {
         let how = match want {
             _ if got == Ty::Void || self.assignable(want, got) && !self.is_unknown(got) && null => None,
             Ty::Fn(_) if callee.contains("ort") => Some("__asOrder"),
+            Ty::Fn(_) if callee.starts_with("EventEmitter.") => Some("__asListener"),
+            Ty::Fn(_) if matches!(callee, "__setTimeoutOf" | "__setIntervalOf" | "__setImmediateOf" | "__setTimeout" | "__setInterval" | "__setImmediate" | "__queueMicrotask") => Some("__asJob"),
             Ty::Fn(_) => Some("__asCallback"),
             Ty::Str => Some("__asText"),
             Ty::Num | Ty::Int => Some("__valueToNumber"),
@@ -605,6 +607,7 @@ impl<'a> Compiler<'a> {
             _ if either(self) => Some("__asReplacement"),
             _ if some && callee.contains("ort") => Some("__asOrder"),
             _ if some && callee.contains("JSON") => Some("__asReviver"),
+            _ if callee.starts_with("Promise__") => Some("__asReviver"),
             _ => None,
         };
         let Some(how) = how else { return self.pass(func, span, want, got) };
@@ -842,7 +845,7 @@ impl<'a> Compiler<'a> {
                     self.bind_local(&mut func, "%f", Ty::Fn(f));
                     // Such a call says nothing of `this`.
                     let this = sig.this.then(|| sig.params.remove(0));
-                    let mut args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    let mut args = self.piece_args(&mut func, &sig, sig.params.len(), "")?;
                     if this.is_some() {
                         args.insert(0, arg(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: DUMMY_SP }))));
                     }
@@ -872,13 +875,21 @@ impl<'a> Compiler<'a> {
         Ok(false)
     }
 
-    fn piece_args(&mut self, func: &mut Func, sig: &Sig, n: usize) -> R<Vec<ast::ExprOrSpread>> {
+    fn piece_args(&mut self, func: &mut Func, sig: &Sig, n: usize, key: &str) -> R<Vec<ast::ExprOrSpread>> {
         let mut args = Vec::new();
+        let func_of = |me: &Self, t: Ty| matches!(t, Ty::Fn(_)) || matches!(t, Ty::Union(u) if me.members(u).iter().any(|m| matches!(m, Ty::Fn(_))));
         for (i, ty) in sig.params.iter().enumerate().take(n) {
             if sig.rest && i + 1 == sig.params.len() {
                 args.push(self.piece_rest(func, i, *ty)?);
-            } else {
+            } else if !func_of(self, *ty) || !checks(key) {
                 args.push(arg(ident(&self.piece_arg(func, i, *ty)?)));
+            } else {
+                // What no function is stays what it is until here.
+                let (unknown, name) = (self.unknown(), format!("%a{i}"));
+                self.piece_value(func, i)?;
+                self.for_language(func, DUMMY_SP, key, *ty, unknown)?;
+                self.bind_local(func, &name, *ty);
+                args.push(arg(ident(&name)));
             }
         }
         Ok(args)
@@ -919,6 +930,8 @@ impl<'a> Compiler<'a> {
         let (mut without, mut values) = (Vec::new(), Vec::new());
         // The classes with a table for the names that they do not have.
         let mut tables = Vec::new();
+        // Those with a getter for what is called.
+        let mut getters = Vec::new();
         let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
@@ -943,6 +956,7 @@ impl<'a> Compiler<'a> {
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
+                (None, None) if self.classes[c].methods.contains_key(&format!("get.{name}")) => getters.push(c),
                 // A function in a property of an object literal.
                 (None, None) if matches!(self.field(c, name), Some((_, t)) if matches!(t, Ty::Fn(_)) || !self.in_javascript && self.is_generic_fn(t)) => has.push((c, name.into())),
                 // One of any type can hold a function. The library has a
@@ -1001,12 +1015,12 @@ impl<'a> Compiler<'a> {
             func.scopes.truncate(scopes);
             func.emit("end");
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() || !getters.is_empty() {
             // The classes that have it come first: `$o_id` has to go through
             // all, or ask the runtime.
             const MOST: usize = 8;
             let with = has.iter().map(|h| h.0).chain(fields.iter().map(|f| f.0)).chain(accessors.iter().map(|a| a.0));
-            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied());
+            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied()).chain(getters.iter().copied());
             let mut with: Vec<usize> = with.filter(|&c| self.leaf(c)).collect();
             self.likely_first(&mut with);
             func.emit("block $known (result i32)");
@@ -1067,7 +1081,10 @@ impl<'a> Compiler<'a> {
                     let on = self.piece_arg(&mut func, 0, unknown)?;
                     vec![arg(ast::Expr::Call(call(ident("__text"), vec![arg(ident(&on))])))]
                 } else {
-                    self.piece_args(&mut func, &sig, n)?
+                    {
+                        let key = format!("{}.{name}", self.classes[c].name);
+                        self.piece_args(&mut func, &sig, n, &key)?
+                    }
                 };
                 let m = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Ident(ast::IdentName::new(method.into(), DUMMY_SP)) };
                 match self.call(&mut func, &call(ast::Expr::Member(m), args)) {
@@ -1122,6 +1139,20 @@ impl<'a> Compiler<'a> {
                 self.piece_list(&mut func, 0)?;
                 let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
                 let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), arg(key), arg(ident("%a"))]))?;
+                self.piece_return(&mut func, ty)?;
+                func.scopes.pop();
+                func.emit("end");
+            }
+            for c in getters {
+                let get = format!("get.{name}");
+                self.dynamic.members.insert((get.clone(), 0));
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                func.scopes.push(Default::default());
+                self.piece_list(&mut func, 0)?;
+                func.emit(&format!("local.get $p_x\ncall $dm_{}_0", super::names::inside(&get)));
+                let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
+                let unknown = self.unknown();
+                let ty = self.library_call(&mut func, DUMMY_SP, "__gotMethod", unknown, vec![arg(ident("%x")), arg(key), arg(ident("%a"))], None)?;
                 self.piece_return(&mut func, ty)?;
                 func.scopes.pop();
                 func.emit("end");
@@ -1471,5 +1502,15 @@ fn passed(n: usize) -> String {
     match n {
         LIST => "\nlocal.get $p_a".into(),
         n => (0..n).map(|i| format!("\nlocal.get $p_a{i}")).collect(),
+    }
+}
+
+/// Whether a method looks at the functions that it is given before it keeps
+/// them: `promise.then(f)` and `emitter.on("x", f)`.
+pub(super) fn checks(key: &str) -> bool {
+    match key.split_once('.') {
+        Some((class, name)) if class.starts_with("Promise__") => matches!(name.split("__g").next(), Some("then" | "catch" | "finally")),
+        Some(("EventEmitter", "on" | "once" | "addListener" | "prependListener" | "prependOnceListener")) => true,
+        _ => false,
     }
 }

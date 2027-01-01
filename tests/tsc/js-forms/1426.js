@@ -1,0 +1,1 @@
+class D {} const k = ["_w", "v"]; for (const q of k) D.prototype[q] = function () { return "D" + q; }; class X extends D { _w() { return "X"; } go() { return this._w() + this.v(); } } console.log(new D()._w(), new X()._w(), new X().go());

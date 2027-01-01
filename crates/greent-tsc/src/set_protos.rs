@@ -21,7 +21,7 @@ fn of_prototype(e: &ast::Expr) -> Option<&ast::Ident> {
 
 fn sets(c: &ast::CallExpr) -> Option<(&ast::Expr, &ast::Expr)> {
     match &c.args[..] {
-        [a, b] if a.spread.is_none() && b.spread.is_none() && super::is_member(&c.callee, "Object", "setPrototypeOf") => Some((super::strip(&a.expr), super::strip(&b.expr))),
+        [a, b] if a.spread.is_none() && b.spread.is_none() && (super::is_member(&c.callee, "Object", "setPrototypeOf") || super::is_member(&c.callee, "Reflect", "setPrototypeOf")) => Some((super::strip(&a.expr), super::strip(&b.expr))),
         _ => None,
     }
 }

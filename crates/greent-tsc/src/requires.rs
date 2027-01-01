@@ -155,3 +155,92 @@ pub(super) fn changed(stmts: &Vec<ast::Stmt>) -> HashSet<String> {
     stmts.visit_with(&mut declared);
     super::captures::assigned(stmts).into_iter().filter(|n| declared.0.get(n) == Some(&1)).collect()
 }
+
+/// `var events = require("node:events")` in a function, as a constant of the
+/// file: the modules of Node do nothing when they are loaded, and bundlers put
+/// each module of a program in a function. `known` tells those of Node.
+pub(super) fn outside(m: &mut ast::Module, known: &dyn Fn(&str) -> bool) {
+    struct Outside<'k> {
+        known: &'k dyn Fn(&str) -> bool,
+        /// Whether a function around has a `require` of its own.
+        hidden: bool,
+        found: Vec<ast::Stmt>,
+    }
+    impl Outside<'_> {
+        fn body(&mut self, params: std::collections::HashSet<String>, body: &mut ast::FunctionBody) {
+            let one = |d: &ast::VarDeclarator| match (d.name.as_ident(), d.init.as_deref().map(super::strip)) {
+                (Some(_), Some(ast::Expr::Call(c))) => {
+                    let of = matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("require"));
+                    of && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value.as_str().is_some_and(self.known)))
+                }
+                _ => false,
+            };
+            if !body.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().any(one))) {
+                return;
+            }
+            let mut stored = super::symbols::Stored::default();
+            body.stmts.visit_with(&mut stored);
+            let mut names = Vec::new();
+            let mut found = Vec::new();
+            for s in &mut body.stmts {
+                let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+                for mut d in std::mem::take(&mut v.decls) {
+                    let name = d.name.as_ident().map(|i| i.id.sym.to_string()).unwrap_or_default();
+                    if !one(&d) || params.contains(&name) || !stored.once(&name) {
+                        v.decls.push(d);
+                        continue;
+                    }
+                    let new = format!("{name}%out{}", d.span.lo.0);
+                    if let ast::Pat::Ident(i) = &mut d.name {
+                        i.id.sym = new.as_str().into();
+                    }
+                    found.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: v.span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))));
+                    names.push((name, new));
+                }
+            }
+            if names.is_empty() {
+                return;
+            }
+            self.found.extend(found);
+            body.stmts.retain(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.is_empty()));
+            let mut rename = super::nested::Global::all(names.iter().map(|(a, b)| (&**a, &**b)));
+            body.stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut rename));
+        }
+        fn within(&mut self, params: std::collections::HashSet<String>, body: Option<&mut ast::FunctionBody>, visit: impl FnOnce(&mut Self)) {
+            let own = params.contains("require") || body.as_ref().is_some_and(|b| super::nested::direct(b.stmts.iter()).contains("require"));
+            let old = self.hidden;
+            self.hidden |= own;
+            if let (false, Some(b)) = (self.hidden, body) {
+                self.body(params, b);
+            }
+            visit(self);
+            self.hidden = old;
+        }
+    }
+    impl VisitMut for Outside<'_> {
+        fn visit_mut_function(&mut self, f: &mut ast::Function) {
+            let params = super::nested::heads(&f.params);
+            let mut body = f.body.take();
+            self.within(params, body.as_mut(), |_| {});
+            f.body = body;
+            let own = super::nested::heads(&f.params);
+            self.within(own, None, |v| f.visit_mut_children_with(v));
+        }
+        fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+            let params = super::nested::heads(&f.params);
+            if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
+                self.within(params.clone(), Some(b), |_| {});
+            }
+            self.within(params, None, |v| f.visit_mut_children_with(v));
+        }
+    }
+    let hidden = super::nested::direct(m.body.iter().filter_map(|i| i.as_stmt())).contains("require");
+    if hidden || m.body.iter().any(|i| i.is_module_decl()) {
+        return;
+    }
+    let mut out = Outside { known, hidden: false, found: Vec::new() };
+    m.visit_mut_with(&mut out);
+    // After `"use strict"`.
+    let at = m.body.iter().position(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))))).unwrap_or(m.body.len());
+    m.body.splice(at..at, out.found.into_iter().map(ast::ModuleItem::Stmt));
+}

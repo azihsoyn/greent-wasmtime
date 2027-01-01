@@ -108,11 +108,10 @@ impl VisitMut for Put<'_> {
     }
 }
 
-/// How properties are read: with a call (`x.f(1)`) or without.
+/// The properties that are called (`x.f(1)`), and how often each is stored.
 #[derive(Default)]
 struct Reads {
     called: HashSet<String>,
-    plain: HashSet<String>,
     stored: HashMap<String, usize>,
 }
 
@@ -131,11 +130,12 @@ impl Visit for Reads {
         }
         c.args.visit_with(self);
     }
-    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
-        if let ast::MemberProp::Ident(p) = &m.prop {
-            self.plain.insert(p.sym.to_string());
+    /// `super.m()`
+    fn visit_super_prop_expr(&mut self, s: &ast::SuperPropExpr) {
+        if let ast::SuperProp::Ident(p) = &s.prop {
+            self.called.insert(p.sym.to_string());
         }
-        m.visit_children_with(self);
+        s.visit_children_with(self);
     }
     fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
         if let ast::SimpleAssignTarget::Member(m) = t {
@@ -152,6 +152,10 @@ impl Visit for Reads {
 #[derive(Default)]
 pub(super) struct Spread {
     count: usize,
+    /// How the file reads properties.
+    whole: Reads,
+    /// The parameters of the functions around.
+    params: HashSet<String>,
 }
 
 /// `a, b, c` one by one.
@@ -270,7 +274,6 @@ impl Spread {
             })
             .collect();
         let constants = super::proto_values::constants(stmts.iter());
-        let mut reads = None;
         // The functions that are there already.
         let mut known: HashMap<(String, String), ast::Expr> = HashMap::new();
         let mut out = Vec::new();
@@ -308,17 +311,16 @@ impl Spread {
             }
             let mut value = value.clone();
             if !matches!(value, ast::Expr::Fn(_) | ast::Expr::Lit(_)) {
-                let reads: &Reads = reads.get_or_insert_with(|| {
-                    let mut r = Reads::default();
-                    all.visit_with(&mut r);
-                    r
-                });
                 let name_of = |t: &ast::Expr| property(t).expect("it is one").1.to_string();
-                let more = targets.iter().any(|t| reads.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
+                let more = targets.iter().any(|t| self.whole.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
+                let called = targets.iter().any(|t| self.whole.called.contains(&name_of(t)));
+                let given = matches!(&value, ast::Expr::Ident(i) if self.params.contains(&*i.sym) && !functions.contains(&*i.sym));
                 let is_value = matches!(value, ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Tpl(_) | ast::Expr::Bin(_) | ast::Expr::Unary(_))
-                    || !more && targets.iter().all(|t| reads.plain.contains(&name_of(t)) && !reads.called.contains(&name_of(t)) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym)));
+                    // What nothing here calls can be a value: a call from
+                    // elsewhere calls what the getter gives.
+                    || !more && (given || !called) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym));
                 let span = e.span;
-                if more && (is_value || matches!(&value, ast::Expr::Ident(i) if constants.contains(&*i.sym))) {
+                if more && (is_value || given && !called || matches!(&value, ast::Expr::Ident(i) if constants.contains(&*i.sym))) {
                     // Instances get their own; see `proto_values.rs`.
                     let new = self.name();
                     let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(new.as_str().into(), span).into());
@@ -779,6 +781,7 @@ impl VisitMut for Equal {
 
 impl VisitMut for Spread {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        m.visit_with(&mut self.whole);
         m.visit_mut_children_with(self);
         // An `import` or `export` ends a list.
         let mut out = Vec::new();
@@ -797,6 +800,12 @@ impl VisitMut for Spread {
         out.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
         m.body = out;
         m.visit_mut_with(&mut Equal);
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let before = self.params.clone();
+        self.params.extend(f.params.iter().filter_map(|p| p.pat.as_ident()).map(|i| i.id.sym.to_string()));
+        f.visit_mut_children_with(self);
+        self.params = before;
     }
     fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
         b.visit_mut_children_with(self);

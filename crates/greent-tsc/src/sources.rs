@@ -66,6 +66,12 @@ impl Visit for Sources {
         self.add(c.span);
         c.visit_children_with(self);
     }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Fn(_) | ast::Expr::Class(_))) = (&d.name, d.init.as_deref()) {
+            self.names.push(i.id.sym.to_string());
+        }
+        d.visit_children_with(self);
+    }
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         self.names.push(f.ident.sym.to_string());
         f.visit_children_with(self);

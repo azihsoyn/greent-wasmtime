@@ -22,7 +22,7 @@
 //! function around made the class (`maker`). A class whose variables change and
 //! are declared in a pattern stays an error.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -110,6 +110,11 @@ fn arg(e: ast::Expr) -> ast::ExprOrSpread {
 /// The object that holds variable `name`.
 fn object(name: &str) -> String {
     format!("{name}%v")
+}
+
+/// The name that the source has for the variable that object `name` holds.
+pub(super) fn in_object(name: &str) -> Option<&str> {
+    name.strip_suffix("%v")?.split(MARK).next()
 }
 
 fn held(name: &str, span: Span) -> ast::MemberExpr {
@@ -848,6 +853,23 @@ pub(super) fn is_value(stmts: &[ast::Stmt], name: &str, with: &HashSet<String>) 
     others.found
 }
 
+/// Whether something stores in `C.prototype[k]`: each class that the function
+/// makes has its own methods then.
+fn puts_by_key(stmts: &[ast::Stmt], name: &str) -> bool {
+    struct Puts<'n>(&'n str, bool);
+    impl Visit for Puts<'_> {
+        fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+            if let ast::SimpleAssignTarget::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(k), .. }) = t {
+                self.1 |= !super::strip(&k.expr).is_lit() && super::prototypes::prototype(obj) == Some(self.0);
+            }
+            t.visit_children_with(self);
+        }
+    }
+    let mut puts = Puts(name, false);
+    stmts.visit_with(&mut puts);
+    puts.1
+}
+
 /// Replaces the uses that `Values` finds.
 struct Bind<'n>(&'n str, &'n str);
 
@@ -1143,13 +1165,17 @@ impl VisitMut for Give<'_> {
     }
 }
 
-/// What a class must not have if its constructor takes more than it says.
+/// What a class must not have if its constructor takes more than it says. In
+/// JavaScript, `new x.C()` calls the function that the class is as a value.
 #[derive(Default)]
-struct Odd(bool);
+struct Odd {
+    found: bool,
+    javascript: bool,
+}
 
 impl Visit for Odd {
     fn visit_new_expr(&mut self, n: &ast::NewExpr) {
-        self.0 |= matches!(&*n.callee, ast::Expr::Member(_)) || matches!(&*n.callee, ast::Expr::MetaProp(_));
+        self.found |= !self.javascript && matches!(&*n.callee, ast::Expr::Member(_)) || matches!(&*n.callee, ast::Expr::MetaProp(_));
         n.visit_children_with(self);
     }
 }
@@ -1171,14 +1197,15 @@ impl Visit for Own {
     fn visit_function(&mut self, _: &ast::Function) {}
 }
 
-/// `super(...)` with `env` first, and statements after it.
-struct AfterSuper<'n> {
+/// `super(...)` with `env` first, and statements before and after it.
+struct WithSuper<'n> {
     parent: &'n str,
     env: &'n [String],
+    first: Vec<ast::Stmt>,
     then: Vec<ast::Stmt>,
 }
 
-impl AfterSuper<'_> {
+impl WithSuper<'_> {
     fn is_super(s: &ast::Stmt) -> bool {
         matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_))))
     }
@@ -1191,7 +1218,9 @@ impl AfterSuper<'_> {
                 c.args.splice(0..0, self.env.iter().map(|n| arg(learned(self.parent, n, read(n, span), span))));
             }
         }
+        // The parent can call methods of this class.
         stmts.splice(at + 1..at + 1, std::mem::take(&mut self.then));
+        stmts.splice(at..at, std::mem::take(&mut self.first));
         true
     }
 }
@@ -1207,7 +1236,7 @@ fn private(name: &str, span: Span) -> ast::MemberExpr {
 
 /// The variables that classes need, by the names the classes have at the top
 /// level.
-pub(super) type Needs = HashMap<String, Vec<String>>;
+pub(super) type Needs = BTreeMap<String, Vec<String>>;
 
 /// What the constructor of a class takes by itself: the number of its
 /// parameters, if it says so.
@@ -1256,17 +1285,18 @@ impl VisitMut for InDefaults<'_> {
 
 /// Gives class `c` the variables `env`, of which its parent takes `up`. `None`
 /// if that is not possible.
-fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Option<usize>, above: Option<&ast::Constructor>, with: &HashSet<String>) -> Option<ast::Class> {
+fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Option<usize>, above: Option<&ast::Constructor>, with: &HashSet<String>, javascript: bool) -> Option<ast::Class> {
     let mut c = c.clone();
     let span = c.span;
-    let mut odd = Odd::default();
+    let mut odd = Odd { found: false, javascript };
     c.visit_with(&mut odd);
-    if odd.0 {
+    if odd.found {
         return None;
     }
     let uses = |names: &HashSet<String>| -> Vec<String> { env.iter().filter(|n| names.contains(*n)).cloned().collect() };
     let sets = |span| env.iter().map(move |n| set(private(n, span), read(n, span)));
-    let mut then: Vec<ast::Stmt> = sets(span).collect();
+    let first: Vec<ast::Stmt> = sets(span).collect();
+    let mut then: Vec<ast::Stmt> = Vec::new();
     let typescript = env.iter().any(|n| n.contains(TYPED));
     // Fields whose values need the variables get them after those.
     let value = |m: &ast::ClassMember| match m {
@@ -1415,11 +1445,11 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
                 return None;
             }
             if extends {
-                if !(AfterSuper { parent: &parent_name, env: up, then }).put(&mut body.stmts) {
+                if !(WithSuper { parent: &parent_name, env: up, first, then }).put(&mut body.stmts) {
                     return None;
                 }
             } else {
-                body.stmts.splice(0..0, then);
+                body.stmts.splice(0..0, first.into_iter().chain(then));
             }
             k.params.splice(0..0, env.iter().map(|n| param(class, n, span)));
         }
@@ -1469,7 +1499,10 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
                     }
                 }
                 let call = ast::CallExpr { span, callee: ast::Callee::Super(ast::Super { span }), args, ..Default::default() };
+                stmts.extend(first);
                 stmts.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(ast::Expr::Call(call)) }));
+            } else {
+                stmts.extend(first);
             }
             stmts.append(&mut then);
             let body = Some(ast::FunctionBody { span, stmts, ..Default::default() });
@@ -1498,6 +1531,39 @@ fn give(class: &str, c: &ast::Class, env: &[String], up: &[String], parent: Opti
     Some(c)
 }
 
+/// `constructor(a) { ... arguments ... }` as
+/// `constructor(...%all) { var a = %all[0]; ... %all ... }`, as the variables
+/// become parameters, too.
+fn listed(c: &mut ast::Class) {
+    struct All(bool);
+    impl VisitMut for All {
+        fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+            if &*i.sym == "arguments" {
+                i.sym = "%all".into();
+                self.0 = true;
+            }
+        }
+        fn visit_mut_function(&mut self, _: &mut ast::Function) {}
+    }
+    let span = c.span;
+    let Some(k) = c.body.iter_mut().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None }) else { return };
+    let names: Option<Vec<ast::Ident>> = k.params.iter().map(|p| if let ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Ident(i), .. }) = p { Some(i.id.clone()) } else { None }).collect();
+    let (Some(names), Some(body)) = (names, &mut k.body) else { return };
+    let mut all = All(false);
+    body.visit_mut_with(&mut all);
+    if !all.0 {
+        return;
+    }
+    let of = |i: usize| ast::MemberExpr { span, obj: Box::new(read("%all", span)), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }) };
+    let first = names.into_iter().enumerate().map(|(i, n)| {
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(n.into()), init: Some(Box::new(ast::Expr::Member(of(i)))), definite: false };
+        ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls: vec![d], ..Default::default() })))
+    });
+    body.stmts.splice(0..0, first);
+    let rest = ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(ident("%all", span).into())), type_ann: None };
+    k.params = vec![ast::ParamOrTsParamProp::Param(ast::Param { span, decorators: Vec::new(), pat: ast::Pat::Rest(rest) })];
+}
+
 /// Gives the classes declared in `stmts` the variables that they use, and says
 /// which (by their names in `stmts`). `needs` has those of the classes around,
 /// and `tops` the classes of a TypeScript file. `javascript` is whether a file
@@ -1506,6 +1572,9 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
     let (javascript, proxies) = (javascript.is_some(), javascript == Some(true));
     let mut asks = HashMap::new();
     let before = javascript.then(|| stmts.clone());
+    if javascript {
+        stmts.iter_mut().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(&mut c.class) } else { None }).for_each(|c| listed(c));
+    }
     if again || javascript {
         let names: Vec<(String, u32)> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some((c.ident.sym.to_string(), c.class.span.lo.0)) } else { None }).collect();
         for (name, at) in names {
@@ -1520,19 +1589,28 @@ pub(super) fn close(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<St
             }
         }
     }
-    // Where that is not possible, `instance_of` finds no maker, and says so.
-    let closed = close_all(stmts, needs, tops, &asks, javascript);
-    match before {
-        Some(before) if closed.is_empty() => {
-            *stmts = before;
-            close_all(stmts, needs, tops, &HashMap::new(), false)
+    // A class can be a value only once another one is made, so the order can
+    // matter. Where neither is possible, `instance_of` finds no maker, and
+    // says so.
+    let closed = close_all(stmts, needs, tops, &asks, javascript, false).or_else(|| close_all(stmts, needs, tops, &asks, javascript, true));
+    match (closed, before) {
+        (Some(closed), before) => {
+            if let (true, Some(before)) = (closed.is_empty(), before) {
+                *stmts = before;
+            }
+            closed
         }
-        _ => closed,
+        (None, Some(before)) => {
+            *stmts = before;
+            close_all(stmts, needs, tops, &HashMap::new(), false, false).unwrap_or_default()
+        }
+        (None, None) => Needs::new(),
     }
 }
 
 /// The same, where `x instanceof C` asks for the makers of the classes `asks`.
-fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, asks: &HashMap<String, String>, javascript: bool) -> Needs {
+/// `None` if some class cannot get what it needs; `stmts` are as they were then.
+fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, ast::Class>, asks: &HashMap<String, String>, javascript: bool, backwards: bool) -> Option<Needs> {
     let classes: Vec<ast::ClassDecl> = stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.clone()) } else { None }).collect();
     let mut env: HashMap<String, (BTreeSet<String>, HashSet<String>)> = HashMap::new();
     for c in &classes {
@@ -1560,7 +1638,7 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
         let marked = &mut env.get_mut(&*c.ident.sym).expect("just put in").0;
         // The static members alone can use them.
         let statics = stmts.iter().any(|s| super::made_statics::of(s, &c.ident.sym).is_some());
-        if asks.contains_key(&*c.ident.sym) || (javascript || statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) {
+        if asks.contains_key(&*c.ident.sym) || (javascript || statics || marked.iter().any(|n| n.contains(TYPED))) && is_value(stmts, &c.ident.sym, &HashSet::new()) || javascript && puts_by_key(stmts, &c.ident.sym) {
             let name = maker(c.class.span.lo.0, javascript);
             marked.insert(name.clone());
             makers.push(declared_maker(&name, javascript, c.class.span));
@@ -1571,7 +1649,7 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
     }
     let env: Needs = env.into_iter().filter(|(_, e)| !e.0.is_empty()).map(|(n, e)| (n, e.0.into_iter().collect())).collect();
     if env.is_empty() {
-        return env;
+        return Some(env);
     }
     let mut with: HashMap<String, HashSet<String>> = HashMap::new();
     let mut new: HashMap<String, ast::Class> = HashMap::new();
@@ -1591,7 +1669,12 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
     // What a class makes comes first: it uses the variables, too.
     let mut out = makers;
     out.extend(stmts.iter().cloned());
-    for (name, own) in &env {
+    // In the order of the source, so that the same program always gives the same.
+    let mut order: Vec<&String> = classes.iter().filter_map(|c| env.get_key_value(&*c.ident.sym)).map(|e| e.0).collect();
+    if backwards {
+        order.reverse();
+    }
+    for (name, own) in order.into_iter().map(|n| (n, &env[n])) {
         let mut values = Values { class: name, with: &with[name], found: false };
         out.iter().for_each(|s| s.visit_with(&mut values));
         // The class's own name is where it is declared.
@@ -1614,14 +1697,14 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
                     }
                     match super::ctors::params(&all, &own) {
                         Some(p) if !on_class => Some(p),
-                        _ => return Needs::new(),
+                        _ => return None,
                     }
                 } else {
                     None
                 };
                 let maker = maker(class.span.lo.0, javascript);
                 if bind(&mut out, name, &with[name], params, typed, own.contains(&maker).then_some(&*maker)).is_none() {
-                    return Needs::new();
+                    return None;
                 }
             }
         }
@@ -1652,7 +1735,7 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
                 n = Some(0);
             }
         }
-        let Some(c) = give(&name, &c.class, own, &up, n, above, &with[&name]) else { return Needs::new() };
+        let Some(c) = give(&name, &c.class, own, &up, n, above, &with[&name], javascript) else { return None };
         new.insert(name, c);
     }
     for s in &mut out {
@@ -1663,5 +1746,5 @@ fn close_all(stmts: &mut Vec<ast::Stmt>, needs: &Needs, tops: &HashMap<String, a
         }
     }
     *stmts = out;
-    env
+    Some(env)
 }

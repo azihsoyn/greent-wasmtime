@@ -14,7 +14,7 @@ use super::{Compiler, Func, R, Ty, strip};
 
 const CLASS: &str = "__BigInt";
 /// Starts the names of the constants.
-const LITERAL: &str = "__big_";
+pub(super) const LITERAL: &str = "__big_";
 
 /// The operators, with the functions for two BigInts. The numbers are those
 /// that `__bigBinary` takes.

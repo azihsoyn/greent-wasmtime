@@ -236,7 +236,11 @@ impl Factories {
         let mut counts: Option<Counts> = None;
         let (at, to) = stmts.iter().enumerate().find_map(|(at, s)| {
             let ast::Stmt::Decl(ast::Decl::Fn(f)) = s else { return None };
-            makes(f, self.strict)?;
+            let (body, _) = makes(f, self.strict)?;
+            // `new` makes plain objects with these, as often as they are made.
+            if body.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if super::open_functions::is_open(&f.function))) {
+                return None;
+            }
             let to = stmts.iter().position(|s| calls(s, &f.ident.sym))?;
             let counts = counts.get_or_insert_with(|| {
                 let mut c = Counts::default();
@@ -376,7 +380,11 @@ impl VisitMut for Unknown {
         if !matches!(&*m.obj, ast::Expr::Ident(i) if self.locals.iter().any(|l| l.contains(&*i.sym))) {
             return;
         }
-        let name = c.ident.as_ref().map_or("this function".to_string(), |i| i.sym.to_string());
+        let of = match (&*m.obj, &m.prop) {
+            (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) => format!("a class that extends `{}.{}`", o.sym, p.sym),
+            _ => "this function".to_string(),
+        };
+        let name = c.ident.as_ref().map_or(of, |i| i.sym.to_string());
         *e = super::this::call("__noOtherClass", vec![super::records::text(&name, c.class.span)], c.class.span);
     }
 }

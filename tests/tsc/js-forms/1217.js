@@ -1,0 +1,1 @@
+const g = Object.getPrototypeOf; class A {} class B extends A {} class C extends Error {} console.log(g(TypeError) === Error, g(B) === A, g(C) === Error, g(A) === Function.prototype, g(Error) === Function.prototype, g(g(Error)) === Object.prototype);

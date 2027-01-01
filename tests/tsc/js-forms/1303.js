@@ -1,0 +1,1 @@
+const Q = { E: class { a() { return 2; } } }; Q.E = class { a() { return 7; } }; const J = () => { class A extends Q.E { go() { return this.a(); } } return A; }; const A = J(); console.log(new A().go());

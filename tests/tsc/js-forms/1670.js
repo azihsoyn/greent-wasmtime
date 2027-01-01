@@ -1,0 +1,1 @@
+const Mop = 5; module.exports = exports.Q = function Mop(a) { if (!(this instanceof Mop)) return new Mop(a); this.a = a; }; console.log(module.exports(4).a, Mop, new module.exports(3), module.exports.name);

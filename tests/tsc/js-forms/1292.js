@@ -1,0 +1,1 @@
+var J = (w) => { var k = 2, Z = class ri { #a = 1; static #t = 1; static up() { return ++ri.#t; } constructor() { this.b = k; } self() { return ri; } }; w.L = Z; }; const R = {}; J(R); console.log(R.L.name, new R.L(), new R.L().self() === R.L, R.L.up());

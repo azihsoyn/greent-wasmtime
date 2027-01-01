@@ -96,6 +96,34 @@ impl<'a> Compiler<'a> {
         self.shared_method(func, span, c, name)
     }
 
+    /// `Writable.prototype.pipe` in JavaScript, for a class of Node: those of
+    /// the program are done by then (`class_values::methods`).
+    pub(super) fn node_method(&mut self, func: &mut Func, m: &ast::MemberExpr) -> R<Option<Ty>> {
+        let (true, ast::Expr::Member(of), ast::MemberProp::Ident(name)) = (self.in_javascript, super::strip(&m.obj), &m.prop) else { return Ok(None) };
+        let (ast::Expr::Ident(c), true) = (super::strip(&of.obj), matches!(&of.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) else { return Ok(None) };
+        if func.binding(&c.sym).is_some() || self.globals.contains_key(&*c.sym) {
+            return Ok(None);
+        }
+        let Some(&class) = self.class_ids.get(&*c.sym) else { return Ok(None) };
+        // The one of the class where an instance can have another.
+        let own = format!("{}{}", name.sym, super::own_methods::OWN);
+        let method = if self.classes[class].methods.contains_key(&own) { &*own } else { &*name.sym };
+        let Some((sig, def)) = self.classes[class].methods.get(method).cloned() else {
+            // It is there, but no method.
+            if self.field(class, &name.sym).is_some() || self.has_accessor(class, &format!("get.{}", name.sym)) || super::by_name::has_method(&name.sym) {
+                return Ok(None);
+            }
+            func.emit("global.get $undef");
+            return Ok(Some(Ty::Undef));
+        };
+        if sig.this || self.method_decl(def, method).is_none_or(|f| f.body.is_none()) {
+            return Ok(None);
+        }
+        let (ty, maker) = self.method_maker(def, method)?;
+        func.emit(&format!("ref.null ${}\ncall {maker}", self.cname(def)));
+        Ok(Some(ty))
+    }
+
     /// The function that all instances of `c` have for method `name`.
     fn shared_method(&mut self, func: &mut Func, span: Span, c: usize, name: &str) -> R<Ty> {
         let owners = self.method_owners(c, name);

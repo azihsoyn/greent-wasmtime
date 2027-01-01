@@ -1,0 +1,1 @@
+const uncurry = (f) => Function.call.bind(f); const idx = uncurry("".indexOf); console.log(idx("abc", "c")); const g = Function.bind.bind(Function.call); console.log(g(String.prototype.trim)("  a "));

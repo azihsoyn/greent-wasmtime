@@ -1,0 +1,1 @@
+const { EventEmitter } = require("events"); class M extends EventEmitter { emit(...args) { console.log("emit", args.length); return super.emit(...args); } } const m = new M(); m.on("x", (a, b) => console.log(a, b)); m.emit("x", 5); console.log(m.emit("y"));

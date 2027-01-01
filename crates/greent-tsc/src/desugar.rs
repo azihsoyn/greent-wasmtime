@@ -200,6 +200,11 @@ pub(super) fn reflect(e: &mut ast::Expr) {
             let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
             ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
         }
+        ("setPrototypeOf", [x, p]) => {
+            let does = call(of(&ident("Object", span), "setPrototypeOf"), vec![x.clone(), p.clone()], span);
+            let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
+            ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
+        }
         ("apply", [f, this, list]) => call(of(f, "apply"), vec![this.clone(), list.clone()], span),
         ("construct", [k, list]) => {
             let args = match list {

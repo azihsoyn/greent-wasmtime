@@ -1,0 +1,1 @@
+const codes = {}; function mk(code) { class N { constructor(a) { this.a = a; } } N.prototype.code = code; codes[code] = N; } mk("A"); mk("B"); console.log(new codes.A(1).code, new codes.B(1).code, new codes.B(1).a);

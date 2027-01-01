@@ -123,6 +123,7 @@ enum Bind {
     Param,
     /// A variable with its first value, and whether it gets others.
     Var(Option<Box<ast::Expr>>, bool),
+    Function,
     Other,
 }
 
@@ -142,7 +143,7 @@ impl Visit for Binds {
         d.init.visit_with(self);
     }
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
-        self.names.insert(f.ident.sym.to_string(), Bind::Other);
+        self.names.insert(f.ident.sym.to_string(), Bind::Function);
     }
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
         self.names.insert(c.ident.sym.to_string(), Bind::Other);
@@ -221,6 +222,9 @@ impl Expand<'_> {
             ast::Expr::Member(m) => match strip(&m.obj) {
                 ast::Expr::Ident(i) if matches!(self.bind(&i.sym), Some((Bind::Param, _))) => true,
                 ast::Expr::This(_) => inside,
+                // `const orig = minimatch;` of a function that has classes as
+                // properties, or of a member of something.
+                ast::Expr::Ident(i) if matches!(self.bind(&i.sym), Some((Bind::Var(Some(v), _), false)) if self.function(v, left - 1) || matches!(strip(v), ast::Expr::Member(_))) => true,
                 o => self.unknown(o, left - 1),
             },
             ast::Expr::OptChain(_) => true,
@@ -231,9 +235,22 @@ impl Expand<'_> {
         }
     }
 
+    /// Whether `e` is a function of the file.
+    fn function(&self, e: &ast::Expr, left: usize) -> bool {
+        match strip(e) {
+            ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+            ast::Expr::Ident(i) if left > 0 => match self.bind(&i.sym) {
+                Some((Bind::Var(Some(v), _), _)) => self.function(v, left - 1),
+                Some((Bind::Function, _)) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `e` is a class of the program or of the language.
     fn told(&self, e: &ast::Expr) -> bool {
-        matches!(strip(e), ast::Expr::Ident(i) if matches!(self.bind(&i.sym), Some((Bind::Other, _))) || (self.bind(&i.sym).is_none() && NATIVE.contains(&&*i.sym)))
+        matches!(strip(e), ast::Expr::Ident(i) if matches!(self.bind(&i.sym), Some((Bind::Other | Bind::Function, _))) || (self.bind(&i.sym).is_none() && NATIVE.contains(&&*i.sym)))
     }
 
     fn origin(&self, e: &ast::Expr, out: &mut Origin, left: usize) {
@@ -444,6 +461,8 @@ struct Values {
     /// The classes that `(...a) => new C(k, ...a)` stands for (`captures.rs`).
     made: HashSet<String>,
     stored: HashMap<String, Origin>,
+    /// What variables begin with: `var B = A;`.
+    begun: HashMap<String, HashSet<String>>,
     /// The class whose static member is visited.
     inside: Option<String>,
 }
@@ -451,9 +470,15 @@ struct Values {
 impl Values {
     fn store(&mut self, key: String, value: &ast::Expr) {
         let to = self.stored.entry(key).or_default();
-        match strip(value) {
+        let mut value = strip(value);
+        // `exports.A = exports.B = void 0`
+        while let ast::Expr::Assign(a) = value {
+            value = strip(&a.right);
+        }
+        match value {
             ast::Expr::Ident(i) => _ = to.names.insert(i.sym.trim_end_matches(super::captures::BOUND).to_string()),
             ast::Expr::Lit(_) | ast::Expr::Object(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Array(_) => {}
+            ast::Expr::Unary(_) => {}
             _ => to.any = true,
         }
     }
@@ -496,12 +521,15 @@ impl Visit for Values {
             if i.id.sym.ends_with(super::captures::BOUND) {
                 self.made.insert(i.id.sym.trim_end_matches(super::captures::BOUND).to_string());
                 if let ast::ArrowFunctionBody::Expr(e) = &*f.body {
-                    if let ast::Expr::New(ast::NewExpr { callee, .. }) = strip(e) {
+                    if let ast::Expr::New(ast::NewExpr { callee, .. }) = super::class_values::made(e) {
                         self.made.extend(callee.as_ident().map(|i| i.sym.to_string()));
                     }
                 }
                 return;
             }
+        }
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Ident(v))) = (&d.name, d.init.as_deref().map(strip)) {
+            self.begun.entry(i.id.sym.to_string()).or_default().insert(v.sym.trim_end_matches(super::captures::BOUND).to_string());
         }
         d.visit_children_with(self);
     }
@@ -679,7 +707,7 @@ pub(super) fn find(files: &[Vec<ast::Stmt>], bases: &mut Bases, place: &dyn Fn(S
     let fits_methods = |site: &Site, name: &str| site.needs.is_empty() || site.needs.iter().any(|m| has(&by_name, &older, name, m));
     let mut sites: Vec<(&(String, u32), &Site)> = bases.sites.iter().collect();
     sites.sort_by_key(|s| s.0.clone());
-    let mut all: Vec<((String, u32), usize, usize)> = Vec::new();
+    let mut all: Vec<((String, u32), usize, usize, bool)> = Vec::new();
     for (key, site) in sites {
         // What is stored in the properties that it is read from.
         let mut from = site.from.clone();
@@ -689,18 +717,26 @@ pub(super) fn find(files: &[Vec<ast::Stmt>], bases: &mut Bases, place: &dyn Fn(S
                 from.names.extend(o.names.iter().cloned());
             }
         }
+        let mut next: Vec<String> = from.names.iter().cloned().collect();
+        while let Some(n) = next.pop() {
+            for v in values.begun.get(&n).into_iter().flatten() {
+                if from.names.insert(v.clone()) {
+                    next.push(v.clone());
+                }
+            }
+        }
         let names: HashSet<String> = from.names.iter().map(|n| plain(&shown(n))).collect();
         for (n, name) in &found {
-            let fits = from.any || names.contains(&plain(&shown(name))) || from.names.contains(name);
-            if fits && bases.within(*n, key) < TWICE && fits_methods(site, name) {
-                all.push((key.clone(), *n, site.size));
+            let named = names.contains(&plain(&shown(name))) || from.names.contains(name);
+            if (named || from.any) && bases.within(*n, key) < TWICE && fits_methods(site, name) {
+                all.push((key.clone(), *n, site.size, !named));
             }
         }
     }
-    // Those with the fewest copies above them first.
-    all.sort_by_key(|(key, n, _)| (bases.depth(*n), *n, key.clone()));
+    // Those that are named, and those with the fewest copies above them, first.
+    all.sort_by_key(|(key, n, _, guessed)| (*guessed, bases.depth(*n), *n, key.clone()));
     let mut left = SOURCE.saturating_sub(bases.of.iter().map(|(k, of)| of.len() * bases.sites.get(k).map_or(0, |s| s.size)).sum());
-    for (key, n, size) in all {
+    for (key, n, size, _) in all {
         let of = bases.of.entry(key).or_default();
         if of.contains(&n) || of.len() >= MOST || size > left {
             continue;
@@ -758,7 +794,7 @@ impl Gives<'_> {
             return None;
         }
         let ast::ArrowFunctionBody::Expr(e) = &*a.body else { return None };
-        let ast::Expr::New(ast::NewExpr { callee, args: Some(args), .. }) = strip(e) else { return None };
+        let ast::Expr::New(ast::NewExpr { callee, args: Some(args), .. }) = super::class_values::made(e) else { return None };
         let class = &*callee.as_ident()?.sym;
         let mut out = Vec::new();
         if let Some(up) = self.1.get(class) {
@@ -795,7 +831,11 @@ pub(super) fn resolve(files: &mut [Vec<ast::Stmt>], bases: &Bases, place: &dyn F
     }
     let object = bases.all.iter().position(|b| b.0 == Base::Native("Object".into())).map(|n| format!("{BASE}{n}"));
     let extends = |c: &&ast::ClassDecl| object.is_some() && c.class.super_class.as_deref().and_then(|p| p.as_ident()).map(|p| p.sym.to_string()) == object;
-    let of_object: HashSet<BytePos> = classes(files).filter(extends).map(|c| c.class.span.lo).collect();
+    let mut of_object: HashSet<BytePos> = classes(files).filter(extends).map(|c| c.class.span.lo).collect();
+    // One that is not in the program any more: nothing is a value of it, so
+    // this copy is never made.
+    let gone = |c: &&ast::ClassDecl| c.class.super_class.as_deref().and_then(|p| p.as_ident()).is_some_and(|p| p.sym.starts_with(BASE) && !names.contains_key(&*p.sym));
+    of_object.extend(classes(files).filter(gone).map(|c| c.class.span.lo));
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut Named(&names)));
     // `super.m` where the parent has no `m`.
     let copies: Vec<(BytePos, HashSet<String>)> = {

@@ -1,0 +1,1 @@
+function J(k) { class A { constructor(n) { this.n = n; } go(c) { const o = { A, B: class extends A { go() { return -k; } } }; return [new o.A(2).n + k, new o.B(1).go()]; } } return A; } console.log(new (J(5))(1).go());
