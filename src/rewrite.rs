@@ -667,6 +667,9 @@ pub struct Rewritten {
     /// Whether the module itself defines struct or array types (not only the
     /// shared struct library the rewrite adds).
     pub defines_gc_types: bool,
+    /// Whether its GC objects are all of one store, and made by wasm: it
+    /// spawns no threads, and the host cannot pass it an `externref`.
+    pub one_gc_store: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -694,6 +697,18 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let mut uses_exceptions = false;
     let mut defines_shared_state = false;
     let mut uses_gc_types = false;
+    let mut spawns = false;
+    let mut externrefs = false;
+    let is_extern = |r: wasmparser::RefType| {
+        matches!(
+            r.heap_type(),
+            wasmparser::HeapType::Abstract {
+                ty: wasmparser::AbstractHeapType::Extern | wasmparser::AbstractHeapType::NoExtern,
+                ..
+            }
+        )
+    };
+    let holds_extern = |t: &wasmparser::ValType| matches!(t, wasmparser::ValType::Ref(r) if is_extern(*r));
     // Each tag's function type, in index order (imported tags first).
     let mut tag_types: Vec<u32> = Vec::new();
     let mut thrown_tags = std::collections::BTreeSet::new();
@@ -732,7 +747,10 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
                     for ty in group?.into_types() {
                         types += 1;
                         type_params.push(match &ty.composite_type.inner {
-                            wasmparser::CompositeInnerType::Func(f) => Some(f.params().len() as u32),
+                            wasmparser::CompositeInnerType::Func(f) => {
+                                externrefs |= f.params().iter().chain(f.results()).any(holds_extern);
+                                Some(f.params().len() as u32)
+                            }
                             _ => {
                                 uses_gc_types = true;
                                 None
@@ -748,6 +766,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
             Payload::ImportSection(r) => {
                 for imp in r.into_imports() {
                     let imp = imp?;
+                    spawns |= imp.name == "thread-spawn";
                     match imp.ty {
                         TypeRef::Func(ty) | TypeRef::FuncExact(ty) => {
                             if imp.module == IMPORT_MODULE && imp.name.starts_with(SHARED_STRUCT_PREFIX) {
@@ -755,12 +774,18 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
                             }
                             imported_funcs += 1;
                         }
-                        TypeRef::Table(_) => tables += 1,
+                        TypeRef::Table(t) => {
+                            externrefs |= is_extern(t.element_type);
+                            tables += 1;
+                        }
                         TypeRef::Memory(m) => {
                             imported_memories += 1;
                             imported_memory_types.push(m);
                         }
-                        TypeRef::Global(_) => imported_globals += 1,
+                        TypeRef::Global(g) => {
+                            externrefs |= holds_extern(&g.content_type);
+                            imported_globals += 1;
+                        }
                         TypeRef::Tag(t) => {
                             uses_exceptions = true;
                             tag_types.push(t.func_type_idx);
@@ -788,6 +813,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
                 for (i, g) in r.into_iter().enumerate() {
                     let g = g?;
                     let ty = g.ty;
+                    externrefs |= holds_extern(&ty.content_type);
                     if ty.mutable && !ty.shared {
                         thread_globals.push((imported_globals + i as u32, constant(&g.init_expr)));
                     }
@@ -888,6 +914,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         throw_helpers.insert(tag, ThrowHelper { ty, params, func });
     }
     let defines_gc_types = uses_gc_types;
+    let one_gc_store = defines_gc_types && !spawns && !externrefs;
     // The library's functions go after the throw helpers, its types after
     // the host imports' and its table after the module's.
     let (library, library_calls) = if ss_imports.is_empty() || !shared_structs {
@@ -947,7 +974,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
     let parks = thread_start.is_some();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks, defines_gc_types })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks, defines_gc_types, one_gc_store })
 }
 
 /// `loop { j = next_job(); if j < 0 return; reset globals; wasi_thread_start(j >> 32, j) }`

@@ -292,6 +292,7 @@ struct Analysis {
     uses_gc_types: bool,
     parks: bool,
     defines_gc_types: bool,
+    one_gc_store: bool,
 }
 
 impl Analysis {
@@ -335,7 +336,12 @@ impl Analysis {
         if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm && options.async_preemption {
             options.tuning.gc_safepoint_sites = true;
         }
-        options.tuning.generational_gc &= self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm;
+        options.tuning.generational_gc &= if self.shares_gc_heap(&options.tuning) {
+            options.epoch && !options.llvm
+        } else {
+            // The run's only store gets a generational heap of its own.
+            self.one_gc_store && options.large_gc_heap
+        };
         options
     }
 
@@ -350,6 +356,7 @@ impl Analysis {
             uses_gc_types: r.uses_gc_types,
             parks: r.parks,
             defines_gc_types: r.defines_gc_types,
+            one_gc_store: r.one_gc_store,
         }
     }
 
@@ -363,7 +370,8 @@ impl Analysis {
                 | u8::from(self.defines_shared_state) << 3
                 | u8::from(self.uses_gc_types) << 4
                 | u8::from(self.parks) << 5
-                | u8::from(self.defines_gc_types) << 6,
+                | u8::from(self.defines_gc_types) << 6
+                | u8::from(self.one_gc_store) << 7,
         );
     }
 
@@ -380,6 +388,7 @@ impl Analysis {
             uses_gc_types: flags & 16 != 0,
             parks: flags & 32 != 0,
             defines_gc_types: flags & 64 != 0,
+            one_gc_store: flags & 128 != 0,
         };
         Ok((analysis, rest))
     }
