@@ -364,6 +364,9 @@ fn raise_fd_limit() {
 
 /// The hidden command of the process that compiles a guest with LLVM.
 const TIER_COMMAND: &str = "__tier";
+/// As `TIER_COMMAND`, with Cranelift, for a program that started on quickly
+/// compiled code (`Options::quick_start`).
+const COMPILE_COMMAND: &str = "__compile";
 
 /// Starts a process that compiles the guest with LLVM into the cache, for
 /// the runs after this one (`Options::tier`). It has a process group of its
@@ -371,11 +374,11 @@ const TIER_COMMAND: &str = "__tier";
 /// it starts compiling when this run ends (`wait_for_run`). With
 /// `GREENT_TIER_WAIT=true`, compiles first and runs then (to measure LLVM's
 /// code from the next run on). Best effort: this run goes on without it.
-fn tier_up(path: &str) {
+fn tier_up(command: &str, path: &str) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
     let child = std::process::Command::new(exe)
-        .arg(TIER_COMMAND)
+        .arg(command)
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -510,6 +513,13 @@ fn main() -> wasmtime::Result<()> {
         let options = Options::from_env()?;
         return Program::tier_up(&options, &read_guest(&path, &options)?.0.bytes);
     }
+    if std::env::args().nth(1).as_deref() == Some(COMPILE_COMMAND) {
+        let path = std::env::args().nth(2).ok_or_else(|| usage_error("__compile needs the guest's path"))?;
+        lower_priority();
+        wait_for_run();
+        let options = Options::from_env()?;
+        return Program::compile_for_next_run(&options, &read_guest(&path, &options)?.0.bytes);
+    }
     let Some(mut args) = parse_args()? else { return Ok(()) };
     raise_fd_limit();
     let mut options = Options::from_env()?;
@@ -521,13 +531,18 @@ fn main() -> wasmtime::Result<()> {
     if let Some(n) = args.max_threads {
         options.tuning.max_threads = n;
     }
+    // `GREENT_SAVE_CODE` saves the usual code.
+    options.quick_start |= std::env::var_os("GREENT_QUICK_START").is_none();
+    options.quick_start &= std::env::var_os("GREENT_SAVE_CODE").is_none();
     let (program, from) = match known_guest(&args, &options)? {
         Some(program) => (program, None),
         None => new_guest(&args, &options)?,
     };
     args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
     if program.tier_pending() {
-        tier_up(from.as_ref().unwrap_or(&args.path));
+        tier_up(TIER_COMMAND, from.as_ref().unwrap_or(&args.path));
+    } else if program.started_quickly() && options.cache {
+        tier_up(COMPILE_COMMAND, from.as_ref().unwrap_or(&args.path));
     }
     let tuning = program.tuning();
     let replaced = program.rewritten_atomics();

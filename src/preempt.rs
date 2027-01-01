@@ -110,7 +110,7 @@ pub fn signal(thread: libc::pthread_t) {
     unsafe { libc::pthread_kill(thread, SIGNAL) };
 }
 
-fn in_wasm(pc: usize) -> bool {
+pub(crate) fn in_wasm(pc: usize) -> bool {
     let code = WASM_CODE.load(Ordering::Acquire);
     if code.is_null() {
         return false;
@@ -119,6 +119,26 @@ fn in_wasm(pc: usize) -> bool {
     let code = unsafe { &*code };
     let i = code.partition_point(|r| r.start <= pc);
     i > 0 && pc < code[i - 1].end
+}
+
+/// From a signal handler: the pc and the frame pointer that it interrupted.
+///
+/// # Safety
+///
+/// `cx` must be the handler's third argument.
+pub(crate) unsafe fn pc_and_fp(cx: *mut libc::c_void) -> (usize, usize) {
+    #[cfg(target_vendor = "apple")]
+    return saved_pc_and_fp(unsafe { &*mcontext(cx) });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return unsafe {
+        let m = &(*(cx as *mut libc::ucontext_t)).uc_mcontext;
+        (m.pc as usize, m.regs[29] as usize)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return unsafe {
+        let g = &(*(cx as *mut libc::ucontext_t)).uc_mcontext.gregs;
+        (g[libc::REG_RIP as usize] as usize, g[libc::REG_RBP as usize] as usize)
+    };
 }
 
 /// Async-signal-safe: no allocation, no lock, only the ucontext and the
