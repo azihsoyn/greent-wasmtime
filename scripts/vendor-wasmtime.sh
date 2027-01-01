@@ -433,4 +433,7 @@ apply . wasmtime-inline-outside-loops.patch
 # Start on code that is quick to compile and continue in the usual code for
 # some functions (Module::new_quick, new_part, continue_in).
 apply . wasmtime-quick-start.patch
+# Leave out extensions whose upper half nothing uses (GREENT_CRANELIFT_LOW_BITS),
+# and compute before a check what the program does (GREENT_CRANELIFT_KEEP_PLACE).
+apply . cranelift-low-bits.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
