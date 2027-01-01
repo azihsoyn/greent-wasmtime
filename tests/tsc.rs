@@ -753,12 +753,13 @@ fn node_modules_match_node() {
 }
 
 /// Collections of only the young objects keep what old objects refer to:
-/// six threads change old trees, maps and arrays, and fill the old part. With
-/// a young part of 1 MiB, of the usual size, and without one.
+/// six threads change old trees, maps and arrays, and fill the old part; then a
+/// program without threads, whose store has a heap of its own. With a young
+/// part of 1 MiB, of the usual size, and without one.
 #[test]
 fn generations_keep_live_objects() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
-    for name in ["gc-old-to-young", "gc-generations", "gc-large-array"] {
+    for name in ["gc-old-to-young", "gc-generations", "gc-large-array", "gc-one-store"] {
         let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
         let settings =
             [("GREENT_GC_YOUNG", "1048576"), ("GREENT_GENERATIONAL_GC", "true"), ("GREENT_GENERATIONAL_GC", "false")];

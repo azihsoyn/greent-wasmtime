@@ -1644,7 +1644,9 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         store.set_shared_gc_heap(heap).unwrap();
     }
     store.set_waitqueue_parker(shared.waitqueue_parker.get_or_init(|| Arc::new(RunWaitqueues(shared))).clone());
-    if shared.max_memory_size.is_some() {
+    if let Some(bytes) = shared.max_memory_size {
+        // A generational heap of the store's own does not ask the limiter.
+        store.max_own_gc_heap_size(bytes);
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
     }
