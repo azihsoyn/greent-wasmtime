@@ -13,7 +13,7 @@ def run(g, cpus, workers, mode, threads, scale, env):
     return float(m[1]), float(m[2]), float(g[1]), float(g[2])
 sums = {}
 F = {"main": (B, {}), "now": (G, {})}
-for mode, scale, rounds, cs in (("live", 12, 25, ((1, 1), (4, 4))), ("trees", 8, 25, ((2, 2), (1, 1))), ("nostore", 8, 15, ((1, 1),)))):
+for mode, scale, rounds, cs in (("live", 12, 25, ((1, 1), (4, 4))), ("trees", 8, 25, ((2, 2), (1, 1))), ("nostore", 8, 15, ((1, 1),))):
     for n, th in cs:
         rs = {k: [] for k in F}
         for _ in range(rounds):
