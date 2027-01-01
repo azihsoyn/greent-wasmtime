@@ -452,6 +452,7 @@ function __protoAbove(c: unknown): unknown {
   return __protoNamed("Object");
 }
 function __protoOf(x: unknown, c: unknown): unknown {
+  if (x === null || x === undefined) throw new TypeError("Cannot convert undefined or null to object");
   x = __asProxy(x);
   if (x instanceof __Prototype && x.__plain) return null;
   if (__isRecord(x) && (x as Record<string, unknown>).__bare) return null;

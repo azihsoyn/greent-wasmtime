@@ -2365,6 +2365,9 @@ impl Joiner<'_> {
             }
             super::js_enums::rewrite(&mut scripts, &mut body);
             super::named_literals::rewrite(&mut body, &mut scripts);
+            if super::base::on() {
+                super::base::from_typescript(&mut body, &scripts);
+            }
             let mut outside = Idents::default();
             body.iter().for_each(|i| i.visit_with(&mut outside));
             let typed = self.files.iter().any(|f| !f.javascript && !f.built_in);
@@ -2402,6 +2405,11 @@ impl Joiner<'_> {
             // `x[k]` and `k in x` of an `x` that can be anything: only the
             // methods whose names are among the strings.
             let some = !by_name && names.computed && names.classes.iter().any(|n| names.named(n));
+            // `n in map` and `typeof map[n]`, without a call.
+            let on_values = on_values || names.computed && super::base::on();
+            if names.computed && names.all.contains("size") && ["Map", "Set"].iter().any(|n| names.used.contains(*n)) {
+                library_text = library_text.replace("//%T ", "");
+            }
             if by_name || on_values || some {
                 names.choose();
                 if some {

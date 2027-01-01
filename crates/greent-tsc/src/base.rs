@@ -150,8 +150,31 @@ struct Names {
     /// Constants that are `String`, `Number` or `Boolean`, which only `new`
     /// with that name makes objects of.
     aliases: HashMap<String, String>,
+    /// Where literals begin that get more properties (`more_given.rs`).
+    more_given: HashSet<u32>,
     /// Whether the file has an `inherits` of its own.
     inherits: bool,
+}
+
+/// Whether something declares the name.
+struct Hides<'n>(&'n str, bool);
+
+impl Visit for Hides<'_> {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.1 |= *i.id.sym == *self.0;
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.1 |= *p.key.id.sym == *self.0;
+        p.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.1 |= *f.ident.sym == *self.0;
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.1 |= *c.ident.sym == *self.0;
+        c.visit_children_with(self);
+    }
 }
 
 fn is_prototype(m: &ast::MemberExpr) -> bool {
@@ -488,6 +511,16 @@ impl Base<'_> {
     fn expr(&self, e: &ast::Expr, around: &Around) -> String {
         self.named(e, around, None)
     }
+    /// Whether `e` is `Object.getPrototypeOf(async function* () {})`, or that
+    /// of a generator that is not async.
+    fn above_generators(&self, e: &ast::Expr) -> Option<bool> {
+        let ast::Expr::Call(c) = super::strip(e) else { return None };
+        let (true, [ast::ExprOrSpread { spread: None, expr }]) = (super::is_member(&c.callee, "Object", "getPrototypeOf"), &c.args[..]) else { return None };
+        match super::strip(expr) {
+            ast::Expr::Fn(f) if f.function.is_generator => Some(f.function.is_async),
+            _ => None,
+        }
+    }
     /// The same where a class or function without a name gets `name`.
     fn named(&self, e: &ast::Expr, around: &Around, name: Option<String>) -> String {
         let mut p = self.pieces(around);
@@ -665,7 +698,14 @@ impl Base<'_> {
             }
             (true, None) => format!("function {own}(...a$) {{ {need} const {this} = __superNew({own}, {target}, a$);{} return {this}; }}", run(&this)),
             (true, Some(c)) => {
-                let within = Around { target: Some(target), this: Some(this.clone()), class: own.clone(), fields: (!init.is_empty()).then(|| fields.clone()), ..inner };
+                // `class t extends P { constructor(t) { super(t); } }`
+                let mut hides = Hides(&own, false);
+                c.visit_with(&mut hides);
+                let class = if hides.1 { format!("K${k}") } else { own.clone() };
+                if hides.1 {
+                    after.insert_str(0, &format!("const {class} = {own};\n"));
+                }
+                let within = Around { target: Some(target), this: Some(this.clone()), class, fields: (!init.is_empty()).then(|| fields.clone()), ..inner };
                 let params = params(c, &within);
                 format!("function {own}({params}) {{ {need} let {this}; {}\nreturn __madeThis({this}); }}", body(c, &Around { derived: true, ..within }))
             }
@@ -784,6 +824,11 @@ impl Pieces<'_, '_> {
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::TypeOf && base.global(&u.arg, "Reflect") => "\"object\"".into(),
             ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "construct") && base.global(&m.obj, "Reflect") => "__reflectConstruct".into(),
             ast::Expr::SuperProp(s) => format!("__superGet({}, {}, {})", around.home.as_ref()?, self.super_key(&s.prop), self.this()),
+            // What all generators have above them.
+            ast::Expr::Member(m) if is_prototype(m) && base.above_generators(&m.obj).is_some() => {
+                let key = if base.above_generators(&m.obj)? { "asyncIterator" } else { "iterator" };
+                format!("Object.create({{ ...__none, [Symbol.{key}]() {{ return this; }} }})")
+            }
             ast::Expr::Member(m) if is_prototype(m) && !base.native(&m.obj) => format!("__protoIn({})", of(&m.obj)),
             ast::Expr::Assign(a) => match &a.left {
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if is_prototype(m) && a.op == ast::AssignOp::Assign && !base.native(&m.obj) => {
@@ -899,7 +944,7 @@ impl Visit for Pieces<'_, '_> {
         }
         if let ast::Expr::Object(o) = e {
             let named = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("__proto__")));
-            if self.around.tables && !o.props.is_empty() && !o.props.iter().any(named) {
+            if (self.around.tables || self.base.names.more_given.contains(&o.span.lo.0)) && !o.props.is_empty() && !o.props.iter().any(named) {
                 let at = o.span.lo + BytePos(1);
                 self.found.push((at, at, " ...__none,".into()));
             }
@@ -1128,6 +1173,7 @@ pub(super) fn defines(file: &[ast::Stmt]) -> bool {
 pub(super) fn rewrite(module: &ast::Module, name: &str, source: &str, start: BytePos) -> String {
     let mut names = Names::default();
     module.visit_with(&mut names);
+    names.more_given = super::more_given::literals(module);
     let file = FILES.with_borrow_mut(|f| {
         f.push(source.to_string());
         f.len() - 1
@@ -1169,4 +1215,56 @@ pub(super) fn rewrite(module: &ast::Module, name: &str, source: &str, start: Byt
         eprintln!("{text}");
     }
     text
+}
+
+/// Classes of JavaScript that TypeScript uses: `new Box(1)`, `x instanceof Box`,
+/// `Box.of(1)` and the type `Box`.
+pub(super) fn from_typescript(body: &mut [ast::ModuleItem], scripts: &[Vec<ast::Stmt>]) {
+    let opens = |f: &ast::Function| f.body.as_ref().and_then(|b| b.stmts.first()).is_some_and(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *OPEN)));
+    let functions = scripts.iter().flatten().filter_map(|s| s.as_decl()?.as_fn_decl()).filter(|f| opens(&f.function));
+    let names: HashSet<String> = functions.map(|f| f.ident.sym.to_string()).collect();
+    if !names.is_empty() {
+        body.iter_mut().for_each(|i| i.visit_mut_with(&mut Typed(&names)));
+    }
+}
+
+struct Typed<'n>(&'n HashSet<String>);
+
+impl Typed<'_> {
+    fn is(&self, e: &ast::Expr) -> bool {
+        matches!(super::strip(e), ast::Expr::Ident(i) if self.0.contains(&*i.sym))
+    }
+}
+
+fn any_type(span: Span) -> ast::TsType {
+    ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword })
+}
+
+impl VisitMut for Typed<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        match e {
+            ast::Expr::New(n) if self.is(&n.callee) => {
+                n.args.visit_mut_with(self);
+                let elems = n.args.take().unwrap_or_default().into_iter().map(Some).collect();
+                let list = ast::Expr::Array(ast::ArrayLit { span: n.span, elems });
+                *e = super::this::call("__construct", vec![super::strip(&n.callee).clone(), list], n.span);
+            }
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && self.is(&b.right) => {
+                b.left.visit_mut_with(self);
+                *e = super::this::call("__isInstance", vec![(*b.left).clone(), super::strip(&b.right).clone()], b.span);
+            }
+            ast::Expr::Ident(i) if self.0.contains(&*i.sym) => {
+                let span = i.span;
+                *e = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ast::Expr::Ident(i.clone())), type_ann: Box::new(any_type(span)) });
+            }
+            e => e.visit_mut_children_with(self),
+        }
+    }
+    fn visit_mut_ts_type(&mut self, t: &mut ast::TsType) {
+        match t {
+            ast::TsType::TsTypeRef(r) if matches!(&r.type_name, ast::TsEntityName::Ident(i) if self.0.contains(&*i.sym)) => *t = any_type(r.span),
+            ast::TsType::TsTypeQuery(q) if matches!(&q.expr_name, ast::TsTypeQueryExpr::TsEntityName(ast::TsEntityName::Ident(i)) if self.0.contains(&*i.sym)) => *t = any_type(q.span),
+            t => t.visit_mut_children_with(self),
+        }
+    }
 }

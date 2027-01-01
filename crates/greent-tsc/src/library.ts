@@ -2328,6 +2328,16 @@ function __callThis(f: unknown, t: unknown, a: unknown[]): any {
 function __bindThis(f: unknown, t: unknown, first: unknown[]): (...a: any[]) => any {
   return (...a: any[]): any => __callThis(f, t, [...first, ...a]);
 }
+//%5 // `xs.map(f, t)`, where a class of the program has a `map`, too.
+//%5 function __hasEach(o: unknown): boolean { const n = __kind(o) === 7 && !__isRecord(o) ? __typeName(o) : ""; return Array.isArray(o) || n === "Map" || n === "Set" || n.endsWith("Array"); }
+//%5 function __each_forEach(o: any, f: any, t: any): any { return __hasEach(o) ? o.forEach(__bindThis(f, t, [])) : o.forEach(f, t); }
+//%5 function __each_map(o: any, f: any, t: any): any { return __hasEach(o) ? o.map(__bindThis(f, t, [])) : o.map(f, t); }
+//%5 function __each_filter(o: any, f: any, t: any): any { return __hasEach(o) ? o.filter(__bindThis(f, t, [])) : o.filter(f, t); }
+//%5 function __each_some(o: any, f: any, t: any): any { return __hasEach(o) ? o.some(__bindThis(f, t, [])) : o.some(f, t); }
+//%5 function __each_every(o: any, f: any, t: any): any { return __hasEach(o) ? o.every(__bindThis(f, t, [])) : o.every(f, t); }
+//%5 function __each_find(o: any, f: any, t: any): any { return __hasEach(o) ? o.find(__bindThis(f, t, [])) : o.find(f, t); }
+//%5 function __each_findIndex(o: any, f: any, t: any): any { return __hasEach(o) ? o.findIndex(__bindThis(f, t, [])) : o.findIndex(f, t); }
+//%5 function __each_flatMap(o: any, f: any, t: any): any { return __hasEach(o) ? o.flatMap(__bindThis(f, t, [])) : o.flatMap(f, t); }
 // Object.prototype.toString.call(x)
 function __tag(x: unknown): string {
   let of = "Object";
@@ -5301,11 +5311,11 @@ function __gotMethod(f: unknown, x: unknown, name: string, a: unknown[]): unknow
 function __any_map(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_map(it, (v, i) => __call(a[0], [v, i])); return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
 function __any_filter(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_filter(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "filter").filter((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_toHex(x: unknown, a: unknown[]): unknown {
-  if (x instanceof Uint8Array) return __u8_toHex(x);
+  //%a if (x instanceof Uint8Array) return __u8_toHex(x);
   return __otherMethod(x, "toHex", a);
 }
 function __any_toBase64(x: unknown, a: unknown[]): unknown {
-  if (x instanceof Uint8Array) return __u8_toBase64(x, a.length > 0 && a[0] !== undefined ? { alphabet: __property(a[0], "alphabet") as string | undefined, omitPadding: __property(a[0], "omitPadding") as boolean | undefined } : undefined);
+  //%a if (x instanceof Uint8Array) return __u8_toBase64(x, a.length > 0 && a[0] !== undefined ? { alphabet: __property(a[0], "alphabet") as string | undefined, omitPadding: __property(a[0], "omitPadding") as boolean | undefined } : undefined);
   return __otherMethod(x, "toBase64", a);
 }
 function __any_find(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_find(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "find").find((v, i) => __truthy(__call(a[0], [v, i, x]))); }
@@ -5873,6 +5883,7 @@ function __property(x: unknown, key: string): unknown {
   //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);
+  //%T if (key === "size" && (name === "Map" || name === "Set")) { const m: any = x; return m.size; }
   //%6 const late = __moreOf(x);
   //%6 if (late !== undefined && late.__special && late.__has(key)) return late.__read(key, x);
   //%w //%6 if (__lateHas(x, key) && !__hasSlot(x, key)) return __moreOf(x)!.__get(key);
@@ -10154,6 +10165,12 @@ function __mayPut(x: unknown, key: unknown, strict: boolean, sets: boolean): boo
 function __putsIn(x: unknown, level: number, key: unknown, strict: boolean, sets: boolean): boolean {
   const k = __keyText(key);
   //%p if (__isRecord(x)) { const d = (x as Record<string, unknown>).__defined(k); if (d !== null && d.__accessor()) return true; }
+  //%p //%z if (__isRecord(x) && !(x as Record<string, unknown>).__has(k)) for (let at: unknown = (x as Record<string, unknown>).__under; __isRecord(at); at = (at as Record<string, unknown>).__under) {
+  //%p //%z   if (!(at as Record<string, unknown>).__has(k)) continue;
+  //%p //%z   const d = (at as Record<string, unknown>).__defined(k);
+  //%p //%z   if (d !== null && d.__accessor()) return true;
+  //%p //%z   break;
+  //%p //%z }
   const kind = __kind(x);
   if (kind === 7 && !__isRecord(x)) {
     // A field that its class has, or one with a setter.

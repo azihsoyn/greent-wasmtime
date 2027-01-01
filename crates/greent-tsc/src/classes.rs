@@ -2141,6 +2141,13 @@ impl<'a> Compiler<'a> {
             _ => true,
         };
         if held && !self.loose_arrays(func) {
+            // A class of JavaScript is no function that makes its instance.
+            let opens = super::base::on() && self.functions.contains_key(&super::this::AROUND.lo.0) && !func.name.starts_with("__");
+            if opens && self.type_aside(func, &n.callee).is_ok_and(|t| self.is_unknown(t)) {
+                let elems = n.args.clone().unwrap_or_default().into_iter().map(Some).collect();
+                let list = ast::Expr::Array(ast::ArrayLit { span: n.span, elems });
+                return self.expr(func, &super::this::call("__construct", vec![(*n.callee).clone(), list], n.span));
+            }
             let callee = ast::Callee::Expr(n.callee.clone());
             return self.call(func, &ast::CallExpr { span: n.span, callee, args: n.args.clone().unwrap_or_default(), ..Default::default() });
         }

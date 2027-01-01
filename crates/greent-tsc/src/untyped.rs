@@ -1382,6 +1382,11 @@ impl Types {
                 if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
                     self.vars(&f.params, &mut b.stmts);
                 }
+                // A default does not say what else can be given.
+                let first = self.defaults(f.params.iter_mut());
+                if !first.is_empty() {
+                    before(f, first);
+                }
                 f.visit_mut_children_with(self);
             }
             // Its type has to say so, not what is found from the first value.
@@ -1391,8 +1396,10 @@ impl Types {
             }
             ast::Expr::Fn(f) if self.infer.escapes(at(&f.function)) => {
                 let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
+                let first = self.defaults(f.function.params.iter_mut().map(|p| &mut p.pat));
                 if let Some(b) = &mut f.function.body {
                     self.vars(&params, &mut b.stmts);
+                    b.stmts.splice(0..0, first);
                 }
                 f.function.visit_mut_children_with(self);
             }
@@ -1429,13 +1436,7 @@ impl VisitMut for Types {
         let mut first = self.defaults(f.params.iter_mut());
         first.extend(self.params_apart(f.params.iter_mut()));
         if !first.is_empty() {
-            match &mut *f.body {
-                ast::ArrowFunctionBody::FunctionBody(b) => drop(b.stmts.splice(0..0, first)),
-                ast::ArrowFunctionBody::Expr(e) => {
-                    first.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
-                    *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts: first, ..Default::default() });
-                }
-            }
+            before(f, first);
         }
         f.params.iter_mut().for_each(|p| self.param(p));
         f.visit_mut_children_with(self);
@@ -1755,6 +1756,17 @@ pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::Funct
         body.stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(v))));
     }
     Ok(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(args.into())), type_ann: any_array(span) }))
+}
+
+/// Puts statements before the body of a function.
+fn before(f: &mut ast::ArrowExpr, mut first: Vec<ast::Stmt>) {
+    match &mut *f.body {
+        ast::ArrowFunctionBody::FunctionBody(b) => drop(b.stmts.splice(0..0, first)),
+        ast::ArrowFunctionBody::Expr(e) => {
+            first.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
+            *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts: first, ..Default::default() });
+        }
+    }
 }
 
 /// `new this()` as `new P()`.
@@ -2336,6 +2348,12 @@ impl VisitMut for Plainer {
             if named && matches!(&*c.args[0].expr, ast::Expr::Member(f) if plain(&f.obj) && same_name(&c.args[1].expr, &f.obj)) {
                 let f = &mut c.args[0].expr;
                 **f = super::this::call(super::method_objects::BOUND, vec![(**f).clone()], f.span());
+            } else if named && super::base::on() && !matches!(&*c.args[0].expr, ast::Expr::Arrow(_)) && c.args.iter().all(|a| a.spread.is_none()) {
+                // Which of them it is shows when it runs.
+                let ast::Expr::Member(m) = &**f else { unreachable!() };
+                let args = [&m.obj, &c.args[0].expr, &c.args[1].expr].map(|e| (**e).clone()).to_vec();
+                *e = super::this::call(&format!("__each_{}", member_prop(m)), args, c.span);
+                return;
             }
             if matches!(&**f, ast::Expr::Member(m) if each(m)) && !matches!(&*c.args[0].expr, ast::Expr::Arrow(_)) {
                 let (this, span) = (*c.args.pop().expect("two").expr, c.span);
