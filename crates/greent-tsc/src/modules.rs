@@ -1560,7 +1560,13 @@ impl Joiner<'_> {
             return self.path_of(id).is_some_and(|p| self.whole.contains(&p));
         }
         let f = &self.files[id];
-        f.commonjs && f.exports.contains_key(DEFAULT) && f.stars.is_empty() && !f.exports.contains_key(super::commonjs::own(name))
+        // `__exportStar(require("./types"), exports)` next to a new
+        // `module.exports`
+        let in_star = || {
+            let whole = self.path_of(id).is_some_and(|p| self.whole.contains(&p));
+            !whole || f.stars.iter().any(|s| !matches!(self.exported(*s, name, Span::default(), &mut HashSet::new()), Ok(None)))
+        };
+        f.commonjs && f.exports.contains_key(DEFAULT) && !f.exports.contains_key(super::commonjs::own(name)) && (f.stars.is_empty() || !in_star())
     }
 
     /// Reads file `id` again as one whose exports are one value, if it can be.
@@ -2338,6 +2344,9 @@ impl Joiner<'_> {
         if !scripts.is_empty() {
             if super::wrappers::any(&mut scripts) {
                 library_text = library_text.replace("//%W ", "").replace("//%j ", "");
+                if super::base::on() {
+                    library_text = library_text.replace("//%g ", "");
+                }
             }
             super::js_enums::rewrite(&mut scripts, &mut body);
             super::named_literals::rewrite(&mut body, &mut scripts);
@@ -2406,11 +2415,16 @@ impl Joiner<'_> {
             if below {
                 library_text = library_text.replace("//%d ", "");
             }
-            if below || on_lists {
+            // On the base `Object.defineProperty` works on all objects.
+            let defines = super::base::on() && scripts.iter().any(|f| super::base::defines(f));
+            if below || on_lists || defines {
                 library_text = library_text.replace("//%r ", "");
             }
             if reflects {
                 library_text = super::reflect::library(&library_text);
+                if below || on_lists || defines {
+                    library_text = library_text.replace("//%r ", "");
+                }
                 if super::grown::any(&scripts) || super::grown::protos(&scripts) {
                     library_text = library_text.replace("//%g ", "");
                     if super::grown::protos(&scripts) {

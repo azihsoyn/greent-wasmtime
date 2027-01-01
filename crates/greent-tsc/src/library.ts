@@ -1707,6 +1707,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
   //%p //%q const c: any = p instanceof __Prototype ? p.__of : p === undefined || p === null ? undefined : __property(p, "constructor");
   //%p //%q if (c !== f && __kind(c) === 5 && __prototype(c) === p) return __isInstance(x, c);
   //%5 if (__opens(f)) return __isOpen(x, f);
+  //%5 if (__plains.has(f) && __isRecord(x)) { for (let up: unknown = __underOf(x); up !== undefined && up !== null; up = __underOf(up)) if (up === __plains.get(f)) return true; return false; }
   //%z x = __endOfChain(x);
   return __classIs(n, x, f);
 }
@@ -1740,7 +1741,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 // `base.rs`: classes of JavaScript as the specification has them.
 //%5 let __target: unknown = undefined;
 //%5 function __takeTarget(): any { const t = __target; __target = undefined; return t; }
-//%5 function __protoOfParent(p: unknown): any { return __opens(p) ? __ownProto(p) : __prototype(p); }
+//%5 function __protoOfParent(p: unknown): any { return __plains.has(p) ? __plains.get(p) : __opens(p) ? __ownProto(p) : __prototype(p); }
 //%5 function __classLink(c: any, derived: boolean, parent: any, name: string): any {
 //%5   const p: any = __ownProto(c);
 //%5   __titled(c, name);
@@ -1787,6 +1788,13 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 function __madeThis(t: any): any { if (t === undefined) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); return t; }
 //%5 function __givenBack(r: any, t: any): any { return __kind(r) >= 5 ? r : __madeThis(t); }
+//%5 function __deriveFrom(c: any, p: any): void {
+//%5   if (typeof p !== "function" && p !== null) throw new TypeError("Class extends value " + String(p) + " is not a constructor or null");
+//%5   __setProto(c, p);
+//%5   const proto: any = __create(p === null ? null : __protoOfParent(p), undefined);
+//%5   if (p !== null) proto.constructor = c;
+//%5   __giveProtoTo(c, proto);
+//%5 }
 //%5 function __inheritsFrom(c: any, p: any): void {
 //%5   c.super_ = p;
 //%5   __setProto(__opens(c) ? __ownProto(c) : c.prototype, __protoOfParent(p));
@@ -1794,7 +1802,17 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 // An instance of a class of the language or of Node that has a prototype of
 //%5 // the program: its table of further properties keeps that prototype.
 //%5 const __bases: Map<unknown, unknown> = new Map<unknown, unknown>();
-//%5 function __baseOf(c: unknown, b: unknown): void { __bases.set(c, b); __bases.set(__prototype(c), b); }
+//%5 function __baseOf(c: unknown, b: unknown, plain?: unknown): void {
+//%5   __bases.set(c, b);
+//%5   if (__isNative(c) && !__functionName(c).endsWith("Error") && !__functionName(c).startsWith("Event")) __exotic.add(__prototype(c));
+//%5   if (plain !== undefined) __plains.set(c, plain);
+//%5   __bases.set(plain === undefined ? __prototype(c) : plain, b);
+//%5 }
+//%5 // `function A() {}` with such a prototype makes ordinary objects.
+//%5 const __none: any = undefined;
+//%5 const __exotic: Set<unknown> = new Set<unknown>();
+//%5 // `EventEmitter.prototype` for all objects (`emitters.rs`).
+//%5 const __plains: Map<unknown, unknown> = new Map<unknown, unknown>();
 //%5 function __putProto(x: unknown, p: unknown): boolean {
 //%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
 //%5   const n = __size(x);
@@ -1807,13 +1825,14 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 // The class of the language or of Node whose prototype ends the chain of `p`.
 //%5 function __nativeAbove(p: unknown): unknown {
-//%5   while (__isRecord(p)) p = (p as Record<string, unknown>).__under;
-//%5   return p instanceof __Prototype ? __bases.get(p) : undefined;
+//%5   while (__isRecord(p) && !__bases.has(p)) p = (p as Record<string, unknown>).__under;
+//%5   return __exotic.has(p) ? undefined : __bases.get(p);
 //%5 }
 //%5 // `C.call(x, ...a)` of such a class: `x` gets what a new `C` has.
 //%5 function __initOf(c: any, x: unknown, a: unknown[]): any {
 //%5   const b = __opens(c) ? undefined : __bases.get(c);
 //%5   if (b === undefined) return __callThis(c, x, a);
+//%5   if (__isRecord(x) && __plains.has(c)) { const o: any = x; o._events = __create(null, undefined); o._eventsCount = 0; o._maxListeners = undefined; return undefined; }
 //%5   if (__kind(x) !== 7 || __isRecord(x)) return __construct(c, a);
 //%5   const made: any = __construct(b, a), n = Math.min(__size(x), __size(made));
 //%5   for (let i = 0; i < n; i++) { const k = __slotAt(x, i); if (k !== "__more" && k === __slotAt(made, i) && !(__valueAt(made, i) === null && __valueAt(x, i) === null)) __putAt(x, i, __valueAt(made, i)); }
@@ -1824,8 +1843,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 function __superCall(home: any, key: any, x: any, a: any, own: (x: any, a: any) => any): any {
 //%5   if (__kind(x) === 7 && !__isRecord(x)) {
 //%5     let at: unknown = __underOf(home);
-//%5     while (__isRecord(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
-//%5     if (!__isRecord(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
+//%5     while (__isRecord(at) && !__bases.has(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
+//%5     if (!__isRecord(at) || __bases.has(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
 //%5   }
 //%5   const f = __superGet(home, key, x);
 //%5   if (typeof f !== "function") throw new TypeError("(intermediate value)." + __text(key) + " is not a function");
@@ -1837,13 +1856,21 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 // Whether the program's prototype of such an instance has that.
 //%5 function __above(x: unknown, key: string): boolean {
+//%5   if (__kind(x) === 5) { const own = __ownOf(x); return own !== null && own.__has(key); }
 //%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
 //%5   const more = __moreOf(x);
-//%5   if (more === undefined || more.__above === undefined || more.__has(key)) return false;
-//%5   for (let at: unknown = more.__above; __isRecord(at); at = (at as Record<string, unknown>).__under) if ((at as Record<string, unknown>).__has(key)) return true;
+//%5   if (more === undefined || more.__above === undefined) return false;
+//%5   // What the program stored in it comes first.
+//%5   if (more.__has(key)) return true;
+//%5   for (let at: unknown = more.__above; __isRecord(at) && !__bases.has(at); at = (at as Record<string, unknown>).__under) if ((at as Record<string, unknown>).__has(key)) return true;
 //%5   return false;
 //%5 }
-//%5 function __overRead(x: unknown, key: string): any { return __readFor((__moreOf(x) as Record<string, unknown>).__above, key, x); }
+//%5 function __overRead(x: unknown, key: string): any {
+//%5   if (__kind(x) === 5) return __ownOf(x)!.__read(key, x);
+//%5   const more = __moreOf(x);
+//%5   if (more !== undefined && more.__has(key)) return __readFor(more, key, x);
+//%5   return __readFor((__moreOf(x) as Record<string, unknown>).__above, key, x);
+//%5 }
 //%5 function __overCall(x: unknown, key: string, a: any): any {
 //%5   const f = __overRead(x, key);
 //%5   if (typeof f !== "function") throw new TypeError("x." + key + " is not a function");
@@ -3733,11 +3760,21 @@ function __ownKeys(x: any): any {
   //%3 for (const s of __symbolsOf(x)) out.push(s);
   return out;
 }
+// What an error has that `Object.keys` does not show.
+function __errorKeys(e: Error): string[] {
+  const out = ["stack"];
+  if (e.message !== "") out.push("message");
+  if (e.cause !== undefined) out.push("cause");
+  return out;
+}
+//%p function __typeNamed(of: any): string { return typeof of === "string" ? of.slice(3) : __isNative(of) ? __functionName(of) : ""; }
 function __ownNames(x: any): string[] { return __Object_getOwnPropertyNames(x); }
 function __Object_getOwnPropertyNames(x: unknown): string[] {
   //%p if (x instanceof __Proxy && x.__made) return __Object_getOwnPropertyNames(x.__t);
   //%p if (__isRecord(x)) return (x as Record<string, unknown>).__every();
+  //%p if (x instanceof __Prototype && __typeNamed(x.__of).endsWith("Error")) return __typeNamed(x.__of) === "Error" ? ["constructor", "name", "message", "toString"] : ["constructor", "name", "message"];
   const out = __namesOf(x);
+  if (x instanceof Error) { const own = __errorKeys(x); return own.concat(out.filter(k => !own.includes(k))); }
   if (__kind(x) === 6) out.push("length");
   return out;
 }
@@ -3746,6 +3783,7 @@ type TypedPropertyDescriptor<T> = PropertyDescriptor;
 type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
 function __Object_getOwnPropertyDescriptor(x: unknown, k: unknown): PropertyDescriptor | undefined {
   const name = "" + k;
+  if (x instanceof Error && __errorKeys(x).includes(name)) return { value: (x as any)[name], writable: true, enumerable: false, configurable: true };
   if (!__namesOf(x).includes(name)) return undefined;
   const o = x as any;
   if (__kind(x) === 7) for (let i = 0; i < __size(x); i++) {
@@ -4437,7 +4475,11 @@ function __giveProtoTo(f: any, p: any): any {
   f.prototype = p;
   return p;
 }
-function __protoIn(f: any): any { return f.prototype; }
+function __protoIn(f: any): any {
+  //%5 if (__plains.has(f)) return __plains.get(f);
+  //%5 if (__kind(f) === 5 && !__opens(f)) { const own = __ownOf(f); if (own === null || !own.__has("prototype")) return __classNumber(f) < 0 ? f.prototype : __prototype(f); }
+  return f.prototype;
+}
 // Any class can have a `toJSON` that the program gives it when it runs.
 //%S function __lateJson(): void {}
 function __noEval(x: any): any { if (typeof x === "string") throw new Error("`eval` is not supported"); return x; }
@@ -4447,6 +4489,7 @@ function __noOtherClass(name: string): any { throw new Error("a class cannot be 
 function __setProto(x: unknown, p: unknown): any {
   //%b if (__isRecord(x)) (x as Record<string, unknown>).__bare = p === null;
   //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
+  //%5 if (__kind(x) === 7 && !__isRecord(x) && (__protoOf(x, __constructorOf(x)) === p || __putProto(x, p))) return x;
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
   //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
   //%z if (x instanceof __Proxy && x.__made) { x.__h = p; return x; }
@@ -4466,6 +4509,7 @@ function __notThere(name: string): any { throw new TypeError(name + " is not a f
 function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
 //%W class __Wrapped {
 //%W   __v: unknown;
+//%W   //%g __more: Record<string, unknown> | undefined = undefined;
 //%W   constructor(v: unknown) { this.__v = v; }
 //%W   toString(): string { return __text(this.__v); }
 //%W   valueOf(): unknown { return this.__v; }
@@ -5395,6 +5439,11 @@ function __hasMethod(x: any, key: string): boolean {
 //%p   if (key.startsWith("@")) return key.startsWith("@@:for:");
 //%p   return !own.includes(" " + key + " ") && (of === "Object" || __notInPrototype("Object", key));
 //%p }
+//%5 function __ofFunction(f: unknown, key: string): unknown {
+//%5   if (key === "call") return (t?: unknown, ...a: unknown[]): unknown => __callThis(f, t, a);
+//%5   if (key === "apply") return (t?: unknown, a?: any): unknown => { const all: unknown[] = []; if (a !== undefined && a !== null) for (let i = 0; i < a.length; i++) all.push(a[i]); return __callThis(f, t, all); };
+//%5   return (t?: unknown, ...a: unknown[]): unknown => (...b: unknown[]): unknown => __callThis(f, t, a.concat(b));
+//%5 }
 function __refused(text: string): void { throw new TypeError(text); }
 function __property(x: unknown, key: string): unknown {
   //%p x = __asProxy(x);
@@ -5402,6 +5451,11 @@ function __property(x: unknown, key: string): unknown {
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   //%p if (x instanceof __Prototype && !x.__plain && key === "isPrototypeOf" && typeof x.__of !== "string") { const f: any = x.__of; return (v: any) => typeof v === "object" && v !== null && __isInstance(v, f); }
   //%p if (x instanceof __Prototype && !x.__plain && __notInPrototype(typeof x.__of === "string" ? x.__of.slice(3) : __isNative(x.__of) ? __functionName(x.__of) : "", key)) return undefined;
+  //%p if (x instanceof __Prototype && !x.__plain && (key === "name" || key === "message") && __typeNamed(x.__of).endsWith("Error")) return key === "name" ? __typeNamed(x.__of) : "";
+  //%5 // `typeof x.constructor.prototype.next`
+  //%5 if (x instanceof __Prototype && !x.__plain && (typeof x.__of === "string" ? x.__of : __functionName(x.__of)).endsWith("Generator") && (key === "next" || key === "return" || key === "throw")) return (...a: any[]): any => { const t: any = __takeThis(); return key === "next" ? t.next(...a) : key === "return" ? t.return(...a) : t.throw(...a); };
+  //%5 // A symbol of the program.
+  //%5 if (x instanceof __Prototype && !x.__plain && key.startsWith("@@:")) return undefined;
   //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
   //%5 if (__overHere(x, key)) return __overRead(x, key);
   const kind = __kind(x);
@@ -5417,6 +5471,7 @@ function __property(x: unknown, key: string): unknown {
   //%Q if (own !== null && own.__up !== undefined && key !== "name" && key !== "length" && key !== "prototype" && __classMember(__classNumber(x), key) === undefined) return __property(own.__up, key);
   //%5 if (kind === 5 && key === "prototype" && __opens(x)) return __ownProto(x);
   //%p if (kind === 5 && key === "prototype" && __isNative(x) && __functionHas(x, key)) { const p = __classMember(__classNumber(x), key); return p === undefined ? __prototype(x) : p; }
+  //%5 if (kind === 5 && (key === "apply" || key === "call" || key === "bind") && __classMember(__classNumber(x), key) === undefined) return __ofFunction(x, key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);

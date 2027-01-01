@@ -221,6 +221,7 @@ mod phantom;
 mod linked;
 mod own_name;
 mod own_statics;
+mod replaced_statics;
 mod generator_methods;
 mod requires;
 mod gaps;

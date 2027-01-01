@@ -31,6 +31,25 @@ const EXTENDED: [&str; 11] = ["Map", "Set", "Promise", "EventTarget", "Event", "
 const OF_EMITTERS: [&str; 8] = ["on", "once", "off", "emit", "addListener", "removeListener", "removeAllListeners", "listenerCount"];
 const OF_STREAMS: [&str; 15] = ["push", "write", "end", "destroy", "pipe", "unpipe", "read", "pause", "resume", "_read", "_write", "_writev", "_transform", "_flush", "_final"];
 
+/// What the name of a class ends with whose instances can have a prototype of
+/// the program.
+const BRIDGE: &str = "$b";
+
+pub(super) fn is_bridge(class: &str) -> bool {
+    on() && class.ends_with(BRIDGE)
+}
+
+/// The parameters that such a method has in Node's class.
+fn parameters(method: &str) -> &'static str {
+    match method {
+        "emit" | "removeAllListeners" => "...a",
+        "pause" | "resume" => "",
+        "read" | "unpipe" | "destroy" | "_read" | "_flush" | "_final" => "a",
+        "write" | "end" | "_write" | "_transform" => "a, b, c",
+        _ => "a, b",
+    }
+}
+
 /// What the code around a place is in.
 #[derive(Clone, Default)]
 struct Around {
@@ -56,7 +75,7 @@ struct Names {
     made: HashSet<String>,
     /// Variables with a class or module of `events` or `stream`, and what
     /// gives the same.
-    of_node: HashMap<String, String>,
+    of_node: HashMap<String, Node>,
     /// Classes of the language that are passed on.
     values: HashSet<String>,
 }
@@ -65,25 +84,56 @@ fn is_prototype(m: &ast::MemberExpr) -> bool {
     matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")
 }
 
+/// A class of `events` or `stream`: what gives it, and its name.
+#[derive(Clone)]
+struct Node {
+    text: String,
+    kind: String,
+}
+
 /// What gives the same as `e` if that is `require("events")`, a member of it,
 /// or what a bundler makes of it.
-fn of_node(e: &ast::Expr, known: &HashMap<String, String>) -> Option<String> {
+fn of_node(e: &ast::Expr, known: &HashMap<String, Node>) -> Option<Node> {
     match super::strip(e) {
         ast::Expr::Ident(i) => known.get(&*i.sym).cloned(),
         ast::Expr::Member(m) => {
             let (of, ast::MemberProp::Ident(p)) = (of_node(&m.obj, known)?, &m.prop) else { return None };
-            Some(if &*p.sym == "default" { of } else { format!("{of}.{}", p.sym) })
+            Some(if &*p.sym == "default" { of } else { of.member(&p.sym) })
         }
         ast::Expr::Call(c) => {
             let (ast::Callee::Expr(f), Some(a)) = (&c.callee, c.args.first()) else { return None };
             let f = super::strip(f).as_ident()?;
             match &*a.expr {
-                ast::Expr::Lit(ast::Lit::Str(s)) if &*f.sym == "require" && of_node_name(&s.value.to_string_lossy()) => Some(format!("require({})", quoted(&s.value.to_string_lossy()))),
+                ast::Expr::Lit(ast::Lit::Str(s)) if &*f.sym == "require" && of_node_name(&s.value.to_string_lossy()) => Some(module(format!("require({})", quoted(&s.value.to_string_lossy())), &s.value.to_string_lossy())),
                 a if ["__import", "__toESM", "nterop"].iter().any(|n| f.sym.contains(n)) => of_node(a, known),
                 _ => None,
             }
         }
         _ => None,
+    }
+}
+
+/// What the module itself is.
+fn module(text: String, spec: &str) -> Node {
+    Node { text, kind: if spec.ends_with("stream") { "Stream" } else { "EventEmitter" }.into() }
+}
+
+impl Node {
+    fn member(&self, name: &str) -> Node {
+        Node { text: format!("{}.{name}", self.text), kind: name.into() }
+    }
+    /// The methods that a program can replace, if it is one of the classes.
+    fn methods(&self) -> Option<Vec<&'static str>> {
+        let more = match &*self.kind {
+            "EventEmitter" => "",
+            "Stream" => "pipe",
+            "Readable" => "push pipe unpipe read pause resume destroy _read",
+            "Writable" => "write end destroy _write _writev _final",
+            "Duplex" => "push pipe unpipe read pause resume destroy _read write end _write _writev _final",
+            "Transform" | "PassThrough" => "push pipe unpipe read pause resume destroy _read write end _write _writev _final _transform _flush",
+            _ => return None,
+        };
+        Some(OF_EMITTERS.into_iter().chain(more.split_whitespace()).collect())
     }
 }
 
@@ -119,22 +169,35 @@ impl Visit for Names {
         for s in &d.specifiers {
             let local = s.local().sym.to_string();
             if of_node_name(&d.src.value.to_string_lossy()) {
-                self.of_node.insert(local.clone(), local.clone());
+                let spec = d.src.value.to_string_lossy();
+                let mut of = module(local.clone(), &spec);
+                if let ast::ImportSpecifier::Named(n) = s {
+                    of.kind = match &n.imported {
+                        Some(ast::ModuleExportName::Ident(i)) if &*i.sym != "default" => i.sym.to_string(),
+                        Some(_) => of.kind,
+                        None => local.clone(),
+                    };
+                }
+                self.of_node.insert(local.clone(), of);
             }
             self.declared.insert(local);
         }
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        // `const { from } = Array` does not pass it on.
+        if d.name.is_object() && d.init.as_deref().is_some_and(|e| e.is_ident()) && d.init.as_deref().and_then(|e| of_node(e, &self.of_node)).is_none() {
+            return d.name.visit_with(self);
+        }
         if let Some(of) = d.init.as_deref().and_then(|e| of_node(e, &self.of_node)) {
             match &d.name {
                 ast::Pat::Ident(i) => _ = self.of_node.insert(i.id.sym.to_string(), of),
                 ast::Pat::Object(o) => {
                     for p in &o.props {
                         match p {
-                            ast::ObjectPatProp::Assign(a) => _ = self.of_node.insert(a.key.id.sym.to_string(), format!("{of}.{}", a.key.id.sym)),
+                            ast::ObjectPatProp::Assign(a) => _ = self.of_node.insert(a.key.id.sym.to_string(), of.member(&a.key.id.sym)),
                             ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp { key: ast::PropName::Ident(k), value }) => {
                                 if let ast::Pat::Ident(i) = &**value {
-                                    self.of_node.insert(i.id.sym.to_string(), format!("{of}.{}", k.sym));
+                                    self.of_node.insert(i.id.sym.to_string(), of.member(&k.sym));
                                 }
                             }
                             _ => {}
@@ -179,6 +242,8 @@ impl Visit for Names {
     fn visit_expr(&mut self, e: &ast::Expr) {
         match e {
             ast::Expr::Ident(i) if EXTENDED.contains(&&*i.sym) => _ = self.values.insert(i.sym.to_string()),
+            // `globalThis.Event`
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if obj.is_ident_ref_to("globalThis") && EXTENDED.contains(&&*p.sym) => _ = self.values.insert(format!("globalThis.{}", p.sym)),
             e => e.visit_children_with(self),
         }
     }
@@ -340,31 +405,37 @@ impl Base<'_> {
 
     /// If the instances of `e` can have a prototype of the program: what gives
     /// the same as `e` anywhere in the file.
-    fn can_bridge(&self, e: &ast::Expr) -> Option<String> {
+    fn can_bridge(&self, e: &ast::Expr) -> Option<Node> {
         match super::strip(e) {
-            ast::Expr::Ident(i) if self.native(e) => (EXTENDED.contains(&&*i.sym) || i.sym.ends_with("Error")).then(|| i.sym.to_string()),
-            e => of_node(e, &self.names.of_node),
+            ast::Expr::Ident(i) if self.native(e) => (EXTENDED.contains(&&*i.sym) || i.sym.ends_with("Error")).then(|| Node { text: i.sym.to_string(), kind: String::new() }),
+            e => of_node(e, &self.names.of_node).filter(|n| n.methods().is_some()),
         }
     }
     fn bridge(&self, e: &ast::Expr) {
-        if let Some(text) = self.can_bridge(e) {
-            self.bridge_of(text, self.native(e));
+        if let Some(of) = self.can_bridge(e) {
+            self.bridge_of(of);
         }
     }
-    fn bridge_of(&self, text: String, native: bool) {
+    fn bridge_of(&self, of: Node) {
+        let text = of.text.clone();
         if self.bridges.borrow().iter().any(|b| b.0 == text) {
             return;
         }
-        let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '$' }).chain("$b".chars()).collect();
-        let streams = ["tream", "Readable", "Writable", "Duplex", "Transform", "PassThrough"].iter().any(|s| text.contains(s));
+        let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '$' }).chain(BRIDGE.chars()).collect();
         let mut methods = String::new();
-        if !native {
-            for m in OF_EMITTERS.iter().chain(OF_STREAMS.iter().filter(|_| streams)).filter(|m| self.source.contains(**m)) {
-                methods += &format!(" {m}(...a) {{ return __overHere(this, \"{m}\") ? __overCall(this, \"{m}\", a) : super.{m}(...a); }} {m}$own(...a) {{ return super.{m}(...a); }}");
+        if let Some(all) = of.methods() {
+            for m in all.into_iter().filter(|m| self.source.contains(*m)) {
+                let params = parameters(m);
+                let given = if params.starts_with("...") { format!("{}", params.trim_start_matches('.')) } else { format!("[{params}]") };
+                methods += &format!(" {m}({params}) {{ return __overHere(this, \"{m}\") ? __overCall(this, \"{m}\", {given}) : super.{m}({params}); }} {m}$own({params}) {{ return super.{m}({params}); }}");
             }
         }
+        let above = if text == "Promise" { "Promise<any>" } else { &text };
+        let given = if text == "Promise" { "a[0]" } else { "...a" };
+        // Objects that are no instances of the class can have its prototype, too.
+        let plain = if of.kind == "EventEmitter" && ["prototype", "setPrototypeOf"].iter().any(|n| self.source.contains(n)) { format!(", {text}.prototype") } else { String::new() };
         // The store makes the class one whose instances have a table.
-        let class = format!("class {name} extends {text} {{ constructor(...a) {{ super(...a); if (a[0] === __takeThis) this[a[1]] = 1; }}{methods} }}\n__baseOf({text}, {name});\n");
+        let class = format!("class {name} extends {above} {{ constructor(...a) {{ super({given}); if (a[0] === __takeThis) this[a[1]] = 1; }}{methods} }}\n__baseOf({text}, {name}{plain});\n");
         self.bridges.borrow_mut().push((text, class));
     }
     /// `C.prototype` of a class of the language, where a known one would be made
@@ -530,7 +601,18 @@ impl Pieces<'_, '_> {
             ast::Expr::SuperProp(s) => format!("__superGet({}, {}, {})", around.home.as_ref()?, self.super_key(&s.prop), self.this()),
             ast::Expr::Member(m) if is_prototype(m) && !base.native(&m.obj) => format!("__protoIn({})", of(&m.obj)),
             ast::Expr::Assign(a) => match &a.left {
-                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if is_prototype(m) && a.op == ast::AssignOp::Assign && !base.native(&m.obj) => format!("__giveProtoTo({}, {})", of(&m.obj), of(&a.right)),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if is_prototype(m) && a.op == ast::AssignOp::Assign && !base.native(&m.obj) => {
+                    let proto = match super::strip(&a.right) {
+                        // It gets more properties, so it is a table.
+                        ast::Expr::Object(o) if !o.props.is_empty() => {
+                            let text = of(&ast::Expr::Object(o.clone()));
+                            let all = text.strip_suffix('}').expect("a literal").trim_end().trim_end_matches(',');
+                            format!("{all}, ...__none }}")
+                        }
+                        _ => of(&a.right),
+                    };
+                    format!("__giveProtoTo({}, {proto})", of(&m.obj))
+                }
                 // It stores in `this`.
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => format!("({}[{}] {} {})", self.this(), self.super_key(&s.prop), a.op.as_str(), of(&a.right)),
                 _ => return None,
@@ -546,6 +628,15 @@ impl Pieces<'_, '_> {
                     ast::Callee::Expr(f) => super::strip(f),
                     _ => return None,
                 };
+                // What TypeScript writes for `extends`, also from `tslib`.
+                let last = if let ast::Expr::Seq(s) = f { s.exprs.last().map_or(f, |e| super::strip(e)) } else { f };
+                let helper = match last {
+                    ast::Expr::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. }) => &*p.sym == "__extends",
+                    f => f.is_ident_ref_to("__extends"),
+                };
+                if helper && c.args.len() == 2 {
+                    return Some(format!("__deriveFrom({})", args()));
+                }
                 match f {
                     ast::Expr::SuperProp(s) => {
                         let home = around.home.as_ref()?;
@@ -560,6 +651,8 @@ impl Pieces<'_, '_> {
                     ast::Expr::Member(m) => {
                         let ast::MemberProp::Ident(p) = &m.prop else { return None };
                         match (&*p.sym, &c.args[..]) {
+                            // No arguments.
+                            ("apply", [x]) if matches!(super::strip(&m.obj), ast::Expr::Member(f) if matches!(super::strip(&f.obj), ast::Expr::Member(p) if is_prototype(p) && base.native(&p.obj))) => format!("{}.call({})", of(&m.obj), of(&x.expr)),
                             ("construct", [f, a, rest @ ..]) if base.global(&m.obj, "Reflect") => {
                                 let made = rest.first().map_or(String::new(), |r| format!(", {}", of(&r.expr)));
                                 format!("__reflectConstruct({}, {}{made})", of(&f.expr), of(&a.expr))
@@ -716,6 +809,21 @@ impl Visit for Bridges<'_, '_> {
     }
 }
 
+/// Whether a program calls `Object.defineProperty`.
+pub(super) fn defines(file: &[ast::Stmt]) -> bool {
+    struct Calls(bool);
+    impl Visit for Calls {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__define") || f.is_ident_ref_to("__defineAll"));
+            self.0 |= ["defineProperty", "defineProperties"].iter().any(|n| ["Object", "Reflect"].iter().any(|o| super::is_member(&c.callee, o, n)));
+            c.visit_children_with(self);
+        }
+    }
+    let mut calls = Calls(false);
+    file.iter().for_each(|s| s.visit_with(&mut calls));
+    calls.0
+}
+
 /// The text of a file of JavaScript on the base.
 pub(super) fn rewrite(module: &ast::Module, source: &str, start: BytePos) -> String {
     let mut names = Names::default();
@@ -723,13 +831,14 @@ pub(super) fn rewrite(module: &ast::Module, source: &str, start: BytePos) -> Str
     let base = Base { source, start, names, count: Cell::new(0), bridges: RefCell::default() };
     module.visit_with(&mut Bridges(&base));
     for v in base.names.values.iter().filter(|v| !base.names.declared.contains(*v)).collect::<std::collections::BTreeSet<_>>() {
-        base.bridge_of(v.clone(), true);
+        base.bridge_of(Node { text: v.clone(), kind: String::new() });
     }
     let bridges: String = base.bridges.take().into_iter().map(|b| b.1).collect();
     let mut pieces = base.pieces(&Around::default());
     module.visit_with(&mut pieces);
     let mut found = pieces.found;
-    if !bridges.is_empty() {
+    let uses = |f: &(BytePos, BytePos, String)| ["__reflectConstruct", "__inheritsFrom", "__initOf", "__itself", "__deriveFrom"].iter().any(|n| f.2.contains(n));
+    if !bridges.is_empty() || found.iter().any(uses) {
         let directive = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))));
         // What is imported is there from the start.
         let at = module.body.iter().find(|i| !directive(i)).map_or(module.span.hi, |i| i.span().lo);

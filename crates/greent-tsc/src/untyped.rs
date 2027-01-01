@@ -337,6 +337,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::replaced_statics::rewrite(files);
     super::known::first_of_two(files);
     super::open_functions::mark(files);
     super::arguments::rewrite(files);
@@ -1380,6 +1381,11 @@ impl Types {
                     self.vars(&f.params, &mut b.stmts);
                 }
                 f.visit_mut_children_with(self);
+            }
+            // Its type has to say so, not what is found from the first value.
+            ast::Expr::Fn(f) if f.function.is_generator => {
+                self.function(&mut f.function);
+                f.function.visit_mut_children_with(self);
             }
             ast::Expr::Fn(f) if self.infer.escapes(at(&f.function)) => {
                 let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();

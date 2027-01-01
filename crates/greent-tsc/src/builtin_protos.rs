@@ -336,6 +336,13 @@ impl Visit for Read<'_> {
         }
         m.visit_children_with(self);
     }
+    /// What the base makes of it.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let (ast::Callee::Expr(f), [x]) = (&c.callee, &c.args[..]) {
+            self.found |= f.is_ident_ref_to("__protoIn") && !matches!(strip(&x.expr), ast::Expr::Ident(i) if self.classes.contains(&*i.sym));
+        }
+        c.visit_children_with(self);
+    }
     // `F.prototype = x`
     fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
         match t {

@@ -310,6 +310,7 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   // Its fields can always be listed and set again.
   if (get === undefined && set === undefined && x instanceof Error) { __any___put(x, [key, value]); return x; }
   //%6 if (__lateDefined(x, key, new __Defined(value, get, set, shown, free, again))) return x;
+  //%r if (__kind(x) === 6 && !__isIndex(key)) { __putOnList(x, key, value); (__onLists.get(x) as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;
@@ -330,6 +331,7 @@ function __describe(x: unknown, k: unknown): any {
   }
   //%6 const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x);
   //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
+  if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};

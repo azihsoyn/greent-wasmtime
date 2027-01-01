@@ -307,7 +307,9 @@ impl Taken {
             },
             _ => false,
         };
-        let loose = copied
+        // On the base any object can be the prototype of another one.
+        let loose = super::base::on()
+            || copied
             || given
             || own && o.props.iter().any(replaced)
             || grows(o, name.and_then(|n| self.uses.stored.get(n)))

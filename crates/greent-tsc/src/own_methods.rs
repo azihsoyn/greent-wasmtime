@@ -80,6 +80,10 @@ impl Visit for Found {
         };
         let name = c.ident.sym.to_string();
         self.classes.insert(name.clone(), Class { parent, methods: methods.collect() });
+        if super::base::is_bridge(&name) {
+            // It looks for other methods itself.
+            return;
+        }
         let before = self.this.take();
         for m in &c.class.body {
             // Functions get no `this` of a class; those that do set it.
@@ -129,6 +133,10 @@ impl Visit for Found {
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         let ast::Callee::Expr(f) = &c.callee else { return c.visit_children_with(self) };
+        if super::base::on() && matches!(&**f, ast::Expr::Ident(i) if i.sym.starts_with("__super") || &*i.sym == "__member") {
+            // The names of methods there are none that the program has as texts.
+            return c.args.iter().filter(|a| !a.expr.is_lit()).for_each(|a| a.visit_with(self));
+        }
         let Some((x, name)) = named(f) else { return c.visit_children_with(self) };
         if c.args.iter().any(|a| a.spread.is_some()) {
             self.any.insert(name.to_string());
@@ -300,6 +308,14 @@ impl VisitMut for Change {
         f.visit_mut_children_with(self);
     }
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        if super::base::is_bridge(&c.ident.sym) {
+            // Its methods look in the table themselves. `m$own` is for Node's.
+            let name = |m: &ast::ClassMember| if let ast::ClassMember::Method(m) = m { super::objects::prop_name(&m.key) } else { None };
+            for m in c.class.body.iter_mut().filter(|m| name(m).is_some_and(|n| n.ends_with("$own"))) {
+                m.visit_mut_with(&mut Supers(&self.names));
+            }
+            return;
+        }
         let before = self.class.replace(c.ident.sym.to_string());
         c.class.visit_mut_children_with(self);
         self.class = before;
@@ -447,7 +463,12 @@ impl VisitMut for Change {
         let now = |x: ast::Expr| {
             let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.as_str().into(), raw: None }));
             let found = call("__methodNow", vec![x.clone(), text, self.declaring(&name, span)], span);
-            or(or(found, member(x.clone(), &own, span)), member(x, &name, span))
+            let plain = or(or(found, member(x.clone(), &own, span)), member(x.clone(), &name, span));
+            if !super::base::on() {
+                return plain;
+            }
+            let over = |f: &str| call(f, vec![x.clone(), super::records::text(&name, span)], span);
+            ast::Expr::Cond(ast::CondExpr { span, test: Box::new(over("__above")), cons: Box::new(over("__overRead")), alt: Box::new(plain) })
         };
         let value = if matches!(x, ast::Expr::Ident(_) | ast::Expr::This(_)) {
             now(x)
@@ -497,6 +518,11 @@ struct Stored {
 }
 
 impl Visit for Stored {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        if !super::base::is_bridge(&c.ident.sym) {
+            c.visit_children_with(self);
+        }
+    }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
         if let Some((x, name)) = target(a) {
             if !matches!(named(x), Some((_, "prototype"))) {

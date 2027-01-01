@@ -1074,6 +1074,11 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
     let mut values = Values { open, fixed, declared: declared.0, used: Vec::new(), constructor: false, makes: false, renamed: given || super::set_protos::renamed(files), given };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut values));
     let mut used = values.used;
+    // On the base, any of these can be what makes an object, or its prototype.
+    if values.constructor && !values.makes && super::base::on() {
+        values.makes = true;
+        used.extend(["Array", "Object"].into_iter().filter(|c| !values.declared.contains(*c)).map(String::from).filter(|c| !used.contains(c)).collect::<Vec<_>>());
+    }
     if values.makes {
         // Other arrays that the program has.
         let mut made = Made::default();
