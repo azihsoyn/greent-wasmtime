@@ -35,7 +35,7 @@ const DEEP: usize = 5;
 
 /// A type that means the same in every compile: `Ty` numbers arrays,
 /// functions and unions in the order one compile meets them.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum TyKey {
     Plain(&'static str),
     /// A string literal.
@@ -93,6 +93,9 @@ impl Visit for Declared {
 /// Adds the generic declarations of `module` that name one of `all`: the types
 /// of both have to agree.
 pub(super) fn with_users(module: &ast::Module, all: &mut BTreeSet<String>, library: &dyn Fn(Span) -> bool) {
+    if all.is_empty() {
+        return;
+    }
     let mut declared = Declared::default();
     module.visit_with(&mut declared);
     declared.0.retain(|d| !library(d.2));
@@ -559,6 +562,16 @@ impl<'a> Compiler<'a> {
         decl.body.iter().any(|m| matches!(m, ast::ClassMember::ClassProp(f) if !f.is_static && f.type_ann.as_ref().is_some_and(|t| is(&t.type_ann))))
             || depth < 20
                 && matches!(decl.super_class.as_deref(), Some(ast::Expr::Ident(s)) if decl.super_type_params.iter().flat_map(|a| &a.params).enumerate().any(|(k, t)| is(t) && self.keeps(&s.sym, k, depth + 1)))
+    }
+
+    /// Keeps `e` in `first` if it is only that an instance of a generic class
+    /// is new: the next compile has it, and this one goes on to find others.
+    pub(super) fn is_new(e: String, first: &mut Option<String>) -> R<()> {
+        if !e.contains(": a new instance of ") {
+            return Err(first.take().unwrap_or(e));
+        }
+        first.get_or_insert(e);
+        Ok(())
     }
 
     /// The class for `key`, which errors call `what`.
@@ -2493,7 +2506,7 @@ impl<'a> Compiler<'a> {
             self.type_env.borrow_mut().pop();
             match code {
                 Ok(code) => out.push_str(&code),
-                Err(e) => self.leave_out(f.span, e, state)?,
+                Err(e) => self.leave_out(e, state)?,
             }
             *i += 1;
         }

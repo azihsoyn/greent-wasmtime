@@ -505,6 +505,9 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             one_of: 0,
             postponed: None,
             skipped: 0,
+            missed: 0,
+            unfinished: Default::default(),
+            closure_gives: HashMap::new(),
             unlearned: Cell::new(false),
             too_deep: RefCell::default(),
             deepest: false,
@@ -609,6 +612,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         }
         if out.is_err() && c.spec.library != spec.library {
             spec.library = c.spec.library;
+            // In TypeScript, types can have come out as others without these.
+            if needs.only_javascript || c.missed > 0 {
+                spec.class_instances.extend(c.new_instances.take());
+                spec.method_instances.extend(c.new_methods.take());
+            }
             continue;
         }
         c.spec.mixed_strings.extend(c.mixed_strings.take());
@@ -783,7 +791,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
         let out = stopped.map_or(out, Ok)?;
         if c.spec == spec {
             STOPS.set(stops.into_iter().collect::<BTreeSet<_>>().into_iter().collect());
-            return Ok(out);
+            return c.finish(out);
         }
         spec = c.spec;
     }
@@ -796,9 +804,9 @@ struct Spec {
     impure: HashSet<String>,
     /// Pure functions whose integer version would have no integer in it.
     no_int: HashSet<String>,
-    /// Locals (function, declaration index) and parameters that are f64 in
+    /// Locals (function, wasm name) and parameters that are f64 in
     /// the integer version too.
-    num_locals: HashSet<(String, usize)>,
+    num_locals: HashSet<(String, String)>,
     num_params: HashSet<(String, usize)>,
     /// Functions whose integer version returns an f64.
     num_returns: HashSet<String>,
@@ -1165,6 +1173,15 @@ struct Compiler<'a> {
     postponed: Option<String>,
     /// How many statements had errors that were postponed.
     skipped: usize,
+    /// How many statements of JavaScript were left out because instances of
+    /// generic classes are new, or after such a one.
+    missed: usize,
+    /// The types and the string literals that the compile ended with, which
+    /// `finish` puts around its functions.
+    unfinished: (String, Vec<u8>),
+    /// What the closures of JavaScript return, by their places and the types
+    /// of what they use.
+    closure_gives: HashMap<String, Ty>,
     /// Whether a type that is learned elsewhere (`captures.rs`) was asked for
     /// before it was known. Errors are put off then, too.
     unlearned: Cell<bool>,
@@ -1302,7 +1319,7 @@ enum Kind {
 
 #[derive(Clone, Copy)]
 enum Slot {
-    Local(usize),
+    Local,
     Param(usize),
     /// A local holding the cell (of type `$B{n}`) of a captured variable.
     Boxed(usize),
@@ -1342,6 +1359,8 @@ struct Func {
     /// not its own: a method's that of the class that first declares it.
     params_key: Option<String>,
     locals: Vec<(String, Ty)>,
+    /// How many variables of each name it has declared so far.
+    same_names: HashMap<String, usize>,
     scopes: Vec<HashMap<String, (String, Ty, Slot)>>,
     labels: Vec<Label>,
     /// The program's labels around here with their numbers, how many there
@@ -1463,6 +1482,7 @@ impl Func {
             ret,
             params_key: None,
             locals: Vec::new(),
+            same_names: HashMap::new(),
             scopes: vec![HashMap::new()],
             labels: Vec::new(),
             names: Vec::new(),
@@ -1523,14 +1543,27 @@ impl Func {
         self.code.push('\n');
     }
 
+    /// The wasm name of the next variable `name`. What is learned of it goes by
+    /// this, so it does not change with the other variables that there are.
+    fn next_name(&self, name: &str) -> String {
+        format!("$v{}_{name}", self.same_names.get(name).copied().unwrap_or(0))
+    }
+
+    /// Counts a variable called `name`.
+    fn count_name(&mut self, name: &str) -> usize {
+        let n = self.same_names.entry(name.to_string()).or_default();
+        *n += 1;
+        *n - 1
+    }
+
     fn declare(&mut self, name: &str, ty: Ty) -> String {
-        let idx = self.locals.len();
-        let wasm = format!("$v{idx}_{name}");
+        let wasm = self.next_name(name);
+        self.count_name(name);
         self.locals.push((wasm.clone(), ty));
         self.scopes
             .last_mut()
             .unwrap()
-            .insert(name.to_string(), (wasm.clone(), ty, Slot::Local(idx)));
+            .insert(name.to_string(), (wasm.clone(), ty, Slot::Local));
         wasm
     }
 
@@ -1645,6 +1678,7 @@ impl<'a> Compiler<'a> {
         }
         // Signatures first, so calls may come before the declaration.
         let mut later = self.late_error.take();
+        let mut new = None;
         for s in &stmts {
             if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s {
                 if f.function.type_params.is_some() {
@@ -1665,12 +1699,19 @@ impl<'a> Compiler<'a> {
                         later.get_or_insert(e);
                         continue;
                     }
-                    sig => sig?,
+                    Err(e) => {
+                        Self::is_new(e, &mut new)?;
+                        continue;
+                    }
+                    Ok(sig) => sig,
                 };
                 if self.fns.insert(f.ident.sym.to_string(), sig).is_some() {
                     return self.err(f.ident.span, format!("`{}` is declared twice", f.ident.sym));
                 }
             }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         self.infer_early();
         self.answer_methods();
@@ -1752,7 +1793,7 @@ impl<'a> Compiler<'a> {
                                     self.evolving.insert((String::new(), format!("$g_{name}")), evolving_name(&start.name, d.span));
                                 }
                                 let ann = ann.or_else(|| self.evolving_type(&start, &name, d));
-                                self.default_value(&mut start, d.span, ann, false)?
+                                self.default_value(&mut start, d.span, ann, None)?
                             }
                         };
                         if ty.nullish() || ty == Ty::Void {
@@ -1841,6 +1882,8 @@ impl<'a> Compiler<'a> {
         let mut done = BTreeSet::new();
         let (mut taken, mut read) = (0, 0);
         let mut uncaught = None;
+        // Up to where `out` was searched for a `throw`.
+        let mut searched = 0;
         loop {
             while taken < self.takes.borrow().len() {
                 out.push_str(&self.take_func(taken)?);
@@ -1856,7 +1899,13 @@ impl<'a> Compiler<'a> {
             let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else {
                 // What nothing catches is printed.
                 const THROW: &str = "throw $exc";
-                if uncaught.is_none() && (out.contains(THROW) || start.code.contains(THROW)) {
+                searched = searched.min(out.len());
+                while !out.is_char_boundary(searched) {
+                    searched -= 1;
+                }
+                let throws = uncaught.is_none() && (out[searched..].contains(THROW) || start.code.contains(THROW));
+                searched = out.len().saturating_sub(THROW.len());
+                if throws {
                     // A program without the class cannot throw an `Error`.
                     let name = if self.class_ids.contains_key("Error") { "__uncaught" } else { "__uncaughtValue" };
                     self.signed(Span::default(), name)?;
@@ -1885,7 +1934,7 @@ impl<'a> Compiler<'a> {
             let state = self.compiling();
             match self.compile_fn(&name, f) {
                 Ok(code) => out.push_str(&code),
-                Err(e) => self.leave_out(f.span, e, state)?,
+                Err(e) => self.leave_out(e, state)?,
             }
             self.compile_instances(&mut out, &mut instances)?;
             done.insert(name);
@@ -1926,9 +1975,15 @@ impl<'a> Compiler<'a> {
         if out.contains("call $fn_own") {
             out.push_str(&self.own_function());
         }
-        out = strings::texts_as_any(out, self.lost_strings());
         // Types last: arrays are added as they are met.
-        let mut types = self.types();
+        self.unfinished = (self.types(), self.strings.clone());
+        Ok(out)
+    }
+
+    /// The whole text, with the functions `out` of the last compile.
+    fn finish(&mut self, out: String) -> R<String> {
+        let (mut types, strings) = std::mem::take(&mut self.unfinished);
+        let mut out = strings::texts_as_any(out, self.lost_strings());
         if ["$undef", "$Und", "$given", "$hole"].iter().any(|n| out.contains(n) || types.contains(n)) {
             types.insert_str("(rec\n".len(), "(type $Und (sub final (struct)))\n");
             // Before the globals that start with it; imports come first.
@@ -1956,10 +2011,10 @@ impl<'a> Compiler<'a> {
             (types, out) = threads::share(&types, &out, self.spec.library.contains("__go"), ["__go", "__here"].iter().any(|f| self.spec.library.contains(*f)) && self.workers == 0);
         }
         let mut out = format!("(module\n{types}{out}");
-        if STRING_BASE as usize + self.strings.len() > STRING_LIMIT as usize {
+        if STRING_BASE as usize + strings.len() > STRING_LIMIT as usize {
             return Err("the string literals do not fit in memory".into());
         }
-        let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&self.strings));
+        let _ = writeln!(out, "(data (i32.const {STRING_BASE}) \"{}\")", escape(&strings));
         out.push_str(")\n");
         if self.spec.null_strings {
             out = strings::with_nulls(out);
@@ -2189,21 +2244,21 @@ impl<'a> Compiler<'a> {
 
     /// The type a new local gets: an integer only in an integer version, and
     /// only until a later compile learned it holds other numbers too.
-    fn local_ty(&self, func: &Func, ty: Ty) -> Ty {
-        if ty == Ty::Int && func.kind != Kind::Int { Ty::Num } else { self.guess_ty(func, ty) }
+    fn local_ty(&self, func: &Func, name: &str, ty: Ty) -> Ty {
+        if ty == Ty::Int && func.kind != Kind::Int { Ty::Num } else { self.guess_ty(func, name, ty) }
     }
 
     /// The same in a function of any kind, for a variable whose assignments
     /// all go through `demote`.
-    fn guess_ty(&self, func: &Func, ty: Ty) -> Ty {
-        let key = (func.locals_key(), func.locals.len());
+    fn guess_ty(&self, func: &Func, name: &str, ty: Ty) -> Ty {
+        let key = (func.locals_key(), func.next_name(name));
         if ty == Ty::Int && self.spec.num_locals.contains(&key) { Ty::Num } else { ty }
     }
 
     /// Records that a variable holds a non-integer, for the next compile.
     fn demote(&mut self, func: &Func, var: &Var) {
         match var {
-            Var::Local(_, Slot::Local(i)) => self.spec.num_locals.insert((func.locals_key(), *i)),
+            Var::Local(n, Slot::Local) => self.spec.num_locals.insert((func.locals_key(), n.clone())),
             Var::Local(_, Slot::Param(i)) => {
                 let name = func.params_key.clone().unwrap_or_else(|| func.name.clone());
                 self.spec.num_params.insert((name, *i))
@@ -2221,18 +2276,22 @@ impl<'a> Compiler<'a> {
         (self.type_env.borrow().len(), self.probing, self.in_javascript, self.beginning, self.moving, self.making_method)
     }
 
-    /// After the error `e` in a function of the library at `span`: if it is
-    /// only that an instance of a generic class is new, the next compile has
-    /// that. This one goes on, to find others.
-    fn leave_out(&mut self, span: Span, e: String, state: (usize, usize, bool, bool, bool, bool)) -> R<()> {
-        if !e.contains(": a new instance of ") || !(self.at)(span).starts_with("library.ts:") {
+    /// After the error `e` in a function: if it is only that an instance of a
+    /// generic class is new, the next compile has that. This one goes on, to
+    /// find others.
+    fn leave_out(&mut self, e: String, state: (usize, usize, bool, bool, bool, bool)) -> R<()> {
+        if !e.contains(": a new instance of ") {
             return Err(e);
         }
-        self.type_env.borrow_mut().truncate(state.0);
-        (self.probing, self.in_javascript, self.beginning, self.moving, self.making_method) = (state.1, state.2, state.3, state.4, state.5);
+        self.back_to(state);
         self.postponed.get_or_insert(e);
         self.skipped += 1;
         Ok(())
+    }
+
+    fn back_to(&mut self, state: (usize, usize, bool, bool, bool, bool)) {
+        self.type_env.borrow_mut().truncate(state.0);
+        (self.probing, self.in_javascript, self.beginning, self.moving, self.making_method) = (state.1, state.2, state.3, state.4, state.5);
     }
 
     /// A function's versions: f64 (or plain), integer, and the wrapper.
@@ -2427,11 +2486,11 @@ impl<'a> Compiler<'a> {
         self.spec.guesses.insert(guess, key);
     }
 
-    /// The value of `let x: T;`. `local` says the variable is a local, which
+    /// The value of `let x: T;`. `local` is its name if it is a local, which
     /// may be an integer.
-    fn default_value(&self, func: &mut Func, span: Span, ann: Option<Ty>, local: bool) -> R<Ty> {
+    fn default_value(&self, func: &mut Func, span: Span, ann: Option<Ty>, local: Option<&str>) -> R<Ty> {
         match ann {
-            Some(Ty::Num) if local && self.local_ty(func, Ty::Int) == Ty::Int => {
+            Some(Ty::Num) if local.is_some_and(|name| self.local_ty(func, name, Ty::Int) == Ty::Int) => {
                 func.emit("i32.const 0");
                 Ok(Ty::Int)
             }
@@ -2733,6 +2792,7 @@ impl<'a> Compiler<'a> {
 
     fn stmt(&mut self, func: &mut Func, s: &ast::Stmt) -> R<()> {
         let before = self.enter(s.span());
+        let state = self.compiling();
         let scopes = func.scopes.len();
         let start = (func.code.len(), func.labels.len(), func.finally.len(), func.loops.len(), func.bounds.len(), func.each_of.len());
         func.dead = false;
@@ -2749,6 +2809,23 @@ impl<'a> Compiler<'a> {
             return r;
         }
         func.dead &= matches!(s, ast::Stmt::Block(_) | ast::Stmt::If(_));
+        // In JavaScript, others may need new instances of generic classes as
+        // well. What comes after one that does can have any error.
+        if let Err(e) = &r {
+            if self.in_javascript && self.probing == 0 && (self.missed > 0 || e.contains(": a new instance of ")) {
+                self.postponed.get_or_insert_with(|| e.clone());
+                self.missed += 1;
+                func.labels.truncate(start.1);
+                func.finally.truncate(start.2);
+                func.scopes.truncate(scopes);
+                func.loops.truncate(start.3);
+                func.bounds.truncate(start.4);
+                func.each_of.truncate(start.5);
+                self.back_to(state);
+                func.dead = false;
+                r = Ok(());
+            }
+        }
         // A function for types that nothing may ever have.
         if r.is_err() && !self.in_javascript && self.deepest {
             func.code.truncate(start.0);
@@ -2870,14 +2947,14 @@ impl<'a> Compiler<'a> {
                             // that only is a number.
                             let mut ty = ann.unwrap_or(if bare && self.in_javascript { self.unknown() } else { got });
                             if ty.numeric() && got.numeric() {
-                                ty = if int { self.guess_ty(func, got) } else { self.local_ty(func, got) };
+                                ty = if int { self.guess_ty(func, &name, got) } else { self.local_ty(func, &name, got) };
                             }
                             self.coerce(func, init.span(), ty, got)?;
                             ty
                         }
                         None => {
                             let ann = ann.or_else(|| self.evolving_type(func, &name, d));
-                            self.default_value(func, d.span, ann, true)?
+                            self.default_value(func, d.span, ann, Some(&name))?
                         }
                     };
                     if var {
@@ -5087,7 +5164,7 @@ impl<'a> Compiler<'a> {
     fn int_sum(&self, func: &Func, e: &ast::Expr) -> bool {
         match strip(e) {
             ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::Add | ast::BinaryOp::Sub) => self.int_sum(func, &b.left) && self.int_sum(func, &b.right),
-            ast::Expr::Ident(i) => matches!(func.binding(&i.sym), Some((_, Ty::Int, Slot::Local(_) | Slot::Param(_)))),
+            ast::Expr::Ident(i) => matches!(func.binding(&i.sym), Some((_, Ty::Int, Slot::Local | Slot::Param(_)))),
             // `__I8`, `__I16` and `__I32` of the library.
             ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Computed(_), .. }) => {
                 matches!(strip(obj), ast::Expr::Ident(i) if matches!(func.binding(&i.sym), Some((_, Ty::Arr(0..=2), _))))

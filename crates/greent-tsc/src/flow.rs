@@ -69,7 +69,7 @@ impl<'a> Compiler<'a> {
         func.scopes.push(HashMap::new());
         if func.captured.contains(name) {
             let b = self.box_type(ty);
-            let cell = format!("$x{}_{name}", func.raw_locals.len());
+            let cell = format!("$x{}_{name}", func.count_name(name));
             func.raw_locals.push((cell.clone(), format!("(ref null $B{b})")));
             func.scopes.last_mut().unwrap().insert(name.to_string(), (cell.clone(), ty, Slot::Boxed(b)));
             func.emit(&format!("local.get {cell}\nref.is_null\nif\n{}\nstruct.new $B{b}\nlocal.set {cell}\nend", self.zero(ty)));

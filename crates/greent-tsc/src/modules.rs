@@ -286,6 +286,8 @@ pub(super) struct Needs {
     /// Where the files of JavaScript are, in which operators take values of
     /// any type.
     pub(super) javascript: Vec<Span>,
+    /// Whether all files of the program are.
+    pub(super) only_javascript: bool,
     /// The new names of what was renamed, and what the program calls it.
     pub(super) own: HashMap<String, String>,
     /// See `names.rs`.
@@ -2863,7 +2865,8 @@ impl Joiner<'_> {
                 shown.insert(c.ident.sym.to_string(), name.clone());
             }
         }
-        let mut needs = Needs { undeclared: self.undeclared.take(), javascript, functions: self.functions.take(), sources: self.sources.borrow().all(self.cm), own: shown, bare: bare.1, long_lists, ..Needs::default() };
+        let only_javascript = self.files.iter().all(|f| f.javascript || f.built_in);
+        let mut needs = Needs { only_javascript, undeclared: self.undeclared.take(), javascript, functions: self.functions.take(), sources: self.sources.borrow().all(self.cm), own: shown, bare: bare.1, long_lists, ..Needs::default() };
         if promises {
             needs.start.insert("__promiseMade".into());
         }

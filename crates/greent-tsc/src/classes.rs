@@ -429,6 +429,7 @@ impl<'a> Compiler<'a> {
         }
         self.declare_objects(stmts)?;
         self.declare_instances();
+        let mut new = None;
         for id in 0..self.classes.len() {
             let class = self.classes[id].decl;
             if let Some(sc) = &class.super_class {
@@ -438,8 +439,14 @@ impl<'a> Compiler<'a> {
                 self.type_env.borrow_mut().push(self.classes[id].env.clone());
                 let pid = self.class_named(p, class.super_type_params.as_deref());
                 self.type_env.borrow_mut().pop();
-                self.classes[id].parent = Some(pid?);
+                match pid {
+                    Ok(p) => self.classes[id].parent = Some(p),
+                    Err(e) => Self::is_new(e, &mut new)?,
+                }
             }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         // Parents before children.
         let n = self.classes.len();
@@ -472,8 +479,15 @@ impl<'a> Compiler<'a> {
                     self.type_env.borrow_mut().truncate(depth);
                     self.late_error.get_or_insert(e);
                 }
-                r => r?,
+                Err(e) => {
+                    self.type_env.borrow_mut().truncate(depth);
+                    Self::is_new(e, &mut new)?;
+                }
+                Ok(()) => {}
             }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         for id in 0..self.classes.len() {
             if let Err(e) = self.check_implements(id) {
@@ -1020,7 +1034,7 @@ impl<'a> Compiler<'a> {
                         out.push_str(&code);
                         self.type_env.borrow_mut().pop();
                     }
-                    Err(e) => self.leave_out(m.span, e, state)?,
+                    Err(e) => self.leave_out(e, state)?,
                 }
             }
         }
@@ -2838,8 +2852,11 @@ impl<'a> Compiler<'a> {
         let value = super::records::ident(&any, span);
         let state = func.narrow.clone();
         let mut arms = Vec::new();
+        let mut new = None;
         for t in &all {
             let before = std::mem::take(&mut func.code);
+            let depths = (func.labels.len(), func.finally.len(), func.scopes.len(), func.loops.len(), func.bounds.len(), func.each_of.len());
+            let envs = self.type_env.borrow().len();
             func.scopes.push(Default::default());
             func.narrow = state.clone();
             let r = self.expr(func, &value).and_then(|_| {
@@ -2850,8 +2867,24 @@ impl<'a> Compiler<'a> {
                 self.one_of -= 1;
                 r
             });
-            func.scopes.pop();
-            arms.push((*t, std::mem::replace(&mut func.code, before), r?));
+            func.scopes.truncate(depths.2);
+            let code = std::mem::replace(&mut func.code, before);
+            match r {
+                Ok(got) => arms.push((*t, code, got)),
+                Err(e) => {
+                    // It stopped inside of these.
+                    Self::is_new(e, &mut new)?;
+                    func.labels.truncate(depths.0);
+                    func.finally.truncate(depths.1);
+                    func.loops.truncate(depths.3);
+                    func.bounds.truncate(depths.4);
+                    func.each_of.truncate(depths.5);
+                    self.type_env.borrow_mut().truncate(envs);
+                }
+            }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         let nothing = arms.iter().all(|a| a.2 == Ty::Void);
         let gives: Vec<Ty> = arms.iter().map(|a| match a.2 {

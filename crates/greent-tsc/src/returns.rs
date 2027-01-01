@@ -89,6 +89,7 @@ impl<'a> Compiler<'a> {
     /// What a body returns, by compiling it in `func`, which is thrown away.
     pub(super) fn body_type(&mut self, func: &mut Func, stmts: &[ast::Stmt]) -> R<Ty> {
         func.infer_ret = Some(None);
+        let missed = self.missed;
         self.begin_body(func, stmts);
         func.scopes.push(Default::default());
         for s in stmts {
@@ -96,6 +97,10 @@ impl<'a> Compiler<'a> {
             if func.dead {
                 break;
             }
+        }
+        // What was left out may give something else.
+        if let (true, Some(e)) = (self.missed > missed, &self.postponed) {
+            return Err(e.clone());
         }
         Ok(match func.infer_ret.flatten() {
             None => Ty::Void,

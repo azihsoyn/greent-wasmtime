@@ -250,7 +250,7 @@ impl<'a> Compiler<'a> {
     /// `data`, `start` and `direct`, which never change, are in locals.
     fn typed_var(&self, func: &mut Func, e: &ast::Expr) -> Option<String> {
         let ast::Expr::Ident(i) = strip(e) else { return None };
-        let (var, ty, Slot::Local(_) | Slot::Param(_)) = func.local(&i.sym)? else { return None };
+        let (var, ty, Slot::Local | Slot::Param(_)) = func.local(&i.sym)? else { return None };
         let (kind, _) = self.typed_kind(ty)?;
         if func.resume.is_some() || self.spec.assigned.contains(&(func.name.clone(), var.clone())) {
             return None;
