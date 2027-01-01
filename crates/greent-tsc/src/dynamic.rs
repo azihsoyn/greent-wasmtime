@@ -965,6 +965,8 @@ impl<'a> Compiler<'a> {
         let mut tables = Vec::new();
         // Those with a getter for what is called.
         let mut getters = Vec::new();
+        // Those of the library whose method an instance cannot replace.
+        let mut refused = Vec::new();
         let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
@@ -986,6 +988,10 @@ impl<'a> Compiler<'a> {
                         values.extend(self.method_of_any(c, p)?.map(|m| (c, m)));
                     }
                     None if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => accessors.push((c, p)),
+                    // The calls of known objects would not find it.
+                    None if name.starts_with("set.") && super::own_methods::LIBRARY.contains(&self.classes[c].generic.as_ref().map_or(&*self.classes[c].name, |g| &*g.0)) && (self.classes[c].methods.contains_key(p) || self.classes[c].generic_methods.contains_key(p) || matches!((&*self.classes[c].name, p), ("Date", "valueOf" | "toString" | "toJSON"))) && !self.classes[c].methods.contains_key(&format!("{p}$own")) => {
+                        refused.push(c)
+                    }
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
@@ -1006,6 +1012,19 @@ impl<'a> Compiler<'a> {
                     held.push(c)
                 }
                 _ => {}
+            }
+        }
+        let of_lists = name.strip_prefix("set.").filter(|p| super::by_name::methods("Array", true).contains(p));
+        if of_lists.is_some() || !refused.is_empty() {
+            for c in refused {
+                func.emit(&format!("local.get $p_x\nref.test (ref ${})\nif", self.cname(c)));
+                self.refuses(&mut func, name)?;
+                func.emit("end");
+            }
+            if of_lists.is_some() {
+                func.emit("local.get $p_x\ncall $v_length\ni32.const 0\ni32.ge_s\nlocal.get $p_x\nref.test (ref $S)\ni32.eqz\ni32.and\nif");
+                self.refuses(&mut func, name)?;
+                func.emit("end");
             }
         }
         if name == "get.length" {
@@ -1122,6 +1141,21 @@ impl<'a> Compiler<'a> {
                     let unknown = self.unknown();
                     let on = self.piece_arg(&mut func, 0, unknown)?;
                     vec![arg(ast::Expr::Call(call(ident("__text"), vec![arg(ident(&on))])))]
+                } else if n > 0 && name.starts_with("set") && !name.contains('.') && self.library_class(Ty::Obj(c), "Date").is_some() {
+                    // What a date is set to becomes a number.
+                    let (unknown, mut args) = (self.unknown(), Vec::new());
+                    for i in 0..n.min(sig.params.len()) {
+                        let v = self.piece_arg(&mut func, i, unknown)?;
+                        let number = call_expr("__valueToNumber", &v);
+                        // One that is not given: the list of arguments ends before it.
+                        let given = ast::BinExpr { span: DUMMY_SP, op: ast::BinaryOp::EqEqEq, left: Box::new(ident(&v)), right: Box::new(ident("undefined")) };
+                        args.push(arg(if i == 0 {
+                            number
+                        } else {
+                            ast::Expr::Cond(ast::CondExpr { span: DUMMY_SP, test: Box::new(ast::Expr::Bin(given)), cons: Box::new(ident("undefined")), alt: Box::new(number) })
+                        }));
+                    }
+                    args
                 } else {
                     {
                         let key = format!("{}.{name}", self.classes[c].name);
@@ -1360,6 +1394,15 @@ impl<'a> Compiler<'a> {
             func.emit("end\nend");
             func.scopes.pop();
         }
+        Ok(())
+    }
+
+    /// Throws for `x.push = f`, which this does not support yet.
+    fn refuses(&mut self, func: &mut Func, name: &str) -> R<()> {
+        let unknown = self.unknown();
+        func.emit("local.get $p_x");
+        let key = super::records::text(name.trim_start_matches("set."), DUMMY_SP);
+        self.library_call(func, DUMMY_SP, "__noOwnMethod", unknown, vec![arg(key)], None)?;
         Ok(())
     }
 

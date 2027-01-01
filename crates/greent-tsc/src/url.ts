@@ -214,12 +214,80 @@ function __hostV6(s: string): string | null {
   }
   return out + "]";
 }
+function __onlyAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 127) return false;
+  return true;
+}
+// Punycode (RFC 3492) of a part of a name.
+function __punycode(s: string): string {
+  const points: number[] = [];
+  let out = "";
+  for (const c of s) { const p = c.codePointAt(0)!; points.push(p); if (p < 128) out += c; }
+  const basic = out.length;
+  if (basic === points.length) return s;
+  let done = basic, n = 128, delta = 0, bias = 72;
+  if (basic > 0) out += "-";
+  while (done < points.length) {
+    let next = 0x7fffffff;
+    for (let i = 0; i < points.length; i++) if (points[i] >= n && points[i] < next) next = points[i];
+    delta += (next - n) * (done + 1);
+    n = next;
+    for (let i = 0; i < points.length; i++) {
+      if (points[i] < n) delta++;
+      if (points[i] !== n) continue;
+      let q = delta;
+      for (let k = 36; ; k += 36) {
+        const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+        if (q < t) break;
+        const digit = t + (q - t) % (36 - t);
+        out += String.fromCharCode(digit < 26 ? 97 + digit : 22 + digit);
+        q = Math.floor((q - t) / (36 - t));
+      }
+      out += String.fromCharCode(q < 26 ? 97 + q : 22 + q);
+      delta = Math.floor(delta / (done === basic ? 700 : 2));
+      delta += Math.floor(delta / (done + 1));
+      let k = 0;
+      for (; delta > 455; k += 36) delta = Math.floor(delta / 35);
+      bias = k + Math.floor(36 * delta / (delta + 38));
+      delta = 0;
+      done++;
+    }
+    delta++;
+    n++;
+  }
+  return "xn--" + out;
+}
+// The ranges whose characters Unicode's normal forms can change, and others
+// that are no letters. `normalize` itself would bring its tables along.
+const __HOST_REFUSED: number[] = [
+  0x80, 0xac, 0xae, 0xb6, 0xb8, 0xbf, 0xd7, 0xd7, 0xf7, 0xf7, 0x132, 0x133, 0x13f, 0x140, 0x149, 0x149, 0x17f, 0x17f, 0x1c4, 0x1cc, 0x1f1, 0x1f3, 0x2b0, 0x36f,
+  0x37e, 0x37e, 0x387, 0x387, 0x3d0, 0x3d6, 0x3f0, 0x3f9, 0x587, 0x587, 0x675, 0x678, 0x958, 0x95f, 0x1100, 0x11ff, 0x1d00, 0x1dff, 0x1f00, 0x24ff, 0x2a00, 0x2aff,
+  0x2c7c, 0x2c7d, 0x2e80, 0x3001, 0x3003, 0x3004, 0x3008, 0x3020, 0x302a, 0x303f, 0x3099, 0x309f, 0x30ff, 0x30ff, 0x3130, 0x33ff, 0xd800, 0xdfff, 0xe000, 0xffff,
+];
+// The name of a host in ASCII. Not all rules of UTS 46 are here: names that
+// need more are refused.
+function __asciiHost(s: string): string {
+  let name = "";
+  for (const c of s) {
+    const p = c.codePointAt(0)!;
+    if (p === 0xad) continue;
+    if (p === 0x3002) { name += "."; continue; }
+    // The same letters, twice as wide.
+    if (p > 0xff00 && p < 0xff5f) { name += String.fromCharCode(p - 0xfee0); continue; }
+    let refused = p >= 0x10000 && !(p >= 0x1f300 && p < 0x1fb00) && !(p >= 0x20000 && p < 0x2f800);
+    for (let i = 0; i < __HOST_REFUSED.length; i += 2) if (p >= __HOST_REFUSED[i] && p <= __HOST_REFUSED[i + 1]) refused = true;
+    if (refused) throw new TypeError("this name of a host is not supported yet: " + s);
+    name += c;
+  }
+  return name.toLowerCase().split(".").map(__punycode).join(".");
+}
 function __hostOf(s: string, special: boolean): string | null {
   if (s.charAt(0) === "[") return s.charAt(s.length - 1) === "]" ? __hostV6(s.slice(1, s.length - 1)) : null;
-  const text = special ? __percentDecode(s) : s, bad = special ? __IN_DOMAIN : __IN_HOST;
+  let text = special ? __percentDecode(s) : s;
+  if (special && !__onlyAscii(text)) text = __asciiHost(text);
+  const bad = special ? __IN_DOMAIN : __IN_HOST;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
-    if (special && c > 127) throw new TypeError("the name of a host outside ASCII is not supported yet: " + s);
     if (c < 128 && (__URL_BITS[c] & bad) !== 0) return null;
   }
   if (!special) return __percentEncode(text, __IN_ANY);

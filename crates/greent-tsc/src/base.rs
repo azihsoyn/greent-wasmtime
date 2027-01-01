@@ -138,6 +138,8 @@ struct Names {
     /// Variables with a class or module of `events` or `stream`, and what
     /// gives the same.
     of_node: HashMap<String, Node>,
+    /// Parameters that get one: `(function (_super) { ... }(stream.Transform))`.
+    given_node: HashSet<String>,
     /// Classes of the language that are passed on.
     values: HashSet<String>,
     /// Constants that are `String`, `Number` or `Boolean`, which only `new`
@@ -247,6 +249,17 @@ fn of_node(e: &ast::Expr, known: &HashMap<String, Node>) -> Option<Node> {
     }
 }
 
+/// What the parameters of a function that is called where it is get.
+fn given(c: &ast::CallExpr) -> Vec<(&str, &ast::Expr)> {
+    let ast::Callee::Expr(f) = &c.callee else { return Vec::new() };
+    let params: Vec<&ast::Pat> = match super::strip(f) {
+        ast::Expr::Fn(f) => f.function.params.iter().map(|p| &p.pat).collect(),
+        ast::Expr::Arrow(f) => f.params.iter().collect(),
+        _ => return Vec::new(),
+    };
+    params.into_iter().zip(c.args.iter().take_while(|a| a.spread.is_none())).filter_map(|(p, a)| Some((&*p.as_ident()?.id.sym, &*a.expr))).collect()
+}
+
 /// What the module itself is.
 fn module(text: String, spec: &str) -> Node {
     Node { text, kind: if spec.ends_with("stream") { "Stream" } else if spec.ends_with("zlib") { "zlib" } else { "EventEmitter" }.into() }
@@ -306,6 +319,14 @@ impl Visit for Names {
     }
     fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
         self.declared.extend(c.ident.iter().map(|i| i.sym.to_string()));
+        c.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        for (p, e) in given(c) {
+            if of_node(e, &self.of_node).is_some_and(|n| n.methods().is_some()) {
+                self.given_node.insert(p.to_string());
+            }
+        }
         c.visit_children_with(self);
     }
     fn visit_import_decl(&mut self, d: &ast::ImportDecl) {
@@ -993,7 +1014,7 @@ impl Pieces<'_, '_> {
                             }
                             ("isPrototypeOf", [x]) if !base.native(&m.obj) => format!("__standsAbove({}, {})", base.prototype_value(&m.obj).unwrap_or_else(|| of(&m.obj)), of(&x.expr)),
                             ("inherits", [_, _]) if !base.names.inherits => format!("__inheritsFrom({})", args()),
-                            ("call" | "apply", [x, rest @ ..]) if base.can_bridge(&m.obj).is_some() => {
+                            ("call" | "apply", [x, rest @ ..]) if base.can_bridge(&m.obj).is_some() || base.names.given_node.iter().any(|n| m.obj.is_ident_ref_to(n.as_str())) => {
                                 let rest = match rest {
                                     _ if &*p.sym == "call" => format!("[{}]", base.list(rest, around)),
                                     [a, ..] => of(&a.expr),
@@ -1191,6 +1212,11 @@ impl Visit for Bridges<'_, '_> {
                 f if requires_inherits(f) => (None, "inherits"),
                 _ => (None, ""),
             };
+            for (p, e) in given(c) {
+                if self.0.names.given_node.contains(p) {
+                    self.0.bridge(e);
+                }
+            }
             match (name, obj, &c.args[..]) {
                 ("call" | "apply", Some(obj), _) => self.0.bridge(obj),
                 ("inherits", _, [_, p]) => self.0.bridge(&p.expr),

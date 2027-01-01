@@ -198,6 +198,7 @@ mod this;
 mod this_args;
 mod begun;
 mod big_typed;
+mod twice;
 mod typed;
 mod typed_proxies;
 mod uncurried;

@@ -2194,6 +2194,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return __above(x, key);
 //%5 }
 //%5 // Whether the program's prototype of such an instance has that.
+//%5 function __ownErrorName(name: string): boolean { return " Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError ".includes(" " + name + " "); }
 //%5 function __above(x: unknown, key: string): boolean {
 //%5   if (__kind(x) === 5) { const own = __ownOf(x); return own !== null && own.__has(key); }
 //%5   if (__kind(x) < 6 || __isRecord(x)) return false;
@@ -2202,7 +2203,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   if (more === undefined) return false;
 //%5   if (more.__has(key)) return true;
 //%5   if (more.__above === undefined) return false;
-//%5   if (key === "message" && x instanceof Error && x.message !== "") return false;
+//%5   // And what it stored in a field that errors have here.
+//%5   if (x instanceof Error && (key === "message" ? x.message !== "" : key === "name" ? !__ownErrorName(x.name) : key !== "stack" && __fieldOf(x, key) !== undefined)) return false;
 //%5   for (let at: unknown = more.__above; !__bases.has(at);) {
 //%5     if (__isRecord(at)) {
 //%5       if ((at as Record<string, unknown>).__has(key)) return true;
@@ -2365,6 +2367,7 @@ function __takeThis(): any {
   __this = undefined;
   return t;
 }
+function __noOwnMethod(x: unknown, key: string): void { throw new TypeError("`" + key + "` of one " + (__kind(x) === 6 ? "Array" : __typeName(x)) + " cannot be replaced yet"); }
 function __giveThis(f: unknown, t: unknown): void {
   //%p if (__isFnProxy(f)) { __this = t; return; }
   if (__kind(f) === 5 && (__fnKind(f) & 262144) !== 0) __this = t;

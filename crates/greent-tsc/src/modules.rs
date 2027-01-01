@@ -863,6 +863,7 @@ fn constant<'s>(s: &'s ast::Stmt, name: &str) -> Option<&'s ast::Expr> {
 /// The first passes for a file of JavaScript, which go by the places of names.
 /// `based`: a file on the common base (`base.rs`), whose classes are functions.
 fn begin(module: &mut ast::Module, based: bool) {
+    super::twice::rewrite(module);
     super::natives::of_function(module);
     if !based {
         super::named_makers::rewrite(module);
@@ -1107,6 +1108,7 @@ impl Joiner<'_> {
                 module.visit_mut_with(&mut super::same_methods::OfRegExp);
                 super::given_globals::rewrite(&mut module);
                 super::globals::aliases_in(&mut module);
+                super::commonjs::own_exports(&mut module);
                 super::wrappers::rewrite(&mut module);
                 super::by_name::looked(&mut module);
                 super::proto_helpers::rewrite(&mut module);
@@ -1583,6 +1585,22 @@ impl Joiner<'_> {
         }
     }
 
+    /// Whether file `id` and those whose exports it hands on are ES modules of
+    /// the program.
+    fn only_exports(&self, id: usize) -> bool {
+        let (mut files, mut seen) = (vec![id], HashSet::new());
+        while let Some(f) = files.pop() {
+            let file = &self.files[f];
+            if file.commonjs || file.built_in || file.space || file.exports.is_empty() && file.stars.is_empty() {
+                return false;
+            }
+            if seen.insert(f) {
+                files.extend(&file.stars);
+            }
+        }
+        true
+    }
+
     fn path_of(&self, id: usize) -> Option<PathBuf> {
         self.ids.iter().find(|(_, i)| **i == id).map(|((_, path), _)| path.clone())
     }
@@ -1942,6 +1960,8 @@ impl Joiner<'_> {
             From::Decl(f, name) => Ok(Entity::Decl(*f, name.clone())),
             From::Name(f, name) => match self.exported(*f, name, span, seen)? {
                 Some(e) => Ok(e),
+                // `export { default as path } from "node:path"` is all of it.
+                None if name == DEFAULT && self.files[*f].built_in => Ok(Entity::Namespace(*f)),
                 // The statements that use it end the program (`lenient.rs`).
                 None if super::lenient::on() && self.files[id].javascript && self.files[*f].built_in => Ok(Entity::Decl(*f, self.not_there(*f, name))),
                 None => {
@@ -2641,6 +2661,12 @@ impl Joiner<'_> {
             super::untyped::from_error(&mut body, &mut on_errors);
             let fields: String = on_errors.iter().map(|n| format!(" declare {n}?: any;")).collect();
             library_text = library_text.replacen("  cause?: unknown;", &format!("  cause?: unknown;{fields}"), 1);
+        }
+        if self.files.iter().any(|f| f.javascript) {
+            let with = super::own_methods::of_dates(library_text.clone(), &body);
+            if with != library_text {
+                library_text = with.replace("//%g ", "");
+            }
         }
         let long_lists = super::long_lists::rewrite(&mut body);
         let mut parents = Parents(false);
@@ -3752,6 +3778,8 @@ impl Rename<'_> {
                 None => self.fail(name.span, format!("`{}` is a namespace; only its members are supported yet", name.sym)),
             },
             Ok(None) if self.joiner.files[*f].mixed() && self.joiner.files[*f].exports.contains_key(DEFAULT) => {}
+            // All that an ES module exports is known.
+            Ok(None) if self.javascript && self.joiner.only_exports(*f) => return Some(ast::Ident::new_no_ctxt("undefined".into(), name.span)),
             Ok(None) => {
                 self.joiner.needs_whole(*f);
                 let shown = match ns {
