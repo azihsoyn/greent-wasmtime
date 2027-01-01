@@ -635,6 +635,26 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// The same for an instance of one of the library's classes that has a
+    /// prototype of the program with `name`.
+    pub(super) fn given_proto(&mut self, func: &mut Func, name: &str) -> R<()> {
+        let span = Span::default();
+        let run = |s: &mut Self, func: &mut Func, f: &str, args: Vec<ast::Expr>| match call(f, args, span) {
+            ast::Expr::Call(c) => s.call(func, &c),
+            _ => unreachable!(),
+        };
+        let key = super::records::text(name.strip_prefix("get.").unwrap_or(name), span);
+        run(self, func, "__overHere", vec![ident("%x", span), key.clone()])?;
+        func.emit("if");
+        if name.starts_with("get.") {
+            run(self, func, "__overRead", vec![ident("%x", span), key])?;
+        } else {
+            run(self, func, "__overCall", vec![ident("%x", span), key, ident("%a", span)])?;
+        }
+        func.emit("return\nend");
+        Ok(())
+    }
+
     /// Before `$p_x.name(...)` for the `$p_x` of any type of a function that
     /// `dynamic.rs` makes, with the arguments in `%a`: a proxy's own methods.
     pub(super) fn proxy_method(&mut self, func: &mut Func, name: &str) -> R<()> {

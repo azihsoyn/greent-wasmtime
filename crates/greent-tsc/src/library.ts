@@ -1725,11 +1725,116 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   if (own !== null) own.__define("prototype", new __Defined(p, undefined, undefined, false, false, true));
 //%5   return p;
 //%5 }
-//%5 function __constructOpen(f: unknown, a: unknown[]): any {
-//%5   const o: Record<string, unknown> = {}, p: unknown = __ownProto(f);
-//%5   if (__kind(p) === 0 || __kind(p) >= 5) o.__under = p;
+//%5 function __constructOpen(f: unknown, a: unknown[]): any { return __constructFrom(f, a, f); }
+//%5 function __constructFrom(f: unknown, a: unknown[], made: unknown): any {
+//%5   const p: unknown = __ownProto(made), native = __bases.size === 0 ? undefined : __nativeAbove(p);
+//%5   const o: any = native === undefined ? __plainObject() : __construct(native, []);
+//%5   if (native !== undefined) __putProto(o, p);
+//%5   else if (__kind(p) === 0 || __kind(p) >= 5) __setProto(o, p);
+//%5   __target = made;
 //%5   const r: unknown = __callThis(f, o, a);
+//%5   __target = undefined;
 //%5   return __kind(r) >= 5 ? r : o;
+//%5 }
+//%5 // `base.rs`: classes of JavaScript as the specification has them.
+//%5 let __target: unknown = undefined;
+//%5 function __takeTarget(): any { const t = __target; __target = undefined; return t; }
+//%5 function __protoOfParent(p: unknown): any { return __opens(p) ? __ownProto(p) : __prototype(p); }
+//%5 function __classLink(c: any, derived: boolean, parent: any, name: string): any {
+//%5   const p: any = __ownProto(c);
+//%5   __titled(c, name);
+//%5   if (derived) {
+//%5     if (parent === null) __setProto(p, null);
+//%5     else {
+//%5       if (__kind(parent) !== 5) throw new TypeError("Class extends value " + __show(parent) + " is not a constructor or null");
+//%5       __setProto(p, __protoOfParent(parent));
+//%5       __setProto(c, parent);
+//%5     }
+//%5   }
+//%5   return p;
+//%5 }
+//%5 function __titled(f: any, name: string): void {
+//%5   if (__functionName(f) !== name) __define(f, "name", { value: name, writable: false, enumerable: false, configurable: true });
+//%5 }
+//%5 // 0: a method, 1: a getter, 2: a setter, 3: a private field, 4: a field.
+//%5 function __member(o: any, k: any, kind: number, v: any): void {
+//%5   if (kind < 3 && __functionName(v) === "") __titled(v, typeof k === "symbol" ? "[" + k.description + "]" : __keyText(k));
+//%5   if (kind === 1 || kind === 2) {
+//%5     const old: any = __describe(o, k);
+//%5     __define(o, k, { get: kind === 1 ? v : old === undefined ? undefined : old.get, set: kind === 2 ? v : old === undefined ? undefined : old.set, enumerable: false, configurable: true });
+//%5   } else __define(o, k, { value: v, writable: true, configurable: true, enumerable: kind === 4 });
+//%5 }
+//%5 function __superNew(c: any, nt: any, a: unknown[]): any {
+//%5   const p: any = __underOf(c);
+//%5   if (__opens(p)) return __constructFrom(p, a, nt);
+//%5   if (__kind(p) !== 5) throw new TypeError("Super constructor " + __show(p) + " of anonymous class is not a constructor");
+//%5   const b = __bases.get(p), r: any = __construct(b === undefined ? p : b, a);
+//%5   if (!__putProto(r, __ownProto(nt))) __setProto(r, __ownProto(nt));
+//%5   return r;
+//%5 }
+//%5 function __superGet(home: any, k: any, of: any): any {
+//%5   const up = __underOf(home);
+//%5   return up === null || up === undefined ? __property(__objectProto(), __keyText(k)) : __readFor(up, __keyText(k), of);
+//%5 }
+//%5 function __madeThis(t: any): any { if (t === undefined) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); return t; }
+//%5 function __givenBack(r: any, t: any): any { return __kind(r) >= 5 ? r : __madeThis(t); }
+//%5 function __inheritsFrom(c: any, p: any): void {
+//%5   c.super_ = p;
+//%5   __setProto(__opens(c) ? __ownProto(c) : c.prototype, __protoOfParent(p));
+//%5 }
+//%5 // An instance of a class of the language or of Node that has a prototype of
+//%5 // the program: its table of further properties keeps that prototype.
+//%5 const __bases: Map<unknown, unknown> = new Map<unknown, unknown>();
+//%5 function __baseOf(c: unknown, b: unknown): void { __bases.set(c, b); __bases.set(__prototype(c), b); }
+//%5 function __putProto(x: unknown, p: unknown): boolean {
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%5   const n = __size(x);
+//%5   let table = -1;
+//%5   for (let i = 0; i < n; i++) if (__slotAt(x, i) === "__more") table = i;
+//%5   if (table < 0) return false;
+//%5   if (__valueAt(x, table) === undefined) __putAt(x, table, new __Record<unknown>());
+//%5   (__valueAt(x, table) as Record<string, unknown>).__above = p;
+//%5   return true;
+//%5 }
+//%5 // The class of the language or of Node whose prototype ends the chain of `p`.
+//%5 function __nativeAbove(p: unknown): unknown {
+//%5   while (__isRecord(p)) p = (p as Record<string, unknown>).__under;
+//%5   return p instanceof __Prototype ? __bases.get(p) : undefined;
+//%5 }
+//%5 // `C.call(x, ...a)` of such a class: `x` gets what a new `C` has.
+//%5 function __initOf(c: any, x: unknown, a: unknown[]): any {
+//%5   const b = __opens(c) ? undefined : __bases.get(c);
+//%5   if (b === undefined) return __callThis(c, x, a);
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return __construct(c, a);
+//%5   const made: any = __construct(b, a), n = Math.min(__size(x), __size(made));
+//%5   for (let i = 0; i < n; i++) { const k = __slotAt(x, i); if (k !== "__more" && k === __slotAt(made, i) && !(__valueAt(made, i) === null && __valueAt(x, i) === null)) __putAt(x, i, __valueAt(made, i)); }
+//%5   return undefined;
+//%5 }
+//%5 // The next look-up in an instance is for the method of its class.
+//%5 let __plainly = false;
+//%5 function __superCall(home: any, key: any, x: any, a: any, own: (x: any, a: any) => any): any {
+//%5   if (__kind(x) === 7 && !__isRecord(x)) {
+//%5     let at: unknown = __underOf(home);
+//%5     while (__isRecord(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
+//%5     if (!__isRecord(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
+//%5   }
+//%5   const f = __superGet(home, key, x);
+//%5   if (typeof f !== "function") throw new TypeError("(intermediate value)." + __text(key) + " is not a function");
+//%5   return __callThis(f, x, a);
+//%5 }
+//%5 function __overHere(x: unknown, key: string): boolean {
+//%5   if (__plainly) { __plainly = false; return false; }
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%5   const more = __moreOf(x);
+//%5   if (more === undefined || more.__above === undefined || more.__has(key)) return false;
+//%5   for (let at: unknown = more.__above; __isRecord(at); at = (at as Record<string, unknown>).__under) if ((at as Record<string, unknown>).__has(key)) return true;
+//%5   return false;
+//%5 }
+//%5 function __overRead(x: unknown, key: string): any { return __readFor((__moreOf(x) as Record<string, unknown>).__above, key, x); }
+//%5 function __overCall(x: unknown, key: string, a: any): any {
+//%5   const f = __overRead(x, key);
+//%5   if (typeof f !== "function") throw new TypeError("x." + key + " is not a function");
+//%5   return __callThis(f, x, a);
 //%5 }
 //%5 function __isOpen(x: unknown, f: unknown): boolean {
 //%5   const own = __ownOf(f), has: unknown = own === null ? undefined : own.__get("@hasInstance");
@@ -3887,6 +3992,8 @@ class __Record<V> {
   //%w __taken: string[] | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
   //%z __under: unknown = undefined;
+  // The prototype of the instance that has this table.
+  //%5 __above: unknown = undefined;
   // What the constructor of the class that has this table takes first.
   //%Q __env: unknown[] | null = null;
   // The class that it extends, if that has static members of its own.
@@ -5281,6 +5388,7 @@ function __property(x: unknown, key: string): unknown {
   //%p if (x instanceof __Prototype && !x.__plain && key === "isPrototypeOf" && typeof x.__of !== "string") { const f: any = x.__of; return (v: any) => typeof v === "object" && v !== null && __isInstance(v, f); }
   //%p if (x instanceof __Prototype && !x.__plain && __notInPrototype(typeof x.__of === "string" ? x.__of.slice(3) : __isNative(x.__of) ? __functionName(x.__of) : "", key)) return undefined;
   //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
+  //%5 if (__overHere(x, key)) return __overRead(x, key);
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + (key.startsWith("@") && key.endsWith("terator") ? "Symbol(Symbol." + key.slice(1) + ")" : key) + "')");
   if (key === "length") {

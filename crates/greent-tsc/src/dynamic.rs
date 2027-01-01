@@ -908,6 +908,12 @@ impl<'a> Compiler<'a> {
         if let (Some(p), true) = (name.strip_prefix("get."), self.has_proxies() && n == 0) {
             self.proxy_read(&mut func, p)?;
         }
+        if self.decls.contains_key("__overHere") && !name.starts_with("__") && !name.starts_with("set.") {
+            if !self.has_proxies() || name.contains('.') {
+                self.piece_list(&mut func, 0)?;
+            }
+            self.given_proto(&mut func, name)?;
+        }
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
         }

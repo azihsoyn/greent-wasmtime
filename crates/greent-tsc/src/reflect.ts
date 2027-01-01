@@ -202,6 +202,7 @@ function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boole
 }
 //%z function __underOf(x: unknown): unknown {
 //%z   if (__kind(x) === 5) x = __ownOf(x);
+//%z   //%5 if (__kind(x) === 7 && !__isRecord(x)) { const more = __moreOf(x); return more === undefined ? undefined : more.__above; }
 //%z   return __isRecord(x) ? (x as Record<string, unknown>).__under : undefined;
 //%z }
 // All that `for...in` goes through.

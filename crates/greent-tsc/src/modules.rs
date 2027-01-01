@@ -2412,7 +2412,7 @@ impl Joiner<'_> {
                 library_text = library_text.replace("//%6 ", "").replace("//%g ", "").replacen(empty, &format!("{empty}{names}"), 1);
             }
             if super::open_functions::any(&scripts) {
-                library_text = library_text.replace("//%5 ", "").replace("//%z ", "").replace("//%q ", "");
+                library_text = library_text.replace("//%5 ", "").replace("//%g ", "").replace("//%z ", "").replace("//%q ", "");
             }
             if super::bases::asks(&scripts) {
                 library_text = library_text.replace("//%Q ", "").replace("//%q ", "");
