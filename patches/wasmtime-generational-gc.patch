@@ -1,0 +1,912 @@
+diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
+index de621239..0876a3bb 100644
+--- a/crates/cranelift/src/func_environ/gc.rs
++++ b/crates/cranelift/src/func_environ/gc.rs
+@@ -593,6 +593,9 @@ pub fn write_field_at_addr(
+                     flags,
+                     initialized,
+                 )?;
++                if initialized == Initialized::Yes && r.heap_type.is_vmgcref_type_and_not_i31() {
++                    mark_card(func_env, builder, field_addr, new_val)?;
++                }
+             }
+             WasmHeapTopType::Cont => {
+                 let id = intern_cont_ref(func_env, builder, r, new_val);
+@@ -610,6 +613,52 @@ pub fn write_field_at_addr(
+     Ok(())
+ }
+ 
++/// greent patch: with a generational heap, after `new_val` was stored at
++/// `field_addr`: if it is a young object and the field is in the old part,
++/// mark the field's card, so that a collection of the young part finds it.
++fn mark_card(
++    func_env: &mut FuncEnvironment<'_>,
++    builder: &mut FunctionBuilder<'_>,
++    field_addr: ir::Value,
++    new_val: ir::Value,
++) -> WasmResult<()> {
++    use wasmtime_environ::copying::{CARD_SHIFT, CARD_TABLE_SIZE, YOUNG_MAX};
++    if !func_env.tunables.generational_gc {
++        return Ok(());
++    }
++    let base = func_env.get_gc_heap_base(builder)?;
++    let offset = builder.ins().isub(field_addr, base);
++    let old = builder.ins().icmp_imm_u(
++        IntCC::UnsignedGreaterThanOrEqual,
++        offset,
++        i64::from(YOUNG_MAX),
++    );
++    // Null wraps around.
++    let less_one = builder.ins().iadd_imm_s(new_val, -1);
++    let last = i64::from(YOUNG_MAX - 1);
++    let young = builder
++        .ins()
++        .icmp_imm_u(IntCC::UnsignedLessThan, less_one, last);
++    let both = builder.ins().band(old, young);
++    let mark = builder.create_block();
++    let done = builder.create_block();
++    builder.set_cold_block(mark);
++    builder.ins().brif(both, mark, &[], done, &[]);
++    builder.seal_block(mark);
++    builder.switch_to_block(mark);
++    let card = builder.ins().ushr_imm_u(offset, i64::from(CARD_SHIFT));
++    let card = builder.ins().iadd(base, card);
++    let card = builder.ins().iadd_imm_s(card, -i64::from(CARD_TABLE_SIZE));
++    let one = builder.ins().iconst(ir::types::I32, 1);
++    builder
++        .ins()
++        .istore8(ir::MemFlagsData::trusted(), one, card, 0);
++    builder.ins().jump(done, &[]);
++    builder.seal_block(done);
++    builder.switch_to_block(done);
++    Ok(())
++}
++
+ fn default_value(
+     cursor: &mut FuncCursor,
+     func_env: &FuncEnvironment<'_>,
+@@ -824,6 +873,12 @@ fn atomic_field_op(
+     {
+         let flags = func_env.gc_memflags(&mut builder.func, access);
+         let i32 = ir::types::I32;
++        let stored = match op {
++            AtomicFieldOp::Set(v) | AtomicFieldOp::Rmw(_, v) | AtomicFieldOp::Cmpxchg(_, v) => {
++                Some(v)
++            }
++            _ => None,
++        };
+         let result = match op {
+             AtomicFieldOp::Get(_) => Some(builder.ins().atomic_load(i32, flags, addr)),
+             AtomicFieldOp::Set(v) => {
+@@ -839,6 +894,11 @@ fn atomic_field_op(
+         if let Some(v) = result {
+             func_env.note_atomic_ref(builder, WasmValType::Ref(r), v);
+         }
++        if let Some(v) = stored
++            && r.heap_type.is_vmgcref_type_and_not_i31()
++        {
++            mark_card(func_env, builder, addr, v)?;
++        }
+         return Ok(result);
+     }
+ 
+diff --git a/crates/environ/src/gc/copying.rs b/crates/environ/src/gc/copying.rs
+index b203d65e..45e59afc 100644
+--- a/crates/environ/src/gc/copying.rs
++++ b/crates/environ/src/gc/copying.rs
+@@ -38,6 +38,19 @@ pub const FORWARDING_REF_OFFSET: u32 = HEADER_SIZE;
+ /// forwarding reference that the copying collector writes during collection.
+ pub const MIN_OBJECT_SIZE: u32 = FORWARDING_REF_OFFSET + mem::size_of::<u32>() as u32;
+ 
++/// greent patch: the young part of a generational shared heap is
++/// `0..YOUNG_MAX` (`Tunables::generational_gc`).
++pub const YOUNG_MAX: u32 = 128 << 20;
++
++/// greent patch: a card, one byte of the card table, stands for this many
++/// bytes of a generational heap, as a shift. It is 1 if a reference to a young
++/// object may have been stored there.
++pub const CARD_SHIFT: u32 = 9;
++
++/// greent patch: the card table's size, for the largest heap there is. It is
++/// mapped right before the heap.
++pub const CARD_TABLE_SIZE: u32 = 1 << (32 - CARD_SHIFT);
++
+ /// The layout of Wasm GC objects in the copying collector.
+ #[derive(Default)]
+ pub struct CopyingTypeLayouts;
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index e5c03099..30275931 100644
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -101,6 +101,12 @@ define_tunables! {
+         /// every thread where its frames have stack maps.
+         pub gc_safepoint_sites: bool,
+ 
++        /// greent patch: every store has a shared GC heap with a young part,
++        /// `copying::YOUNG_MAX` bytes that are collected alone, and compiled
++        /// code marks where it stores a reference to a young object in an old
++        /// one (`copying::CARD_SHIFT`).
++        pub generational_gc: bool,
++
+         /// greent patch: wasm functions use the platform's C calling
+         /// convention (System V / AAPCS) so that code from an
+         /// `ExternalFunctionCompiler` and Cranelift's can call each other.
+@@ -330,6 +336,7 @@ impl Tunables {
+             pinned_store_context: false,
+             async_preemption: false,
+             gc_safepoint_sites: false,
++            generational_gc: false,
+             external_wasm_abi: false,
+         }
+     }
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 5bd7a6d5..427325d9 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -845,6 +845,15 @@ impl Config {
+         self
+     }
+ 
++    /// greent patch: give a [`SharedGcHeap`](crate::SharedGcHeap) a young
++    /// part, where objects are allocated and which most collections collect
++    /// alone. Needs the copying collector, and every store that uses GC then
++    /// needs a shared heap with a [`StopTheWorld`](crate::StopTheWorld).
++    pub fn generational_gc(&mut self, enable: bool) -> &mut Self {
++        self.tunables.generational_gc = Some(enable);
++        self
++    }
++
+     /// greent patch: keep the `VMStoreContext` pointer in the pinned register
+     /// (x21 / r15) and the module's first mutable globals in the
+     /// `VMStoreContext`. Only one instance per store may use them.
+@@ -3127,6 +3136,13 @@ impl Config {
+         } else {
+             None
+         };
++        if tunables.generational_gc {
++            ensure!(
++                tunables.collector == Some(wasmtime_environ::Collector::Copying)
++                    && cfg!(target_pointer_width = "64"),
++                "generational_gc needs the copying collector and a 64-bit host"
++            );
++        }
+ 
+         if tunables.debug_guest {
+             ensure!(
+diff --git a/crates/wasmtime/src/engine/serialization.rs b/crates/wasmtime/src/engine/serialization.rs
+index 5ce82e22..1c4792bb 100644
+--- a/crates/wasmtime/src/engine/serialization.rs
++++ b/crates/wasmtime/src/engine/serialization.rs
+@@ -354,6 +354,7 @@ impl Metadata<'_> {
+             pinned_store_context,
+             async_preemption,
+             gc_safepoint_sites,
++            generational_gc,
+             external_wasm_abi,
+         } = self.tunables;
+ 
+@@ -396,6 +397,7 @@ impl Metadata<'_> {
+         )?;
+         Self::check_bool(async_preemption, other.async_preemption, "async preemption")?;
+         Self::check_bool(gc_safepoint_sites, other.gc_safepoint_sites, "GC safepoint sites")?;
++        Self::check_bool(generational_gc, other.generational_gc, "generational GC")?;
+         Self::check_bool(external_wasm_abi, other.external_wasm_abi, "external wasm ABI")?;
+         Self::check_bool(memory_may_move, other.memory_may_move, "memory may move")?;
+         Self::check_bool(
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index 18f77224..a969356f 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -92,7 +92,11 @@ impl SharedGcHeap {
+         );
+         Ok(Self {
+             engine: engine.clone(),
+-            inner: vm::SharedGcHeapInner::new(size, engine.dense_memories())?,
++            inner: vm::SharedGcHeapInner::new(
++                size,
++                engine.dense_memories(),
++                engine.tunables().generational_gc,
++            )?,
+         })
+     }
+ 
+@@ -833,6 +837,7 @@ impl StoreOpaque {
+     ) -> Result<Result<(), vm::ActivationsOnOtherThread>> {
+         let stores = shared.stores.lock();
+         let (from, to) = shared.spaces();
++        let minor = shared.minor();
+         log::trace!("collecting a shared GC heap: {} stores, {from:#x?} -> {to:#x?}", stores.len());
+         let mut roots = alloc::vec::Vec::with_capacity(stores.len());
+         for store in stores.iter() {
+@@ -860,7 +865,7 @@ impl StoreOpaque {
+         // SAFETY: per this function's contract.
+         let requester = unsafe { &mut *requester.as_ptr() };
+         let gc_store = requester.gc_store.as_deref_mut().unwrap();
+-        gc_store.gc_heap.get_mut().begin_shared_collection(from, to);
++        gc_store.gc_heap.get_mut().begin_shared_collection(from, to, minor);
+         vm::assert_ready(gc_store.gc(
+             Asyncness::No,
+             // SAFETY: the roots stay valid while every store is stopped.
+@@ -885,6 +890,7 @@ impl StoreOpaque {
+         }
+         log::trace!("shared GC heap now allocates from {next:#x} in {active:#x?}");
+         shared.activate(active, next);
++        shared.reset_nursery(minor.map(|start| next - start), stores.len());
+         // Before the others go on: they could fill the heap before this store
+         // retries its allocation, which would then look like a full heap.
+         let gc_store = requester.gc_store.as_deref_mut().unwrap();
+@@ -1346,6 +1352,12 @@ impl StoreOpaque {
+             .gc_runtime()
+             .context("no GC runtime: GC disabled at compile time or configuration time")?;
+ 
++        // greent patch: compiled code marks cards, which only a shared heap has.
++        ensure!(
++            !engine.tunables().generational_gc,
++            "generational_gc needs a shared GC heap in every store"
++        );
++
+         // First, allocate the memory that will be our GC heap's storage.
+         let mut request = InstanceAllocationRequest {
+             id: InstanceId::reserved_value(),
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
+index 922109f4..ab182946 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
+@@ -28,7 +28,7 @@ use wasmtime_environ::copying::{
+     ALIGN, ARRAY_LENGTH_OFFSET, CopyingTypeLayouts, HEADER_COPIED_BIT, HEADER_SIZE, InlineTraceInfo,
+ };
+ #[cfg(feature = "std")]
+-use wasmtime_environ::copying::{FORWARDING_REF_OFFSET, MIN_OBJECT_SIZE};
++use wasmtime_environ::copying::{CARD_SHIFT, FORWARDING_REF_OFFSET, MIN_OBJECT_SIZE};
+ use wasmtime_environ::{
+     GcArrayLayout, GcStructLayout, GcTypeLayouts, POISON, VMGcKind, VMSharedTypeIndex, gc_assert,
+ };
+@@ -319,8 +319,15 @@ struct CopyingHeap {
+     /// greent patch: the keys of the waitqueues the collection in progress
+     /// has copied so far.
+     live_waitqueues: Vec<u32>,
++
++    /// greent patch: the collection in progress is one of only the young part
++    /// of a generational shared heap, copying into the old one from here on.
++    minor: Option<u32>,
+ }
+ 
++/// greent patch: objects larger than this are allocated in the old part.
++const LARGE: u32 = 32 << 10;
++
+ impl CopyingHeap {
+     fn new() -> Result<Self> {
+         log::trace!("allocating new copying heap");
+@@ -339,6 +346,7 @@ impl CopyingHeap {
+             shared: None,
+             waitqueues: Default::default(),
+             live_waitqueues: Vec::new(),
++            minor: None,
+         })
+     }
+ 
+@@ -756,8 +764,27 @@ unsafe impl GcHeap for CopyingHeap {
+         self.shared.as_ref()
+     }
+ 
+-    fn begin_shared_collection(&mut self, from: core::ops::Range<u32>, to: core::ops::Range<u32>) {
++    fn gc_object_data_mut(&mut self, gc_ref: &VMGcRef) -> Result<&mut crate::vm::VMGcObjectData> {
++        let start = gc_ref.heap_index()?.get();
++        let size = self.object_size(gc_ref)?;
++        if let Some(shared) = &self.shared {
++            shared.mark(start, u32::try_from(size)?);
++        }
++        let start = usize::try_from(start)?;
++        match self.heap_slice_mut().get_mut(start..start.saturating_add(size)) {
++            Some(data) => Ok(data.into()),
++            None => bail_bug!("gc object out of bounds"),
++        }
++    }
++
++    fn begin_shared_collection(
++        &mut self,
++        from: core::ops::Range<u32>,
++        to: core::ops::Range<u32>,
++        minor: Option<u32>,
++    ) {
+         debug_assert!(self.shared.is_some());
++        self.minor = minor;
+         debug_assert!(self.active_extern_ref_set_head.is_none());
+         self.active_space_start = from.start;
+         self.set_active_space_end(from.end);
+@@ -821,6 +848,7 @@ unsafe impl GcHeap for CopyingHeap {
+             shared,
+             waitqueues,
+             live_waitqueues,
++            minor: _,
+         } = self;
+         // greent patch: a shared heap's waitqueues outlive this store.
+         if shared.take().is_none() {
+@@ -992,8 +1020,22 @@ unsafe impl GcHeap for CopyingHeap {
+             .ok_or_else(|| crate::Trap::AllocationTooLarge)?;
+ 
+         let mut index = self.allocate(size);
+-        if index.is_none() && self.take_shared_chunk(size) {
+-            index = self.allocate(size);
++        if index.is_none() {
++            if let Some(shared) = self.shared.as_ref().filter(|s| s.nursery() > 0 && size > LARGE) {
++                index = shared.take_old(size);
++                // Filling it runs no barriers.
++                if let Some(at) = index
++                    && !matches!(
++                        InlineTraceInfo::decode(header.reserved_u26()),
++                        InlineTraceInfo::Struct { gc_ref_bitmap: 0 }
++                            | InlineTraceInfo::Array { elems_are_gc_refs: false }
++                    )
++                {
++                    shared.mark(at, size);
++                }
++            } else if self.take_shared_chunk(size) {
++                index = self.allocate(size);
++            }
+         }
+         let gc_ref = match index {
+             None => {
+@@ -1224,7 +1266,10 @@ impl CopyingCollection<'_, '_> {
+                 || self.heap.idle_space_end <= self.heap.active_space_start
+         );
+ 
+-        self.heap.flip();
++        match self.heap.minor {
++            Some(next) => self.heap.set_bump_ptr(next),
++            None => self.heap.flip(),
++        }
+         self.heap.initialize_worklist();
+         self.heap.live_waitqueues.clear();
+ 
+@@ -1330,7 +1375,9 @@ impl CopyingCollection<'_, '_> {
+         self.sweep_extern_refs()?;
+         // greent patch: give back the keys of the waitqueues not copied.
+         let live = mem::take(&mut self.heap.live_waitqueues);
+-        self.heap.waitqueues.keep_only(live);
++        if self.heap.minor.take().is_none() {
++            self.heap.waitqueues.keep_only(live);
++        }
+         // greent patch: a shared heap's semi-spaces are fixed.
+         if self.heap.shared.is_none() {
+             self.heap.resize_semi_spaces();
+@@ -1447,6 +1494,12 @@ mod parallel {
+         to_end: u32,
+         /// Where the next block of the new semi-space starts.
+         bump: AtomicU32,
++        /// The heap, if generational.
++        generational: Option<Arc<super::super::SharedGcHeapInner>>,
++        /// The end of the young part, 0 if there is none.
++        nursery: u32,
++        /// Only the young part is collected.
++        minor: bool,
+     }
+ 
+     // SAFETY: threads only touch the heap as the protocol above describes:
+@@ -1489,7 +1542,31 @@ mod parallel {
+         }
+ 
+         fn in_from(&self, index: u32) -> bool {
+-            self.from.contains(&index)
++            index < self.nursery || (!self.minor && self.from.contains(&index))
++        }
++
++        /// The end of the part of the old space that `index` is in.
++        fn from_end(&self, index: u32) -> u32 {
++            if index < self.nursery {
++                self.nursery
++            } else {
++                self.from.end
++            }
++        }
++
++        /// Fill an unused part of the old generation with an object without
++        /// references, so that a walk over the objects passes it.
++        fn gap(&self, gap: core::ops::Range<u32>) -> Result<()> {
++            if let Some(shared) = &self.generational
++                && !gap.is_empty()
++            {
++                let size = gap.end - gap.start;
++                let kind = VMGcKind::StructRef.as_u32() | InlineTraceInfo::NO_GC_EDGES.encode();
++                self.write(gap.start, kind)?;
++                self.write(gap.start + SIZE_OFFSET, size)?;
++                shared.note_object(gap.start, size);
++            }
++            Ok(())
+         }
+     }
+ 
+@@ -1553,7 +1630,8 @@ mod parallel {
+                 ) {
+                     Ok(_) => {
+                         if take > size {
+-                            self.block = cur + size..cur + take;
++                            let block = cur + size..cur + take;
++                            sh.heap.gap(mem::replace(&mut self.block, block))?;
+                         }
+                         return Ok(cur);
+                     }
+@@ -1586,11 +1664,14 @@ mod parallel {
+             let size = old;
+             if size < MIN_OBJECT_SIZE
+                 || size % ALIGN != 0
+-                || from.checked_add(size).is_none_or(|e| e > heap.from.end)
++                || from.checked_add(size).is_none_or(|e| e > heap.from_end(from))
+             {
+                 bail_bug!("corrupt object size in gc heap");
+             }
+             let to = self.alloc(sh, size)?;
++            if let Some(shared) = &heap.generational {
++                shared.note_object(to, size);
++            }
+             let (src, dst) = (heap.check(from, size)?, heap.check(to, size)?);
+             // SAFETY: both in bounds and apart (from- and to-space). Only the
+             // size word is written meanwhile (by losing claims, atomically),
+@@ -1637,6 +1718,9 @@ mod parallel {
+                 return Ok(());
+             }
+             if !sh.heap.in_from(raw) {
++                if sh.heap.minor {
++                    return Ok(());
++                }
+                 bail_bug!("gc reference outside the old semi-space");
+             }
+             let to = self.forward(sh, raw)?;
+@@ -1644,6 +1728,11 @@ mod parallel {
+         }
+ 
+         fn scan(&mut self, sh: &Shared, obj: u32) -> Result<()> {
++            self.scan_part(sh, obj, 0..u32::MAX)
++        }
++
++        /// Scan the fields of `obj` at addresses in `part`.
++        fn scan_part(&mut self, sh: &Shared, obj: u32, part: core::ops::Range<u32>) -> Result<()> {
+             let word = sh.heap.read(obj)?;
+             let size = sh.heap.read(obj + SIZE_OFFSET)?;
+             match InlineTraceInfo::decode(word & VMGcKind::UNUSED_MASK) {
+@@ -1651,7 +1740,10 @@ mod parallel {
+                     let mut remaining = gc_ref_bitmap;
+                     while remaining != 0 {
+                         let slot = remaining.trailing_zeros();
+-                        self.field(sh, obj + HEADER_SIZE + slot * 4)?;
++                        let at = obj + HEADER_SIZE + slot * 4;
++                        if part.contains(&at) {
++                            self.field(sh, at)?;
++                        }
+                         remaining &= remaining - 1;
+                     }
+                 }
+@@ -1665,7 +1757,8 @@ mod parallel {
+                             Some(end) if end <= size => end,
+                             _ => bail_bug!("corrupt array length in gc heap"),
+                         };
+-                        let mut at = GC_REF_ARRAY_ELEMS_OFFSET;
++                        let mut at = GC_REF_ARRAY_ELEMS_OFFSET.max(part.start.saturating_sub(obj));
++                        let end = end.min(part.end.saturating_sub(obj));
+                         while at < end {
+                             self.field(sh, obj + at)?;
+                             at += 4;
+@@ -1698,6 +1791,7 @@ mod parallel {
+                     let offsets = mem::take(self.out_of_line.get_mut(&ty_raw).unwrap());
+                     let result = offsets
+                         .iter()
++                        .filter(|&&off| part.contains(&(obj + off)))
+                         .try_for_each(|&off| self.field(sh, obj + off));
+                     *self.out_of_line.get_mut(&ty_raw).unwrap() = offsets;
+                     result?;
+@@ -1706,6 +1800,43 @@ mod parallel {
+             Ok(())
+         }
+ 
++        /// Forward the young objects that marked cards of the old part refer
++        /// to, and clear the marks. Objects end at `end`.
++        fn scan_cards(&mut self, sh: &Shared, end: u32) -> Result<()> {
++            let shared = sh.heap.generational.as_ref().unwrap();
++            let cards = shared.cards();
++            let mut card = sh.heap.from.start >> CARD_SHIFT;
++            let last = end.div_ceil(1 << CARD_SHIFT);
++            while card < last {
++                // SAFETY: the cards are in the table, whose size is a multiple
++                // of 8, and nobody else touches them during a collection.
++                let marked = unsafe {
++                    if card % 8 == 0 && cards.add(card as usize).cast::<u64>().read() == 0 {
++                        card += 8;
++                        continue;
++                    }
++                    cards.add(card as usize).replace(0) != 0
++                };
++                if marked {
++                    let part = card << CARD_SHIFT..((card + 1) << CARD_SHIFT).min(end);
++                    let mut obj = shared.object_at(card).load(Ordering::Relaxed);
++                    if obj > part.start {
++                        bail_bug!("corrupt object starts in gc heap");
++                    }
++                    while obj < part.end {
++                        self.scan_part(sh, obj, part.clone())?;
++                        let size = sh.heap.read(obj + SIZE_OFFSET)?;
++                        if size == 0 || size % ALIGN != 0 {
++                            bail_bug!("corrupt object size in gc heap");
++                        }
++                        obj += size;
++                    }
++                }
++                card += 1;
++            }
++            Ok(())
++        }
++
+         /// Scans until there is no work left anywhere.
+         fn work(&mut self, sh: &Shared) -> Result<()> {
+             loop {
+@@ -1779,7 +1910,13 @@ mod parallel {
+         infos: &mut TraceInfos,
+         trace_state: &mut GcStoreTraceState<'_>,
+     ) -> Result<()> {
+-        let from = heap.idle_space_start..heap.idle_space_end;
++        let minor = heap.minor.is_some();
++        let from = if minor {
++            heap.active_space_start..heap.active_space_end()
++        } else {
++            heap.idle_space_start..heap.idle_space_end
++        };
++        let generational = heap.shared.clone().filter(|s| s.nursery() > 0);
+         let start = heap.bump_ptr();
+         let to_end = heap.active_space_end();
+         let to_start = heap.active_space_start;
+@@ -1792,6 +1929,9 @@ mod parallel {
+                 from,
+                 to_end,
+                 bump: AtomicU32::new(start),
++                nursery: generational.as_ref().map_or(0, |s| s.nursery()),
++                generational,
++                minor,
+             },
+             threads,
+             pool: Mutex::new(Pool {
+@@ -1825,6 +1965,13 @@ mod parallel {
+             let to = main.forward(&sh, index)?;
+             root.set(VMGcRef::from_raw_u32(to).unwrap());
+         }
++        if minor {
++            main.scan_cards(&sh, start)?;
++        } else if let Some(shared) = &sh.heap.generational {
++            shared.clear_cards();
++            // `reset_bump_ptr` may skip the first bytes of the space.
++            sh.heap.gap(to_start..start)?;
++        }
+         let mut scanned = 0;
+         while scanned < alone()
+             && let Some(obj) = main.stack.pop()
+@@ -1872,6 +2019,15 @@ mod parallel {
+                 locals.push(r?);
+             }
+         }
++        for local in &mut locals {
++            let block = mem::take(&mut local.block);
++            // Give the end of the last block back.
++            if block.end == sh.heap.bump.load(Ordering::Relaxed) && !block.is_empty() {
++                sh.heap.bump.store(block.start, Ordering::Relaxed);
++            } else {
++                sh.heap.gap(block)?;
++            }
++        }
+         let end = sh.heap.bump.load(Ordering::Relaxed);
+         drop(sh);
+         heap.set_bump_ptr(end);
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+index cec49650..a5107ebf 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+@@ -7,6 +7,13 @@
+ //! With a stop-the-world hook (`set_stop_the_world`), a full active space is
+ //! collected by copying every store's live objects into the other one while
+ //! the embedder keeps every other store's wasm stopped.
++//!
++//! A generational heap (`Tunables::generational_gc`) has a young part before
++//! the semi-spaces, which then are the old part. Chunks come from the young
++//! part; when it is full, usually only its live objects are copied, to the end
++//! of the active semi-space. What refers to them from the old part is found
++//! through the card table: compiled code and the host mark the cards they
++//! store references in. Large objects are allocated in the old part.
+ 
+ use crate::prelude::*;
+ use crate::LinearMemory;
+@@ -16,11 +23,34 @@ use alloc::sync::Arc;
+ use core::ops::Range;
+ use core::ptr::NonNull;
+ use core::sync::atomic::{AtomicU64, Ordering};
+-use wasmtime_environ::copying::ALIGN;
++use wasmtime_environ::copying::{ALIGN, CARD_SHIFT, CARD_TABLE_SIZE, YOUNG_MAX};
+ 
+ /// Bytes a store takes from the shared heap at a time to bump-allocate in.
+ const CHUNK: u32 = 64 << 10;
+ 
++/// The least of the young part to use, for each store of up to 8.
++const YOUNG_MIN: u64 = 8 << 20;
++
++/// The least size of the old part's two semi-spaces.
++const MIN_OLD: usize = 32 << 20;
++
++/// `GREENT_GC_YOUNG`: how many bytes of the young part to use, whatever
++/// survives. Tests set little, so that there are many collections.
++fn young_fixed() -> Option<u64> {
++    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        let n: u64 = std::env::var("GREENT_GC_YOUNG").ok()?.parse().ok()?;
++        Some(n.clamp(CHUNK.into(), YOUNG_MAX.into()) & !u64::from(ALIGN - 1))
++    })
++}
++
++/// With less free in the old part, every collection is one of the whole heap,
++/// so allocate as much as there is before the next.
++const NEARLY_FULL: u64 = 24 << 20;
++
++/// Room in the old part that collecting threads may leave unused.
++const SLACK: u64 = 2 << 20;
++
+ /// GC heap indices are `u32`s, and index 0 is null.
+ const MAX_LEN: u64 = (u32::MAX & !(ALIGN - 1)) as u64;
+ 
+@@ -28,6 +58,10 @@ const MAX_LEN: u64 = (u32::MAX & !(ALIGN - 1)) as u64;
+ /// store attached to one shared GC heap uses.
+ pub struct SharedGcHeapInner {
+     mmap: Mmap<AlignedLength>,
++    /// Where the heap starts in `mmap`. A generational heap's tables are
++    /// before it: for each card, the start of the object that covers the
++    /// card's first byte, then the cards.
++    start: usize,
+     len: u64,
+     /// The start of the part of the active semi-space no store has taken yet.
+     next: AtomicU64,
+@@ -39,6 +73,18 @@ pub struct SharedGcHeapInner {
+     stop_the_world: Mutex<Option<Arc<dyn crate::StopTheWorld>>>,
+     /// Completed collections.
+     collections: AtomicU64,
++    /// The bytes below this are the young part, 0 if not generational. The
++    /// semi-spaces, which are the old part, follow it.
++    nursery: u64,
++    /// The start of the part of the young part no store has taken yet.
++    young_next: AtomicU64,
++    /// The end of what may be used of the young part.
++    young_end: AtomicU64,
++    /// How much of the young part to use: less when little of it survives, so
++    /// that it stays in the caches and pauses are short.
++    young_limit: AtomicU64,
++    /// Whether the next collection must be one of the whole heap.
++    want_full: core::sync::atomic::AtomicBool,
+     /// GC objects hold function references as ids in this table, which every
+     /// store must resolve the same way.
+     pub(crate) func_refs: Arc<Mutex<FuncRefTable>>,
+@@ -48,19 +94,38 @@ pub struct SharedGcHeapInner {
+ 
+ impl SharedGcHeapInner {
+     /// Map `size` bytes (rounded up to pages, at most 4 GiB) for the heap.
+-    pub fn new(size: usize, dense: bool) -> Result<Arc<Self>> {
+-        let mmap = Mmap::with_at_least(size)?;
++    /// If `generational`, the young part is mapped besides.
++    pub fn new(size: usize, dense: bool, generational: bool) -> Result<Arc<Self>> {
++        let (nursery, start, size) = if generational {
++            // A 32-bit host has no room for the tables.
++            let table = usize::try_from(CARD_TABLE_SIZE)?;
++            ensure!(
++                size >= MIN_OLD && size as u64 + u64::from(YOUNG_MAX) <= MAX_LEN,
++                "a generational GC heap of {size} bytes"
++            );
++            (YOUNG_MAX, table * 5, size + YOUNG_MAX as usize)
++        } else {
++            (0, 0, size)
++        };
++        let nursery = u64::from(nursery);
++        let mmap = Mmap::with_at_least(start + size)?;
+         if dense {
+             mmap.prefer_huge_pages(true);
+         }
+         // Two equal semi-spaces, as the copying collector lays out a heap of
+         // its own (`round_down_heap_capacity`).
+-        let len = u64::try_from(mmap.len())?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
++        let len = u64::try_from(mmap.len() - start)?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
+         Ok(Arc::new(Self {
+             mmap,
++            start,
+             len,
+-            next: AtomicU64::new(ALIGN.into()),
+-            end: AtomicU64::new(len / 2),
++            next: AtomicU64::new(nursery.max(ALIGN.into())),
++            end: AtomicU64::new(nursery + (len - nursery) / 2),
++            nursery,
++            young_next: AtomicU64::new(ALIGN.into()),
++            young_end: AtomicU64::new(young_fixed().unwrap_or(nursery).min(size as u64 / 4)),
++            young_limit: AtomicU64::new(young_fixed().unwrap_or(nursery)),
++            want_full: Default::default(),
+             stores: Default::default(),
+             stop_the_world: Default::default(),
+             collections: AtomicU64::new(0),
+@@ -79,19 +144,21 @@ impl SharedGcHeapInner {
+     pub fn take_chunk(&self, size: u32) -> Option<Range<u32>> {
+         debug_assert!(size.is_multiple_of(ALIGN));
+         let want = u64::from(size.max(CHUNK));
+-        let mut start = self.next.load(Ordering::Relaxed);
+-        // Moves only in a collection, while no store allocates.
+-        let end_of_space = self.end.load(Ordering::Relaxed);
++        if self.nursery > 0 {
++            return Self::take(&self.young_next, self.young_end.load(Ordering::Relaxed), size, want);
++        }
++        Self::take(&self.next, self.end.load(Ordering::Relaxed), size, want)
++    }
++
++    fn take(next: &AtomicU64, end_of_space: u64, size: u32, want: u64) -> Option<Range<u32>> {
++        let mut start = next.load(Ordering::Relaxed);
+         loop {
+             let left = end_of_space.saturating_sub(start);
+             if left < u64::from(size) {
+                 return None;
+             }
+             let end = start + want.min(left);
+-            match self
+-                .next
+-                .compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed)
+-            {
++            match next.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
+                 Ok(_) => {
+                     return Some(u32::try_from(start).unwrap()..u32::try_from(end).unwrap());
+                 }
+@@ -102,8 +169,8 @@ impl SharedGcHeapInner {
+ 
+     /// The two semi-spaces, the active one first.
+     pub(crate) fn spaces(&self) -> (Range<u32>, Range<u32>) {
+-        let half = u32::try_from(self.len / 2).unwrap();
+-        let lower = 0..half;
++        let half = u32::try_from(self.nursery + (self.len - self.nursery) / 2).unwrap();
++        let lower = u32::try_from(self.nursery).unwrap()..half;
+         let upper = half..u32::try_from(self.len).unwrap();
+         if self.end.load(Ordering::Relaxed) == u64::from(half) {
+             (lower, upper)
+@@ -120,6 +187,109 @@ impl SharedGcHeapInner {
+         self.collections.fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// The size of the young part, 0 if the heap is not generational.
++    pub(crate) fn nursery(&self) -> u32 {
++        self.nursery as u32
++    }
++
++    /// Room for an object too large for the young part.
++    pub(crate) fn take_old(&self, size: u32) -> Option<u32> {
++        // A collection of the young part may need this much of the old one.
++        let end = self.end.load(Ordering::Relaxed);
++        let end = end.saturating_sub(self.young_end.load(Ordering::Relaxed) + SLACK);
++        let at = Self::take(&self.next, end, size, size.into());
++        if at.is_none() {
++            self.want_full.store(true, Ordering::Relaxed);
++        }
++        let at = at?.start;
++        self.note_object(at, size);
++        Some(at)
++    }
++
++    /// Whether to collect only the young part now, and where the old one's
++    /// free part starts.
++    pub(crate) fn minor(&self) -> Option<u32> {
++        let next = self.next.load(Ordering::Relaxed);
++        let free = self.end.load(Ordering::Relaxed) - next;
++        let full = self.want_full.swap(false, Ordering::Relaxed)
++            || self.nursery == 0
++            || free < 2 * (self.young_end.load(Ordering::Relaxed) + SLACK);
++        (!full).then(|| u32::try_from(next).unwrap())
++    }
++
++    /// After a collection: the young part is empty. If it was one of only the
++    /// young part, `survived` bytes of that went to the old one.
++    pub(crate) fn reset_nursery(&self, survived: Option<u32>, stores: usize) {
++        let used = self.young_next.load(Ordering::Relaxed);
++        let mut limit = self.young_limit.load(Ordering::Relaxed);
++        if let Some(survived) = survived.map(u64::from) {
++            if survived * 8 > used {
++                limit = (limit * 2).min(self.nursery);
++            } else if survived * 32 < used {
++                limit = (limit / 4).max(YOUNG_MIN * stores.clamp(2, 8) as u64).min(self.nursery);
++            }
++            limit = young_fixed().unwrap_or(limit);
++            self.young_limit.store(limit, Ordering::Relaxed);
++        }
++        let free = self.end.load(Ordering::Relaxed) - self.next.load(Ordering::Relaxed);
++        self.young_next.store(ALIGN.into(), Ordering::Relaxed);
++        // Leaves room for large objects, and for the next collection to be
++        // one of only the young part too; a nearly full heap has no such room.
++        let room = free.saturating_sub(SLACK);
++        let room = if room > NEARLY_FULL { room / 3 } else { room };
++        self.young_end.store(limit.min(room), Ordering::Relaxed);
++    }
++
++    /// One byte per card of the heap: 1 if a reference to a young object may
++    /// have been stored there.
++    pub(crate) fn cards(&self) -> *mut u8 {
++        debug_assert!(self.nursery > 0);
++        // SAFETY: `new` mapped the tables before the heap.
++        unsafe { self.mmap.as_mut_ptr().add(self.start - CARD_TABLE_SIZE as usize) }
++    }
++
++    /// Forget all marks.
++    pub(crate) fn clear_cards(&self) {
++        let cards = (self.len >> CARD_SHIFT) as usize;
++        // SAFETY: the table covers the heap; every store is stopped.
++        unsafe { self.cards().write_bytes(0, cards) };
++    }
++
++    /// Mark every card that `at..at + size` touches, if it is old.
++    pub(crate) fn mark(&self, at: u32, size: u32) {
++        if u64::from(at) < self.nursery || self.nursery == 0 || size == 0 {
++            return;
++        }
++        let (first, last) = (at >> CARD_SHIFT, (at + size - 1) >> CARD_SHIFT);
++        for card in first..=last {
++            // SAFETY: in the table; other threads only store 1 too.
++            unsafe {
++                core::sync::atomic::AtomicU8::from_ptr(self.cards().add(card as usize))
++                    .store(1, Ordering::Relaxed)
++            };
++        }
++    }
++
++    /// Where the object that covers the first byte of `card` starts.
++    pub(crate) fn object_at(&self, card: u32) -> &core::sync::atomic::AtomicU32 {
++        assert!(self.nursery > 0 && card < CARD_TABLE_SIZE);
++        // SAFETY: `new` mapped the tables before the heap.
++        unsafe {
++            let at = self.mmap.as_mut_ptr().add(card as usize * 4);
++            core::sync::atomic::AtomicU32::from_ptr(at.cast())
++        }
++    }
++
++    /// An object of the old part (or a gap) is at `at..at + size`.
++    #[inline]
++    pub(crate) fn note_object(&self, at: u32, size: u32) {
++        let first = at.div_ceil(1 << CARD_SHIFT);
++        let end = (at + size).div_ceil(1 << CARD_SHIFT);
++        for card in first..end {
++            self.object_at(card).store(at, Ordering::Relaxed);
++        }
++    }
++
+     /// Completed collections.
+     pub fn collections(&self) -> u64 {
+         self.collections.load(Ordering::Relaxed)
+@@ -153,7 +323,6 @@ impl SharedGcHeapInner {
+     }
+ }
+ 
+-
+ struct SharedGcHeapView(Arc<SharedGcHeapInner>);
+ 
+ // SAFETY: the bytes stay mapped, at the same address and size, as long as the
+@@ -172,6 +341,7 @@ unsafe impl LinearMemory for SharedGcHeapView {
+     }
+ 
+     fn as_ptr(&self) -> *mut u8 {
+-        self.0.mmap.as_mut_ptr()
++        // SAFETY: the heap starts there in the mapping.
++        unsafe { self.0.mmap.as_mut_ptr().add(self.0.start) }
+     }
+ }
+diff --git a/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs b/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
+index 9648acd0..19dd1923 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/gc_runtime.rs
+@@ -138,8 +138,15 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
+     /// `from` into `to`: its `gc` then copies what the roots it is given
+     /// reach, from every store's allocations.
+     #[cfg(feature = "gc-copying")]
+-    fn begin_shared_collection(&mut self, from: core::ops::Range<u32>, to: core::ops::Range<u32>) {
+-        let _ = (from, to);
++    /// With `minor`, only the young part of a generational heap is collected,
++    /// into the free part of `from` that starts there.
++    fn begin_shared_collection(
++        &mut self,
++        from: core::ops::Range<u32>,
++        to: core::ops::Range<u32>,
++        minor: Option<u32>,
++    ) {
++        let _ = (from, to, minor);
+         unreachable!("not a shared heap")
+     }
+ 

@@ -416,4 +416,11 @@ apply . cranelift-regalloc-loop-vars-short.patch
 # aarch64: a loop computes the next value of a float or vector variable after the
 # last use of the current one (GREENT_CRANELIFT_NEXT_VALUE=0 turns it off).
 apply . wasmtime-next-value.patch
+# A shared GC heap has a young part, and most collections copy only the live
+# objects of that (GREENT_GENERATIONAL_GC=false turns it off).
+apply . wasmtime-generational-gc.patch
+# While more than half of the young objects survive, the young part is not used.
+apply . wasmtime-generational-gc-survival.patch
+# It is tried again without a collection of the whole heap in between.
+apply . wasmtime-generational-gc-retry.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

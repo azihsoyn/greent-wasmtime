@@ -321,6 +321,24 @@ for t in 1 4; do
     echo "FAIL component-spawn-gc-live GREENT_GC_THREADS=$t:"; show "$out"
   fi
 done
+# The young part of a shared heap: little of it, so that there are many
+# collections, and none (GREENT_GENERATIONAL_GC=false).
+for g in component-spawn-gc-many component-spawn-gc-live shared-struct-handles; do
+  for ap in true false; do
+    runs=$((runs + 1))
+    out=$(GREENT_SHARED_INSTANCE=true GREENT_GC_YOUNG=1048576 GREENT_ASYNC_PREEMPTION=$ap run guests/wat/$g.wat)
+    if [ $? -ne 0 ]; then
+      fails=$((fails + 1))
+      echo "FAIL $g GREENT_GC_YOUNG=1048576 async_preemption=$ap:"; show "$out"
+    fi
+  done
+  runs=$((runs + 1))
+  out=$(GREENT_SHARED_INSTANCE=true GREENT_GENERATIONAL_GC=false run guests/wat/$g.wat)
+  if [ $? -ne 0 ]; then
+    fails=$((fails + 1))
+    echo "FAIL $g GREENT_GENERATIONAL_GC=false:"; show "$out"
+  fi
+done
 # A parallel thread uses the libcalls of the instance the component's store
 # owns: memory waits and notifies, bulk memory, and a shared table.
 runs=$((runs + 1))

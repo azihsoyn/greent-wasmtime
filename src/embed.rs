@@ -142,6 +142,7 @@ impl Default for Tuning {
             max_threads: 0,
             collect_shared_gc_heap: false,
             gc_safepoint_sites: false,
+            generational_gc: true,
         }
     }
 }
@@ -233,6 +234,7 @@ impl Options {
             max_threads: env_flag("GREENT_MAX_THREADS", d.tuning.max_threads)?,
             collect_shared_gc_heap: false,
             gc_safepoint_sites: false,
+            generational_gc: env_flag("GREENT_GENERATIONAL_GC", d.tuning.generational_gc)?,
         };
         let executor = match std::env::var("GREENT_EXECUTOR").as_deref() {
             Err(_) | Ok("mn") => ExecutorKind::Mn,
@@ -333,6 +335,7 @@ impl Analysis {
         if self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm && options.async_preemption {
             options.tuning.gc_safepoint_sites = true;
         }
+        options.tuning.generational_gc &= self.shares_gc_heap(&options.tuning) && options.epoch && !options.llvm;
         options
     }
 
@@ -460,6 +463,7 @@ fn engine(options: &Options, tuning: &mut Tuning, target: Option<&str>) -> wasmt
         config.async_preemption(true);
         config.gc_safepoint_sites(tuning.gc_safepoint_sites);
     }
+    config.generational_gc(tuning.generational_gc);
     // Wasmtime's version does not change with greent's patches, which can
     // change how a module is serialized; code compiled by another greent is
     // then refused (or recompiled from the cache) instead of misread.
