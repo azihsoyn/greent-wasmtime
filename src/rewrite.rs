@@ -667,11 +667,9 @@ pub struct Rewritten {
     /// Whether the module itself defines struct or array types (not only the
     /// shared struct library the rewrite adds).
     pub defines_gc_types: bool,
-    /// Whether it has GC types and no way to share its objects: it spawns no
-    /// threads and has no shared globals or tables.
+    /// Whether its GC objects are all of one store, and made by wasm: it
+    /// spawns no threads, and the host cannot pass it an `externref`.
     pub one_gc_store: bool,
-    /// Whether the host can pass it `externref`s.
-    pub takes_externrefs: bool,
 }
 
 /// Rewrites the module (see the module docs).
@@ -916,7 +914,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
         throw_helpers.insert(tag, ThrowHelper { ty, params, func });
     }
     let defines_gc_types = uses_gc_types;
-    let one_gc_store = defines_gc_types && !spawns && !defines_shared_state;
+    let one_gc_store = defines_gc_types && !spawns && !takes_externrefs;
     // The library's functions go after the throw helpers, its types after
     // the host imports' and its table after the module's.
     let (library, library_calls) = if ss_imports.is_empty() || !shared_structs {
@@ -976,7 +974,7 @@ pub fn rewrite(wasm: &[u8], shared_structs: bool) -> wasmtime::Result<Rewritten>
     let reusable_instances = !writes_tables && resets_all && !defines_memories;
     let reset_globals = reset_globals.iter().map(|g| format!("{RESET_GLOBAL_PREFIX}{g}")).collect();
     let parks = thread_start.is_some();
-    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks, defines_gc_types, one_gc_store, takes_externrefs })
+    Ok(Rewritten { wasm: module.finish(), replaced, reusable_instances, reset_globals, uses_exceptions, defines_memories, defines_shared_state, uses_gc_types, parks, defines_gc_types, one_gc_store })
 }
 
 /// `loop { j = next_job(); if j < 0 return; reset globals; wasi_thread_start(j >> 32, j) }`

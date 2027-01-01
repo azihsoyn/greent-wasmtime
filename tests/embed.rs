@@ -932,7 +932,7 @@ fn stop_ends_parked_and_spinning_threads_with(options: Options) {
     assert_eq!(out.run.wait_for_threads(Duration::ZERO), 0);
 }
 
-/// A module with GC types and no threads: each store has a generational heap
+/// A module with GC types, exceptions and no threads: each store has a generational heap
 /// of its own (docs/17), so a call aside makes a second one.
 #[test]
 fn each_store_collects_its_own_heap() {
@@ -940,6 +940,7 @@ fn each_store_collects_its_own_heap() {
   (type $list (struct (field (mut (ref null $list))) (field i32)))
   (import "test" "aside" (func $aside (result i32)))
   (memory (export "memory") 1)
+  (tag (param i32))
   ;; Keeps one list of 1000 among some 190 MiB of garbage, and adds it up.
   (func $churn (export "read") (result i32)
     (local $kept (ref null $list)) (local $i i32) (local $sum i32)
@@ -975,6 +976,7 @@ fn a_gc_module_takes_externrefs() {
   (type $box (struct (field externref)))
   (import "test" "extern" (func $extern (result externref)))
   (memory (export "memory") 1)
+  (tag (param i32))
   (func (export "main") (result i32)
     (i32.eqz (ref.is_null (struct.get $box 0 (struct.new $box (call $extern)))))))"#;
     let program = Program::new(&options(1), wat.as_bytes()).unwrap();
