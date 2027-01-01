@@ -176,30 +176,24 @@ index 896e531a..81531784 100644
      ///
      /// This method **must** be called before passing the
 diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
-index ed4fb042..2164fe60 100644
+index ed4fb042..b8abbe71 100644
 --- a/crates/wasmtime/src/compile.rs
 +++ b/crates/wasmtime/src/compile.rs
-@@ -701,14 +701,18 @@ the use case.
-         }
- 
-         let mut raw_outputs = if let Some(inlining_compiler) = compiler.inlining_compiler() {
--            if engine.tunables().inlining != Inlining::No {
-+            if engine.tunables().inlining != Inlining::No && (!QUICK.get() || std::env::var_os("GREENT_X_ONCE").is_some()) {
-                 self.compile_with_inlining(engine, compiler, inlining_compiler)?
-             } else {
+@@ -707,8 +707,13 @@ the use case.
                  // Inlining compiler but inlining is disabled: compile each
                  // input and immediately finish its output in parallel, skipping
                  // call graph computation and all that.
 +                let quick = QUICK.get();
                  engine.run_maybe_parallel::<_, _, Error, _>(self.inputs, |f| {
                      let mut compiled = f(compiler)?;
++                    // greent patch: see `quickly`.
 +                    if quick {
 +                        inlining_compiler.make_patchable(&mut compiled.function);
 +                    }
                      inlining_compiler.finish_compiling(
                          &mut compiled.function,
                          compiled.func_body.take(),
-@@ -747,6 +751,76 @@ the use case.
+@@ -747,6 +752,69 @@ the use case.
          Ok(UnlinkedCompileOutputs { outputs })
      }
  
@@ -223,7 +217,6 @@ index ed4fb042..2164fe60 100644
 +        for (callee, _) in sites.values().flatten() {
 +            *callers.entry(*callee).or_default() += 1;
 +        }
-+        let escaping = std::env::var("GREENT_X_ONCE").is_ok_and(|v| v == "escaping");
 +        let mut quick = HashMap::new();
 +        let mut once = Vec::new();
 +        for key in sites.keys() {
@@ -240,7 +233,7 @@ index ed4fb042..2164fe60 100644
 +                .exports
 +                .iter()
 +                .any(|(_, e)| *e == wasmtime_environ::EntityIndex::Function(func));
-+            if !callers.contains_key(key) && (exported || escaping) {
++            if !callers.contains_key(key) && exported {
 +                once.push(*key);
 +            }
 +        }
@@ -255,20 +248,14 @@ index ed4fb042..2164fe60 100644
 +                }
 +            }
 +        }
-+        let max = std::env::var("GREENT_X_ONCE_MAX");
-+        let max = max.map_or(max_callee_size_outside_loops(), |v| v.parse().unwrap());
 +        while let Some(key) = in_loops.pop() {
 +            let function = &outputs[key_to_output[&key]].as_ref().unwrap().function;
-+            if compiler.size(function) <= max
++            if compiler.size(function) <= QUICK_MAX_CALLEE_SIZE
 +                && !quick.contains_key(&key)
 +            {
 +                quick.insert(key, QuickInlining::All);
 +                in_loops.extend(sites[&key].iter().map(|(callee, _)| *callee));
 +            }
-+        }
-+        if std::env::var_os("GREENT_X_VERBOSE").is_some() {
-+            let all = quick.values().filter(|q| **q == QuickInlining::All).count();
-+            std::eprintln!("quick: {} functions, {} once, {all} in their loops", sites.len(), quick.len() - all);
 +        }
 +        Ok(quick)
 +    }
@@ -276,10 +263,11 @@ index ed4fb042..2164fe60 100644
      fn compile_with_inlining(
          self,
          engine: &Engine,
-@@ -808,6 +882,12 @@ the use case.
+@@ -808,6 +876,13 @@ the use case.
              }
          })?;
  
++        // greent patch: with `quickly`, calls are only inlined into some functions.
 +        let quick = if QUICK.get() {
 +            Some(Self::quick_inlining(engine, inlining_compiler, &outputs, &key_to_output)?)
 +        } else {
@@ -289,7 +277,7 @@ index ed4fb042..2164fe60 100644
          // Stratify the call graph into a sequence of layers. We process each
          // layer in order, but process functions within a layer in parallel
          // (because they either do not call each other or are part of a
-@@ -835,6 +915,14 @@ the use case.
+@@ -835,6 +910,14 @@ the use case.
                      debug_assert!(is_inlining_function(output.key));
  
                      let caller_key = output.key;
@@ -304,7 +292,7 @@ index ed4fb042..2164fe60 100644
                      let caller_needs_gc_heap =
                          output.translation.is_some_and(|t| t.module.needs_gc_heap);
                      let caller = &mut output.function;
-@@ -845,6 +933,9 @@ the use case.
+@@ -845,6 +928,9 @@ the use case.
                          caller,
                          &mut |callee_key: FuncKey, call_site: CallSite| {
                              log::trace!("  --> considering call to {callee_key:?}");
@@ -314,7 +302,7 @@ index ed4fb042..2164fe60 100644
                              let callee_output_index: OutputIndex = key_to_output[&callee_key];
  
                              // NB: If the callee is not inside `outputs`, then it is
-@@ -898,6 +989,9 @@ the use case.
+@@ -898,6 +984,9 @@ the use case.
          // Fan out in parallel again and finish compiling each function.
          engine.run_maybe_parallel(outputs.into(), |output| {
              let mut output = output.unwrap();
@@ -324,7 +312,7 @@ index ed4fb042..2164fe60 100644
              inlining_compiler.finish_compiling(
                  &mut output.function,
                  output.func_body.take(),
-@@ -1058,6 +1152,31 @@ the use case.
+@@ -1058,6 +1147,36 @@ the use case.
      }
  }
  
@@ -336,11 +324,16 @@ index ed4fb042..2164fe60 100644
 +}
 +
 +std::thread_local! {
-+    /// greent patch: this thread compiles without inlining (`Module::new_quick`).
++    /// greent patch: this thread compiles with little inlining (`Module::new_quick`).
 +    static QUICK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 +}
 +
-+/// greent patch: runs `f`, compiling without inlining.
++/// greent patch: the largest callee, in CLIF instructions, in the loops of a
++/// function that is called once, into which `Module::new_quick` inlines.
++const QUICK_MAX_CALLEE_SIZE: u32 = 200;
++
++/// greent patch: runs `f`, compiling with little inlining and with first
++/// instructions that a jump can replace.
 +pub(crate) fn quickly<R>(f: impl FnOnce() -> R) -> R {
 +    struct Reset;
 +    impl Drop for Reset {
@@ -449,7 +442,7 @@ index 5f02548c..92dfc446 100644
                      .make_executable(self.text.clone(), self.enable_branch_protection)
              }
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index 7b76101c..d5abc374 100644
+index 7b76101c..53bd3e7e 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -173,6 +173,13 @@ struct ModuleInner {
@@ -494,8 +487,8 @@ index 7b76101c..d5abc374 100644
 +        Ok(())
 +    }
 +
-+    /// greent patch: `new` without inlining: several times faster to compile,
-+    /// and the code slower to run. For `succeed_with`.
++    /// greent patch: `new` with little inlining: several times faster to
++    /// compile, and the code slower to run. For `succeed_with`.
 +    #[cfg(any(feature = "cranelift", feature = "winch"))]
 +    pub fn new_quick(engine: &Engine, bytes: impl AsRef<[u8]>) -> Result<Module> {
 +        crate::compile::quickly(|| Self::new(engine, bytes))
