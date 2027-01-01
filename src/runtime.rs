@@ -1110,6 +1110,11 @@ pub struct GcGate {
     wakers: Mutex<GateWakers>,
     /// Signalled when a collection ends.
     collected: std::sync::Condvar,
+    /// Stores a signal parked inside wasm (`Park::Unsafe`): a collection waits
+    /// for them to run on, which takes a worker.
+    parked_unsafe: AtomicUsize,
+    /// Lets the stopped threads help with the collection.
+    helpers: std::sync::OnceLock<Arc<wasmtime::GcHelpers>>,
     engine: Engine,
     /// Patches the GC safepoint sites of the code in (true) or out: the code
     /// has no epoch checks (async preemption). Without it, epoch checks stop
@@ -1178,6 +1183,10 @@ fn park_as(park: Park) {
     PARK.set(park);
     let cell = CURRENT_PARK.get();
     if !cell.is_null() {
+        if park == Park::Unsafe {
+            // SAFETY: `gated` set it to the gate polling this store.
+            unsafe { (*CURRENT_GATE.get()).parked_unsafe.fetch_add(1, Ordering::Relaxed) };
+        }
         // SAFETY: `gated` and the handoff pick set it to a task's cell, which
         // lives as long as the task; cleared when the poll ends.
         unsafe { (*cell).store(park as u8, Ordering::Relaxed) };
@@ -1206,6 +1215,9 @@ thread_local! {
 /// How long a collection waits for the other threads to stop by themselves.
 const STOP_GRACE: Duration = Duration::from_micros(50);
 
+/// How long a stopped thread waits for the collection to start, or for its end.
+const HELP_WAIT: Duration = Duration::from_micros(100);
+
 impl GcGate {
     fn new(engine: Engine, module: &Module) -> Self {
         let module = module.clone();
@@ -1222,6 +1234,8 @@ impl GcGate {
             pending: AtomicBool::new(false),
             wakers: Mutex::default(),
             collected: std::sync::Condvar::new(),
+            parked_unsafe: AtomicUsize::new(0),
+            helpers: std::sync::OnceLock::new(),
             engine,
             safepoints,
             patched: AtomicBool::new(false),
@@ -1256,12 +1270,39 @@ impl GcGate {
         }
     }
 
-    fn leave(&self) {
+    /// True if the thread that is to collect was woken, perhaps on this one.
+    fn leave(&self) -> bool {
         if self.in_wasm.fetch_sub(1, Ordering::SeqCst) == 1 && self.pending.load(Ordering::SeqCst) {
             if let Some(collector) = self.wakers.lock().unwrap().collector.take() {
                 collector.wake();
+                return true;
             }
         }
+        false
+    }
+
+    /// The threads stopped for a collection of `heap` help with it.
+    pub fn set_helpers(&self, heap: &wasmtime::SharedGcHeap) {
+        let _ = self.helpers.set(heap.helpers());
+    }
+
+    /// On a thread whose store has stopped for a collection: helps with it
+    /// once it starts, and gives up if it starts or ends late. True once it
+    /// is over.
+    fn help(&self) -> bool {
+        let Some(helpers) = self.helpers.get() else { return false };
+        let mut since = std::time::Instant::now();
+        while self.pending.load(Ordering::SeqCst) && since.elapsed() < HELP_WAIT {
+            if helpers.help() {
+                since = std::time::Instant::now();
+            } else if self.parked_unsafe.load(Ordering::Relaxed) > 0 {
+                return false;
+            }
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        }
+        !self.pending.load(Ordering::SeqCst)
     }
 
     /// Counts this poll as running, as its store is about to move its
@@ -1492,16 +1533,22 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
     let mut task = std::pin::pin!(task);
     let cell = ParkCell::new(Park::Safe as u8);
     let cell = &cell;
-    std::future::poll_fn(|cx| {
+    std::future::poll_fn(|cx| loop {
         match Park::from_u8(cell.load(Ordering::Relaxed)) {
             Park::Safe => {
                 if !gate.try_enter(cx.waker()) {
+                    if gate.help() && !crate::executor::others_wait() {
+                        continue;
+                    }
                     return Poll::Pending;
                 }
                 COUNTED.set(true);
             }
             // Still counted.
-            Park::Unsafe => COUNTED.set(true),
+            Park::Unsafe => {
+                gate.parked_unsafe.fetch_sub(1, Ordering::Relaxed);
+                COUNTED.set(true)
+            }
             Park::Collecting => COUNTED.set(false),
         }
         POLLING_THREAD_TASK.set(true);
@@ -1512,15 +1559,26 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
         crate::executor::set_green_tag(cell as *const ParkCell as usize);
         let poll = task.as_mut().poll(cx);
         POLLING_THREAD_TASK.set(false);
-        CURRENT_PARK.set(std::ptr::null());
+        let own = std::ptr::eq(CURRENT_PARK.replace(std::ptr::null()), cell);
         // The store that suspended last (this task's or, after handoffs,
         // another's, which keeps its own record) holds the count if a signal
         // parked it inside wasm.
         let last = if poll.is_pending() { PARK.get() } else { Park::Safe };
-        if COUNTED.replace(false) && last != Park::Unsafe {
-            gate.leave();
+        // Goes on with the same store after the collection it stopped for (the
+        // wake that follows is one too many, which a future must allow), unless
+        // others wait for the worker.
+        if COUNTED.replace(false)
+            && last != Park::Unsafe
+            && !gate.leave()
+            && poll.is_pending()
+            && gate.pending.load(Ordering::SeqCst)
+            && gate.help()
+            && own
+            && !crate::executor::others_wait()
+        {
+            continue;
         }
-        poll
+        return poll;
     })
     .await
 }
@@ -1559,7 +1617,10 @@ impl GcGate {
     /// thread for a pending collection, uncounted meanwhile.
     pub fn stop_here_blocking(&self) {
         if self.pending.load(Ordering::SeqCst) {
-            uncounted(|| block_here(std::future::poll_fn(|cx| self.enter_here(cx))));
+            uncounted(|| {
+                self.help();
+                block_here(std::future::poll_fn(|cx| self.enter_here(cx)))
+            });
         }
     }
 }
@@ -2522,6 +2583,7 @@ fn launch(
     }));
 
     if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {
+        gate.set_helpers(&heap);
         heap.set_stop_the_world(gate.clone());
         // Without the `tokio-executor` feature, Mn is the only backend.
         #[allow(irrefutable_let_patterns)]

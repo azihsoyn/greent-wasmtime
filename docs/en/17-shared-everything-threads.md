@@ -402,6 +402,26 @@ Every collection copied all live objects, so with a large live set a program tha
 - **Stopping the threads** patched every safepoint site in and out, about 0.6 ms per collection. Threads that allocate stop by themselves when they need a chunk, so the collecting thread now waits up to 50 us for that, and patches only if one has not stopped.
 - `GREENT_GENERATIONAL_GC=false` turns it off. `GREENT_GC_YOUNG=<bytes>` fixes how much of the young part is used, for tests.
 
+### The stopped threads share the collection (2027-01-02, `wasmtime-gc-together.patch`)
+
+A TypeScript program that makes garbage while 2 million objects stay live ran only 1.8 times as fast on 4 threads of a Neoverse N2 as on one. The same work in 4 processes ran 2.7 times as fast. There were two causes.
+
+- **The other threads only waited during a collection.** When the collecting thread has scanned the roots and 256 objects without finishing, it now offers the work in `GcHelpers`. A thread stopped for the collection scans cards and objects instead of sleeping, and then goes straight on with its own store. It waits at most 100 us for the collection to start, or to end. It gives way when other tasks wait for a worker, or when a signal has stopped a store inside wasm. A collection that nobody helps with, and one of the whole heap, still start helper threads.
+- **Chunks of the young part went to another thread after every collection.** What is in a chunk is still in the caches of the CPU that used it last. Fetching it from there made the program take 1.45 times the CPU time on N2. Each chunk now remembers the OS thread that had it last and goes back to it after a collection. A thread with none left takes another thread's.
+- The last 256 KiB of the young part are given out 8 KiB at a time, if 2 MiB or more of it is used. That shortens the wait for a thread that has just taken a whole chunk.
+
+Time on 4 threads relative to before, on GitHub runners (x86: 2 cores, 4 threads):
+
+| | Neoverse N2 | Xeon 6973P-C | Xeon Platinum |
+| --- | ---: | ---: | ---: |
+| garbage, 2 million objects live | 0.61–0.62 | 0.85 | 1.03 |
+| the same, about 10 times as long | 0.58 | 0.90 | 1.01 |
+| the same with 64 threads | 0.69–0.70 | 0.90 | 0.98 |
+| garbage only | 0.68 | 0.99 | 1.01 |
+| building trees | 0.93–0.94 | 1.01 | 1.00 |
+
+With one thread and 2 million objects live it takes 1 to 2% longer.
+
 ### Programs without threads (2027-01-01, `wasmtime-generational-gc-one-store.patch`)
 
 A module that uses exceptions and no shared globals or tables does not share its instance, so its store has a GC heap of its own. TypeScript programs without `go` are like that. They used Wasmtime's collector, which copies every live object each time. Now such a store makes a generational heap for itself.

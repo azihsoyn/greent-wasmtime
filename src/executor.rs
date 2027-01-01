@@ -806,6 +806,11 @@ pub fn set_green(target: Option<HandoffTarget>) {
     }
 }
 
+/// Whether tasks wait for a worker, seen from one. False off greent workers.
+pub(crate) fn others_wait() -> bool {
+    current_ctx().is_some_and(|ctx| ctx.exec.has_visible_work())
+}
+
 /// Called by a green thread's task future (outside its fiber): the word
 /// `pick_handoff_if` passes to its check. No-op off greent workers.
 pub fn set_green_tag(tag: usize) {
