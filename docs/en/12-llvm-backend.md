@@ -426,6 +426,25 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - No Sightglass program's code grows by more than 0.4%. Compile time was not measured.
 - The wast suite ran without inlining. With `GREENT_WAST_PINNED` it now inlines in every module.
 
+## Inlining large functions only in loops (2027-01-01)
+
+`patches/wasmtime-inline-outside-loops.patch`, `GREENT_CRANELIFT_INLINE_MAX` (default 600, `=0` for no limit). Where calls within a module are inlined (`GREENT_INLINING_GC`), Wasmtime's inliner took every callee until the caller reached 2,000 CLIF instructions. Each function of a large TypeScript program grew that far, and compiling it took about ten times the CPU time of compiling without inlining. Outside loops, a callee of more than 600 CLIF instructions now stays a call. Calls in loops are inlined as before.
+
+Change in time and memory (GitHub's runners: three with Neoverse N2, two with V3, one of each of five x86_64 CPUs; no cache, 5 runs each, medians):
+
+| | Neoverse V3 | Neoverse N2 | x86_64 |
+| --- | ---: | ---: | ---: |
+| first run of 7 programs | −45% | −46% | −44 to −47% |
+| of these, the largest (1.6 MB) | −74% | −72% | −72 to −76% |
+| peak memory of the 7 | −25% | −25% | −25 to −27% |
+| running: mean of 13 kernels | −2.9% | −3.0% | −0.8 to −2.1% |
+| running: `richards` | +3.6% | +2.8% | +2.7 to +12.9% |
+| running: a parser | +1.3% | +0.1% | +1.6 to +6.4% |
+
+- On an EPYC 7763 the largest program's first run goes from 16.0 s to 3.9 s. Later runs take the code from the cache.
+- Limits of 200 and 400 made the first run shorter still (by 53-57% and 49-53% on average), but the 13 kernels ran up to 0.3% and 2.5% slower on average.
+- Lost: a large function called outside loops keeps its call, which is what slows `richards` and the parser.
+
 ## Folding rotates and right shifts into logical instructions on arm64 (2026-12-20)
 
 `patches/wasmtime-shift-logic.patch`, `GREENT_CRANELIFT_SHIFT_LOGIC` (`=0` turns it off). arm64's `and`, `orr`, `eor`, `bic`, `orn` and `eon` can shift or rotate their second operand. Cranelift only folded left shifts by a constant. Rotates and right shifts by a constant are now folded too when a single operand uses the result. That count ignores how often the using instruction's own result is used (`ValueUseState` counts an operand as used several times when the instruction using it is). siphash's hottest loop goes from 34 to 26 instructions.
