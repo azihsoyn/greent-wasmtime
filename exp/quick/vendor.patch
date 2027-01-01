@@ -1,0 +1,271 @@
+diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
+index ed4fb042..52a04979 100644
+--- a/crates/wasmtime/src/compile.rs
++++ b/crates/wasmtime/src/compile.rs
+@@ -701,7 +701,7 @@ the use case.
+         }
+ 
+         let mut raw_outputs = if let Some(inlining_compiler) = compiler.inlining_compiler() {
+-            if engine.tunables().inlining != Inlining::No {
++            if engine.tunables().inlining != Inlining::No && !QUICK.get() {
+                 self.compile_with_inlining(engine, compiler, inlining_compiler)?
+             } else {
+                 // Inlining compiler but inlining is disabled: compile each
+@@ -1058,6 +1058,24 @@ the use case.
+     }
+ }
+ 
++std::thread_local! {
++    /// greent patch: this thread compiles without inlining (`Module::new_quick`).
++    static QUICK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
++}
++
++/// greent patch: runs `f`, compiling without inlining.
++pub(crate) fn quickly<R>(f: impl FnOnce() -> R) -> R {
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            QUICK.set(false);
++        }
++    }
++    QUICK.set(true);
++    let _reset = Reset;
++    f()
++}
++
+ /// greent patch: the largest callee, in CLIF instructions, that is inlined into
+ /// a function of its module where the call is not in a loop
+ /// (`GREENT_CRANELIFT_INLINE_MAX`; 0 for no limit).
+diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
+index 5f02548c..66a012f5 100644
+--- a/crates/wasmtime/src/runtime/code_memory.rs
++++ b/crates/wasmtime/src/runtime/code_memory.rs
+@@ -647,10 +647,54 @@ impl CodeMemory {
+         if self.gc_safepoints.is_empty() {
+             return Ok(());
+         }
++        // SAFETY: the sites are in the text.
++        unsafe {
++            self.edit_text(|text| {
++                let mut data = &self.mmap[self.gc_safepoints.clone()];
++                while let [a, b, c, d, len, rest @ ..] = data {
++                    let offset = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
++                    let len = usize::from(*len);
++                    let (call, rest) = rest.split_at(len);
++                    let (nops, rest) = rest.split_at(len);
++                    let bytes = if enable { call } else { nops };
++                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(offset), len);
++                    data = rest;
++                }
++            })
++        }
++    }
++
++    /// greent patch: writes each instruction to its offset in the text, while
++    /// other threads may be running it, as `set_gc_safepoints`.
++    ///
++    /// # Safety
++    ///
++    /// The code must be published and stay alive during the call. Each offset
++    /// must be that of an instruction in the text, and the new one valid there.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub unsafe fn patch_text(&self, patches: &[(usize, [u8; 4])]) -> Result<()> {
++        // SAFETY: the caller's.
++        unsafe {
++            self.edit_text(|text| {
++                for (offset, bytes) in patches {
++                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(*offset), bytes.len());
++                }
++            })
++        }
++    }
++
++    /// greent patch: calls `edit` with the start of the text while that is
++    /// writable; threads that run it meanwhile wait in the trap handlers.
++    ///
++    /// # Safety
++    ///
++    /// The code must be published and stay alive during the call.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    unsafe fn edit_text(&self, edit: impl FnOnce(*mut u8)) -> Result<()> {
+         ensure!(self.published, "code is not published");
+         let base = match self.mmap.mapped_ptr() {
+             Some(base) if self.custom_code_memory.is_none() => base,
+-            _ => bail!("GC safepoint sites need code memory that Wasmtime maps itself"),
++            _ => bail!("patching needs code memory that Wasmtime maps itself"),
+         };
+         let _one_at_a_time = CODE_PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+         if !self.gc_patch_registered.load(Ordering::SeqCst) {
+@@ -659,7 +703,7 @@ impl CodeMemory {
+             let slot = PATCHED_TEXTS
+                 .iter()
+                 .find(|(start, _)| start.load(Ordering::SeqCst) == 0)
+-                .ok_or_else(|| format_err!("too many modules with patched GC safepoint sites"))?;
++                .ok_or_else(|| format_err!("too many modules with patched text"))?;
+             slot.1.store(start + text.len(), Ordering::SeqCst);
+             slot.0.store(start, Ordering::SeqCst);
+             self.gc_patch_registered.store(true, Ordering::SeqCst);
+@@ -670,20 +714,7 @@ impl CodeMemory {
+             // run it meanwhile wait in the trap handlers.
+             unsafe {
+                 self.mmap.make_readwrite(self.text.clone())?;
+-                let mut data = &self.mmap[self.gc_safepoints.clone()];
+-                while let [a, b, c, d, len, rest @ ..] = data {
+-                    let offset = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+-                    let len = usize::from(*len);
+-                    let (call, rest) = rest.split_at(len);
+-                    let (nops, rest) = rest.split_at(len);
+-                    let bytes = if enable { call } else { nops };
+-                    core::ptr::copy_nonoverlapping(
+-                        bytes.as_ptr(),
+-                        base.add(self.text.start + offset),
+-                        len,
+-                    );
+-                    data = rest;
+-                }
++                edit(base.add(self.text.start));
+                 self.mmap
+                     .make_executable(self.text.clone(), self.enable_branch_protection)
+             }
+diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
+index 7b76101c..139e08b7 100644
+--- a/crates/wasmtime/src/runtime/module.rs
++++ b/crates/wasmtime/src/runtime/module.rs
+@@ -173,6 +173,13 @@ struct ModuleInner {
+ 
+     /// The checksum of the source binary from which this module was compiled.
+     checksum: WasmChecksum,
++
++    /// greent patch: the module whose code replaces this one's
++    /// (`Module::succeed_with`).
++    successor: std::sync::OnceLock<(Module, crate::code::StoreCode)>,
++    /// greent patch: whether the GC safepoint sites are calls now
++    /// (`Module::set_gc_safepoints`).
++    gc_safepoints_on: std::sync::Mutex<bool>,
+ }
+ 
+ impl fmt::Debug for Module {
+@@ -571,6 +578,8 @@ impl Module {
+                 serializable,
+                 offsets,
+                 checksum,
++                successor: Default::default(),
++                gc_safepoints_on: Default::default(),
+             })?,
+         })
+     }
+@@ -688,12 +697,68 @@ impl Module {
+     /// must not handle `SIGSEGV`/`SIGBUS` for it first.
+     #[cfg(all(feature = "std", has_virtual_memory))]
+     pub fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
++        let mut on = self.inner.gc_safepoints_on.lock().unwrap();
+         // SAFETY: the module keeps its published code alive.
+         unsafe {
+             self.engine_code()
+                 .original_code_memory()
+-                .set_gc_safepoints(enable)
++                .set_gc_safepoints(enable)?;
+         }
++        if let Some((successor, _)) = self.successor() {
++            successor.set_gc_safepoints(enable)?;
++        }
++        *on = enable;
++        Ok(())
++    }
++
++    /// greent patch: `new` without inlining: several times faster to compile,
++    /// and the code slower to run. For `succeed_with`.
++    #[cfg(any(feature = "cranelift", feature = "winch"))]
++    pub fn new_quick(engine: &Engine, bytes: impl AsRef<[u8]>) -> Result<Module> {
++        crate::compile::quickly(|| Self::new(engine, bytes))
++    }
++
++    /// greent patch: makes each function of this module continue in the same
++    /// function of `successor`, another compilation of the same Wasm by the
++    /// same engine, from its next call on, in every store. Calls in progress
++    /// end in the code they are in. Other threads may be running the code
++    /// meanwhile, as in `set_gc_safepoints`.
++    #[cfg(all(feature = "std", has_virtual_memory, target_arch = "aarch64"))]
++    pub fn succeed_with(&self, successor: &Module) -> Result<()> {
++        ensure!(
++            Engine::same(self.engine(), successor.engine())
++                && self.checksum() == successor.checksum()
++                && self.functions().len() == successor.functions().len(),
++            "not another compilation of the same module"
++        );
++        ensure!(!self.engine().tunables().debug_guest, "stores have code of their own");
++        let (from, to) = (self.text().as_ptr().addr(), successor.text().as_ptr().addr());
++        let mut patches = Vec::new();
++        for (a, b) in self.functions().zip(successor.functions()) {
++            debug_assert_eq!(a.index, b.index);
++            let distance = (to + b.offset).wrapping_sub(from + a.offset) as isize;
++            ensure!(distance.unsigned_abs() < 128 << 20, "the code is too far away");
++            // `b`: one instruction, so that no thread is in the middle of it.
++            let b = 0x1400_0000 | ((distance >> 2) as u32 & 0x03ff_ffff);
++            patches.push((a.offset, b.to_le_bytes()));
++        }
++        let code = crate::code::StoreCode::new(self.engine(), successor.engine_code())?;
++        let on = self.inner.gc_safepoints_on.lock().unwrap();
++        if *on {
++            successor.set_gc_safepoints(true)?;
++        }
++        ensure!(
++            self.inner.successor.set((successor.clone(), code)).is_ok(),
++            "the module has a successor"
++        );
++        // SAFETY: both modules keep their published code alive, this one the
++        // other, whose functions take the same arguments and `vmctx`.
++        unsafe { self.engine_code().original_code_memory().patch_text(&patches) }
++    }
++
++    /// greent patch: see `succeed_with`.
++    pub(crate) fn successor(&self) -> Option<&(Module, crate::code::StoreCode)> {
++        self.inner.successor.get()
+     }
+ 
+     /// greent patch: whether an instance of this module can be shared by
+diff --git a/crates/wasmtime/src/runtime/module/registry.rs b/crates/wasmtime/src/runtime/module/registry.rs
+index ae5b29bf..972b9ea3 100644
+--- a/crates/wasmtime/src/runtime/module/registry.rs
++++ b/crates/wasmtime/src/runtime/module/registry.rs
+@@ -229,10 +229,24 @@ impl ModuleRegistry {
+     /// copy as `pc`, use `pc - offset + other_offset`.
+     #[inline]
+     pub fn code_memory_by_pc(&self, pc: usize) -> Option<(&CodeMemory, usize)> {
+-        let (code, offset) = self
++        if let Some((code, offset)) = self
+             .loaded_code_by_pc(pc)
+-            .or_else(|| self.loaded_code_by_engine_pc(pc))?;
+-        Some((code.code.code_memory(), offset))
++            .or_else(|| self.loaded_code_by_engine_pc(pc))
++        {
++            return Some((code.code.code_memory(), offset));
++        }
++        let (_, code, offset) = self.successor_by_pc(pc)?;
++        Some((code.code_memory(), offset))
++    }
++
++    /// greent patch: the code a registered module continues in
++    /// (`Module::succeed_with`) that contains `pc`, and the offset there.
++    fn successor_by_pc(&self, pc: usize) -> Option<(&Module, &StoreCode, usize)> {
++        self.modules.values().find_map(|module| {
++            let (module, code) = module.successor()?;
++            let offset = StoreCodePC::offset_of(code.text_range(), pc)?;
++            Some((module, code, offset))
++        })
+     }
+ 
+     /// Fetches the `StoreCode` for a given `EngineCode`.
+@@ -461,7 +475,11 @@ impl ModuleRegistry {
+         &'a self,
+         pc: usize,
+     ) -> Option<(FrameInfo, ModuleWithCode<'a>)> {
+-        let (code, text_offset) = self.loaded_code_by_pc(pc)?;
++        let Some((code, text_offset)) = self.loaded_code_by_pc(pc) else {
++            let (module, code, text_offset) = self.successor_by_pc(pc)?;
++            let info = FrameInfo::new(module.clone(), text_offset)?;
++            return Some((info, ModuleWithCode::from_raw(module, code)));
++        };
+         let module_index = match code
+             .index
+             .func_by_text_offset(u32::try_from(text_offset).ok()?)?

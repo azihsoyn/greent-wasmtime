@@ -1,0 +1,42 @@
+diff --git a/src/embed.rs b/src/embed.rs
+index fdfab4f1..e9e42770 100644
+--- a/src/embed.rs
++++ b/src/embed.rs
+@@ -999,6 +999,37 @@ impl Program {
+         let options = &analysis.options(options);
+         let mut tuning = options.tuning;
+         let engine = engine(options, &mut tuning, None)?;
++        // greent experiment: start on code compiled without inlining, and continue in the usual code.
++        if let Ok(delay) = std::env::var("GREENT_X_QUICK") {
++            let t = std::time::Instant::now();
++            let module = Module::new_quick(&engine, &rewritten.wasm)?;
++            let verbose = std::env::var_os("GREENT_X_VERBOSE").is_some();
++            let ms = move || t.elapsed().as_millis();
++            if verbose {
++                eprintln!("quick code after {} ms", ms());
++            }
++            let program = Self::finish(options, tuning, engine.clone(), module.clone(), analysis)?;
++            let (wasm, preempt) = (rewritten.wasm.to_vec(), options.async_preemption);
++            // "pre:US": both compiled before the start, the switch US microseconds after it.
++            let pre = delay.strip_prefix("pre:").map(|us| us.parse().unwrap());
++            let ready = pre.map(|_| Module::new(&engine, &wasm).unwrap());
++            let delay = pre.unwrap_or_else(|| delay.parse::<u64>().unwrap_or(0) * 1000);
++            std::thread::spawn(move || {
++                std::thread::sleep(std::time::Duration::from_micros(delay));
++                let start = ms();
++                let full = ready.unwrap_or_else(|| Module::new(&engine, &wasm).unwrap());
++                let compiled = ms();
++                if preempt {
++                    crate::preempt::install(full.function_body_ranges()).unwrap();
++                }
++                module.succeed_with(&full).unwrap();
++                if verbose {
++                    eprintln!("usual code: started at {start} ms, compiled at {compiled} ms, running at {} ms", ms());
++                }
++                std::mem::forget(full);
++            });
++            return Ok(program);
++        }
+         let module = Module::new(&engine, &rewritten.wasm)?;
+         compiled(&analysis, &module);
+         Self::finish(options, tuning, engine, module, analysis)
