@@ -2,7 +2,7 @@
 import glob, os, re, statistics as st, subprocess, sys, time
 H = os.path.dirname(os.path.abspath(__file__)) + "/"; T = os.environ["RUNNER_TEMP"] + "/"
 G = os.environ["GREENT"]
-java = max((v for k, v in os.environ.items() if re.match(r"JAVA_HOME_\d+_", k)), key=lambda v: int(re.search(r"/(\d+)\.", v)[1])) + "/bin/"
+JDK, java = max((int(m[1]), v + "/bin/") for k, v in os.environ.items() if (m := re.match(r"JAVA_HOME_(\d+)_", k)))
 lscpu = subprocess.run(["lscpu"], capture_output=True, text=True).stdout
 print("cpu", lscpu.split("Model name:")[-1].split("\n")[0].strip(), os.cpu_count(), re.search(r"Thread.*core:\s*(\d)", lscpu)[1], "threads a core")
 subprocess.run([java + "java", "-version"]); subprocess.run(["go", "version"])
@@ -15,7 +15,7 @@ def command(k, cores):
     if k == "greent": return [G, "--workers", str(cores), T + "scale.wasm"]
     if k == "go": return [T + "scale-go"]
     gc = ["-XX:+UseG1GC"] if k == "java-g1" else ["-XX:+UseZGC"]
-    if k == "java-zgc" and "/21." in java: gc.append("-XX:+ZGenerational")
+    if k == "java-zgc" and JDK < 23: gc.append("-XX:+ZGenerational")
     return J + gc + ["Scale"]
 R = ["greent", "go", "java-g1", "java-zgc"]
 # (mode, scale, [(threads, cores)])
