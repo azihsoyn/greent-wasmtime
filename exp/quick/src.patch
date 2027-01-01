@@ -1,5 +1,18 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 69c15c55..f0aff37a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -79,7 +79,7 @@ greent-tsc = { path = "crates/greent-tsc", optional = true }
+ default = ["cli", "components", "mimalloc"]
+ cli = ["compiler", "cache", "wat", "typescript", "tsc", "tokio-executor"]
+ # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
+-compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
++compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation", "dep:rayon"]
+ # `Program::precompile_for` targets of other architectures (all of Cranelift's backends).
+ cross = ["compiler", "wasmtime/all-arch"]
+ # Wasmtime's on-disk cache of compiled code (`Options::cache`).
 diff --git a/src/embed.rs b/src/embed.rs
-index fdfab4f1..16a85a86 100644
+index fdfab4f1..2b84a6cd 100644
 --- a/src/embed.rs
 +++ b/src/embed.rs
 @@ -78,6 +78,10 @@ pub struct Options {
@@ -60,49 +73,22 @@ index fdfab4f1..16a85a86 100644
                  if let Some(c) = &cached {
                      c.store(analysis, module);
                  }
-@@ -992,13 +1006,73 @@ impl Program {
+@@ -992,13 +1006,60 @@ impl Program {
      }
  
      #[cfg(feature = "compiler")]
 -    fn compile(options: &Options, wasm: &[u8], compiled: impl FnOnce(&Analysis, &Module)) -> wasmtime::Result<Program> {
-+    fn compile(options: &Options, wasm: &[u8], compiled: impl FnOnce(&Analysis, &Module) + Send + 'static) -> wasmtime::Result<Program> {
++    fn compile(
++        options: &Options,
++        wasm: &[u8],
++        compiled: impl FnOnce(&Analysis, &Module) + Send + 'static,
++    ) -> wasmtime::Result<Program> {
          let shared_structs = options.shared_structs && options.tuning.shared_instance;
          let rewritten = rewrite_input(wasm, shared_structs)?;
          let analysis = Analysis::of(&rewritten);
          let options = &analysis.options(options);
          let mut tuning = options.tuning;
          let engine = engine(options, &mut tuning, None)?;
-+        // greent experiment: start on code compiled without inlining, and continue in the usual code.
-+        if let Ok(delay) = std::env::var("GREENT_X_QUICK") {
-+            let t = std::time::Instant::now();
-+            let module = Module::new_quick(&engine, &rewritten.wasm)?;
-+            let verbose = std::env::var_os("GREENT_X_VERBOSE").is_some();
-+            let ms = move || t.elapsed().as_millis();
-+            if verbose {
-+                eprintln!("quick code after {} ms", ms());
-+            }
-+            let program = Self::finish(options, tuning, engine.clone(), module.clone(), analysis)?;
-+            let (wasm, preempt) = (rewritten.wasm.to_vec(), options.async_preemption);
-+            // "pre:US": both compiled before the start, the switch US microseconds after it.
-+            let pre = delay.strip_prefix("pre:").map(|us| us.parse().unwrap());
-+            let ready = pre.map(|_| Module::new(&engine, &wasm).unwrap());
-+            let delay = pre.unwrap_or_else(|| delay.parse::<u64>().unwrap_or(0) * 1000);
-+            std::thread::spawn(move || {
-+                std::thread::sleep(std::time::Duration::from_micros(delay));
-+                let start = ms();
-+                let full = ready.unwrap_or_else(|| Module::new(&engine, &wasm).unwrap());
-+                let compiled = ms();
-+                if preempt {
-+                    crate::preempt::install(full.function_body_ranges()).unwrap();
-+                }
-+                module.succeed_with(&full).unwrap();
-+                if verbose {
-+                    eprintln!("usual code: started at {start} ms, compiled at {compiled} ms, running at {} ms", ms());
-+                }
-+                std::mem::forget(full);
-+            });
-+            return Ok(program);
-+        }
 +        if options.quick_start
 +            && options.inlining_gc
 +            && analysis.defines_gc_types
@@ -117,7 +103,21 @@ index fdfab4f1..16a85a86 100644
 +            program.quick = true;
 +            let preemption = options.async_preemption;
 +            let usual = move || -> wasmtime::Result<()> {
-+                let usual = Module::new(&engine, &wasm)?;
++                let bg = std::env::var("GREENT_X_BG").unwrap_or("0,0".into());
++                let (threads, nice) = bg.split_once(',').unwrap();
++                let (threads, nice): (usize, i32) = (threads.parse().unwrap(), nice.parse().unwrap());
++                let pool = rayon::ThreadPoolBuilder::new()
++                    .num_threads(threads)
++                    .start_handler(move |_| {
++                        #[cfg(target_os = "linux")]
++                        // SAFETY: changes only this thread's own scheduling.
++                        unsafe {
++                            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, nice);
++                        }
++                        let _ = nice;
++                    })
++                    .build()?;
++                let usual = pool.install(|| Module::new(&engine, &wasm))?;
 +                #[cfg(unix)]
 +                if preemption {
 +                    // As in `finish`, and before any thread runs this code.
@@ -135,7 +135,7 @@ index fdfab4f1..16a85a86 100644
          let module = Module::new(&engine, &rewritten.wasm)?;
          compiled(&analysis, &module);
          Self::finish(options, tuning, engine, module, analysis)
-@@ -1063,6 +1137,27 @@ impl Program {
+@@ -1063,6 +1124,27 @@ impl Program {
          Ok(())
      }
  
@@ -163,7 +163,7 @@ index fdfab4f1..16a85a86 100644
      /// The module runs on Cranelift's code while LLVM's is not in the cache
      /// yet: start [`tier_up`](Self::tier_up) (`Options::tier`).
      pub fn tier_pending(&self) -> bool {
-@@ -1206,6 +1301,7 @@ impl Program {
+@@ -1206,6 +1288,7 @@ impl Program {
              #[cfg(feature = "cache")]
              tierable: rewritten.tierable(),
              tier_pending: false,
@@ -172,7 +172,7 @@ index fdfab4f1..16a85a86 100644
              executor: OnceLock::new(),
          })
 diff --git a/src/main.rs b/src/main.rs
-index 3feb9615..ecc1d5ab 100644
+index 3feb9615..8496ef44 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -364,6 +364,9 @@ fn raise_fd_limit() {
@@ -213,7 +213,15 @@ index 3feb9615..ecc1d5ab 100644
      let Some(mut args) = parse_args()? else { return Ok(()) };
      raise_fd_limit();
      let mut options = Options::from_env()?;
-@@ -527,7 +537,9 @@ fn main() -> wasmtime::Result<()> {
+@@ -521,13 +531,17 @@ fn main() -> wasmtime::Result<()> {
+     if let Some(n) = args.max_threads {
+         options.tuning.max_threads = n;
+     }
++    // That saves the usual code.
++    options.quick_start &= std::env::var_os("GREENT_SAVE_CODE").is_none();
+     let (program, from) = match known_guest(&args, &options)? {
+         Some(program) => (program, None),
+         None => new_guest(&args, &options)?,
      };
      args.wasi.args(from.iter().chain([&args.path]).chain(&args.rest).cloned());
      if program.tier_pending() {
