@@ -63,7 +63,7 @@ function shared(shards: Shard[], n: number, seed: number): Report {
 }
 const mode = process.argv[2], threads = Number(process.argv[3]), scale = Number(process.argv[4]);
 const kept: Item[] = [], shards: Shard[] = [];
-if (mode === "live") for (let i = 0; i < 20000; i++) kept.push(list(100));
+if (mode === "live" || mode === "uneven") for (let i = 0; i < 20000; i++) kept.push(list(100));
 if (mode === "map") for (let i = 0; i < 64; i++) shards.push(new Shard());
 const start = performance.now();
 const jobs: Promise<Report>[] = [];
