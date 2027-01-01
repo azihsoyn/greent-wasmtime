@@ -1,6 +1,6 @@
 name: bench-llvm
 
-# Starting on quickly compiled code and switching to the usual code (exp/quick). Run by hand.
+# Leaving out extensions, and computing before checks (exp/low). Run by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -45,20 +45,25 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd "$GITHUB_WORKSPACE/greent"
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/quick/vendor.patch"
-          git apply "$GITHUB_WORKSPACE/exp/quick/src.patch"
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/low/codegen.patch"
           cargo build --release --locked --bin greent
           cargo build --release --locked -p greent-tsc
           echo "GREENT=$PWD/target/release/greent" >> "$GITHUB_ENV"
           echo "TSC=$PWD/target/release/greent-tsc" >> "$GITHUB_ENV"
-          echo "TESTS=$PWD/tests/tsc" >> "$GITHUB_ENV"
+          mkdir -p exp
+          cp -r ../exp/inl/sg exp/sg
+          cargo build --release --manifest-path exp/sg/Cargo.toml
+          echo "SGUP=$PWD/exp/sg/target/release/sgup" >> "$GITHUB_ENV"
+          git clone -q https://github.com/bytecodealliance/sightglass.git "$RUNNER_TEMP/sightglass"
+          git -C "$RUNNER_TEMP/sightglass" checkout -q f0d2040f4b1c521be5b763241f5c3b1146efff97
+          echo "BENCH=$RUNNER_TEMP/sightglass/benchmarks" >> "$GITHUB_ENV"
 
       - name: Measure
         shell: bash
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/prof"
-          python3 exp/quick/hot6.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
+          python3 exp/low/lb.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
