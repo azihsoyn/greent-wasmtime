@@ -1718,6 +1718,50 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   for (let up: unknown = __underOf(x); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === p) return true;
 //%5   return false;
 //%5 }
+//%5 // Whether the program stored a `name` in this instance of a bridge.
+//%5 function __hasOwnName(x: Error): boolean {
+//%5   const of = __typeName(x), at = of.indexOf("$b"), more = at > 0 ? __moreOf(x) : undefined;
+//%5   return more !== undefined && more.__above !== undefined && x.name !== of.slice(0, at);
+//%5 }
+//%5 // What every object has from `Object.prototype`. `base.rs` reads these names
+//%5 // here, so that there is one way to the end of a chain of prototypes.
+//%5 function __tabled(x: unknown): boolean { return __isRecord(x); }
+//%5 // Whether the chain of `x` ends before `Object.prototype`.
+//%5 function __endsBare(x: unknown): boolean {
+//%5   for (let up: unknown = x; __isRecord(up); up = __underOf(up)) {
+//%5     if (__valueAt(up, 3) === true || __underOf(up) === null) return true;
+//%5     if (__underOf(up) === undefined) return false;
+//%5   }
+//%5   return false;
+//%5 }
+//%5 const __commons: Map<string, unknown> = new Map<string, unknown>();
+//%5 function __ofAll(key: string): any {
+//%5   const known = __commons.get(key);
+//%5   if (known !== undefined) return known;
+//%5   let f: any;
+//%5   if (key === "toString") f = (): any => { const t: any = __takeThis(); return __tag(t); };
+//%5   else if (key === "toLocaleString") f = (): any => { const t: any = __takeThis(); return __text(t); };
+//%5   else if (key === "valueOf") f = (): any => { const t: any = __takeThis(); return t; };
+//%5   else if (key === "hasOwnProperty") f = (k: any): any => { const t: any = __takeThis(); return __ownHas(t, k); };
+//%5   else if (key === "propertyIsEnumerable") f = (k: any): any => { const t: any = __takeThis(); return __ownHas(t, k) && Object.keys(t).includes(__keyText(k)); };
+//%5   else if (key === "isPrototypeOf") f = (v: any): any => { const t: any = __takeThis(); return __standsAbove(t, v); };
+//%5   else return undefined;
+//%5   __titled(f, key);
+//%5   __commons.set(key, f);
+//%5   return f;
+//%5 }
+//%5 function __standsAbove(t: unknown, v: unknown): boolean {
+//%5   if (__kind(v) < 5) return false;
+//%5   for (let up: unknown = __protoOf(v, __constructorOf(v)); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === t) return true;
+//%5   return false;
+//%5 }
+//%5 function __sharedBy(x: any, key: string): any {
+//%5   if (__kind(x) < 2) return __property(x, key);
+//%5   if (key === "constructor") return __constructorOf(x);
+//%5   if (!__isRecord(x)) return key === "isPrototypeOf" ? __ofAll(key) : __property(x, key);
+//%5   const v: unknown = (x as Record<string, unknown>).__get(key);
+//%5   return v !== undefined || __endsBare(x) || __hasIn(x, key) && !__ofObject(key) ? v : __ofAll(key);
+//%5 }
 //%5 // `open_functions.rs`: a function that `new` makes a plain object for.
 //%5 function __opens(f: unknown): boolean { return __classNumber(f) < 0 && (__fnKind(f) & 524288) !== 0 && !__isNative(f); }
 //%5 function __ownProto(f: unknown): any {
@@ -1870,6 +1914,18 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   if (typeof f !== "function") throw new TypeError("(intermediate value)." + __text(key) + " is not a function");
 //%5   return __callThis(f, x, a);
 //%5 }
+//%5 // `C.prototype.on.call(x, ...a)`
+//%5 function __protoCall(c: any, key: any, x: any, a: any, own: (x: any, a: any) => any): any {
+//%5   const p: unknown = __protoIn(c);
+//%5   if (__kind(x) === 7 && !__isRecord(x)) {
+//%5     let at: unknown = p;
+//%5     while (__isRecord(at) && !__bases.has(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
+//%5     if (!__isRecord(at) || __bases.has(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
+//%5   }
+//%5   const f: any = __property(p, key);
+//%5   if (typeof f !== "function") throw new TypeError("Cannot read properties of undefined (reading 'call')");
+//%5   return __callThis(f, x, a);
+//%5 }
 //%5 function __overHere(x: unknown, key: string): boolean {
 //%5   if (__plainly) { __plainly = false; return false; }
 //%5   return __above(x, key);
@@ -1908,14 +1964,22 @@ function __constructorOf(x: unknown): any {
   //%p if (x instanceof __Proxy && x.__made && __isRecord(x.__t) && (x.__t as Record<string, unknown>).__has("constructor")) return (x.__t as Record<string, unknown>).__get("constructor");
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
   //%p if (x instanceof __Prototype) return x.__of;
+  //%5 if (__above(x, "constructor")) return __overRead(x, "constructor");
   if (__isRecord(x)) {
     if ((x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
     //%5 const under = __underOf(x);
-    //%5 if (under !== undefined) return under === null ? undefined : __readFor(under, "constructor", x);
+    //%5 if (under !== undefined) return under === null ? undefined : __constructorOf(under);
     if (!__recordInherits(x, "constructor")) return undefined;
   }
   const c = __classOf(x);
   return c === undefined ? __nativeClass(x) : c;
+}
+// `util.inherits` as a value. Only the common base (`base.rs`) has one.
+let __inheritsToo: boolean = false;
+function __inheritsNow(c: any, p: any): void {
+  //%5 __inheritsToo = true;
+  //%5 __inheritsFrom(c, p);
+  if (!__inheritsToo) throw new Error("util.inherits is only supported as a statement with the names of two classes");
 }
 // The class of `x` where the program does not name it: a function that is the
 // same for all of that class, and that makes nothing.
@@ -4354,6 +4418,8 @@ function __keysOf(x: unknown): string[] {
   //%a if (x instanceof __Typed) x = __ownItems(x);
   //%1 if (x instanceof __BigTyped) x = __ownItems(x);
   const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
+  //%5 // `this.name = "E"` in the constructor of a class that extends `Error`.
+  //%5 if (x instanceof Error && __hasOwnName(x)) out.push("name");
   for (let i = 0; i < n; i++) {
     if (isArray && __isHole(__valueAt(x, i))) continue;
     const key = isArray ? "" + i : __keyAt(x, i);
@@ -5454,7 +5520,7 @@ function __hasMethod(x: any, key: string): boolean {
 //%p   if (of === "WeakSet") own = " delete has add ";
 //%p   if (of === "Promise") own = " then catch finally ";
 //%p   if (of === "Stream") return key !== "pipe" && __notInPrototype("EventEmitter", key);
-//%p   if (of === "EventEmitter") own = " on once off emit addListener removeListener removeAllListeners listenerCount listeners rawListeners eventNames prependListener prependOnceListener setMaxListeners getMaxListeners _events _eventsCount _maxListeners ";
+//%p   if (of === "EventEmitter") own = " on once off emit addListener removeListener removeAllListeners listenerCount listeners rawListeners eventNames prependListener prependOnceListener setMaxListeners getMaxListeners _eventsCount ";
 //%p   if (of === "Error") own = " name message toString ";
 //%p   if (of === "ArrayBuffer") own = " byteLength slice maxByteLength resizable resize transfer transferToFixedLength detached ";
 //%p   if (of === "DataView") own = " buffer byteLength byteOffset getInt8 setInt8 getUint8 setUint8 getInt16 setInt16 getUint16 setUint16 getInt32 setInt32 getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64 getBigInt64 setBigInt64 getBigUint64 setBigUint64 getFloat16 setFloat16 ";
@@ -5472,9 +5538,10 @@ function __refused(text: string): void { throw new TypeError(text); }
 function __property(x: unknown, key: string): unknown {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__read(key, x);
+  //%5 if (__isRecord(x) && __recordInherits(x, key)) return key === "__proto__" ? __protoOf(x, __constructorOf(x)) : __sharedBy(x, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   //%p if (x instanceof __Prototype && !x.__plain && key === "isPrototypeOf" && typeof x.__of !== "string") { const f: any = x.__of; return (v: any) => typeof v === "object" && v !== null && __isInstance(v, f); }
-  //%5 if (x instanceof __Prototype && !x.__plain && __bases.has(x.__of) && __notInPrototype(__functionName(x.__of), key)) return undefined;
+  //%5 if (x instanceof __Prototype && !x.__plain && (__bases.has(x.__of) || __functionName(x.__of) === "Stream" || __functionName(x.__of) === "EventEmitter") && __notInPrototype(__functionName(x.__of), key)) return undefined;
   //%p if (x instanceof __Prototype && !x.__plain && __notInPrototype(typeof x.__of === "string" ? x.__of.slice(3) : __isNative(x.__of) ? __functionName(x.__of) : "", key)) return undefined;
   //%p if (x instanceof __Prototype && !x.__plain && (key === "name" || key === "message") && __typeNamed(x.__of).endsWith("Error")) return key === "name" ? __typeNamed(x.__of) : "";
   //%5 // `typeof x.constructor.prototype.next`
@@ -5919,6 +5986,7 @@ class __JsonWriter {
       for (const p of __pairs(x)) if (this.entry(p[0], p[1], any)) any = true;
     } else if (name !== "Map" && name !== "Set" && name !== "ArrayBuffer") {
       // Of a typed array.
+      //%5 if (x instanceof Error && __hasOwnName(x) && this.entry("name", x.name, any)) any = true;
       const items = __ownItems(x), n = items === x ? __size(x) : 0;
       if (items !== x) for (let i = 0; i < __size(items); i++) if (this.entry("" + i, __valueAt(items, i), any)) any = true;
       for (let i = 0; i < n; i++) {
@@ -8551,6 +8619,7 @@ function __recordInherits(x: unknown, key: string): boolean {
   const c = key.charCodeAt(0);
   if (c !== 116 && c !== 118 && c !== 104 && c !== 105 && c !== 112 && c !== 99 && c !== 95 || !__ofObject(key)) return false;
   //%b if (__valueAt(x, 3) === true) return false;
+  //%5 if (__endsBare(x)) return false;
   return true;
 }
 function __inNames(key: string, names: string): boolean { return names.includes(" " + key + " "); }
@@ -9681,6 +9750,13 @@ function __copyAll(x: unknown, made: __Copies): unknown {
       }
     }
   }
+  //%z // The copy of an object is a plain one.
+  //%z if (__isRecord(x)) {
+  //%z   const plain: Record<string, unknown> = {};
+  //%z   made.set(x, plain);
+  //%z   for (const k of __keysOf(x)) plain[k] = __copyAll(__property(x, k), made);
+  //%z   return plain;
+  //%z }
   const flat = __flat(x);
   if (flat === 2) __notCloned("an object with getters or setters");
   const out = __copyOf(x);

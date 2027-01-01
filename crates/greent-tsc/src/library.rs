@@ -278,6 +278,12 @@ impl<'a> Compiler<'a> {
         let args = &c.args;
         let spread = args.iter().any(|a| a.spread.is_some());
         let method = &*name.sym;
+        // `x[Symbol.asyncIterator]()` after a test that a list does not pass.
+        if method == "@asyncIterator" && self.in_javascript && !func.name.starts_with("__") {
+            func.emit("drop");
+            let text = super::records::text("object[Symbol.asyncIterator]", name.span);
+            return self.expr(func, &super::this::call("__notThere", vec![text], name.span));
+        }
         if let ("includes" | "indexOf" | "lastIndexOf", [a], false) = (method, &args[..], spread) {
             if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) && !(elem == Ty::Str && self.lost_strings()) {
                 return self.search_missing(func, ty, name, &a.expr);

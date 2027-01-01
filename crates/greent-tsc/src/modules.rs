@@ -1611,6 +1611,12 @@ impl Joiner<'_> {
                 self.symbols.1.set(true);
             }
         }
+        // On the common base a class is a function with a prototype.
+        if spec.strip_prefix("node:").unwrap_or(spec) == "util" && super::base::on() {
+            let start = source.find("  throw new Error(\"util.inherits").expect("`util.ts` has it");
+            let end = start + source[start..].find('\n').expect("a line");
+            source.replace_range(start..end, "  __inheritsNow(ctor, superCtor);");
+        }
         if name == "events" && !self.javascript.borrow().is_empty() {
             // JavaScript gives emitters and streams properties of its own.
             source = source.replacen("  #most: number = 10;\n", "  #most: number = 10;\n  declare __more?: Record<string, unknown>;\n", 1);

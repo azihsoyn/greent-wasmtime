@@ -338,6 +338,8 @@ struct Pieces<'b, 's> {
     around: Around,
     /// A name for a class or function that has none.
     name: Option<String>,
+    /// A member that is called, changed or deleted, not read.
+    target: Option<Span>,
     found: Vec<(BytePos, BytePos, String)>,
 }
 
@@ -411,7 +413,7 @@ impl Base<'_> {
     }
 
     fn pieces(&self, around: &Around) -> Pieces<'_, '_> {
-        Pieces { base: self, around: around.clone(), name: None, found: Vec::new() }
+        Pieces { base: self, around: around.clone(), name: None, target: None, found: Vec::new() }
     }
     fn expr(&self, e: &ast::Expr, around: &Around) -> String {
         self.named(e, around, None)
@@ -469,7 +471,9 @@ impl Base<'_> {
         let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '$' }).chain(BRIDGE.chars()).collect();
         let mut methods = String::new();
         if let Some(all) = of.methods() {
-            for m in all.into_iter().filter(|m| self.source.contains(*m)) {
+            // Other files can replace the others, too. What starts with `_` is
+            // only there if something defines it.
+            for m in all.into_iter().filter(|m| !m.starts_with('_') || self.source.contains(*m)) {
                 let params = parameters(m);
                 let given = if params.starts_with("...") { format!("{}", params.trim_start_matches('.')) } else { format!("[{params}]") };
                 methods += &format!(" {m}({params}) {{ return __overHere(this, \"{m}\") ? __overCall(this, \"{m}\", {given}) : super.{m}({params}); }} {m}$own({params}) {{ return super.{m}({params}); }}");
@@ -628,6 +632,28 @@ impl Pieces<'_, '_> {
         }
     }
 
+    /// `x.toString` and the other names that `Object.prototype` has, read by
+    /// the library, so that there is one way to the end of a chain. What
+    /// `x.constructor` is, `class_values.rs` arranges.
+    fn common(&self, e: &ast::Expr) -> Option<String> {
+        let ast::Expr::Member(m) = e else { return None };
+        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+        let key = &*p.sym;
+        let native = self.base.native(&m.obj) || matches!(super::strip(&m.obj), ast::Expr::Member(p) if is_prototype(p) && self.base.native(&p.obj));
+        if self.target == Some(m.span) && key != "isPrototypeOf" || native {
+            return None;
+        }
+        let x = self.base.expr(&m.obj, &self.around);
+        match key {
+            "__proto__" => Some(format!("Object.getPrototypeOf({x})")),
+            "isPrototypeOf" if self.target != Some(m.span) => Some(format!("__sharedBy({x}, \"isPrototypeOf\")")),
+            "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" | "toLocaleString" if matches!(super::strip(&m.obj), ast::Expr::Ident(_) | ast::Expr::This(_)) => {
+                Some(format!("(__tabled({x}) ? __sharedBy({x}, \"{key}\") : {x}.{key})"))
+            }
+            _ => None,
+        }
+    }
+
     /// What replaces `e` as a whole.
     fn special(&self, e: &ast::Expr, name: Option<String>) -> Option<String> {
         let (base, around) = (self.base, &self.around);
@@ -714,6 +740,17 @@ impl Pieces<'_, '_> {
                                 let args = all.iter().map(|a| base.prototype_value(&a.expr).unwrap_or_else(|| of(&a.expr))).collect::<Vec<_>>().join(", ");
                                 format!("Object.{}({args})", p.sym)
                             }
+                            // `Stream.prototype.on.call(this, ...)`, where only the run tells what `Stream` is.
+                            ("call" | "apply", [x, rest @ ..]) if called_method(&m.obj).is_some_and(|(c, _)| !base.native(c) && base.can_bridge(c).is_none()) => {
+                                let (c, name) = called_method(&m.obj)?;
+                                let rest = match rest {
+                                    _ if &*p.sym == "call" => format!("[{}]", base.list(rest, around)),
+                                    [a, ..] => format!("[...{}]", of(&a.expr)),
+                                    [] => "[]".into(),
+                                };
+                                format!("__protoCall({}, {}, {}, {rest}, (o, a) => o.{name}$own !== undefined ? o.{name}$own(...a) : o.{name}(...a))", of(c), quoted(name), of(&x.expr))
+                            }
+                            ("isPrototypeOf", [x]) if !base.native(&m.obj) => format!("__standsAbove({}, {})", base.prototype_value(&m.obj).unwrap_or_else(|| of(&m.obj)), of(&x.expr)),
                             ("inherits", [_, _]) => format!("__inheritsFrom({})", args()),
                             ("call" | "apply", [x, rest @ ..]) if base.can_bridge(&m.obj).is_some() => {
                                 let rest = match rest {
@@ -726,7 +763,7 @@ impl Pieces<'_, '_> {
                             _ => return None,
                         }
                     }
-                    ast::Expr::Ident(i) if &*i.sym == "inherits" && c.args.len() == 2 => format!("__inheritsFrom({})", args()),
+                    f if (f.is_ident_ref_to("inherits") || requires_inherits(f)) && c.args.len() == 2 => format!("__inheritsFrom({})", args()),
                     _ => return None,
                 }
             }
@@ -738,6 +775,10 @@ impl Pieces<'_, '_> {
 impl Visit for Pieces<'_, '_> {
     fn visit_expr(&mut self, e: &ast::Expr) {
         let name = self.name.take();
+        if let Some(text) = self.common(e) {
+            self.put(e.span(), text);
+            return;
+        }
         if let Some(text) = self.special(e, name) {
             self.put(e.span(), text);
             return;
@@ -750,6 +791,37 @@ impl Visit for Pieces<'_, '_> {
             }
         }
         e.visit_children_with(self);
+    }
+    fn visit_callee(&mut self, c: &ast::Callee) {
+        if let ast::Callee::Expr(f) = c {
+            self.target = Some(super::strip(f).span());
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_tagged_tpl(&mut self, t: &ast::TaggedTpl) {
+        self.target = Some(super::strip(&t.tag).span());
+        t.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        self.target = Some(super::strip(&u.arg).span());
+        u.visit_children_with(self);
+    }
+    fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+        if u.op == ast::UnaryOp::Delete {
+            self.target = Some(super::strip(&u.arg).span());
+        }
+        u.visit_children_with(self);
+    }
+    /// Without a semicolon before it, a statement that now starts with a
+    /// parenthesis would call what the line above ends with.
+    fn visit_expr_stmt(&mut self, e: &ast::ExprStmt) {
+        let first = self.found.len();
+        e.visit_children_with(self);
+        if let Some(f) = self.found[first..].iter_mut().filter(|f| f.0 == e.span.lo).find(|f| !f.2.is_empty()) {
+            if f.2.trim_start().starts_with(['(', '[', '`', '+', '-', '/']) {
+                f.2.insert_str(0, "0, ");
+            }
+        }
     }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         m.obj.visit_with(self);
@@ -845,6 +917,13 @@ impl Visit for Bridges<'_, '_> {
         c.super_class.iter().for_each(|p| self.0.bridge(p));
         c.visit_children_with(self);
     }
+    /// `module.exports = require("stream")`: other files can extend it.
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if matches!(super::strip(&a.right), ast::Expr::Call(_)) {
+            self.0.bridge(&a.right);
+        }
+        a.visit_children_with(self);
+    }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         if is_prototype(m) {
             self.0.bridge(&m.obj);
@@ -856,6 +935,7 @@ impl Visit for Bridges<'_, '_> {
             let (obj, name) = match super::strip(f) {
                 ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => (Some(obj), &*p.sym),
                 ast::Expr::Ident(i) => (None, &*i.sym),
+                f if requires_inherits(f) => (None, "inherits"),
                 _ => (None, ""),
             };
             match (name, obj, &c.args[..]) {
@@ -867,6 +947,18 @@ impl Visit for Bridges<'_, '_> {
         }
         c.visit_children_with(self);
     }
+}
+
+/// `C` and `on` of `C.prototype.on`, a method that bridges have.
+fn called_method(e: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(name), .. }) = super::strip(e) else { return None };
+    let ast::Expr::Member(p) = super::strip(obj) else { return None };
+    (is_prototype(p) && (OF_EMITTERS.contains(&&*name.sym) || OF_STREAMS.contains(&&*name.sym))).then_some((&*p.obj, &*name.sym))
+}
+
+/// `require("inherits")`, which gives the function of `node:util`.
+fn requires_inherits(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("require")) && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"inherits")))
 }
 
 /// Whether a program calls `Object.defineProperty` or `setPrototypeOf`.
@@ -897,7 +989,7 @@ pub(super) fn rewrite(module: &ast::Module, source: &str, start: BytePos) -> Str
     let mut pieces = base.pieces(&Around::default());
     module.visit_with(&mut pieces);
     let mut found = pieces.found;
-    let uses = |f: &(BytePos, BytePos, String)| ["__reflectConstruct", "__inheritsFrom", "__initOf", "__itself", "__deriveFrom", "__none", "__isBelow"].iter().any(|n| f.2.contains(n));
+    let uses = |f: &(BytePos, BytePos, String)| ["__reflectConstruct", "__inheritsFrom", "__initOf", "__itself", "__deriveFrom", "__none", "__isBelow", "__sharedBy", "__standsAbove"].iter().any(|n| f.2.contains(n));
     if !bridges.is_empty() || found.iter().any(uses) {
         let directive = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))));
         // What is imported is there from the start.
