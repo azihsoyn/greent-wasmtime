@@ -1,18 +1,5 @@
-diff --git a/Cargo.toml b/Cargo.toml
-index 69c15c55..f0aff37a 100644
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -79,7 +79,7 @@ greent-tsc = { path = "crates/greent-tsc", optional = true }
- default = ["cli", "components", "mimalloc"]
- cli = ["compiler", "cache", "wat", "typescript", "tsc", "tokio-executor"]
- # Compiling wasm (Cranelift): `Program::new` and `Program::precompile`.
--compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
-+compiler = ["wasmtime/cranelift", "wasmtime/parallel-compilation", "dep:rayon"]
- # `Program::precompile_for` targets of other architectures (all of Cranelift's backends).
- cross = ["compiler", "wasmtime/all-arch"]
- # Wasmtime's on-disk cache of compiled code (`Options::cache`).
 diff --git a/src/embed.rs b/src/embed.rs
-index fdfab4f1..2b84a6cd 100644
+index fdfab4f1..1fba303e 100644
 --- a/src/embed.rs
 +++ b/src/embed.rs
 @@ -78,6 +78,10 @@ pub struct Options {
@@ -60,7 +47,7 @@ index fdfab4f1..2b84a6cd 100644
      /// Running Cranelift's code while LLVM's is not cached (`Options::tier`).
      tier_pending: bool,
 +    /// Started on quickly compiled code (`Options::quick_start`).
-+    quick: bool,
++    quick: Option<Arc<Vec<u8>>>,
      ticking: Arc<AtomicBool>,
      executor: OnceLock<Arc<Executor>>,
  }
@@ -73,7 +60,7 @@ index fdfab4f1..2b84a6cd 100644
                  if let Some(c) = &cached {
                      c.store(analysis, module);
                  }
-@@ -992,13 +1006,60 @@ impl Program {
+@@ -992,13 +1006,31 @@ impl Program {
      }
  
      #[cfg(feature = "compiler")]
@@ -91,51 +78,22 @@ index fdfab4f1..2b84a6cd 100644
          let engine = engine(options, &mut tuning, None)?;
 +        if options.quick_start
 +            && options.inlining_gc
++            && options.async_preemption
 +            && analysis.defines_gc_types
 +            && !options.llvm
-+            && rewritten.wasm.len() >= QUICK_START_SIZE
++            && (rewritten.wasm.len() >= QUICK_START_SIZE || std::env::var_os("GREENT_X_EAGER").is_some() || std::env::var_os("GREENT_X_PARTS").is_some())
 +            && cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
 +        {
 +            let quick = Module::new_quick(&engine, &rewritten.wasm)?;
-+            let wasm = rewritten.wasm.to_vec();
-+            let analysis_of_usual = Analysis::of(&rewritten);
-+            let mut program = Self::finish(options, tuning, engine.clone(), quick.clone(), analysis)?;
-+            program.quick = true;
-+            let preemption = options.async_preemption;
-+            let usual = move || -> wasmtime::Result<()> {
-+                let bg = std::env::var("GREENT_X_BG").unwrap_or("0,0".into());
-+                let (threads, nice) = bg.split_once(',').unwrap();
-+                let (threads, nice): (usize, i32) = (threads.parse().unwrap(), nice.parse().unwrap());
-+                let pool = rayon::ThreadPoolBuilder::new()
-+                    .num_threads(threads)
-+                    .start_handler(move |_| {
-+                        #[cfg(target_os = "linux")]
-+                        // SAFETY: changes only this thread's own scheduling.
-+                        unsafe {
-+                            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, nice);
-+                        }
-+                        let _ = nice;
-+                    })
-+                    .build()?;
-+                let usual = pool.install(|| Module::new(&engine, &wasm))?;
-+                #[cfg(unix)]
-+                if preemption {
-+                    // As in `finish`, and before any thread runs this code.
-+                    crate::preempt::install(usual.function_body_ranges())?;
-+                    std::mem::forget(usual.clone());
-+                }
-+                quick.succeed_with(&usual)?;
-+                compiled(&analysis_of_usual, &usual);
-+                Ok(())
-+            };
-+            // The program runs without the usual code too, only slower.
-+            let _ = std::thread::Builder::new().name("greent-compile".into()).spawn(usual);
++            let wasm = Arc::new(rewritten.wasm.to_vec());
++            let mut program = Self::finish(options, tuning, engine, quick, analysis)?;
++            program.quick = Some(wasm);
 +            return Ok(program);
 +        }
          let module = Module::new(&engine, &rewritten.wasm)?;
          compiled(&analysis, &module);
          Self::finish(options, tuning, engine, module, analysis)
-@@ -1063,6 +1124,27 @@ impl Program {
+@@ -1063,6 +1095,27 @@ impl Program {
          Ok(())
      }
  
@@ -143,7 +101,7 @@ index fdfab4f1..2b84a6cd 100644
 +    /// the usual code into the cache meanwhile (`Options::quick_start`), unless
 +    /// the process ends first.
 +    pub fn started_quickly(&self) -> bool {
-+        self.quick
++        self.quick.is_some()
 +    }
 +
 +    /// Compiles `wasm` into the cache for the next run, if it is not there
@@ -163,14 +121,306 @@ index fdfab4f1..2b84a6cd 100644
      /// The module runs on Cranelift's code while LLVM's is not in the cache
      /// yet: start [`tier_up`](Self::tier_up) (`Options::tier`).
      pub fn tier_pending(&self) -> bool {
-@@ -1206,6 +1288,7 @@ impl Program {
+@@ -1206,6 +1259,7 @@ impl Program {
              #[cfg(feature = "cache")]
              tierable: rewritten.tierable(),
              tier_pending: false,
-+            quick: false,
++            quick: None,
              ticking,
              executor: OnceLock::new(),
          })
+@@ -1265,7 +1319,27 @@ impl Program {
+             });
+         };
+         let on_start = (preempt || lazy_wake).then(|| Box::new(on_start) as OnStart);
+-        Executor::on_demand(self.options.workers, self.options.compact, on_start)
++        let ex = Executor::on_demand(self.options.workers, self.options.compact, on_start);
++        #[cfg(all(unix, feature = "compiler"))]
++        if let Some(wasm) = &self.quick {
++            let (wasm, module, ticking) = (wasm.clone(), self.module.clone(), self.ticking.clone());
++            let weak = Arc::downgrade(&ex);
++            let follow = move || {
++                // The program runs without the other code too, only slower.
++                if let Err(e) = crate::hot::follow(&module, &wasm, &weak, &ticking) {
++                    eprintln!("X {e:?}");
++                }
++            };
++            let _ = std::thread::Builder::new().name("greent-compile".into()).spawn(follow);
++        }
++        #[cfg(all(unix, feature = "compiler"))]
++        if self.quick.is_some() && std::env::var_os("GREENT_X_PARTS").is_some() {
++            while crate::hot::READY.load(Ordering::SeqCst) == 0 {
++                std::thread::yield_now();
++            }
++            crate::hot::GO.store(true, Ordering::SeqCst);
++        }
++        ex
+     }
+ 
+     /// The M:N executor `run` uses, created with the first run.
+diff --git a/src/executor.rs b/src/executor.rs
+index a99122e5..0a38a23b 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -206,6 +206,8 @@ struct Shared {
+     stats: Vec<WorkerStats>,
+     /// Each worker's OS thread (`pthread_t`), for asynchronous preemption.
+     threads: Vec<AtomicUsize>,
++    /// The threads in `block_on` (`pthread_t`), which run the main program.
++    blocked_on: Mutex<Vec<usize>>,
+     /// Whether each worker is polling a task, so a preemption signal can
+     /// find a green thread to stop.
+     polling: Vec<AtomicBool>,
+@@ -1135,6 +1137,7 @@ impl Executor {
+             runnext: (0..workers).map(|_| RunNext::default()).collect(),
+             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
+             threads: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
++            blocked_on: Mutex::new(Vec::new()),
+             polling: (0..workers).map(|_| AtomicBool::new(false)).collect(),
+             chained: (0..workers).map(|_| AtomicBool::new(false)).collect(),
+             idle: Idle::new(workers),
+@@ -1377,6 +1380,23 @@ impl Executor {
+         }
+     }
+ 
++    /// Calls `f` with every thread that may be running wasm: those in
++    /// `block_on` and the workers polling a task.
++    #[cfg(unix)]
++    pub fn each_running(&self, mut f: impl FnMut(libc::pthread_t)) {
++        let s = &*self.shared;
++        // None of them returns, and ends, before the lock is free.
++        for thread in &*s.blocked_on.lock().unwrap() {
++            f(*thread as libc::pthread_t);
++        }
++        for (thread, polling) in s.threads.iter().zip(&s.polling) {
++            let thread = thread.load(Ordering::Relaxed);
++            if thread != 0 && polling.load(Ordering::Relaxed) {
++                f(thread as libc::pthread_t);
++            }
++        }
++    }
++
+     /// Signals every worker polling a task, whether or not other tasks wait:
+     /// used while a stopped run still has green threads running wasm.
+     #[cfg(unix)]
+@@ -1479,8 +1499,19 @@ impl Executor {
+         let waker = Waker::from(tw.clone());
+         let mut cx = Context::from_waker(&waker);
+         let mut fut = std::pin::pin!(fut);
++        #[cfg(unix)]
++        // SAFETY: names the calling thread.
++        let me = unsafe { libc::pthread_self() } as usize;
++        #[cfg(unix)]
++        self.shared.blocked_on.lock().unwrap().push(me);
+         loop {
+             if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
++                #[cfg(unix)]
++                {
++                    let mut threads = self.shared.blocked_on.lock().unwrap();
++                    let i = threads.iter().position(|t| *t == me).expect("pushed above");
++                    threads.swap_remove(i);
++                }
+                 return v;
+             }
+             while !tw.1.swap(false, Ordering::Acquire) {
+diff --git a/src/hot.rs b/src/hot.rs
+new file mode 100644
+index 00000000..a87b392c
+--- /dev/null
++++ b/src/hot.rs
+@@ -0,0 +1,178 @@
++//! Finds the functions in which a program that started on quickly compiled
++//! code (`Options::quick_start`, docs/12) spends its time, compiles those as
++//! usual, and lets the program go on in them. A program runs few of its
++//! functions for long, so this takes a small part of compiling them all.
++
++use crate::executor::Executor;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Mutex, Weak};
++use std::time::Duration;
++use wasmtime::Module;
++
++/// Interrupts a thread to see where it is. Nothing else in a wasm runtime
++/// uses it, and `SIGPROF` is left to profilers.
++const SIGNAL: libc::c_int = libc::SIGVTALRM;
++
++/// The pc and the return addresses of its callers that a sample has.
++const FRAMES: usize = 4;
++/// Samples of one round: more threads than that are not all seen.
++const SAMPLES: usize = 256;
++
++static SEEN: [AtomicUsize; FRAMES * SAMPLES] = [const { AtomicUsize::new(0) }; FRAMES * SAMPLES];
++static NEXT: AtomicUsize = AtomicUsize::new(0);
++/// One program at a time uses the two.
++static ROUND: Mutex<()> = Mutex::new(());
++
++pub static READY: AtomicUsize = AtomicUsize::new(0);
++pub static GO: AtomicBool = AtomicBool::new(false);
++/// How many samples with a function make it worth compiling as usual.
++const HOT: u32 = 2;
++/// Times the program continues in new code at most (Wasmtime has room for 64
++/// texts that change).
++const MAX_PARTS: usize = 40;
++
++/// Async-signal-safe: reads the interrupted wasm frames, which keep frame
++/// pointers, and writes to `SEEN`.
++extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, cx: *mut libc::c_void) {
++    // SAFETY: the kernel passes the interrupted context.
++    let (mut pc, mut fp) = unsafe { crate::preempt::pc_and_fp(cx) };
++    if !crate::preempt::in_wasm(pc) {
++        return;
++    }
++    let at = NEXT.fetch_add(1, Ordering::Relaxed);
++    if at >= SAMPLES {
++        return;
++    }
++    for frame in 0..FRAMES {
++        SEEN[at * FRAMES + frame].store(pc, Ordering::Relaxed);
++        // SAFETY: wasm code keeps its caller's frame pointer and the return
++        // address at the frame pointer, also before its own frame is there.
++        (fp, pc) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
++        // The return address is after the call, which can be the last instruction.
++        pc -= 1;
++        if !crate::preempt::in_wasm(pc) {
++            break;
++        }
++    }
++}
++
++fn install() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        // SAFETY: a plain sigaction with an extern "C" handler.
++        unsafe {
++            let mut sa: libc::sigaction = std::mem::zeroed();
++            sa.sa_sigaction = handler as *const () as libc::sighandler_t;
++            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_ONSTACK;
++            libc::sigemptyset(&mut sa.sa_mask);
++            libc::sigaction(SIGNAL, &sa, std::ptr::null_mut());
++        }
++    });
++}
++
++/// Asks the threads of `ex` where they are, and gives the samples to `f`.
++fn sample(ex: &Executor, mut f: impl FnMut(&[usize])) {
++    let _round = ROUND.lock().unwrap_or_else(|e| e.into_inner());
++    SEEN.iter().for_each(|s| s.store(0, Ordering::Relaxed));
++    NEXT.store(0, Ordering::SeqCst);
++    // SAFETY: the threads live while `each_running` has them.
++    ex.each_running(|thread| unsafe {
++        libc::pthread_kill(thread, SIGNAL);
++    });
++    // One that answers later is in the next round, or missed.
++    std::thread::sleep(Duration::from_micros(100));
++    for i in 0..NEXT.load(Ordering::SeqCst).min(SAMPLES) {
++        let pcs: [usize; FRAMES] = std::array::from_fn(|k| SEEN[i * FRAMES + k].load(Ordering::Relaxed));
++        let n = pcs.iter().position(|pc| *pc == 0).unwrap_or(FRAMES);
++        f(&pcs[..n]);
++    }
++}
++
++/// Runs with the program, whose quickly compiled code is `quick`, until
++/// `running` is false or `ex` is gone.
++pub fn follow(quick: &Module, wasm: &[u8], ex: &Weak<Executor>, running: &AtomicBool) -> wasmtime::Result<()> {
++    install();
++    let text = quick.text().as_ptr() as usize;
++    // Where each function starts and ends, and its index among the defined ones.
++    let mut functions: Vec<_> = quick.functions().zip(0u32..).map(|(f, i)| (text + f.offset, text + f.offset + f.len, i)).collect();
++    functions.sort_unstable();
++    let find = |pc: usize| {
++        let i = functions.partition_point(|f| f.0 <= pc).checked_sub(1)?;
++        (pc < functions[i].1).then_some(functions[i].2)
++    };
++    // The samples of each function, until it has other code (`None`).
++    let mut seen: HashMap<u32, Option<u32>> = HashMap::new();
++    let (mut parts, mut quiet) = (0, 0u32);
++    // Experiment: compile what one sample has, at once.
++    let eager = std::env::var_os("GREENT_X_EAGER").is_some();
++    let verbose = std::env::var_os("GREENT_X_VERBOSE").is_some();
++    let t0 = std::time::Instant::now();
++    // Experiment: every function in random parts, switched at random moments.
++    if let Ok(s) = std::env::var("GREENT_X_PARTS") {
++        let mut x = s.parse::<u64>().unwrap() | 1;
++        let mut next = move || {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            x
++        };
++        let mut sets = vec![Vec::new(); 4];
++        functions.iter().for_each(|f| sets[next() as usize % 4].push(f.2));
++        // The last is left out.
++        for s in sets.iter().take(3).filter(|s| !s.is_empty()) {
++            let part = quick.new_part(wasm, s.clone())?;
++            crate::preempt::install(part.function_body_ranges())?;
++            READY.fetch_add(1, Ordering::SeqCst);
++            while !GO.load(Ordering::SeqCst) {
++                std::thread::yield_now();
++            }
++            let us = 10f64.powf(next() as f64 / u64::MAX as f64 * 3.5) as u64;
++            std::thread::sleep(Duration::from_micros(us));
++            quick.continue_in(&part, s)?;
++            std::mem::forget(part);
++            eprintln!("greent: at {:?} random part", t0.elapsed());
++        }
++        return Ok(());
++    }
++    while parts < MAX_PARTS && running.load(Ordering::Relaxed) {
++        // Less often once nothing new turns up.
++        let pause = match quiet {
++            0..200 => 1,
++            200..1000 => 5,
++            _ => 50,
++        };
++        std::thread::sleep(if eager { Duration::from_micros(50) } else { Duration::from_millis(pause) });
++        let Some(ex) = ex.upgrade() else { break };
++        let mut hot = Vec::new();
++        sample(&ex, |pcs| {
++            for f in pcs.iter().filter_map(|pc| find(*pc)) {
++                if let Some(n) = seen.entry(f).or_insert(Some(0)) {
++                    *n += 1;
++                    if *n == HOT || eager && *n < HOT {
++                        *n = HOT;
++                        hot.push(f);
++                    }
++                }
++            }
++        });
++        drop(ex);
++        quiet += 1;
++        if hot.is_empty() {
++            continue;
++        }
++        let t = t0.elapsed();
++        hot.iter().for_each(|f| _ = seen.insert(*f, None));
++        let part = quick.new_part(wasm, hot.clone())?;
++        // Before any thread runs this code.
++        crate::preempt::install(part.function_body_ranges())?;
++        quick.continue_in(&part, &hot)?;
++        // The signal handler knows its addresses for good.
++        std::mem::forget(part);
++        if verbose {
++            eprintln!("greent: at {t:?} {} functions in {:?} {hot:?}", hot.len(), t0.elapsed() - t);
++        }
++        (parts, quiet) = (parts + 1, 0);
++    }
++    Ok(())
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 36b46d6f..d1e0f574 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,6 +10,9 @@ pub mod night;
+ pub mod parker;
+ #[cfg(unix)]
+ pub mod preempt;
++/// See `embed::Options::quick_start`.
++#[cfg(all(unix, feature = "compiler"))]
++mod hot;
+ pub mod rewrite;
+ pub mod runnext;
+ pub mod runtime;
 diff --git a/src/main.rs b/src/main.rs
 index 3feb9615..8496ef44 100644
 --- a/src/main.rs
@@ -232,3 +482,43 @@ index 3feb9615..8496ef44 100644
      }
      let tuning = program.tuning();
      let replaced = program.rewritten_atomics();
+diff --git a/src/preempt.rs b/src/preempt.rs
+index 91dae53d..39a08d92 100644
+--- a/src/preempt.rs
++++ b/src/preempt.rs
+@@ -110,7 +110,7 @@ pub fn signal(thread: libc::pthread_t) {
+     unsafe { libc::pthread_kill(thread, SIGNAL) };
+ }
+ 
+-fn in_wasm(pc: usize) -> bool {
++pub(crate) fn in_wasm(pc: usize) -> bool {
+     let code = WASM_CODE.load(Ordering::Acquire);
+     if code.is_null() {
+         return false;
+@@ -121,6 +121,26 @@ fn in_wasm(pc: usize) -> bool {
+     i > 0 && pc < code[i - 1].end
+ }
+ 
++/// From a signal handler: the pc and the frame pointer that it interrupted.
++///
++/// # Safety
++///
++/// `cx` must be the handler's third argument.
++pub(crate) unsafe fn pc_and_fp(cx: *mut libc::c_void) -> (usize, usize) {
++    #[cfg(target_vendor = "apple")]
++    return saved_pc_and_fp(unsafe { &*mcontext(cx) });
++    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
++    return unsafe {
++        let m = &(*(cx as *mut libc::ucontext_t)).uc_mcontext;
++        (m.pc as usize, m.regs[29] as usize)
++    };
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    return unsafe {
++        let g = &(*(cx as *mut libc::ucontext_t)).uc_mcontext.gregs;
++        (g[libc::REG_RIP as usize] as usize, g[libc::REG_RBP as usize] as usize)
++    };
++}
++
+ /// Async-signal-safe: no allocation, no lock, only the ucontext and the
+ /// interrupted stack are touched.
+ extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, cx: *mut libc::c_void) {
