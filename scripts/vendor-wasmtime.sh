@@ -427,4 +427,7 @@ apply . wasmtime-generational-gc-retry.patch
 apply . wasmtime-generational-gc-large-array.patch
 # A generational heap for a run's only store, collected without stopping others.
 apply . wasmtime-generational-gc-one-store.patch
+# Inlining within a module: outside loops only callees of up to 600 CLIF
+# instructions (GREENT_CRANELIFT_INLINE_MAX; 0 for no limit).
+apply . wasmtime-inline-outside-loops.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
