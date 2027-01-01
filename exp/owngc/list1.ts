@@ -1,0 +1,2 @@
+class Item { id: number; next: Item | null; constructor(id: number, next: Item | null) { this.id = id; this.next = next; } }
+let k: Item | null = null; for (let i = 0; i < 1000000; i++) k = new Item(i, k); console.log(k!.id);

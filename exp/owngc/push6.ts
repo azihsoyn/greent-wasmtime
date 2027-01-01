@@ -1,0 +1,2 @@
+class Item { id: number; next: Item | null; constructor(id: number, next: Item | null) { this.id = id; this.next = next; } }
+const k: Item[] = []; for (let i = 0; i < 6000000; i++) k.push(new Item(i, null)); console.log(k.length);

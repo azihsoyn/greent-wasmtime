@@ -1,6 +1,6 @@
 name: bench-llvm
 
-# greent main against the gen-gc branch (exp/gengc). Run by hand.
+# greent main against the solo-gen-gc branch (exp/owngc). Run by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -41,7 +41,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: gen-gc
+          ref: solo-gen-gc
           path: gen
 
       - name: Build both
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/prof"
-          python3 exp/gengc/gengc.py 2>&1 | tee "$RUNNER_TEMP/prof/gengc.log"
+          python3 exp/owngc/owngc.py 2>&1 | tee "$RUNNER_TEMP/prof/gengc.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
