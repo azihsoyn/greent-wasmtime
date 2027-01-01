@@ -3294,6 +3294,22 @@ impl Visit for Keys {
         }
         p.visit_children_with(self);
     }
+    // On the common base (`base.rs`) methods are defined by calls, and those of
+    // functions by assignments.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if super::base::on() {
+            self.0.extend(super::primitives::defined_key(c));
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let (true, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m))) = (super::base::on(), &a.left) {
+            if let ast::MemberProp::Ident(p) = &m.prop {
+                self.0.insert(p.sym.to_string());
+            }
+        }
+        a.visit_children_with(self);
+    }
 }
 
 /// The names a declaration declares.

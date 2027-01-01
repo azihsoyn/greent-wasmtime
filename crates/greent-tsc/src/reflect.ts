@@ -202,7 +202,7 @@ function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boole
 }
 //%z function __underOf(x: unknown): unknown {
 //%z   if (__kind(x) === 5) x = __ownOf(x);
-//%z   //%5 if (__kind(x) === 7 && !__isRecord(x)) { const more = __moreOf(x); return more === undefined ? undefined : more.__above; }
+//%z   //%5 if (__kind(x) >= 6 && !__isRecord(x)) { const more = __moreFor(x); return more === undefined ? undefined : more.__above; }
 //%z   return __isRecord(x) ? (x as Record<string, unknown>).__under : undefined;
 //%z }
 // All that `for...in` goes through.
@@ -331,6 +331,7 @@ function __describe(x: unknown, k: unknown): any {
   }
   //%6 const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x);
   //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
+  if (x instanceof Error && key === "stack") { const of: any = { get: () => x.stack, set: (v: any) => { const o: any = x; o.stack = v; }, enumerable: false, configurable: true }; return of; }
   if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;

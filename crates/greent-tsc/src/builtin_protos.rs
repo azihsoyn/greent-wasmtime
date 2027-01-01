@@ -277,6 +277,7 @@ fn text(used: &BTreeSet<&'static str>) -> String {
         let mut all: Vec<String> = names.iter().map(|n| format!("[\"{n}\", {}]", function(class, n))).collect();
         match *class {
             "Array" | "String" => all.push("[\"length\", 0]".into()),
+            c if c.ends_with("Error") => all.extend([format!("[\"name\", \"{c}\"]"), "[\"message\", \"\"]".into()]),
             "Map" | "Set" => all.push(format!("[\"size\", undefined, {}]", getter(class, "size"))),
             _ => {}
         }
@@ -468,8 +469,8 @@ impl VisitMut for OfAll {
 
 /// Those whose prototypes are only told apart (`__Prototype` in
 /// `reflect.ts`).
-const OTHERS: [&str; 25] = [
-    "Buffer", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigInt64Array", "BigUint64Array",
+const OTHERS: [&str; 26] = [
+    "AggregateError", "Buffer", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigInt64Array", "BigUint64Array",
     "ArrayBuffer", "SharedArrayBuffer", "DataView", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "WeakRef", "Iterator",
 ];
 

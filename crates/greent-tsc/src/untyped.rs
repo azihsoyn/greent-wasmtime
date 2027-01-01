@@ -337,6 +337,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
+    super::base::once(files);
     super::replaced_statics::rewrite(files);
     super::known::first_of_two(files);
     super::open_functions::mark(files);

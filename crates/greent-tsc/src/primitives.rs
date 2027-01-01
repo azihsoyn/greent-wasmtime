@@ -15,6 +15,19 @@ pub(super) const TAG: &str = "@@:Symbol.toStringTag";
 /// The function of the library that says that the program has one of these.
 pub(super) const PRIMITIVE: &str = "__primitive";
 
+/// The key that `Object.defineProperty(x, key, ...)` defines, or `__member`,
+/// which defines the methods of classes on the common base (`base.rs`).
+pub(super) fn defined_key(c: &ast::CallExpr) -> Option<String> {
+    if !super::is_member(&c.callee, "Object", "defineProperty") && !matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__member")) {
+        return None;
+    }
+    let key = super::strip(&c.args.get(1)?.expr);
+    super::symbols::key_of(key).or_else(|| match key {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    })
+}
+
 #[derive(Default)]
 struct Defined(BTreeSet<String>);
 
@@ -30,6 +43,7 @@ impl Visit for Defined {
         if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__wrapped")) {
             self.0.insert("valueOf".into());
         }
+        self.0.extend(defined_key(c).filter(|n| ["valueOf", "toString", TO_PRIMITIVE].contains(&n.as_str())));
         c.visit_children_with(self);
     }
     /// `o.valueOf = ...`
@@ -113,10 +127,7 @@ struct Tags(&'static str, bool);
 impl Visit for Tags {
     /// `Object.defineProperty(P.prototype, Symbol.toStringTag, { ... })`
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-        if super::is_member(&c.callee, "Object", "defineProperty") {
-            let key = c.args.get(1).map(|k| super::strip(&k.expr));
-            self.1 |= key.and_then(super::symbols::key_of).is_some_and(|k| k == self.0) || matches!(key, Some(ast::Expr::Lit(ast::Lit::Str(s))) if s.value == *self.0);
-        }
+        self.1 |= defined_key(c).is_some_and(|k| k == self.0);
         c.visit_children_with(self);
     }
     fn visit_prop_name(&mut self, p: &ast::PropName) {

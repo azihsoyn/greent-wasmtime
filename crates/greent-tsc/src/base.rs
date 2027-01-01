@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::open_functions::OPEN;
 
@@ -36,7 +36,48 @@ const OF_STREAMS: [&str; 15] = ["push", "write", "end", "destroy", "pipe", "unpi
 const BRIDGE: &str = "$b";
 
 pub(super) fn is_bridge(class: &str) -> bool {
-    on() && class.ends_with(BRIDGE)
+    on() && plain_name(class).ends_with(BRIDGE)
+}
+
+/// `X$b` of `X$b$m3`, which it is in another file.
+fn plain_name(class: &str) -> &str {
+    let name = class.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.strip_suffix("$m").filter(|_| name.len() < class.len()).unwrap_or(class)
+}
+
+/// Leaves one bridge for each class of the language. Each file has its own.
+pub(super) fn once(files: &mut [Vec<ast::Stmt>]) {
+    if !on() {
+        return;
+    }
+    struct Renamed<'g>(&'g HashMap<String, String>);
+    impl VisitMut for Renamed<'_> {
+        fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+            if let Some(kept) = self.0.get(&*i.sym) {
+                i.sym = kept.as_str().into();
+            }
+        }
+    }
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut gone = HashMap::new();
+    for s in files.iter().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let of = plain_name(&c.ident.sym).strip_suffix(BRIDGE).filter(|of| EXTENDED.contains(of) || of.ends_with("Error"));
+        let parent = c.class.super_class.as_deref().and_then(|p| p.as_ident()).map(|p| &*p.sym);
+        let Some(of) = of.filter(|_| of == parent) else { continue };
+        let own = c.ident.sym.to_string();
+        match seen.get(of) {
+            Some(kept) => _ = gone.insert(own, kept.clone()),
+            None => _ = seen.insert(of.into(), own),
+        }
+    }
+    let gives = |s: &ast::Stmt| match s {
+        ast::Stmt::Decl(ast::Decl::Class(c)) => gone.contains_key(&*c.ident.sym),
+        ast::Stmt::Expr(e) => matches!(&*e.expr, ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__baseOf")) && matches!(c.args.get(1).map(|a| &*a.expr), Some(ast::Expr::Ident(i)) if gone.contains_key(&*i.sym))),
+        _ => false,
+    };
+    files.iter_mut().for_each(|f| f.retain(|s| !gives(s)));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut Renamed(&gone)));
 }
 
 /// The parameters that such a method has in Node's class.
@@ -66,6 +107,9 @@ struct Around {
     fields: Option<String>,
     /// Directly in it, where `return` has to give `this`.
     derived: bool,
+    /// In arguments, whose object literals can get more properties where
+    /// nothing says so here: they are tables.
+    tables: bool,
 }
 
 #[derive(Default)]
@@ -380,7 +424,8 @@ impl Base<'_> {
         self.splice(e.span(), p.found)
     }
     fn list(&self, args: &[ast::ExprOrSpread], around: &Around) -> String {
-        args.iter().map(|a| format!("{}{}", if a.spread.is_some() { "..." } else { "" }, self.expr(&a.expr, around))).collect::<Vec<_>>().join(", ")
+        let around = Around { tables: true, ..around.clone() };
+        args.iter().map(|a| format!("{}{}", if a.spread.is_some() { "..." } else { "" }, self.expr(&a.expr, &around))).collect::<Vec<_>>().join(", ")
     }
     fn pats<'p>(&self, ps: impl Iterator<Item = &'p ast::Pat>, around: &Around) -> String {
         let one = |p: &ast::Pat| {
@@ -431,11 +476,17 @@ impl Base<'_> {
             }
         }
         let above = if text == "Promise" { "Promise<any>" } else { &text };
-        let given = if text == "Promise" { "a[0]" } else { "...a" };
+        // What a collection is filled with can be of any type.
+        let filled = match &*text {
+            "Map" | "WeakMap" => "if (a[0] !== undefined && a[0] !== null) for (const e of a[0]) super.set(e[0], e[1]); ",
+            "Set" => "if (a[0] !== undefined && a[0] !== null) for (const e of a[0]) super.add(e); ",
+            _ => "",
+        };
+        let given = if text == "Promise" { "a[0]" } else if filled.is_empty() { "...a" } else { "" };
         // Objects that are no instances of the class can have its prototype, too.
         let plain = if of.kind == "EventEmitter" && ["prototype", "setPrototypeOf"].iter().any(|n| self.source.contains(n)) { format!(", {text}.prototype") } else { String::new() };
         // The store makes the class one whose instances have a table.
-        let class = format!("class {name} extends {above} {{ constructor(...a) {{ super({given}); if (a[0] === __takeThis) this[a[1]] = 1; }}{methods} }}\n__baseOf({text}, {name}{plain});\n");
+        let class = format!("class {name} extends {above} {{ constructor(...a) {{ super({given}); {filled}if (a[0] === __takeThis) this[a[1]] = 1; }}{methods} }}\n__baseOf({text}, {name}{plain});\n");
         self.bridges.borrow_mut().push((text, class));
     }
     /// `C.prototype` of a class of the language, where a known one would be made
@@ -592,6 +643,15 @@ impl Pieces<'_, '_> {
             ast::Expr::Fn(f) => base.function(&f.function, f.ident.as_ref(), name.as_deref())?,
             ast::Expr::New(n) if !base.native(&n.callee) => format!("__construct({}, [{}])", of(&n.callee), base.list(n.args.as_deref().unwrap_or_default(), around)),
             ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && !base.native(&b.right) => format!("__isInstance({}, {})", of(&b.left), of(&b.right)),
+            // An object whose prototype is that of one of the language.
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && matches!(super::strip(&b.right), ast::Expr::Ident(c) if base.source.contains(&format!("{}.prototype", c.sym))) => {
+                let (x, c) = (of(&b.left), of(&b.right));
+                if matches!(super::strip(&b.left), ast::Expr::Ident(_) | ast::Expr::This(_)) {
+                    format!("({x} instanceof {c} || __isBelow({x}, {c}))")
+                } else {
+                    format!("((x$) => x$ instanceof {c} || __isBelow(x$, {c}))({x})")
+                }
+            }
             ast::Expr::Bin(b) if b.left.is_private_name() => match &*b.left {
                 ast::Expr::PrivateName(p) => format!("({} in {})", quoted(&format!("#{}", p.name)), of(&b.right)),
                 _ => return None,
@@ -602,15 +662,8 @@ impl Pieces<'_, '_> {
             ast::Expr::Member(m) if is_prototype(m) && !base.native(&m.obj) => format!("__protoIn({})", of(&m.obj)),
             ast::Expr::Assign(a) => match &a.left {
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if is_prototype(m) && a.op == ast::AssignOp::Assign && !base.native(&m.obj) => {
-                    let proto = match super::strip(&a.right) {
-                        // It gets more properties, so it is a table.
-                        ast::Expr::Object(o) if !o.props.is_empty() => {
-                            let text = of(&ast::Expr::Object(o.clone()));
-                            let all = text.strip_suffix('}').expect("a literal").trim_end().trim_end_matches(',');
-                            format!("{all}, ...__none }}")
-                        }
-                        _ => of(&a.right),
-                    };
+                    // It gets more properties.
+                    let proto = base.expr(&a.right, &Around { tables: true, ..around.clone() });
                     format!("__giveProtoTo({}, {proto})", of(&m.obj))
                 }
                 // It stores in `this`.
@@ -687,9 +740,16 @@ impl Visit for Pieces<'_, '_> {
         let name = self.name.take();
         if let Some(text) = self.special(e, name) {
             self.put(e.span(), text);
-        } else {
-            e.visit_children_with(self);
+            return;
         }
+        if let ast::Expr::Object(o) = e {
+            let named = |p: &ast::PropOrSpread| matches!(p, ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("__proto__")));
+            if self.around.tables && !o.props.is_empty() && !o.props.iter().any(named) {
+                let at = o.span.lo + BytePos(1);
+                self.found.push((at, at, " ...__none,".into()));
+            }
+        }
+        e.visit_children_with(self);
     }
     fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
         m.obj.visit_with(self);
@@ -809,13 +869,13 @@ impl Visit for Bridges<'_, '_> {
     }
 }
 
-/// Whether a program calls `Object.defineProperty`.
+/// Whether a program calls `Object.defineProperty` or `setPrototypeOf`.
 pub(super) fn defines(file: &[ast::Stmt]) -> bool {
     struct Calls(bool);
     impl Visit for Calls {
         fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-            self.0 |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__define") || f.is_ident_ref_to("__defineAll"));
-            self.0 |= ["defineProperty", "defineProperties"].iter().any(|n| ["Object", "Reflect"].iter().any(|o| super::is_member(&c.callee, o, n)));
+            self.0 |= matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__define") || f.is_ident_ref_to("__setProto") || f.is_ident_ref_to("__defineAll"));
+            self.0 |= ["defineProperty", "defineProperties", "setPrototypeOf"].iter().any(|n| ["Object", "Reflect"].iter().any(|o| super::is_member(&c.callee, o, n)));
             c.visit_children_with(self);
         }
     }
@@ -837,7 +897,7 @@ pub(super) fn rewrite(module: &ast::Module, source: &str, start: BytePos) -> Str
     let mut pieces = base.pieces(&Around::default());
     module.visit_with(&mut pieces);
     let mut found = pieces.found;
-    let uses = |f: &(BytePos, BytePos, String)| ["__reflectConstruct", "__inheritsFrom", "__initOf", "__itself", "__deriveFrom"].iter().any(|n| f.2.contains(n));
+    let uses = |f: &(BytePos, BytePos, String)| ["__reflectConstruct", "__inheritsFrom", "__initOf", "__itself", "__deriveFrom", "__none", "__isBelow"].iter().any(|n| f.2.contains(n));
     if !bridges.is_empty() || found.iter().any(uses) {
         let directive = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))));
         // What is imported is there from the start.
