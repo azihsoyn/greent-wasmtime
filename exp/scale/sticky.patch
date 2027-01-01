@@ -1,0 +1,90 @@
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+index f8aa7f47..b4b204d6 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+@@ -34,6 +34,31 @@ use wasmtime_environ::{VM_GC_HEADER_SIZE as SIZE_OFFSET, VMGcKind};
+ /// Bytes a store takes from the shared heap at a time to bump-allocate in.
+ const CHUNK: u32 = 64 << 10;
+ 
++/// Experiment: `GREENT_X_STICKY=n` splits the young part into n ranges, one
++/// for each OS thread; `GREENT_X_CHUNK=<bytes>` is the size of young chunks.
++const SLOTS: usize = 16;
++fn x_env(name: &str) -> Option<u64> {
++    std::env::var(name).ok().and_then(|v| v.parse().ok())
++}
++fn x_sticky() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| x_env("GREENT_X_STICKY").map_or(0, |n| (n as usize).min(SLOTS)))
++}
++fn x_chunk() -> u64 {
++    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *N.get_or_init(|| x_env("GREENT_X_CHUNK").unwrap_or(CHUNK.into()))
++}
++fn x_slot(slots: usize) -> usize {
++    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
++    std::thread_local! {
++        static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed);
++    }
++    SLOT.with(|s| *s) % slots
++}
++#[repr(align(128))]
++#[derive(Default)]
++struct Slot(AtomicU64);
++
+ /// The least of the young part to use, for each store of up to 8.
+ const YOUNG_MIN: u64 = 8 << 20;
+ 
+@@ -103,6 +128,8 @@ pub struct SharedGcHeapInner {
+     nursery: u64,
+     /// The start of the part of the young part no store has taken yet.
+     young_next: AtomicU64,
++    /// Experiment: how much each thread's range has given out.
++    slots: [Slot; SLOTS],
+     /// The end of what may be used of the young part.
+     young_end: AtomicU64,
+     /// How much of the young part to use: less when little of it survives, so
+@@ -170,6 +197,7 @@ impl SharedGcHeapInner {
+             end: AtomicU64::new(nursery + (len - nursery) / 2),
+             nursery,
+             young_next: AtomicU64::new(ALIGN.into()),
++            slots: Default::default(),
+             young_end: AtomicU64::new(young_fixed().unwrap_or(PROBE).min(size as u64 / 4)),
+             young_limit: AtomicU64::new(young_fixed().unwrap_or(PROBE)),
+             direct: Default::default(),
+@@ -198,7 +226,25 @@ impl SharedGcHeapInner {
+         debug_assert!(size.is_multiple_of(ALIGN));
+         let want = u64::from(size.max(CHUNK));
+         if self.nursery > 0 && !self.direct.load(Ordering::Relaxed) {
+-            return Self::take(&self.young_next, self.young_end.load(Ordering::Relaxed), size, want);
++            let end = self.young_end.load(Ordering::Relaxed);
++            let want = u64::from(size).max(x_chunk());
++            let n = x_sticky();
++            if n > 0 {
++                let part = (end / n as u64) & !0xffff;
++                let mine = x_slot(n);
++                for i in 0..n {
++                    let k = (mine + i) % n;
++                    let base = part * k as u64 + u64::from(ALIGN);
++                    let room = part.saturating_sub(ALIGN.into());
++                    if let Some(c) = Self::take(&self.slots[k].0, room, size, want) {
++                        self.young_next.fetch_add(u64::from(c.end - c.start), Ordering::Relaxed);
++                        let base = u32::try_from(base).unwrap();
++                        return Some(c.start + base..c.end + base);
++                    }
++                }
++                return None;
++            }
++            return Self::take(&self.young_next, end, size, want);
+         }
+         if self.nursery > 0 {
+             let end = self.direct_end.load(Ordering::Relaxed);
+@@ -329,6 +375,9 @@ impl SharedGcHeapInner {
+         self.young_limit.store(limit, Ordering::Relaxed);
+         let free = self.end.load(Ordering::Relaxed) - self.next.load(Ordering::Relaxed);
+         self.young_next.store(ALIGN.into(), Ordering::Relaxed);
++        for slot in &self.slots {
++            slot.0.store(0, Ordering::Relaxed);
++        }
+         // Leaves room for large objects, and for the next collection to be
+         // one of only the young part too; a nearly full heap has no such room.
+         let room = free.saturating_sub(SLACK);
