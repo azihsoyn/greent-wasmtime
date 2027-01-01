@@ -423,4 +423,6 @@ apply . wasmtime-generational-gc.patch
 apply . wasmtime-generational-gc-survival.patch
 # It is tried again without a collection of the whole heap in between.
 apply . wasmtime-generational-gc-retry.patch
+# A large array with many marked cards has its start recorded once, not for each.
+apply . wasmtime-generational-gc-large-array.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"
