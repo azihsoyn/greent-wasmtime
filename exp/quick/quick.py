@@ -4,7 +4,7 @@ import glob, os, random, statistics as st, subprocess, time, concurrent.futures 
 H = os.path.dirname(os.path.abspath(__file__))
 G, TSC, TESTS, T = (os.environ[k] for k in ('GREENT', 'TSC', 'TESTS', 'RUNNER_TEMP'))
 N = os.cpu_count()
-print('CPU', next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('CPU part')), '?'), N, flush=True)
+print('CPU', next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith(('CPU part', 'model name'))), '?'), N, flush=True)
 def build(src, name):
     subprocess.run([TSC, src, '-o', f'{T}/{name}.wasm'], check=True, stderr=subprocess.DEVNULL)
 M = {'now': {}, 'noinl': {'GREENT_INLINING_GC': 'false'}, **{f'q{d}': {'GREENT_X_QUICK': str(d)} for d in (0, 50, 200)}}
@@ -30,16 +30,19 @@ for i, title in enumerate(('WALL', 'CPU_MS', 'RSS_MB')):
 names = [os.path.basename(f)[:-3] for f in sorted(glob.glob(f'{TESTS}/*.ts')) if os.path.exists(f[:-3] + '.out')]
 def one(n):
     try: build(f'{TESTS}/{n}.ts', n)
-    except subprocess.CalledProcessError: return n, 'not compiled', 0
-    sw = 0
+    except subprocess.CalledProcessError: return n, ['not compiled'], 0, 0
+    sw, bad, control = 0, [], 0
     for w in ('1', '4'):
         us = int(10 ** random.uniform(0, 4.5))
-        e = {'GREENT_X_QUICK': f'pre:{us}', 'GREENT_X_VERBOSE': '1', 'RAYON_NUM_THREADS': '1'}
-        if random.random() < .5: e['GREENT_GC_YOUNG'] = '262144'
-        x = run(n, e, w); sw += b'running at' in x[5]
-        if x[4] or x[3] != open(f'{TESTS}/{n}.out', 'rb').read(): return n, f'{us} us, {w} workers, {e.get("GREENT_GC_YOUNG")}: {x[4]} {x[5][-300:]}', sw
-    return n, None, sw
+        g = {'GREENT_GC_YOUNG': '262144'} if random.random() < .5 else {}
+        want = open(f'{TESTS}/{n}.out', 'rb').read()
+        x = run(n, {'GREENT_X_QUICK': f'pre:{us}', 'GREENT_X_VERBOSE': '1', 'RAYON_NUM_THREADS': '1', **g}, w); sw += b'running at' in x[5]
+        if x[4] or x[3] != want: bad.append(f'{us} us, {w} workers, {g}: {x[4]} {x[5][-300:]}')
+        # The same without a switch.
+        x = run(n, {'RAYON_NUM_THREADS': '1', **g}, w)
+        if x[4] or x[3] != want: control += 1; bad.append(f'CONTROL {w} workers, {g}: {x[4]} {x[5][-300:]}')
+    return n, bad, sw, control
 with cf.ThreadPoolExecutor(N) as x: q = list(x.map(one, names))
-print('STRESS programs', len(q), 'switched runs', sum(a[2] for a in q), 'bad', sum(a[1] is not None for a in q))
+print('STRESS programs', len(q), 'switched runs', sum(a[2] for a in q), 'bad', sum(len(a[1]) for a in q), 'of them without the switch', sum(a[3] for a in q))
 for a in q:
-    if a[1]: print('BAD', a[0], a[1])
+    for b in a[1]: print('BAD', a[0], b)

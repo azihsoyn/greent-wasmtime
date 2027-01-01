@@ -1,8 +1,135 @@
+diff --git a/cranelift/codegen/src/ir/function.rs b/cranelift/codegen/src/ir/function.rs
+index 5a56593e..0f2a0426 100644
+--- a/cranelift/codegen/src/ir/function.rs
++++ b/cranelift/codegen/src/ir/function.rs
+@@ -265,6 +265,10 @@ pub struct FunctionStencil {
+     /// The stack-limit check, if any, to perform in this function's prologue,
+     /// and what to do if it fails.
+     pub stack_limit: StackLimit,
++
++    /// greent patch: start with one instruction that can be replaced by a
++    /// jump to other code for this function while threads run it.
++    pub patchable_entry: bool,
+ }
+ 
+ impl FunctionStencil {
+@@ -278,6 +282,7 @@ impl FunctionStencil {
+         self.srclocs.clear();
+         self.debug_tags.clear();
+         self.stack_limit = StackLimit::None;
++        self.patchable_entry = false;
+     }
+ 
+     /// Create a `ReplaceBuilder` that will replace `inst` with a new
+@@ -477,6 +482,7 @@ impl Function {
+                 layout: Layout::new(),
+                 srclocs: SecondaryMap::new(),
+                 stack_limit: StackLimit::None,
++                patchable_entry: false,
+                 debug_tags: DebugTags::default(),
+             },
+             params: FunctionParameters::new(),
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index ad136e2b..55948f5f 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -625,6 +625,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         smallvec![inst]
+     }
+ 
++    fn gen_patchable_entry() -> Option<Self::I> {
++        Some(Inst::nop(5))
++    }
++
+     fn gen_prologue_frame_setup(
+         _call_conv: isa::CallConv,
+         flags: &settings::Flags,
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index a046efe3..8dbd7c81 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -595,6 +595,12 @@ pub trait ABIMachineSpec {
+         1 << 30 // 1 GiB
+     }
+ 
++    /// greent patch: an instruction to put before the prologue that a jump can
++    /// replace, if the first one of a prologue is too small for that.
++    fn gen_patchable_entry() -> Option<Self::I> {
++        None
++    }
++
+     /// Generate the usual frame-setup sequence for this architecture: e.g.,
+     /// `push rbp / mov rbp, rsp` on x86-64, or `stp fp, lr, [sp, #-16]!` on
+     /// AArch64.
+@@ -1291,6 +1297,8 @@ pub struct Callee<M: ABIMachineSpec> {
+     /// name of the function to jump to when the stack-limit check fails,
+     /// instead of trapping.
+     stack_limit_handler: Option<ir::ExternalName>,
++    /// greent patch: `Function::patchable_entry`.
++    patchable_entry: bool,
+ 
+     _mach: PhantomData<M>,
+ }
+@@ -1479,6 +1487,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+             stack_limit,
+             stack_limit_from,
+             stack_limit_handler,
++            patchable_entry: f.patchable_entry,
+             _mach: PhantomData,
+         })
+     }
+@@ -2536,6 +2545,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+         let frame_layout = self.frame_layout();
+         let mut insts = smallvec![];
+ 
++        // greent patch: the size of a `jmp rel32` on x86-64; an instruction
++        // is large enough elsewhere.
++        if self.patchable_entry {
++            insts.extend(M::gen_patchable_entry());
++        }
++
+         // The stack limit check needs to cover all the stack adjustments we
+         // might make, up to the next stack limit check in any function we
+         // call. Since this happens after frame setup, the current function's
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 4b66fae3..1f690ba0 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -1709,6 +1709,12 @@ impl InliningCompiler for Compiler {
+         Ok(())
+     }
+ 
++    fn make_patchable(&self, func: &mut CompiledFunctionBody) {
++        if let Some(Some(cx)) = func.code.downcast_mut::<Option<Box<CompilerContext>>>() {
++            cx.codegen_context.func.patchable_entry = true;
++        }
++    }
++
+     fn finish_compiling(
+         &self,
+         func_body: &mut CompiledFunctionBody,
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+index 896e531a..ee3a1fba 100644
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -550,6 +550,12 @@ pub trait InliningCompiler: Sync + Send {
+         Ok(())
+     }
+ 
++    /// greent patch: let the function's first instruction be replaced by a jump
++    /// later (`Module::new_quick`). Called before `finish_compiling`.
++    fn make_patchable(&self, func: &mut CompiledFunctionBody) {
++        let _ = func;
++    }
++
+     /// Finish compiling the given function.
+     ///
+     /// This method **must** be called before passing the
 diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
-index ed4fb042..52a04979 100644
+index ed4fb042..0178f443 100644
 --- a/crates/wasmtime/src/compile.rs
 +++ b/crates/wasmtime/src/compile.rs
-@@ -701,7 +701,7 @@ the use case.
+@@ -701,14 +701,18 @@ the use case.
          }
  
          let mut raw_outputs = if let Some(inlining_compiler) = compiler.inlining_compiler() {
@@ -11,7 +138,18 @@ index ed4fb042..52a04979 100644
                  self.compile_with_inlining(engine, compiler, inlining_compiler)?
              } else {
                  // Inlining compiler but inlining is disabled: compile each
-@@ -1058,6 +1058,24 @@ the use case.
+                 // input and immediately finish its output in parallel, skipping
+                 // call graph computation and all that.
++                let quick = QUICK.get();
+                 engine.run_maybe_parallel::<_, _, Error, _>(self.inputs, |f| {
+                     let mut compiled = f(compiler)?;
++                    if quick {
++                        inlining_compiler.make_patchable(&mut compiled.function);
++                    }
+                     inlining_compiler.finish_compiling(
+                         &mut compiled.function,
+                         compiled.func_body.take(),
+@@ -1058,6 +1062,24 @@ the use case.
      }
  }
  
@@ -37,10 +175,10 @@ index ed4fb042..52a04979 100644
  /// a function of its module where the call is not in a loop
  /// (`GREENT_CRANELIFT_INLINE_MAX`; 0 for no limit).
 diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
-index 5f02548c..66a012f5 100644
+index 5f02548c..92dfc446 100644
 --- a/crates/wasmtime/src/runtime/code_memory.rs
 +++ b/crates/wasmtime/src/runtime/code_memory.rs
-@@ -647,10 +647,54 @@ impl CodeMemory {
+@@ -647,10 +647,55 @@ impl CodeMemory {
          if self.gc_safepoints.is_empty() {
              return Ok(());
          }
@@ -61,7 +199,8 @@ index 5f02548c..66a012f5 100644
 +        }
 +    }
 +
-+    /// greent patch: writes each instruction to its offset in the text, while
++    /// greent patch: writes each instruction (the first bytes, that many)
++    /// to its offset in the text, while
 +    /// other threads may be running it, as `set_gc_safepoints`.
 +    ///
 +    /// # Safety
@@ -69,12 +208,12 @@ index 5f02548c..66a012f5 100644
 +    /// The code must be published and stay alive during the call. Each offset
 +    /// must be that of an instruction in the text, and the new one valid there.
 +    #[cfg(all(feature = "std", has_virtual_memory))]
-+    pub unsafe fn patch_text(&self, patches: &[(usize, [u8; 4])]) -> Result<()> {
++    pub unsafe fn patch_text(&self, patches: &[(usize, [u8; 5], usize)]) -> Result<()> {
 +        // SAFETY: the caller's.
 +        unsafe {
 +            self.edit_text(|text| {
-+                for (offset, bytes) in patches {
-+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(*offset), bytes.len());
++                for (offset, bytes, len) in patches {
++                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(*offset), *len);
 +                }
 +            })
 +        }
@@ -96,7 +235,7 @@ index 5f02548c..66a012f5 100644
          };
          let _one_at_a_time = CODE_PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
          if !self.gc_patch_registered.load(Ordering::SeqCst) {
-@@ -659,7 +703,7 @@ impl CodeMemory {
+@@ -659,7 +704,7 @@ impl CodeMemory {
              let slot = PATCHED_TEXTS
                  .iter()
                  .find(|(start, _)| start.load(Ordering::SeqCst) == 0)
@@ -105,7 +244,7 @@ index 5f02548c..66a012f5 100644
              slot.1.store(start + text.len(), Ordering::SeqCst);
              slot.0.store(start, Ordering::SeqCst);
              self.gc_patch_registered.store(true, Ordering::SeqCst);
-@@ -670,20 +714,7 @@ impl CodeMemory {
+@@ -670,20 +715,7 @@ impl CodeMemory {
              // run it meanwhile wait in the trap handlers.
              unsafe {
                  self.mmap.make_readwrite(self.text.clone())?;
@@ -128,7 +267,7 @@ index 5f02548c..66a012f5 100644
                      .make_executable(self.text.clone(), self.enable_branch_protection)
              }
 diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
-index 7b76101c..139e08b7 100644
+index 7b76101c..d5abc374 100644
 --- a/crates/wasmtime/src/runtime/module.rs
 +++ b/crates/wasmtime/src/runtime/module.rs
 @@ -173,6 +173,13 @@ struct ModuleInner {
@@ -154,7 +293,7 @@ index 7b76101c..139e08b7 100644
              })?,
          })
      }
-@@ -688,12 +697,68 @@ impl Module {
+@@ -688,12 +697,81 @@ impl Module {
      /// must not handle `SIGSEGV`/`SIGBUS` for it first.
      #[cfg(all(feature = "std", has_virtual_memory))]
      pub fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
@@ -185,7 +324,7 @@ index 7b76101c..139e08b7 100644
 +    /// same engine, from its next call on, in every store. Calls in progress
 +    /// end in the code they are in. Other threads may be running the code
 +    /// meanwhile, as in `set_gc_safepoints`.
-+    #[cfg(all(feature = "std", has_virtual_memory, target_arch = "aarch64"))]
++    #[cfg(all(feature = "std", has_virtual_memory))]
 +    pub fn succeed_with(&self, successor: &Module) -> Result<()> {
 +        ensure!(
 +            Engine::same(self.engine(), successor.engine())
@@ -199,10 +338,23 @@ index 7b76101c..139e08b7 100644
 +        for (a, b) in self.functions().zip(successor.functions()) {
 +            debug_assert_eq!(a.index, b.index);
 +            let distance = (to + b.offset).wrapping_sub(from + a.offset) as isize;
-+            ensure!(distance.unsigned_abs() < 128 << 20, "the code is too far away");
-+            // `b`: one instruction, so that no thread is in the middle of it.
-+            let b = 0x1400_0000 | ((distance >> 2) as u32 & 0x03ff_ffff);
-+            patches.push((a.offset, b.to_le_bytes()));
++            // One instruction for another, so that no thread is in the middle.
++            let mut jump = [0; 5];
++            let len = if cfg!(target_arch = "aarch64") {
++                ensure!(distance.unsigned_abs() < 128 << 20, "the code is too far away");
++                let b = 0x1400_0000 | ((distance >> 2) as u32 & 0x03ff_ffff);
++                jump[..4].copy_from_slice(&b.to_le_bytes());
++                4
++            } else if cfg!(target_arch = "x86_64") {
++                let nop = self.text().get(a.offset..a.offset + 5);
++                ensure!(nop == Some(&[0x0f, 0x1f, 0x44, 0, 0]), "not made by `new_quick`");
++                jump[0] = 0xe9;
++                jump[1..].copy_from_slice(&i32::try_from(distance - 5)?.to_le_bytes());
++                5
++            } else {
++                bail!("not for this architecture");
++            };
++            patches.push((a.offset, jump, len));
 +        }
 +        let code = crate::code::StoreCode::new(self.engine(), successor.engine_code())?;
 +        let on = self.inner.gc_safepoints_on.lock().unwrap();
