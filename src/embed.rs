@@ -78,6 +78,13 @@ pub struct Options {
     /// CLI compiles it in a background process ([`Program::tier_up`]). On by
     /// default in builds with the `llvm` feature.
     pub tier: bool,
+    /// Without the code in the cache, start a large module that defines GC
+    /// types on code that is quick to compile, and compile the functions that
+    /// turn out to run for long as usual while it runs (docs/12,
+    /// `GREENT_QUICK_START`). On by default in the CLI only: such a run puts
+    /// nothing into the cache, which
+    /// [`compile_for_next_run`](Program::compile_for_next_run) does.
+    pub quick_start: bool,
     /// With `llvm`: the guest memory at a fixed address (`GREENT_FIXED_MEMORY`).
     pub fixed_memory: bool,
     /// Keep the store context in the pinned register even without a shared instance (`GREENT_PINNED_REG`).
@@ -170,6 +177,7 @@ impl Default for Options {
             llvm: false,
             llvm_verbose: false,
             tier: cfg!(feature = "llvm"),
+            quick_start: false,
             fixed_memory: false,
             pinned_reg: false,
             perf_map: false,
@@ -264,6 +272,7 @@ impl Options {
             tuning,
             inlining: env_flag("GREENT_INLINING", d.inlining)?,
             inlining_gc: env_flag("GREENT_INLINING_GC", d.inlining_gc)?,
+            quick_start: env_flag("GREENT_QUICK_START", d.quick_start)?,
             hoist_large_constants: env_flag("GREENT_HOIST_LARGE_CONSTANTS", d.hoist_large_constants)?,
             cpu: crate::cpu::Cpu::from_env()?,
             large_gc_heap: env_flag("GREENT_LARGE_GC_HEAP", d.large_gc_heap)?,
@@ -924,6 +933,12 @@ mod cache_tests {
     }
 }
 
+/// The least size of a module that starts on quickly compiled code
+/// (`Options::quick_start`). Smaller ones compile in some tens of
+/// milliseconds, which compiling twice does not make up for.
+#[cfg(feature = "compiler")]
+const QUICK_START_SIZE: usize = 64 << 10;
+
 /// A compiled module with its Engine, ready to [`run`] (several times, also
 /// at once). Holds the threads that tick preemption and, once a run needs
 /// it, the M:N executor; the executor's worker threads are not stopped when
@@ -943,6 +958,8 @@ pub struct Program {
     tierable: bool,
     /// Running Cranelift's code while LLVM's is not cached (`Options::tier`).
     tier_pending: bool,
+    /// Started on quickly compiled code (`Options::quick_start`).
+    quick: Option<Arc<Vec<u8>>>,
     ticking: Arc<AtomicBool>,
     executor: OnceLock<Arc<Executor>>,
 }
@@ -992,13 +1009,31 @@ impl Program {
     }
 
     #[cfg(feature = "compiler")]
-    fn compile(options: &Options, wasm: &[u8], compiled: impl FnOnce(&Analysis, &Module)) -> wasmtime::Result<Program> {
+    fn compile(
+        options: &Options,
+        wasm: &[u8],
+        compiled: impl FnOnce(&Analysis, &Module),
+    ) -> wasmtime::Result<Program> {
         let shared_structs = options.shared_structs && options.tuning.shared_instance;
         let rewritten = rewrite_input(wasm, shared_structs)?;
         let analysis = Analysis::of(&rewritten);
         let options = &analysis.options(options);
         let mut tuning = options.tuning;
         let engine = engine(options, &mut tuning, None)?;
+        if options.quick_start
+            && options.inlining_gc
+            && options.async_preemption
+            && analysis.defines_gc_types
+            && !options.llvm
+            && rewritten.wasm.len() >= QUICK_START_SIZE
+            && cfg!(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))
+        {
+            let quick = Module::new_quick(&engine, &rewritten.wasm)?;
+            let wasm = Arc::new(rewritten.wasm.to_vec());
+            let mut program = Self::finish(options, tuning, engine, quick, analysis)?;
+            program.quick = Some(wasm);
+            return Ok(program);
+        }
         let module = Module::new(&engine, &rewritten.wasm)?;
         compiled(&analysis, &module);
         Self::finish(options, tuning, engine, module, analysis)
@@ -1059,6 +1094,26 @@ impl Program {
                 let _ = std::fs::write(cached.declined(), format!("{e:#}\n"));
                 return Err(e);
             }
+        }
+        Ok(())
+    }
+
+    /// The program starts on quickly compiled code, and its usual code is not
+    /// in the cache (`Options::quick_start`).
+    pub fn started_quickly(&self) -> bool {
+        self.quick.is_some()
+    }
+
+    /// Compiles `wasm` into the cache for the next run, if it is not there
+    /// and no other process is doing so for any module: many programs run one
+    /// after another would leave as many processes compiling.
+    #[cfg(feature = "cache")]
+    pub fn compile_for_next_run(options: &Options, wasm: &[u8]) -> wasmtime::Result<()> {
+        let dir = cache_dir().ok_or_else(|| wasmtime::format_err!("no cache directory"))?;
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::File::options().create(true).append(true).open(dir.join("compile.lock"))?;
+        if lock.try_lock().is_ok() {
+            Self::new(&Options { quick_start: false, ..options.clone() }, wasm)?;
         }
         Ok(())
     }
@@ -1206,6 +1261,7 @@ impl Program {
             #[cfg(feature = "cache")]
             tierable: rewritten.tierable(),
             tier_pending: false,
+            quick: None,
             ticking,
             executor: OnceLock::new(),
         })
@@ -1265,7 +1321,18 @@ impl Program {
             });
         };
         let on_start = (preempt || lazy_wake).then(|| Box::new(on_start) as OnStart);
-        Executor::on_demand(self.options.workers, self.options.compact, on_start)
+        let ex = Executor::on_demand(self.options.workers, self.options.compact, on_start);
+        #[cfg(all(unix, feature = "compiler"))]
+        if let Some(wasm) = &self.quick {
+            let (wasm, module, ticking) = (wasm.clone(), self.module.clone(), self.ticking.clone());
+            let weak = Arc::downgrade(&ex);
+            let follow = move || {
+                // The program runs without the other code too, only slower.
+                let _ = crate::hot::follow(&module, &wasm, &weak, &ticking);
+            };
+            let _ = std::thread::Builder::new().name("greent-compile".into()).spawn(follow);
+        }
+        ex
     }
 
     /// The M:N executor `run` uses, created with the first run.

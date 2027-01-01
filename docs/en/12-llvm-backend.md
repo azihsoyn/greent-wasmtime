@@ -445,6 +445,32 @@ Change in time and memory (GitHub's runners: three with Neoverse N2, two with V3
 - Limits of 200 and 400 made the first run shorter still (by 53-57% and 49-53% on average), but the 13 kernels ran up to 0.3% and 2.5% slower on average.
 - Lost: a large function called outside loops keeps its call, which is what slows `richards` and the parser.
 
+## Starting on quickly compiled code (2027-01-02)
+
+`patches/wasmtime-quick-start.patch`, `src/hot.rs`, `Options::quick_start`, `GREENT_QUICK_START` (`=false` turns it off; on by default in the CLI only). Inlining is most of the time it takes to compile a large TypeScript program, and a program runs few of its functions for long. Without cached code, a module that defines GC types and has at least 64 KiB now starts on code with little inlining. While it runs, the functions it spends its time in are compiled as usual, and the program goes on in them.
+
+- `Module::new_quick` inlines only into functions that are called once, and there only what they call in loops, because such a function doesn't get to other code. Each function's first instruction can be replaced by a jump.
+- A thread interrupts the running threads with `SIGVTALRM` every millisecond (every 5 and then 50 ms once nothing new turns up) and reads the pc and three callers from the frame pointers. A function in two samples is hot.
+- `Module::new_part` compiles the hot functions, which takes tens of milliseconds. Of the other functions it has only jumps to the quick code. `Module::continue_in` then puts a jump at the start of each hot function in the quick code. Calls in progress end in the code they are in. This is done up to 40 times.
+- The quick code and its parts are in one reserved range of 96 MiB, so that Arm's branch reaches from one to the other.
+- Such a run puts nothing into the cache. The CLI starts a process of low priority that compiles the usual code when the run has ended (one at a time). Embedders call `Program::compile_for_next_run`.
+
+First run without cached code (GitHub's runners: 4 arm64, 4 x86_64; medians of 9 rounds each, then over the runners):
+
+| | arm64 before | arm64 after | x86_64 before | x86_64 after |
+| --- | ---: | ---: | ---: | ---: |
+| large, ends at once (`ts-flow-323`) | 2,228 ms | 1,061 ms | 2,607 ms | 1,175 ms |
+| large, short computation | 1,340 ms | 913 ms | 1,420 ms | 877 ms |
+| large, medium computation | 2,273 ms | 1,867 ms | 2,052 ms | 1,580 ms |
+| large, long computation | 4,977 ms | 4,567 ms | 3,963 ms | 3,624 ms |
+| large, four threads | 1,493 ms | 1,020 ms | 1,694 ms | 1,077 ms |
+| 12 kernels | 2,635 ms | 2,523 ms | 2,670 ms | 2,534 ms |
+
+- CPU time of the large programs is 20 to 57% lower, and peak memory 14 to 36%. The process that compiles for the next run is not counted.
+- Nine programs, most of them below 64 KiB, take the same time as before, within 2%.
+- Compiling everything in the background instead, and switching once, was slower than before on x86_64 for programs that run for some seconds: the compilation took CPU time from the program, or ended too late.
+- The 848 test programs were run with every function in a random part, switched at random moments (about 10,000 runs in which it switched). One run failed, of `threads-program-53`, which fails the same way in about 1% of runs without this.
+
 ## Folding rotates and right shifts into logical instructions on arm64 (2026-12-20)
 
 `patches/wasmtime-shift-logic.patch`, `GREENT_CRANELIFT_SHIFT_LOGIC` (`=0` turns it off). arm64's `and`, `orr`, `eor`, `bic`, `orn` and `eon` can shift or rotate their second operand. Cranelift only folded left shifts by a constant. Rotates and right shifts by a constant are now folded too when a single operand uses the result. That count ignores how often the using instruction's own result is used (`ValueUseState` counts an operand as used several times when the instruction using it is). siphash's hottest loop goes from 34 to 26 instructions.

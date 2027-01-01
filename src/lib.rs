@@ -10,6 +10,9 @@ pub mod night;
 pub mod parker;
 #[cfg(unix)]
 pub mod preempt;
+/// See `embed::Options::quick_start`.
+#[cfg(all(unix, feature = "compiler"))]
+mod hot;
 pub mod rewrite;
 pub mod runnext;
 pub mod runtime;
