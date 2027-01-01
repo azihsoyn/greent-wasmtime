@@ -1,3 +1,32 @@
+diff --git a/crates/environ/src/tunables.rs b/crates/environ/src/tunables.rs
+index 30275931..c432d914 100644
+--- a/crates/environ/src/tunables.rs
++++ b/crates/environ/src/tunables.rs
+@@ -101,7 +101,7 @@ define_tunables! {
+         /// every thread where its frames have stack maps.
+         pub gc_safepoint_sites: bool,
+ 
+-        /// greent patch: every store has a shared GC heap with a young part,
++        /// greent patch: every store has a GC heap with a young part,
+         /// `copying::YOUNG_MAX` bytes that are collected alone, and compiled
+         /// code marks where it stores a reference to a young object in an old
+         /// one (`copying::CARD_SHIFT`).
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index 427325d9..dbd9a493 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -847,8 +847,9 @@ impl Config {
+ 
+     /// greent patch: give a [`SharedGcHeap`](crate::SharedGcHeap) a young
+     /// part, where objects are allocated and which most collections collect
+-    /// alone. Needs the copying collector, and every store that uses GC then
+-    /// needs a shared heap with a [`StopTheWorld`](crate::StopTheWorld).
++    /// alone. Needs the copying collector, and a shared heap needs a
++    /// [`StopTheWorld`](crate::StopTheWorld). A store without a shared heap
++    /// makes such a heap of its own, which holds no host `externref`s.
+     pub fn generational_gc(&mut self, enable: bool) -> &mut Self {
+         self.tunables.generational_gc = Some(enable);
+         self
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
 index d1d3e63b..bca56a4a 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
