@@ -471,6 +471,24 @@ First run without cached code (GitHub's runners: 4 arm64, 4 x86_64; medians of 9
 - Compiling everything in the background instead, and switching once, was slower than before on x86_64 for programs that run for some seconds: the compilation took CPU time from the program, or ended too late.
 - The 848 test programs were run with every function in a random part, switched at random moments (about 10,000 runs in which it switched). One run failed, of `threads-program-53`, which fails the same way in about 1% of runs without this.
 
+## Extensions nobody needs, and computations kept before a check (2027-01-02)
+
+`patches/cranelift-low-bits.patch`. Both came from SHA-256 written in Ayu, which computes modulo 2^32 in `i64` and has a bounds check in each of the 16 rounds of its loop.
+
+- `GREENT_CRANELIFT_LOW_BITS` (`=0` turns it off): an extension from 32 bits, or a mask with `0xffffffff`, is left out when nothing uses the upper 32 bits of the result. `low_bits.rs` finds that by going back from the uses through additions, logical operations, shifts to the left, `select` and block parameters. 71 of the 106 such instructions of the SHA-256 are gone.
+- `GREENT_CRANELIFT_KEEP_PLACE` (`=0` turns it off): Cranelift's egraph pass computes a value right before the first instruction with an effect that needs it. In the SHA-256 that put all 16 rounds after the last load, so that 16 constants that were loaded for them were live at once. A value that is needed after a check whose other way traps is now computed before the check, if the program did so (`egraph/place.rs`). A round reads the stack twice instead of about 16 times.
+
+Change in time (GitHub's runners: 1 N2, 2 V3, 4 x86_64):
+
+| | Neoverse N2 | Neoverse V3 | x86_64 |
+| --- | ---: | ---: | ---: |
+| SHA-256, message words in locals | −9.2% | −13.6% | −3.5 to −8.2% |
+| SHA-256, message words in an array | −10.4% | −4.5 to −4.6% | −2.6 to −4.3% |
+| mean of Sightglass's 29 programs | −0.0% | −0.0 to −0.1% | −0.1 to +0.2% |
+
+- No other program changes by more than two runs of the same code differ on that runner (up to 10% on x86_64, 1.5% on most arm64 programs).
+- Lost: compiling takes 1 to 2% longer on arm64, and up to 2% longer on x86_64.
+
 ## Folding rotates and right shifts into logical instructions on arm64 (2026-12-20)
 
 `patches/wasmtime-shift-logic.patch`, `GREENT_CRANELIFT_SHIFT_LOGIC` (`=0` turns it off). arm64's `and`, `orr`, `eor`, `bic`, `orn` and `eon` can shift or rotate their second operand. Cranelift only folded left shifts by a constant. Rotates and right shifts by a constant are now folded too when a single operand uses the result. That count ignores how often the using instruction's own result is used (`ValueUseState` counts an operand as used several times when the instruction using it is). siphash's hottest loop goes from 34 to 26 instructions.
