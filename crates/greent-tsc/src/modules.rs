@@ -906,14 +906,20 @@ impl Joiner<'_> {
         let has_bare = source.contains("Object.create(null)");
         let source_requires = source.contains("createRequire") && !name.starts_with("node:");
         let copied = self.copied.take();
-        let text = (name != "library.ts" && !name.starts_with("node:") && (source.contains("extends") || !copied.is_empty())).then(|| source.clone());
-        let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
+        let mut fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
         let module = parser.parse_module();
         if let Some(e) = parser.take_errors().first() {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
+        // Not the files that the compiler makes itself.
+        if javascript && super::base::on() && !["classes.js", "globals.js", "methods.js"].contains(&name) {
+            let text = super::base::rewrite(&module, &fm.src, fm.start_pos);
+            fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text);
+            module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().or_else(|e| self.err(e.span(), e.kind().msg()))?;
+            self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
+        }
         if javascript {
             module.visit_with(&mut *self.titles.borrow_mut());
         }
@@ -931,6 +937,7 @@ impl Joiner<'_> {
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
         }
+        let text = (name != "library.ts" && !name.starts_with("node:") && (fm.src.contains("extends") || !copied.is_empty())).then(|| fm.src.to_string());
         if let Some(text) = text {
             let mut again = || {
                 let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());

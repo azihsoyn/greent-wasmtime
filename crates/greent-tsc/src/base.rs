@@ -1,0 +1,691 @@
+//! The common base of JavaScript (docs/20-javascript-base.md): classes, and
+//! functions that are constructors, as calls of the library that do what the
+//! specification says. This works on the text of a file, before any other
+//! pass. The library's part are the lines that start with `//%5 `.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+
+use swc_common::{BytePos, Span, Spanned};
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+use super::open_functions::OPEN;
+
+/// Whether files go through this. It is being tried.
+pub(super) fn on() -> bool {
+    thread_local!(static ON: bool = std::env::var("GREENT_TSC_BASE").is_ok_and(|v| v == "true"));
+    ON.with(|on| *on)
+}
+
+/// Classes of the language that stay what they are in `new` and `instanceof`.
+const NATIVE: [&str; 62] = [
+    "Object", "Function", "Array", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Proxy", "Date", "RegExp", "String", "Number", "Boolean", "Symbol", "BigInt", "Error",
+    "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray",
+    "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "AbortController",
+    "AbortSignal", "Event", "EventTarget", "Worker", "Buffer", "Intl", "Iterator", "Headers", "Blob", "MessageChannel", "BroadcastChannel", "Reflect", "Math", "JSON", "Atomics", "WebAssembly", "performance",
+];
+/// Those whose instances can have a prototype of the program.
+const EXTENDED: [&str; 11] = ["Map", "Set", "Promise", "EventTarget", "Event", "WeakMap", "Date", "RegExp", "Array", "Error", "AggregateError"];
+/// The methods of Node's classes that a program can replace in its own.
+const OF_EMITTERS: [&str; 8] = ["on", "once", "off", "emit", "addListener", "removeListener", "removeAllListeners", "listenerCount"];
+const OF_STREAMS: [&str; 15] = ["push", "write", "end", "destroy", "pipe", "unpipe", "read", "pause", "resume", "_read", "_write", "_writev", "_transform", "_flush", "_final"];
+
+/// What the code around a place is in.
+#[derive(Clone, Default)]
+struct Around {
+    /// The object whose prototype `super` looks in.
+    home: Option<String>,
+    is_static: bool,
+    /// The variable with `this`, in the constructor of a class with a parent.
+    this: Option<String>,
+    /// The variable with `new.target`.
+    target: Option<String>,
+    /// In such a constructor: its class, and the function that makes the
+    /// fields.
+    class: String,
+    fields: Option<String>,
+    /// Directly in it, where `return` has to give `this`.
+    derived: bool,
+}
+
+#[derive(Default)]
+struct Names {
+    declared: HashSet<String>,
+    /// Functions that `new`, `instanceof` or `.prototype` is used with.
+    made: HashSet<String>,
+    /// Variables with a class or module of `events` or `stream`.
+    of_node: HashSet<String>,
+}
+
+fn is_prototype(m: &ast::MemberExpr) -> bool {
+    matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")
+}
+
+/// `require("events")`, and members of it.
+fn of_node(e: &ast::Expr) -> bool {
+    match super::strip(e) {
+        ast::Expr::Member(m) => of_node(&m.obj),
+        ast::Expr::Call(c) => {
+            let requires = matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("require"));
+            requires && matches!(c.args.first().map(|a| &*a.expr), Some(ast::Expr::Lit(ast::Lit::Str(s))) if of_node_name(&s.value.to_string_lossy()))
+        }
+        _ => false,
+    }
+}
+
+fn of_node_name(spec: &str) -> bool {
+    matches!(spec.strip_prefix("node:").unwrap_or(spec), "events" | "stream")
+}
+
+impl Visit for Names {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        self.declared.insert(i.id.sym.to_string());
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        self.declared.insert(p.key.id.sym.to_string());
+        p.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.declared.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        self.declared.extend(f.ident.iter().map(|i| i.sym.to_string()));
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.declared.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        self.declared.extend(c.ident.iter().map(|i| i.sym.to_string()));
+        c.visit_children_with(self);
+    }
+    fn visit_import_decl(&mut self, d: &ast::ImportDecl) {
+        for s in &d.specifiers {
+            let local = s.local().sym.to_string();
+            if of_node_name(&d.src.value.to_string_lossy()) {
+                self.of_node.insert(local.clone());
+            }
+            self.declared.insert(local);
+        }
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if d.init.as_deref().is_some_and(of_node) {
+            match &d.name {
+                ast::Pat::Ident(i) => _ = self.of_node.insert(i.id.sym.to_string()),
+                p => self.of_node.extend(super::nested::heads(p)),
+            }
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_new_expr(&mut self, n: &ast::NewExpr) {
+        self.made.extend(super::strip(&n.callee).as_ident().map(|i| i.sym.to_string()));
+        n.visit_children_with(self);
+    }
+    fn visit_bin_expr(&mut self, b: &ast::BinExpr) {
+        if b.op == ast::BinaryOp::InstanceOf {
+            self.made.extend(super::strip(&b.right).as_ident().map(|i| i.sym.to_string()));
+        }
+        b.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if is_prototype(m) {
+            self.made.extend(super::strip(&m.obj).as_ident().map(|i| i.sym.to_string()));
+        }
+        m.visit_children_with(self);
+    }
+}
+
+/// Whether a function uses `this` or `new.target` itself.
+#[derive(Default)]
+struct Own {
+    this: bool,
+    target: bool,
+}
+
+impl Visit for Own {
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, c: &ast::Class) {
+        c.super_class.visit_with(self);
+    }
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.this = true;
+    }
+    fn visit_meta_prop_expr(&mut self, m: &ast::MetaPropExpr) {
+        self.target |= m.kind == ast::MetaPropKind::NewTarget;
+    }
+}
+
+struct Base<'s> {
+    source: &'s str,
+    start: BytePos,
+    names: Names,
+    count: Cell<usize>,
+    /// For each class of the language or of Node that the program extends: its
+    /// text, and a class whose instances can have another prototype.
+    bridges: RefCell<Vec<(String, String)>>,
+}
+
+/// Replaces what is special in a piece of the program.
+struct Pieces<'b, 's> {
+    base: &'b Base<'s>,
+    around: Around,
+    /// A name for a class or function that has none.
+    name: Option<String>,
+    found: Vec<(BytePos, BytePos, String)>,
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.encode_utf16() {
+        match char::from_u32(u32::from(c)) {
+            Some(c) if c.is_ascii() && !c.is_ascii_control() && !matches!(c, '"' | '\\') => out.push(c),
+            _ => out += &format!("\\u{c:04x}"),
+        }
+    }
+    out + "\""
+}
+
+enum Key<'k> {
+    Public(&'k ast::PropName),
+    Private(&'k ast::PrivateName),
+}
+
+impl Key<'_> {
+    /// The name that a function without one gets.
+    fn name(&self) -> Option<String> {
+        match self {
+            Key::Public(k) => super::objects::prop_name(k),
+            Key::Private(k) => Some(format!("#{}", k.name)),
+        }
+    }
+}
+
+/// A class in pieces: what comes before its function, the function, and what
+/// comes after.
+struct Made {
+    name: String,
+    before: String,
+    function: String,
+    after: String,
+}
+
+impl Base<'_> {
+    fn slice(&self, lo: BytePos, hi: BytePos) -> &str {
+        &self.source[(lo - self.start).0 as usize..(hi - self.start).0 as usize]
+    }
+    fn of(&self, s: Span) -> &str {
+        self.slice(s.lo, s.hi)
+    }
+    fn number(&self) -> usize {
+        self.count.set(self.count.get() + 1);
+        self.count.get()
+    }
+    fn native(&self, e: &ast::Expr) -> bool {
+        matches!(super::strip(e), ast::Expr::Ident(i) if NATIVE.contains(&&*i.sym) && !self.names.declared.contains(&*i.sym))
+    }
+
+    /// `found` put in place of what it replaces in a part of the source.
+    fn splice(&self, span: Span, mut found: Vec<(BytePos, BytePos, String)>) -> String {
+        found.sort_by_key(|f| f.0);
+        let (mut out, mut at) = (String::new(), span.lo);
+        for (lo, hi, text) in found {
+            if lo < at {
+                continue;
+            }
+            out += self.slice(at, lo);
+            out += &text;
+            at = hi;
+        }
+        out + self.slice(at, span.hi)
+    }
+
+    fn pieces(&self, around: &Around) -> Pieces<'_, '_> {
+        Pieces { base: self, around: around.clone(), name: None, found: Vec::new() }
+    }
+    fn expr(&self, e: &ast::Expr, around: &Around) -> String {
+        self.named(e, around, None)
+    }
+    /// The same where a class or function without a name gets `name`.
+    fn named(&self, e: &ast::Expr, around: &Around, name: Option<String>) -> String {
+        let mut p = self.pieces(around);
+        p.name = name;
+        p.visit_expr(e);
+        self.splice(e.span(), p.found)
+    }
+    fn list(&self, args: &[ast::ExprOrSpread], around: &Around) -> String {
+        args.iter().map(|a| format!("{}{}", if a.spread.is_some() { "..." } else { "" }, self.expr(&a.expr, around))).collect::<Vec<_>>().join(", ")
+    }
+    fn pats<'p>(&self, ps: impl Iterator<Item = &'p ast::Pat>, around: &Around) -> String {
+        let one = |p: &ast::Pat| {
+            let mut pieces = self.pieces(around);
+            p.visit_with(&mut pieces);
+            self.splice(p.span(), pieces.found)
+        };
+        ps.map(one).collect::<Vec<_>>().join(", ")
+    }
+    /// The body of a function without its braces.
+    fn inside(&self, span: Span, stmts: &[ast::Stmt], around: &Around) -> String {
+        let mut p = self.pieces(around);
+        stmts.visit_with(&mut p);
+        let text = self.splice(span, p.found);
+        text[1..text.len() - 1].to_string()
+    }
+    fn method(&self, f: &ast::Function, around: &Around) -> String {
+        let Some(b) = &f.body else { return "undefined".into() };
+        let params = self.pats(f.params.iter().map(|p| &p.pat), around);
+        format!("{}function {}({params}) {{ {} }}", if f.is_async { "async " } else { "" }, if f.is_generator { "*" } else { "" }, self.inside(b.span, &b.stmts, around))
+    }
+
+    /// Whether the instances of `e` can have a prototype of the program.
+    fn can_bridge(&self, e: &ast::Expr) -> bool {
+        match super::strip(e) {
+            ast::Expr::Ident(i) if self.native(e) => EXTENDED.contains(&&*i.sym) || i.sym.ends_with("Error"),
+            ast::Expr::Ident(i) => self.names.of_node.contains(&*i.sym),
+            ast::Expr::Member(m) => match (&*m.obj, &m.prop) {
+                (ast::Expr::Ident(i), ast::MemberProp::Ident(p)) => self.names.of_node.contains(&*i.sym) && p.sym.starts_with(|c: char| c.is_ascii_uppercase()),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn bridge(&self, e: &ast::Expr) {
+        let e = super::strip(e);
+        let text = self.of(e.span());
+        if !self.can_bridge(e) || self.bridges.borrow().iter().any(|b| b.0 == text) {
+            return;
+        }
+        let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '$' }).chain("$b".chars()).collect();
+        let streams = ["tream", "Readable", "Writable", "Duplex", "Transform", "PassThrough"].iter().any(|s| text.contains(s));
+        let mut methods = String::new();
+        if !self.native(e) {
+            for m in OF_EMITTERS.iter().chain(OF_STREAMS.iter().filter(|_| streams)).filter(|m| self.source.contains(**m)) {
+                methods += &format!(" {m}(...a) {{ return __overHere(this, \"{m}\") ? __overCall(this, \"{m}\", a) : super.{m}(...a); }} {m}$own(...a) {{ return super.{m}(...a); }}");
+            }
+        }
+        // The store makes the class one whose instances have a table.
+        let class = format!("class {name} extends {text} {{ constructor(...a) {{ super(...a); if (a[0] === __takeThis) this[a[1]] = 1; }}{methods} }}\n__baseOf({text}, {name});\n");
+        self.bridges.borrow_mut().push((text.into(), class));
+    }
+
+    fn class(&self, c: &ast::Class, name: Option<&str>, title: &str, around: &Around) -> Made {
+        let k = self.number();
+        let (proto, fields, target, this) = (format!("p${k}"), format!("i${k}"), format!("nt${k}"), format!("t${k}"));
+        let own = name.map_or(format!("C${k}"), str::to_string);
+        let inner = Around { home: Some(proto.clone()), ..Around::default() };
+        let of_class = Around { home: Some(own.clone()), is_static: true, ..Around::default() };
+        let (mut before, mut after, mut init) = (String::new(), String::new(), String::new());
+        let mut constructor = None;
+        // Names are computed once, also those of fields.
+        let key = |k: &Key, before: Option<&mut String>| match k {
+            Key::Private(k) => quoted(&format!("#{}", k.name)),
+            Key::Public(ast::PropName::Computed(c)) => match before {
+                Some(before) => {
+                    let name = format!("{fields}k{}", c.span.lo.0);
+                    *before += &format!("const {name} = {};\n", self.expr(&c.expr, around));
+                    name
+                }
+                None => self.expr(&c.expr, around),
+            },
+            Key::Public(k) => super::objects::prop_name(k).map_or_else(|| self.of(k.span()).into(), |k| quoted(&k)),
+        };
+        for m in &c.body {
+            let (k, value, is_static) = match m {
+                ast::ClassMember::Constructor(c) if c.body.is_some() => {
+                    constructor = Some(c);
+                    continue;
+                }
+                ast::ClassMember::Method(ast::ClassMethod { function, kind, is_static, .. }) | ast::ClassMember::PrivateMethod(ast::PrivateMethod { function, kind, is_static, .. }) => {
+                    let k = match m {
+                        ast::ClassMember::Method(m) => Key::Public(&m.key),
+                        ast::ClassMember::PrivateMethod(m) => Key::Private(&m.key),
+                        _ => unreachable!(),
+                    };
+                    let (on, within) = if *is_static { (&own, &of_class) } else { (&proto, &inner) };
+                    let kind = match kind {
+                        ast::MethodKind::Method => 0,
+                        ast::MethodKind::Getter => 1,
+                        ast::MethodKind::Setter => 2,
+                    };
+                    after += &format!("__member({on}, {}, {kind}, {});\n", key(&k, None), self.method(function, within));
+                    continue;
+                }
+                ast::ClassMember::StaticBlock(b) => {
+                    after += &format!("__callThis(function () {{ {} }}, {own}, []);\n", self.inside(b.body.span, &b.body.stmts, &of_class));
+                    continue;
+                }
+                ast::ClassMember::ClassProp(p) => (Key::Public(&p.key), &p.value, p.is_static),
+                ast::ClassMember::PrivateProp(p) => (Key::Private(&p.key), &p.value, p.is_static),
+                _ => continue,
+            };
+            let kind = if matches!(k, Key::Private(_)) { 3 } else { 4 };
+            let value = |within: &Around| value.as_ref().map_or("undefined".into(), |v| self.named(v, within, k.name()));
+            if is_static {
+                after += &format!("__member({own}, {}, {kind}, __callThis(function () {{ return {}; }}, {own}, []));\n", key(&k, None), value(&of_class));
+            } else {
+                init += &format!("__member(this, {}, {kind}, {}); ", key(&k, Some(&mut before)), value(&inner));
+            }
+        }
+        if !init.is_empty() {
+            before += &format!("const {fields} = function () {{ {init}}};\n");
+        }
+        let need = format!("{}; const {target} = __takeTarget(); if ({target} === undefined) throw new TypeError({});", quoted(OPEN), quoted(&format!("Class constructor {title} cannot be invoked without 'new'")));
+        let run = |this: &str| if init.is_empty() { String::new() } else { format!(" __callThis({fields}, {this}, []);") };
+        let params = |c: &ast::Constructor, within: &Around| {
+            let pats = c.params.iter().filter_map(|p| match p {
+                ast::ParamOrTsParamProp::Param(p) => Some(&p.pat),
+                _ => None,
+            });
+            self.pats(pats, within)
+        };
+        let body = |c: &ast::Constructor, within: &Around| c.body.as_ref().map_or(String::new(), |b| self.inside(b.span, &b.stmts, within));
+        let function = match (c.super_class.is_some(), constructor) {
+            (false, None) => format!("function {own}() {{ {need}{} }}", run("this")),
+            (false, Some(c)) => {
+                let within = Around { target: Some(target), ..inner };
+                format!("function {own}({}) {{ {need}{} {} }}", params(c, &within), run("this"), body(c, &within))
+            }
+            (true, None) => format!("function {own}(...a$) {{ {need} const {this} = __superNew({own}, {target}, a$);{} return {this}; }}", run(&this)),
+            (true, Some(c)) => {
+                let within = Around { target: Some(target), this: Some(this.clone()), class: own.clone(), fields: (!init.is_empty()).then(|| fields.clone()), ..inner };
+                let params = params(c, &within);
+                format!("function {own}({params}) {{ {need} let {this}; {}\nreturn __madeThis({this}); }}", body(c, &Around { derived: true, ..within }))
+            }
+        };
+        let parent = c.super_class.as_deref().map_or("undefined".into(), |p| self.expr(p, around));
+        let after = format!("const {proto} = __classLink({own}, {}, {parent}, {});\n{after}", c.super_class.is_some(), quoted(title));
+        Made { name: own, before, function, after }
+    }
+
+    /// A function that `new` can be called for, if it can be one.
+    fn function(&self, f: &ast::Function, ident: Option<&ast::Ident>, name: Option<&str>) -> Option<String> {
+        let b = f.body.as_ref()?;
+        let mut own = Own::default();
+        f.params.visit_with(&mut own);
+        b.visit_with(&mut own);
+        let made = ident.is_some_and(|i| self.names.made.contains(&*i.sym) || i.sym.starts_with(|c: char| c.is_ascii_uppercase())) || name.is_some_and(|n| self.names.made.contains(n));
+        if f.is_async || f.is_generator || !(own.this || own.target || made) {
+            return None;
+        }
+        let mut within = Around::default();
+        let mut first = format!("{};", quoted(OPEN));
+        if own.target {
+            let target = format!("nt${}", self.number());
+            first += &format!(" const {target} = __takeTarget();");
+            within.target = Some(target);
+        }
+        let params = self.pats(f.params.iter().map(|p| &p.pat), &within);
+        Some(format!("function {}({params}) {{ {first} {} }}", ident.map_or("", |i| &*i.sym), self.inside(b.span, &b.stmts, &within)))
+    }
+}
+
+impl Pieces<'_, '_> {
+    fn put(&mut self, span: Span, text: String) {
+        self.found.push((span.lo, span.hi, text));
+    }
+    fn this(&self) -> String {
+        self.around.this.clone().unwrap_or_else(|| "this".into())
+    }
+    fn within(&mut self, around: Around, visit: impl FnOnce(&mut Self)) {
+        let before = std::mem::replace(&mut self.around, around);
+        visit(self);
+        self.around = before;
+    }
+    fn super_key(&self, p: &ast::SuperProp) -> String {
+        match p {
+            ast::SuperProp::Ident(i) => quoted(&i.sym),
+            ast::SuperProp::Computed(c) => self.base.expr(&c.expr, &self.around),
+        }
+    }
+
+    /// What replaces `e` as a whole.
+    fn special(&self, e: &ast::Expr, name: Option<String>) -> Option<String> {
+        let (base, around) = (self.base, &self.around);
+        let of = |e: &ast::Expr| base.expr(e, around);
+        Some(match e {
+            ast::Expr::This(_) => around.this.clone()?,
+            ast::Expr::MetaProp(m) if m.kind == ast::MetaPropKind::NewTarget => around.target.clone()?,
+            ast::Expr::Class(c) => {
+                let title = c.ident.as_ref().map(|i| i.sym.to_string()).or(name).unwrap_or_default();
+                let made = base.class(&c.class, c.ident.as_ref().map(|i| &*i.sym), &title, around);
+                format!("(() => {{ {}{}\n{}return {}; }})()", made.before, made.function, made.after, made.name)
+            }
+            ast::Expr::Fn(f) => base.function(&f.function, f.ident.as_ref(), name.as_deref())?,
+            ast::Expr::New(n) if !base.native(&n.callee) => format!("__construct({}, [{}])", of(&n.callee), base.list(n.args.as_deref().unwrap_or_default(), around)),
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && !base.native(&b.right) => format!("__isInstance({}, {})", of(&b.left), of(&b.right)),
+            ast::Expr::Bin(b) if b.left.is_private_name() => match &*b.left {
+                ast::Expr::PrivateName(p) => format!("({} in {})", quoted(&format!("#{}", p.name)), of(&b.right)),
+                _ => return None,
+            },
+            ast::Expr::SuperProp(s) => format!("__superGet({}, {}, {})", around.home.as_ref()?, self.super_key(&s.prop), self.this()),
+            ast::Expr::Member(m) if is_prototype(m) && !base.native(&m.obj) => format!("__protoIn({})", of(&m.obj)),
+            ast::Expr::Assign(a) => match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if is_prototype(m) && a.op == ast::AssignOp::Assign && !base.native(&m.obj) => format!("__giveProtoTo({}, {})", of(&m.obj), of(&a.right)),
+                // It stores in `this`.
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => format!("({}[{}] {} {})", self.this(), self.super_key(&s.prop), a.op.as_str(), of(&a.right)),
+                _ => return None,
+            },
+            ast::Expr::Call(c) => {
+                let args = || base.list(&c.args, around);
+                let f = match &c.callee {
+                    ast::Callee::Super(_) => {
+                        let (this, target) = (around.this.as_ref()?, around.target.as_ref()?);
+                        let fields = around.fields.as_ref().map_or(String::new(), |f| format!(", __callThis({f}, {this}, [])"));
+                        return Some(format!("({this} = __superNew({}, {target}, [{}]){fields}, {this})", around.class, args()));
+                    }
+                    ast::Callee::Expr(f) => super::strip(f),
+                    _ => return None,
+                };
+                match f {
+                    ast::Expr::SuperProp(s) => {
+                        let home = around.home.as_ref()?;
+                        match &s.prop {
+                            ast::SuperProp::Ident(m) if !around.is_static => {
+                                let bridged = if OF_EMITTERS.contains(&&*m.sym) || OF_STREAMS.contains(&&*m.sym) { format!("o.{0}$own !== undefined ? o.{0}$own(...a) : ", m.sym) } else { String::new() };
+                                format!("__superCall({home}, {}, {}, [{}], (o, a) => {bridged}o.{}(...a))", quoted(&m.sym), self.this(), args(), m.sym)
+                            }
+                            _ => format!("__callThis({}, {}, [{}])", of(f), self.this(), args()),
+                        }
+                    }
+                    ast::Expr::Member(m) => {
+                        let ast::MemberProp::Ident(p) = &m.prop else { return None };
+                        match (&*p.sym, &c.args[..]) {
+                            ("inherits", [_, _]) => format!("__inheritsFrom({})", args()),
+                            ("call" | "apply", [x, rest @ ..]) if base.can_bridge(&m.obj) => {
+                                let rest = match rest {
+                                    _ if &*p.sym == "call" => format!("[{}]", base.list(rest, around)),
+                                    [a, ..] => of(&a.expr),
+                                    [] => "[]".into(),
+                                };
+                                format!("__initOf({}, {}, {rest})", of(&m.obj), of(&x.expr))
+                            }
+                            _ => return None,
+                        }
+                    }
+                    ast::Expr::Ident(i) if &*i.sym == "inherits" && c.args.len() == 2 => format!("__inheritsFrom({})", args()),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Visit for Pieces<'_, '_> {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        let name = self.name.take();
+        if let Some(text) = self.special(e, name) {
+            self.put(e.span(), text);
+        } else {
+            e.visit_children_with(self);
+        }
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        m.obj.visit_with(self);
+        match &m.prop {
+            ast::MemberProp::PrivateName(p) => {
+                let lo = m.obj.span().hi;
+                let optional = if self.base.slice(lo, p.span.hi).contains("?.") { "?." } else { "" };
+                let text = format!("{optional}[{}]", quoted(&format!("#{}", p.name)));
+                self.found.push((lo, p.span.hi, text));
+            }
+            p => p.visit_with(self),
+        }
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        self.within(Around::default(), |v| f.visit_children_with(v));
+    }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        let around = Around { derived: false, ..self.around.clone() };
+        self.within(around, |v| a.visit_children_with(v));
+    }
+    fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
+        let (true, Some(this)) = (self.around.derived, self.around.this.clone()) else { return r.visit_children_with(self) };
+        let text = match &r.arg {
+            Some(e) => format!("return __givenBack({}, {this});", self.base.expr(e, &self.around)),
+            None => format!("return __madeThis({this});"),
+        };
+        self.put(r.span, text);
+    }
+    fn visit_decl(&mut self, d: &ast::Decl) {
+        match d {
+            ast::Decl::Class(c) => {
+                let made = self.base.class(&c.class, Some(&c.ident.sym), &c.ident.sym, &self.around);
+                self.put(d.span(), format!("{}{}\n{}", made.before, made.function, made.after));
+            }
+            ast::Decl::Fn(f) => match self.base.function(&f.function, Some(&f.ident), None) {
+                Some(text) => self.put(d.span(), text),
+                None => f.visit_children_with(self),
+            },
+            d => d.visit_children_with(self),
+        }
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        d.name.visit_with(self);
+        if let Some(e) = &d.init {
+            self.name = d.name.as_ident().map(|i| i.id.sym.to_string());
+            self.visit_expr(e);
+        }
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        a.left.visit_with(self);
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left {
+            self.name = Some(i.id.sym.to_string());
+        }
+        self.visit_expr(&a.right);
+    }
+    fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+        p.key.visit_with(self);
+        self.name = super::objects::prop_name(&p.key);
+        self.visit_expr(&p.value);
+    }
+    fn visit_module_decl(&mut self, d: &ast::ModuleDecl) {
+        match d {
+            ast::ModuleDecl::ExportDecl(e) => {
+                if let ast::Decl::Class(c) = &e.decl {
+                    let made = self.base.class(&c.class, Some(&c.ident.sym), &c.ident.sym, &self.around);
+                    self.put(e.span, format!("{}{}\n{}export {{ {} }};\n", made.before, made.function, made.after, made.name));
+                } else {
+                    e.decl.visit_with(self);
+                }
+            }
+            ast::ModuleDecl::ExportDefaultDecl(e) => match &e.decl {
+                ast::DefaultDecl::Class(c) => {
+                    let own = c.ident.as_ref().map(|i| &*i.sym);
+                    let made = self.base.class(&c.class, own, own.unwrap_or("default"), &self.around);
+                    self.put(e.span, format!("{}{}\n{}export default {};\n", made.before, made.function, made.after, made.name));
+                }
+                ast::DefaultDecl::Fn(f) => match self.base.function(&f.function, f.ident.as_ref(), None) {
+                    Some(text) => self.put(e.span, format!("export default {text}")),
+                    None => f.function.visit_with(self),
+                },
+                _ => {}
+            },
+            d => d.visit_children_with(self),
+        }
+    }
+}
+
+/// What the program extends of the language and of Node.
+struct Bridges<'b, 's>(&'b Base<'s>);
+
+impl Visit for Bridges<'_, '_> {
+    fn visit_class(&mut self, c: &ast::Class) {
+        c.super_class.iter().for_each(|p| self.0.bridge(p));
+        c.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+        if is_prototype(m) {
+            self.0.bridge(&m.obj);
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            let (obj, name) = match super::strip(f) {
+                ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) => (Some(obj), &*p.sym),
+                ast::Expr::Ident(i) => (None, &*i.sym),
+                _ => (None, ""),
+            };
+            match (name, obj, &c.args[..]) {
+                ("call" | "apply", Some(obj), _) => self.0.bridge(obj),
+                ("inherits", _, [_, p]) => self.0.bridge(&p.expr),
+                _ => {}
+            }
+        }
+        c.visit_children_with(self);
+    }
+}
+
+/// The text of a file of JavaScript on the base.
+pub(super) fn rewrite(module: &ast::Module, source: &str, start: BytePos) -> String {
+    let mut names = Names::default();
+    module.visit_with(&mut names);
+    let base = Base { source, start, names, count: Cell::new(0), bridges: RefCell::default() };
+    module.visit_with(&mut Bridges(&base));
+    let mut left = base.bridges.take();
+    let mut found = Vec::new();
+    let directive = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Expr(e)) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))));
+    // Each goes after what declares the class that it extends.
+    let mut first = true;
+    for i in &module.body {
+        let at = i.span();
+        if first && !directive(i) {
+            first = false;
+            if !left.is_empty() {
+                let mut text = format!("function B$ase() {{ {}; }}\n", quoted(OPEN));
+                left.retain(|(of, class)| {
+                    let global = !base.names.declared.contains(of.split('.').next().unwrap_or_default());
+                    if global {
+                        text += class;
+                    }
+                    !global
+                });
+                found.push((at.lo, at.lo, text));
+            }
+        }
+        let mut pieces = base.pieces(&Around::default());
+        i.visit_with(&mut pieces);
+        found.append(&mut pieces.found);
+        let declared = match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) => v.decls.iter().flat_map(|d| super::nested::heads(&d.name)).collect(),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)) => d.specifiers.iter().map(|s| s.local().sym.to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let mut text = String::new();
+        left.retain(|(of, class)| {
+            let here = declared.iter().any(|d| of.split('.').next() == Some(d));
+            if here {
+                text += class;
+            }
+            !here
+        });
+        if !text.is_empty() {
+            found.push((at.hi, at.hi, format!("\n{text}")));
+        }
+    }
+    let end = start + BytePos(source.len() as u32);
+    base.splice(Span::new(start, end), found)
+}

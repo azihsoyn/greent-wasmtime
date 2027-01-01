@@ -39,6 +39,7 @@ mod arms;
 mod asked;
 mod assigns;
 mod auto_or;
+mod base;
 mod bases;
 mod big_kernels;
 mod bigint;
