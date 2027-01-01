@@ -52,7 +52,7 @@ index bca56a4a..d9392a8a 100644
      pub fn collections(&self) -> u64 {
          self.inner.collections()
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
-index 8a778a83..70618110 100644
+index 8a778a83..34953e7f 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 @@ -1467,7 +1467,7 @@ impl Drop for CopyingCollection<'_, '_> {
@@ -151,17 +151,36 @@ index 8a778a83..70618110 100644
                  let marked = unsafe {
                      if card % 8 == 0 && cards.add(card as usize).cast::<u64>().read() == 0 {
                          card += 8;
-@@ -1864,15 +1912,12 @@ mod parallel {
+@@ -1859,20 +1907,28 @@ mod parallel {
+             Ok(())
+         }
+ 
++        /// Scans at most `most` objects of this thread's stack.
++        #[inline(never)]
++        fn drain(&mut self, sh: &Shared, most: usize) -> Result<()> {
++            let mut left = most;
++            while left > 0
++                && let Some(obj) = self.stack.pop()
++            {
++                self.scan(sh, obj)?;
++                self.offer(sh);
++                left -= 1;
++            }
++            Ok(())
++        }
++
+         /// Scans until there is no work left anywhere.
+         fn work(&mut self, sh: &Shared) -> Result<()> {
              loop {
-                 while let Some(obj) = self.stack.pop() {
-                     self.scan(sh, obj)?;
+-                while let Some(obj) = self.stack.pop() {
+-                    self.scan(sh, obj)?;
 -                    if self.stack.len() > SHARE_ABOVE && sh.hungry.load(Ordering::Relaxed) > 0 {
 -                        let half = self.stack.split_off(self.stack.len() / 2);
 -                        sh.pool.lock().unwrap().stacks.push(half);
 -                        sh.more.notify_one();
 -                    }
-+                    self.offer(sh);
-                 }
+-                }
++                self.drain(sh, usize::MAX)?;
                  let mut pool = sh.pool.lock().unwrap();
                  loop {
                      if let Some(stack) = pool.stacks.pop() {
@@ -169,7 +188,7 @@ index 8a778a83..70618110 100644
                          self.stack = stack;
                          break;
                      }
-@@ -1880,13 +1925,23 @@ mod parallel {
+@@ -1880,13 +1936,23 @@ mod parallel {
                          return Ok(());
                      }
                      pool.idle += 1;
@@ -195,7 +214,7 @@ index 8a778a83..70618110 100644
                      sh.hungry.fetch_sub(1, Ordering::Relaxed);
                      pool.idle -= 1;
                  }
-@@ -1898,9 +1953,28 @@ mod parallel {
+@@ -1898,9 +1964,28 @@ mod parallel {
              sh.failed.store(true, Ordering::Relaxed);
              let mut pool = sh.pool.lock().unwrap_or_else(|e| e.into_inner());
              pool.done = true;
@@ -224,7 +243,7 @@ index 8a778a83..70618110 100644
      }
  
      /// Fails the collection if a thread panics, so the others do not wait
-@@ -1942,8 +2016,11 @@ mod parallel {
+@@ -1942,8 +2027,11 @@ mod parallel {
          let start = heap.bump_ptr();
          let to_end = heap.active_space_end();
          let to_start = heap.active_space_start;
@@ -237,7 +256,7 @@ index 8a778a83..70618110 100644
          let sh = Shared {
              heap: Heap {
                  base: slice.as_mut_ptr(),
-@@ -1955,12 +2032,17 @@ mod parallel {
+@@ -1955,12 +2043,17 @@ mod parallel {
                  generational,
                  minor,
              },
@@ -256,7 +275,7 @@ index 8a778a83..70618110 100644
              more: Condvar::new(),
              hungry: AtomicU32::new(0),
              failed: AtomicBool::new(false),
-@@ -1987,59 +2069,69 @@ mod parallel {
+@@ -1987,59 +2080,53 @@ mod parallel {
              let to = main.forward(&sh, index)?;
              root.set(VMGcRef::from_raw_u32(to).unwrap());
          }
@@ -268,19 +287,14 @@ index 8a778a83..70618110 100644
              // `reset_bump_ptr` may skip the first bytes of the space.
              sh.heap.gap(to_start..start)?;
          }
-+        let mut first = Ok(());
-+        if sh.cards_end.saturating_sub(first_card) <= CARDS {
-+            first = main.take_cards(&sh);
-+        }
-         let mut scanned = 0;
+-        let mut scanned = 0;
 -        while scanned < alone()
-+        while first.is_ok()
-+            && scanned < call_after()
-             && let Some(obj) = main.stack.pop()
-         {
+-            && let Some(obj) = main.stack.pop()
+-        {
 -            main.scan(&sh, obj)?;
-+            first = main.scan(&sh, obj);
-             scanned += 1;
+-            scanned += 1;
++        if sh.cards_end.saturating_sub(first_card) <= CARDS {
++            main.take_cards(&sh)?;
          }
 -        let mut locals = Vec::new();
 -        if main.stack.is_empty() {
@@ -304,21 +318,14 @@ index 8a778a83..70618110 100644
 -                        })
 -                    })
 -                    .collect();
-+        first?;
++        main.drain(&sh, call_after())?;
 +        let few = main.stack.is_empty() && sh.card.load(Ordering::Relaxed) >= sh.cards_end;
 +        // Runs with the threads that were stopped for the collection, if they
 +        // come; starts others if there are none and much is left.
 +        let collecting = || {
 +            let guard = FailOnPanic(&sh);
 +            let mut r = main.take_cards(&sh);
-+            while r.is_ok()
-+                && scanned < alone()
-+                && let Some(obj) = main.stack.pop()
-+            {
-+                r = main.scan(&sh, obj);
-+                main.offer(&sh);
-+                scanned += 1;
-+            }
++            r = r.and_then(|()| main.drain(&sh, alone().saturating_sub(call_after())));
 +            let more = match main.stack.is_empty() {
 +                false if r.is_ok() && !(minor && sh.pool.lock().unwrap().active > 1) => {
 +                    threads.saturating_sub(sh.pool.lock().unwrap().active)
@@ -366,10 +373,10 @@ index 8a778a83..70618110 100644
          for local in &mut locals {
              let block = mem::take(&mut local.block);
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-index f8aa7f47..7ab597b9 100644
+index f8aa7f47..7ae724c1 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-@@ -27,13 +27,147 @@ use crate::sync::Mutex;
+@@ -27,13 +27,142 @@ use crate::sync::Mutex;
  use alloc::sync::Arc;
  use core::ops::Range;
  use core::ptr::NonNull;
@@ -389,10 +396,10 @@ index f8aa7f47..7ab597b9 100644
 +    owner: [AtomicU8; Self::MAX],
 +    /// Whether the chunk is taken since the last collection.
 +    taken: [AtomicU8; Self::MAX],
-+    /// For each thread, the end of the chunks that may still have one it owns.
++    /// For each thread, the start of the chunks that may still have one it owns.
 +    own: [AtomicU16; 256],
-+    /// No chunk before this one is left.
-+    first: AtomicUsize,
++    /// No chunk from this one on is left.
++    end: AtomicUsize,
 +}
 +
 +impl YoungChunks {
@@ -402,8 +409,8 @@ index f8aa7f47..7ab597b9 100644
 +        YoungChunks {
 +            owner: [const { AtomicU8::new(0) }; Self::MAX],
 +            taken: [const { AtomicU8::new(0) }; Self::MAX],
-+            own: [const { AtomicU16::new(Self::MAX as u16) }; 256],
-+            first: AtomicUsize::new(0),
++            own: [const { AtomicU16::new(0) }; 256],
++            end: AtomicUsize::new(Self::MAX),
 +        }
 +    }
 +
@@ -426,27 +433,22 @@ index f8aa7f47..7ab597b9 100644
 +        true
 +    }
 +
-+    /// One of the first `n` chunks: this thread's, from the last one down, else
-+    /// the first one left.
++    /// One of the first `n` chunks: this thread's first, else the last one left.
 +    fn take(&self, n: usize) -> Option<usize> {
 +        let thread = Self::thread();
 +        let own = &self.own[usize::from(thread)];
-+        let mut at = usize::from(own.load(Ordering::Relaxed)).min(n);
-+        while at > 0 {
-+            at -= 1;
++        for at in usize::from(own.load(Ordering::Relaxed))..n {
 +            if self.owner[at].load(Ordering::Relaxed) == thread && self.claim(at, thread) {
-+                own.store(at as u16, Ordering::Relaxed);
++                own.store(at as u16 + 1, Ordering::Relaxed);
 +                return Some(at);
 +            }
 +        }
-+        own.store(0, Ordering::Relaxed);
-+        let mut at = self.first.load(Ordering::Relaxed);
-+        while at < n {
++        own.store(Self::MAX as u16, Ordering::Relaxed);
++        for at in (0..self.end.load(Ordering::Relaxed).min(n)).rev() {
 +            if self.claim(at, thread) {
-+                self.first.fetch_max(at + 1, Ordering::Relaxed);
++                self.end.fetch_min(at, Ordering::Relaxed);
 +                return Some(at);
 +            }
-+            at += 1;
 +        }
 +        None
 +    }
@@ -454,8 +456,8 @@ index f8aa7f47..7ab597b9 100644
 +    /// After a collection, with every other thread stopped.
 +    fn reset(&self) {
 +        self.taken.iter().for_each(|t| t.store(0, Ordering::Relaxed));
-+        self.own.iter().for_each(|o| o.store(Self::MAX as u16, Ordering::Relaxed));
-+        self.first.store(0, Ordering::Relaxed);
++        self.own.iter().for_each(|o| o.store(0, Ordering::Relaxed));
++        self.end.store(Self::MAX, Ordering::Relaxed);
 +    }
 +}
 +
@@ -518,7 +520,7 @@ index f8aa7f47..7ab597b9 100644
  /// The least of the young part to use, for each store of up to 8.
  const YOUNG_MIN: u64 = 8 << 20;
  
-@@ -101,8 +235,12 @@ pub struct SharedGcHeapInner {
+@@ -101,8 +230,12 @@ pub struct SharedGcHeapInner {
      /// The bytes below this are the young part, 0 if not generational. The
      /// semi-spaces, which are the old part, follow it.
      nursery: u64,
@@ -533,7 +535,7 @@ index f8aa7f47..7ab597b9 100644
      /// The end of what may be used of the young part.
      young_end: AtomicU64,
      /// How much of the young part to use: less when little of it survives, so
-@@ -169,7 +307,9 @@ impl SharedGcHeapInner {
+@@ -169,7 +302,9 @@ impl SharedGcHeapInner {
              next: AtomicU64::new(nursery.max(ALIGN.into())),
              end: AtomicU64::new(nursery + (len - nursery) / 2),
              nursery,
@@ -544,7 +546,7 @@ index f8aa7f47..7ab597b9 100644
              young_end: AtomicU64::new(young_fixed().unwrap_or(PROBE).min(size as u64 / 4)),
              young_limit: AtomicU64::new(young_fixed().unwrap_or(PROBE)),
              direct: Default::default(),
-@@ -198,7 +338,18 @@ impl SharedGcHeapInner {
+@@ -198,7 +333,18 @@ impl SharedGcHeapInner {
          debug_assert!(size.is_multiple_of(ALIGN));
          let want = u64::from(size.max(CHUNK));
          if self.nursery > 0 && !self.direct.load(Ordering::Relaxed) {
@@ -564,7 +566,7 @@ index f8aa7f47..7ab597b9 100644
          }
          if self.nursery > 0 {
              let end = self.direct_end.load(Ordering::Relaxed);
-@@ -283,7 +434,7 @@ impl SharedGcHeapInner {
+@@ -283,7 +429,7 @@ impl SharedGcHeapInner {
      /// After a collection: the young part is empty. If it was one of only the
      /// young part, `survived` bytes of that went to the old one.
      pub(crate) fn reset_nursery(&self, survived: Option<u32>, stores: usize) {
@@ -573,7 +575,7 @@ index f8aa7f47..7ab597b9 100644
          if self.one_store && survived.is_none() {
              let next = self.next.load(Ordering::Relaxed);
              let start = u64::from(self.spaces().0.start);
-@@ -328,7 +479,8 @@ impl SharedGcHeapInner {
+@@ -328,7 +474,8 @@ impl SharedGcHeapInner {
          limit = young_fixed().unwrap_or(limit);
          self.young_limit.store(limit, Ordering::Relaxed);
          let free = self.end.load(Ordering::Relaxed) - self.next.load(Ordering::Relaxed);

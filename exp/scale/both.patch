@@ -10,20 +10,50 @@ index 217eda38..a30f77a9 100644
          heap.set_stop_the_world(gate.clone());
          store.set_shared_gc_heap(&heap)?;
          // The component's store runs on tokio and blocks its thread for a
+diff --git a/src/executor.rs b/src/executor.rs
+index 0a38a23b..7f17f646 100644
+--- a/src/executor.rs
++++ b/src/executor.rs
+@@ -806,6 +806,11 @@ pub fn set_green(target: Option<HandoffTarget>) {
+     }
+ }
+ 
++/// Whether tasks wait for a worker, seen from one. False off greent workers.
++pub(crate) fn others_wait() -> bool {
++    current_ctx().is_some_and(|ctx| ctx.exec.has_visible_work())
++}
++
+ /// Called by a green thread's task future (outside its fiber): the word
+ /// `pick_handoff_if` passes to its check. No-op off greent workers.
+ pub fn set_green_tag(tag: usize) {
 diff --git a/src/runtime.rs b/src/runtime.rs
-index 3ea75328..372153df 100644
+index 3ea75328..633d260f 100644
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
-@@ -1110,6 +1110,8 @@ pub struct GcGate {
+@@ -1110,6 +1110,11 @@ pub struct GcGate {
      wakers: Mutex<GateWakers>,
      /// Signalled when a collection ends.
      collected: std::sync::Condvar,
++    /// Stores a signal parked inside wasm (`Park::Unsafe`): a collection waits
++    /// for them to run on, which takes a worker.
++    parked_unsafe: AtomicUsize,
 +    /// Lets the stopped threads help with the collection.
 +    helpers: std::sync::OnceLock<Arc<wasmtime::GcHelpers>>,
      engine: Engine,
      /// Patches the GC safepoint sites of the code in (true) or out: the code
      /// has no epoch checks (async preemption). Without it, epoch checks stop
-@@ -1206,6 +1208,9 @@ thread_local! {
+@@ -1178,6 +1183,10 @@ fn park_as(park: Park) {
+     PARK.set(park);
+     let cell = CURRENT_PARK.get();
+     if !cell.is_null() {
++        if park == Park::Unsafe {
++            // SAFETY: `gated` set it to the gate polling this store.
++            unsafe { (*CURRENT_GATE.get()).parked_unsafe.fetch_add(1, Ordering::Relaxed) };
++        }
+         // SAFETY: `gated` and the handoff pick set it to a task's cell, which
+         // lives as long as the task; cleared when the poll ends.
+         unsafe { (*cell).store(park as u8, Ordering::Relaxed) };
+@@ -1206,6 +1215,9 @@ thread_local! {
  /// How long a collection waits for the other threads to stop by themselves.
  const STOP_GRACE: Duration = Duration::from_micros(50);
  
@@ -33,15 +63,16 @@ index 3ea75328..372153df 100644
  impl GcGate {
      fn new(engine: Engine, module: &Module) -> Self {
          let module = module.clone();
-@@ -1222,6 +1227,7 @@ impl GcGate {
+@@ -1222,6 +1234,8 @@ impl GcGate {
              pending: AtomicBool::new(false),
              wakers: Mutex::default(),
              collected: std::sync::Condvar::new(),
++            parked_unsafe: AtomicUsize::new(0),
 +            helpers: std::sync::OnceLock::new(),
              engine,
              safepoints,
              patched: AtomicBool::new(false),
-@@ -1256,12 +1262,39 @@ impl GcGate {
+@@ -1256,12 +1270,46 @@ impl GcGate {
          }
      }
  
@@ -69,10 +100,17 @@ index 3ea75328..372153df 100644
 +    /// is over.
 +    fn help(&self) -> bool {
 +        let Some(helpers) = self.helpers.get() else { return false };
++        static X: std::sync::LazyLock<bool> =
++            std::sync::LazyLock::new(|| std::env::var("GREENT_X_HELP").is_ok_and(|v| v == "2"));
++        if *X && crate::executor::others_wait() {
++            return false;
++        }
 +        let mut since = std::time::Instant::now();
 +        while self.pending.load(Ordering::SeqCst) && since.elapsed() < HELP_WAIT {
 +            if helpers.help() {
 +                since = std::time::Instant::now();
++            } else if self.parked_unsafe.load(Ordering::Relaxed) > 0 {
++                return false;
 +            }
 +            for _ in 0..16 {
 +                std::hint::spin_loop();
@@ -82,7 +120,7 @@ index 3ea75328..372153df 100644
      }
  
      /// Counts this poll as running, as its store is about to move its
-@@ -1492,10 +1525,13 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
+@@ -1492,16 +1540,22 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
      let mut task = std::pin::pin!(task);
      let cell = ParkCell::new(Park::Safe as u8);
      let cell = &cell;
@@ -91,13 +129,23 @@ index 3ea75328..372153df 100644
          match Park::from_u8(cell.load(Ordering::Relaxed)) {
              Park::Safe => {
                  if !gate.try_enter(cx.waker()) {
-+                    if gate.help() {
++                    if gate.help() && !crate::executor::others_wait() {
 +                        continue;
 +                    }
                      return Poll::Pending;
                  }
                  COUNTED.set(true);
-@@ -1512,15 +1548,24 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
+             }
+             // Still counted.
+-            Park::Unsafe => COUNTED.set(true),
++            Park::Unsafe => {
++                gate.parked_unsafe.fetch_sub(1, Ordering::Relaxed);
++                COUNTED.set(true)
++            }
+             Park::Collecting => COUNTED.set(false),
+         }
+         POLLING_THREAD_TASK.set(true);
+@@ -1512,15 +1566,26 @@ async fn gated<F: Future>(gate: &GcGate, task: F) -> F::Output {
          crate::executor::set_green_tag(cell as *const ParkCell as usize);
          let poll = task.as_mut().poll(cx);
          POLLING_THREAD_TASK.set(false);
@@ -110,7 +158,8 @@ index 3ea75328..372153df 100644
 -        if COUNTED.replace(false) && last != Park::Unsafe {
 -            gate.leave();
 +        // Goes on with the same store after the collection it stopped for (the
-+        // wake that follows is one too many, which a future must allow).
++        // wake that follows is one too many, which a future must allow), unless
++        // others wait for the worker.
 +        if COUNTED.replace(false)
 +            && last != Park::Unsafe
 +            && !gate.leave()
@@ -118,6 +167,7 @@ index 3ea75328..372153df 100644
 +            && gate.pending.load(Ordering::SeqCst)
 +            && gate.help()
 +            && own
++            && !crate::executor::others_wait()
 +        {
 +            continue;
          }
@@ -126,7 +176,7 @@ index 3ea75328..372153df 100644
      })
      .await
  }
-@@ -1559,7 +1604,10 @@ impl GcGate {
+@@ -1559,7 +1624,10 @@ impl GcGate {
      /// thread for a pending collection, uncounted meanwhile.
      pub fn stop_here_blocking(&self) {
          if self.pending.load(Ordering::SeqCst) {
@@ -138,7 +188,7 @@ index 3ea75328..372153df 100644
          }
      }
  }
-@@ -2522,6 +2570,7 @@ fn launch(
+@@ -2522,6 +2590,7 @@ fn launch(
      }));
  
      if let (Some(heap), Some(gate)) = (&shared.gc_heap, &shared.gc_gate) {

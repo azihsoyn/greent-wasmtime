@@ -12,9 +12,9 @@ def run(g, cpus, workers, mode, threads, scale, env):
     sums.setdefault((mode, threads, scale), set()).add(m[3])
     return float(m[1]), float(m[2]), float(g[1]), float(g[2])
 sums = {}
-F = {"main": (B, {}), "chunks": (G, {"GREENT_X_HELP": "0"}), "both": (G, {})}
-for mode, scale, rounds, cs in (("live", 12, 11, ((1, 1), (2, 2), (4, 4), (4, 64))), ("trees", 8, 11, ((1, 1), (2, 2), (4, 4), (4, 64))), ("nostore", 8, 11, ((2, 2), (4, 4))), ("uneven", 12, 9, ((4, 4),)),
-                                ("live", 128, 3, ((4, 4),)), ("live", 256, 2, ((1, 1), (4, 4))), ("map", 4, 7, ((2, 2), (4, 4))), ("pipe", 2, 7, ((4, 4),)), ("compute", 1, 3, ((4, 4),))):
+F = {"main": (B, {}), "chunks": (G, {"GREENT_X_HELP": "0"}), "both": (G, {}), "few": (G, {"GREENT_X_HELP": "2"})}
+for mode, scale, rounds, cs in (("live", 12, 15, ((1, 1), (2, 2), (4, 4), (4, 64))), ("trees", 8, 15, ((1, 1), (2, 2), (4, 4), (4, 64))), ("nostore", 8, 9, ((4, 4),)), ("uneven", 12, 9, ((4, 4),)),
+                                ("live", 128, 5, ((4, 4),)), ("map", 4, 7, ((4, 4),)), ("pipe", 2, 15, ((4, 4),))):
     for n, th in cs:
         rs = {k: [] for k in F}
         for _ in range(rounds):
