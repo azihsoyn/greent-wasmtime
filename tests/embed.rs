@@ -132,6 +132,9 @@ impl Embedder for Test {
             caller.data().run_handle().wake_all();
             Ok(())
         })?;
+        linker.func_wrap("test", "extern", |mut caller: Caller<'_, Host>| {
+            greent_wasmtime::wasmtime::ExternRef::new(&mut caller, 7i32).map(Some)
+        })?;
         // Shadows greent's own `ayu:clock.monotonic`.
         linker.func_wrap("ayu:clock", "monotonic", |_: Caller<'_, Host>| -> i64 { 7 })?;
         Ok(())
@@ -927,6 +930,60 @@ fn stop_ends_parked_and_spinning_threads_with(options: Options) {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(out.run.wait_for_threads(Duration::ZERO), 0);
+}
+
+/// A module with GC types, exceptions and no threads: each store has a generational heap
+/// of its own (docs/17), so a call aside makes a second one.
+#[test]
+fn each_store_collects_its_own_heap() {
+    let wat = r#"(module
+  (type $list (struct (field (mut (ref null $list))) (field i32)))
+  (import "test" "aside" (func $aside (result i32)))
+  (memory (export "memory") 1)
+  (tag (param i32))
+  ;; Keeps one list of 1000 among some 190 MiB of garbage, and adds it up.
+  (func $churn (export "read") (result i32)
+    (local $kept (ref null $list)) (local $i i32) (local $sum i32)
+    (loop $more
+      (local.set $kept
+        (struct.new $list
+          (if (result (ref null $list)) (i32.rem_u (local.get $i) (i32.const 6000))
+            (then (local.get $kept))
+            (else (struct.new $list (local.get $kept) (i32.const 1))))
+          (i32.const 0)))
+      (if (i32.rem_u (local.get $i) (i32.const 6000))
+        (then (local.set $kept (struct.get $list 0 (ref.as_non_null (local.get $kept))))))
+      (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6000000))))
+    (loop $add
+      (local.set $sum (i32.add (local.get $sum) (struct.get $list 1 (ref.as_non_null (local.get $kept)))))
+      (br_if $add (i32.eqz (ref.is_null (local.tee $kept (struct.get $list 0 (ref.as_non_null (local.get $kept))))))))
+    (local.get $sum))
+  (func (export "main") (result i32)
+    (i32.add (call $churn) (i32.add (call $aside) (call $churn)))))"#;
+    for max_memory_size in [None, Some(50 << 20)] {
+        let program = Program::new(&Options { max_memory_size, ..options(1) }, wat.as_bytes()).unwrap();
+        let (test, _) = Test::new(OnTrap::Exit);
+        let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+        assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+        assert_eq!(out.results[0].unwrap_i32(), 3000);
+    }
+}
+
+/// A module that the host gives `externref`s keeps the heap that frees them.
+#[test]
+fn a_gc_module_takes_externrefs() {
+    let wat = r#"(module
+  (type $box (struct (field externref)))
+  (import "test" "extern" (func $extern (result externref)))
+  (memory (export "memory") 1)
+  (tag (param i32))
+  (func (export "main") (result i32)
+    (i32.eqz (ref.is_null (struct.get $box 0 (struct.new $box (call $extern)))))))"#;
+    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let (test, _) = Test::new(OnTrap::Exit);
+    let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
+    assert!(matches!(out.end, End::Returned), "{:?}", out.end);
+    assert_eq!(out.results[0].unwrap_i32(), 1);
 }
 
 #[test]

@@ -20,9 +20,28 @@ fn run_file(name: &str, extension: &str) {
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
     let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}");
+}
+
+/// Runs `<name>-1` to `<name>-<count>`, as many at a time as there are CPUs: one
+/// test of hundreds of programs would otherwise use only one.
+fn run_numbered(name: &str, count: usize) {
+    let next = std::sync::atomic::AtomicUsize::new(1);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i > count {
+                        break;
+                    }
+                    run(&format!("{name}-{i}"));
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -753,6 +772,26 @@ fn node_modules_match_node() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("EACCES"), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Collections of only the young objects keep what old objects refer to:
+/// six threads change old trees, maps and arrays, and fill the old part; then a
+/// program without threads, whose store has a heap of its own. With a young
+/// part of 1 MiB, of the usual size, and without one.
+#[test]
+fn generations_keep_live_objects() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
+    for name in ["gc-old-to-young", "gc-generations", "gc-large-array", "gc-one-store"] {
+        let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+        let settings =
+            [("GREENT_GC_YOUNG", "1048576"), ("GREENT_GENERATIONAL_GC", "true"), ("GREENT_GENERATIONAL_GC", "false")];
+        for (key, value) in settings {
+            let mut greent = Command::new(env!("CARGO_BIN_EXE_greent"));
+            let out = greent.env(key, value).arg(dir.join(format!("{name}.ts"))).output().unwrap();
+            assert!(out.status.success(), "{key}={value}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name} {key}={value}");
+        }
+    }
 }
 
 /// `node:timers/promises`, `node:querystring` and `parseArgs` of `node:util`.
@@ -2451,9 +2490,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=112 {
-        run(&format!("threads-program-{i}"));
-    }
+    run_numbered("threads-program", 112);
 }
 
 /// A promise that another thread rejects before the turn that handles it ends.
@@ -2475,9 +2512,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=392 {
-        run(&format!("ts-flow-{i}"));
-    }
+    run_numbered("ts-flow", 392);
 }
 
 /// Classes in functions of JavaScript that only store in the functions'

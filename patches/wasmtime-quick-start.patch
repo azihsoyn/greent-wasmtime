@@ -1,0 +1,958 @@
+diff --git a/cranelift/codegen/src/ir/function.rs b/cranelift/codegen/src/ir/function.rs
+index 5a56593e..0f2a0426 100644
+--- a/cranelift/codegen/src/ir/function.rs
++++ b/cranelift/codegen/src/ir/function.rs
+@@ -265,6 +265,10 @@ pub struct FunctionStencil {
+     /// The stack-limit check, if any, to perform in this function's prologue,
+     /// and what to do if it fails.
+     pub stack_limit: StackLimit,
++
++    /// greent patch: start with one instruction that can be replaced by a
++    /// jump to other code for this function while threads run it.
++    pub patchable_entry: bool,
+ }
+ 
+ impl FunctionStencil {
+@@ -278,6 +282,7 @@ impl FunctionStencil {
+         self.srclocs.clear();
+         self.debug_tags.clear();
+         self.stack_limit = StackLimit::None;
++        self.patchable_entry = false;
+     }
+ 
+     /// Create a `ReplaceBuilder` that will replace `inst` with a new
+@@ -477,6 +482,7 @@ impl Function {
+                 layout: Layout::new(),
+                 srclocs: SecondaryMap::new(),
+                 stack_limit: StackLimit::None,
++                patchable_entry: false,
+                 debug_tags: DebugTags::default(),
+             },
+             params: FunctionParameters::new(),
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index ad136e2b..55948f5f 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -625,6 +625,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         smallvec![inst]
+     }
+ 
++    fn gen_patchable_entry() -> Option<Self::I> {
++        Some(Inst::nop(5))
++    }
++
+     fn gen_prologue_frame_setup(
+         _call_conv: isa::CallConv,
+         flags: &settings::Flags,
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index a046efe3..8dbd7c81 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -595,6 +595,12 @@ pub trait ABIMachineSpec {
+         1 << 30 // 1 GiB
+     }
+ 
++    /// greent patch: an instruction to put before the prologue that a jump can
++    /// replace, if the first one of a prologue is too small for that.
++    fn gen_patchable_entry() -> Option<Self::I> {
++        None
++    }
++
+     /// Generate the usual frame-setup sequence for this architecture: e.g.,
+     /// `push rbp / mov rbp, rsp` on x86-64, or `stp fp, lr, [sp, #-16]!` on
+     /// AArch64.
+@@ -1291,6 +1297,8 @@ pub struct Callee<M: ABIMachineSpec> {
+     /// name of the function to jump to when the stack-limit check fails,
+     /// instead of trapping.
+     stack_limit_handler: Option<ir::ExternalName>,
++    /// greent patch: `Function::patchable_entry`.
++    patchable_entry: bool,
+ 
+     _mach: PhantomData<M>,
+ }
+@@ -1479,6 +1487,7 @@ impl<M: ABIMachineSpec> Callee<M> {
+             stack_limit,
+             stack_limit_from,
+             stack_limit_handler,
++            patchable_entry: f.patchable_entry,
+             _mach: PhantomData,
+         })
+     }
+@@ -2536,6 +2545,12 @@ impl<M: ABIMachineSpec> Callee<M> {
+         let frame_layout = self.frame_layout();
+         let mut insts = smallvec![];
+ 
++        // greent patch: the size of a `jmp rel32` on x86-64; an instruction
++        // is large enough elsewhere.
++        if self.patchable_entry {
++            insts.extend(M::gen_patchable_entry());
++        }
++
+         // The stack limit check needs to cover all the stack adjustments we
+         // might make, up to the next stack limit check in any function we
+         // call. Since this happens after frame setup, the current function's
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index 4b66fae3..024c366a 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -1542,6 +1542,35 @@ impl InliningCompiler for Compiler {
+         Ok(())
+     }
+ 
++    fn call_sites(&self, func_body: &CompiledFunctionBody) -> Vec<(FuncKey, bool)> {
++        let code = func_body.code.downcast_ref::<Option<Box<CompilerContext>>>();
++        let Some(Some(cx)) = code else {
++            return Vec::new();
++        };
++        let func = &cx.codegen_context.func;
++        let mut in_loops = None;
++        let mut sites = Vec::new();
++        for block in func.layout.blocks() {
++            for inst in func.layout.block_insts(block) {
++                let (ir::InstructionData::Call { func_ref, .. }
++                | ir::InstructionData::TryCall { func_ref, .. }) = func.dfg.insts[inst]
++                else {
++                    continue;
++                };
++                let ir::ExternalName::User(name) = &func.dfg.ext_funcs[func_ref].name else {
++                    continue;
++                };
++                let name = &func.params.user_named_funcs()[*name];
++                let key = FuncKey::from_raw_parts(name.namespace, name.index);
++                if let FuncKey::DefinedWasmFunction(..) = key {
++                    let in_loops = in_loops.get_or_insert_with(|| calls_in_loops(func));
++                    sites.push((key, in_loops.contains(&inst)));
++                }
++            }
++        }
++        sites
++    }
++
+     fn size(&self, func_body: &CompiledFunctionBody) -> u32 {
+         if func_body.code.is::<CompiledFunction>() {
+             return u32::MAX;
+@@ -1709,6 +1738,31 @@ impl InliningCompiler for Compiler {
+         Ok(())
+     }
+ 
++    fn make_patchable(&self, func: &mut CompiledFunctionBody) {
++        if let Some(Some(cx)) = func.code.downcast_mut::<Option<Box<CompilerContext>>>() {
++            cx.codegen_context.func.patchable_entry = true;
++        }
++    }
++
++    fn make_stub(&self, func: &mut CompiledFunctionBody) {
++        use cranelift_codegen::cursor::Cursor;
++        if let Some(Some(cx)) = func.code.downcast_mut::<Option<Box<CompilerContext>>>() {
++            let func = &mut cx.codegen_context.func;
++            let (name, signature) = (func.name.clone(), func.signature.clone());
++            *func = ir::Function::with_name_signature(name, signature);
++            func.patchable_entry = true;
++            let block = func.dfg.make_block();
++            func.layout.append_block(block);
++            for i in 0..func.signature.params.len() {
++                let ty = func.signature.params[i].value_type;
++                func.dfg.append_block_param(block, ty);
++            }
++            let mut pos = cranelift_codegen::cursor::FuncCursor::new(func);
++            pos.goto_bottom(block);
++            pos.ins().trap(crate::TRAP_INTERNAL_ASSERT);
++        }
++    }
++
+     fn finish_compiling(
+         &self,
+         func_body: &mut CompiledFunctionBody,
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+index 896e531a..8e84487d 100644
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -527,6 +527,13 @@ pub trait InliningCompiler: Sync + Send {
+     /// Enumerate the function calls that the given `func` makes.
+     fn calls(&self, func: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()>;
+ 
++    /// greent patch: the direct calls that `func` makes of Wasm functions, one
++    /// by one, and whether each is in a loop.
++    fn call_sites(&self, func: &CompiledFunctionBody) -> Vec<(FuncKey, bool)> {
++        let _ = func;
++        Vec::new()
++    }
++
+     /// Get the abstract size of the given function, for the purposes of
+     /// inlining heuristics.
+     fn size(&self, func: &CompiledFunctionBody) -> u32;
+@@ -550,6 +557,18 @@ pub trait InliningCompiler: Sync + Send {
+         Ok(())
+     }
+ 
++    /// greent patch: let the function's first instruction be replaced by a jump
++    /// later (`Module::new_quick`). Called before `finish_compiling`.
++    fn make_patchable(&self, func: &mut CompiledFunctionBody) {
++        let _ = func;
++    }
++
++    /// greent patch: replace the function's body by an instruction that can be
++    /// replaced by a jump, as in `make_patchable`, and traps until then.
++    fn make_stub(&self, func: &mut CompiledFunctionBody) {
++        let _ = func;
++    }
++
+     /// Finish compiling the given function.
+     ///
+     /// This method **must** be called before passing the
+diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
+index ed4fb042..2e7c12a4 100644
+--- a/crates/wasmtime/src/compile.rs
++++ b/crates/wasmtime/src/compile.rs
+@@ -340,6 +340,8 @@ struct InlineHeuristicParams<'a> {
+ #[derive(Default)]
+ struct CompileInputs<'a> {
+     inputs: Vec<CompileInput<'a>>,
++    /// greent patch: where the defined functions of the module are in `inputs`.
++    functions: Vec<usize>,
+ }
+ 
+ impl<'a> CompileInputs<'a> {
+@@ -356,7 +358,7 @@ impl<'a> CompileInputs<'a> {
+         translation: &'a ModuleTranslation<'a>,
+         functions: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
+     ) -> Self {
+-        let mut ret = CompileInputs { inputs: vec![] };
++        let mut ret = CompileInputs::default();
+ 
+         let module_index = StaticModuleIndex::from_u32(0);
+         ret.collect_inputs_in_translations(types, None, [(module_index, translation, functions)]);
+@@ -403,7 +405,7 @@ impl<'a> CompileInputs<'a> {
+         use wasmtime_environ::Abi;
+         use wasmtime_environ::component::UnsafeIntrinsic;
+ 
+-        let mut ret = CompileInputs { inputs: vec![] };
++        let mut ret = CompileInputs::default();
+ 
+         ret.collect_inputs_in_translations(
+             types.module_types_builder(),
+@@ -554,6 +556,7 @@ impl<'a> CompileInputs<'a> {
+     ) {
+         for (module, translation, functions) in translations {
+             for (def_func_index, func_body_data) in functions {
++                self.functions.push(self.inputs.len());
+                 self.push_input(move |compiler| {
+                     let key = FuncKey::DefinedWasmFunction(module, def_func_index);
+                     let func_index = translation.module.func_index(def_func_index);
+@@ -707,8 +710,13 @@ the use case.
+                 // Inlining compiler but inlining is disabled: compile each
+                 // input and immediately finish its output in parallel, skipping
+                 // call graph computation and all that.
++                let quick = QUICK.get();
+                 engine.run_maybe_parallel::<_, _, Error, _>(self.inputs, |f| {
+                     let mut compiled = f(compiler)?;
++                    // greent patch: see `quickly`.
++                    if quick {
++                        inlining_compiler.make_patchable(&mut compiled.function);
++                    }
+                     inlining_compiler.finish_compiling(
+                         &mut compiled.function,
+                         compiled.func_body.take(),
+@@ -747,16 +755,109 @@ the use case.
+         Ok(UnlinkedCompileOutputs { outputs })
+     }
+ 
++    /// greent patch: the functions `Module::new_quick` inlines into. One that is
++    /// called once does not get to the code of `Module::continue_in`, so the
++    /// calls in its loops are inlined from the start, and those of their
++    /// callees.
++    fn quick_inlining(
++        engine: &Engine,
++        compiler: &dyn InliningCompiler,
++        outputs: &PrimaryMap<OutputIndex, Option<CompileOutput<'a>>>,
++        key_to_output: &HashMap<FuncKey, OutputIndex>,
++    ) -> Result<HashMap<FuncKey, QuickInlining>> {
++        let functions: Vec<_> = inlining_functions(outputs).collect();
++        let sites = engine.run_maybe_parallel::<_, _, Error, _>(functions, |f| {
++            let output = outputs[f].as_ref().unwrap();
++            Ok((output.key, compiler.call_sites(&output.function)))
++        })?;
++        let sites: HashMap<FuncKey, Vec<(FuncKey, bool)>> = sites.into_iter().collect();
++        let mut callers = HashMap::<FuncKey, usize>::new();
++        for (callee, _) in sites.values().flatten() {
++            *callers.entry(*callee).or_default() += 1;
++        }
++        let mut quick = HashMap::new();
++        let mut once = Vec::new();
++        for key in sites.keys() {
++            let FuncKey::DefinedWasmFunction(_, index) = *key else {
++                continue;
++            };
++            let output = outputs[key_to_output[key]].as_ref().unwrap();
++            let Some(translation) = output.translation else {
++                continue;
++            };
++            let module = &translation.module;
++            let func = module.func_index(index);
++            let exported = module
++                .exports
++                .iter()
++                .any(|(_, e)| *e == wasmtime_environ::EntityIndex::Function(func));
++            if !callers.contains_key(key) && exported {
++                once.push(*key);
++            }
++        }
++        let mut in_loops = Vec::new();
++        while let Some(key) = once.pop() {
++            quick.insert(key, QuickInlining::Loops);
++            for (callee, in_loop) in &sites[&key] {
++                if *in_loop {
++                    in_loops.push(*callee);
++                } else if callers[callee] == 1 {
++                    once.push(*callee);
++                }
++            }
++        }
++        while let Some(key) = in_loops.pop() {
++            let function = &outputs[key_to_output[&key]].as_ref().unwrap().function;
++            if compiler.size(function) <= QUICK_MAX_CALLEE_SIZE
++                && !quick.contains_key(&key)
++            {
++                quick.insert(key, QuickInlining::All);
++                in_loops.extend(sites[&key].iter().map(|(callee, _)| *callee));
++            }
++        }
++        Ok(quick)
++    }
++
+     fn compile_with_inlining(
+         self,
+         engine: &Engine,
+         compiler: &dyn Compiler,
+         inlining_compiler: &dyn InliningCompiler,
+     ) -> Result<Vec<CompileOutput<'a>>, Error> {
++        // greent patch: with `only`, just those functions and what may be
++        // inlined into them.
++        let only = ONLY.take();
++        let CompileInputs { inputs, functions } = self;
++        let (inputs, mut rest) = match &only {
++            None => (inputs, Vec::new()),
++            Some(_) => (Vec::new(), inputs.into_iter().map(Some).collect()),
++        };
+         // Our list of unlinked outputs.
+         let mut outputs = PrimaryMap::<OutputIndex, Option<CompileOutput<'_>>>::from(
+-            engine.run_maybe_parallel(self.inputs, |f| f(compiler).map(Some))?,
++            engine.run_maybe_parallel(inputs, |f| f(compiler).map(Some))?,
+         );
++        if let Some(only) = &only {
++            let mut seen: HashSet<u32> = only.iter().copied().collect();
++            let mut next: Vec<u32> = seen.iter().copied().collect();
++            for depth in 0..=ONLY_DEPTH {
++                let batch = mem::take(&mut next).into_iter();
++                let batch: Vec<_> = batch.map(|f| rest[functions[f as usize]].take()).collect();
++                for output in engine.run_maybe_parallel(batch, |f| f.unwrap()(compiler))? {
++                    let size = inlining_compiler.size(&output.function);
++                    if depth == 0 || size <= max_callee_size_outside_loops() {
++                        for (callee, _) in inlining_compiler.call_sites(&output.function) {
++                            if let FuncKey::DefinedWasmFunction(_, f) = callee
++                                && depth < ONLY_DEPTH
++                                && seen.insert(f.as_u32())
++                            {
++                                next.push(f.as_u32());
++                            }
++                        }
++                    }
++                    outputs.push(Some(output));
++                }
++            }
++        }
+ 
+         // A map from a `FuncKey` to its index in our unlinked outputs.
+         //
+@@ -808,6 +909,13 @@ the use case.
+             }
+         })?;
+ 
++        // greent patch: with `quickly`, calls are only inlined into some functions.
++        let quick = if QUICK.get() {
++            Some(Self::quick_inlining(engine, inlining_compiler, &outputs, &key_to_output)?)
++        } else {
++            None
++        };
++
+         // Stratify the call graph into a sequence of layers. We process each
+         // layer in order, but process functions within a layer in parallel
+         // (because they either do not call each other or are part of a
+@@ -835,6 +943,14 @@ the use case.
+                     debug_assert!(is_inlining_function(output.key));
+ 
+                     let caller_key = output.key;
++                    // greent patch: see `quick_inlining`.
++                    let quick = match &quick {
++                        None => None,
++                        Some(quick) => match quick.get(&caller_key) {
++                            None => return Ok(()),
++                            Some(into) => Some(*into),
++                        },
++                    };
+                     let caller_needs_gc_heap =
+                         output.translation.is_some_and(|t| t.module.needs_gc_heap);
+                     let caller = &mut output.function;
+@@ -845,7 +961,10 @@ the use case.
+                         caller,
+                         &mut |callee_key: FuncKey, call_site: CallSite| {
+                             log::trace!("  --> considering call to {callee_key:?}");
+-                            let callee_output_index: OutputIndex = key_to_output[&callee_key];
++                            if quick == Some(QuickInlining::Loops) && !call_site.in_loop {
++                                return None;
++                            }
++                            let callee_output_index = *key_to_output.get(&callee_key)?;
+ 
+                             // NB: If the callee is not inside `outputs`, then it is
+                             // in the same `Strata` layer as the caller (and
+@@ -895,9 +1014,44 @@ the use case.
+             }
+         }
+ 
++        // greent patch: the other functions that are called are only jumps to
++        // code elsewhere (`Module::continue_in`).
++        if let Some(only) = &only {
++            let only: HashSet<u32> = only.iter().copied().collect();
++            let (wanted, others): (Vec<_>, Vec<_>) = Vec::from(outputs).into_iter().partition(|o| {
++                let key = o.as_ref().unwrap().key;
++                matches!(key, FuncKey::DefinedWasmFunction(_, f) if only.contains(&f.as_u32()))
++            });
++            let mut others: HashMap<FuncKey, _> =
++                others.into_iter().flatten().map(|o| (o.key, o)).collect();
++            let mut called = IndexSet::default();
++            for output in wanted.iter().flatten() {
++                inlining_compiler.calls(&output.function, &mut called)?;
++            }
++            outputs = PrimaryMap::from(wanted);
++            for key in called {
++                let FuncKey::DefinedWasmFunction(_, f) = key else {
++                    continue;
++                };
++                if only.contains(&f.as_u32()) {
++                    continue;
++                }
++                let mut output = match others.remove(&key) {
++                    Some(output) => output,
++                    None => rest[functions[f.as_u32() as usize]].take().unwrap()(compiler)?,
++                };
++                inlining_compiler.make_stub(&mut output.function);
++                output.func_body = None;
++                outputs.push(Some(output));
++            }
++        }
++
+         // Fan out in parallel again and finish compiling each function.
+         engine.run_maybe_parallel(outputs.into(), |output| {
+             let mut output = output.unwrap();
++            if quick.is_some() {
++                inlining_compiler.make_patchable(&mut output.function);
++            }
+             inlining_compiler.finish_compiling(
+                 &mut output.function,
+                 output.func_body.take(),
+@@ -1058,6 +1212,55 @@ the use case.
+     }
+ }
+ 
++std::thread_local! {
++    /// greent patch: the defined functions this thread compiles, if not all
++    /// (`Module::new_part`).
++    static ONLY: core::cell::RefCell<Option<Vec<u32>>> = const { core::cell::RefCell::new(None) };
++}
++
++/// greent patch: how many calls deep `Module::new_part` looks for functions to
++/// inline. Deeper ones stay calls.
++const ONLY_DEPTH: usize = 4;
++
++/// greent patch: calls `f`, in which the next module compiled by this thread
++/// has only the given defined functions.
++pub(crate) fn only<R>(functions: Vec<u32>, f: impl FnOnce() -> R) -> R {
++    ONLY.set(Some(functions));
++    let result = f();
++    ONLY.take();
++    result
++}
++
++/// greent patch: which calls `Module::new_quick` inlines into a function.
++#[derive(Clone, Copy, PartialEq)]
++enum QuickInlining {
++    Loops,
++    All,
++}
++
++std::thread_local! {
++    /// greent patch: this thread compiles with little inlining (`Module::new_quick`).
++    static QUICK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
++}
++
++/// greent patch: the largest callee, in CLIF instructions, in the loops of a
++/// function that is called once, into which `Module::new_quick` inlines.
++const QUICK_MAX_CALLEE_SIZE: u32 = 200;
++
++/// greent patch: runs `f`, compiling with little inlining and with first
++/// instructions that a jump can replace.
++pub(crate) fn quickly<R>(f: impl FnOnce() -> R) -> R {
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            QUICK.set(false);
++        }
++    }
++    QUICK.set(true);
++    let _reset = Reset;
++    f()
++}
++
+ /// greent patch: the largest callee, in CLIF instructions, that is inlined into
+ /// a function of its module where the call is not in a loop
+ /// (`GREENT_CRANELIFT_INLINE_MAX`; 0 for no limit).
+diff --git a/crates/wasmtime/src/runtime/code_memory.rs b/crates/wasmtime/src/runtime/code_memory.rs
+index 5f02548c..92dfc446 100644
+--- a/crates/wasmtime/src/runtime/code_memory.rs
++++ b/crates/wasmtime/src/runtime/code_memory.rs
+@@ -647,10 +647,55 @@ impl CodeMemory {
+         if self.gc_safepoints.is_empty() {
+             return Ok(());
+         }
++        // SAFETY: the sites are in the text.
++        unsafe {
++            self.edit_text(|text| {
++                let mut data = &self.mmap[self.gc_safepoints.clone()];
++                while let [a, b, c, d, len, rest @ ..] = data {
++                    let offset = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
++                    let len = usize::from(*len);
++                    let (call, rest) = rest.split_at(len);
++                    let (nops, rest) = rest.split_at(len);
++                    let bytes = if enable { call } else { nops };
++                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(offset), len);
++                    data = rest;
++                }
++            })
++        }
++    }
++
++    /// greent patch: writes each instruction (the first bytes, that many)
++    /// to its offset in the text, while
++    /// other threads may be running it, as `set_gc_safepoints`.
++    ///
++    /// # Safety
++    ///
++    /// The code must be published and stay alive during the call. Each offset
++    /// must be that of an instruction in the text, and the new one valid there.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub unsafe fn patch_text(&self, patches: &[(usize, [u8; 5], usize)]) -> Result<()> {
++        // SAFETY: the caller's.
++        unsafe {
++            self.edit_text(|text| {
++                for (offset, bytes, len) in patches {
++                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), text.add(*offset), *len);
++                }
++            })
++        }
++    }
++
++    /// greent patch: calls `edit` with the start of the text while that is
++    /// writable; threads that run it meanwhile wait in the trap handlers.
++    ///
++    /// # Safety
++    ///
++    /// The code must be published and stay alive during the call.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    unsafe fn edit_text(&self, edit: impl FnOnce(*mut u8)) -> Result<()> {
+         ensure!(self.published, "code is not published");
+         let base = match self.mmap.mapped_ptr() {
+             Some(base) if self.custom_code_memory.is_none() => base,
+-            _ => bail!("GC safepoint sites need code memory that Wasmtime maps itself"),
++            _ => bail!("patching needs code memory that Wasmtime maps itself"),
+         };
+         let _one_at_a_time = CODE_PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+         if !self.gc_patch_registered.load(Ordering::SeqCst) {
+@@ -659,7 +704,7 @@ impl CodeMemory {
+             let slot = PATCHED_TEXTS
+                 .iter()
+                 .find(|(start, _)| start.load(Ordering::SeqCst) == 0)
+-                .ok_or_else(|| format_err!("too many modules with patched GC safepoint sites"))?;
++                .ok_or_else(|| format_err!("too many modules with patched text"))?;
+             slot.1.store(start + text.len(), Ordering::SeqCst);
+             slot.0.store(start, Ordering::SeqCst);
+             self.gc_patch_registered.store(true, Ordering::SeqCst);
+@@ -670,20 +715,7 @@ impl CodeMemory {
+             // run it meanwhile wait in the trap handlers.
+             unsafe {
+                 self.mmap.make_readwrite(self.text.clone())?;
+-                let mut data = &self.mmap[self.gc_safepoints.clone()];
+-                while let [a, b, c, d, len, rest @ ..] = data {
+-                    let offset = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+-                    let len = usize::from(*len);
+-                    let (call, rest) = rest.split_at(len);
+-                    let (nops, rest) = rest.split_at(len);
+-                    let bytes = if enable { call } else { nops };
+-                    core::ptr::copy_nonoverlapping(
+-                        bytes.as_ptr(),
+-                        base.add(self.text.start + offset),
+-                        len,
+-                    );
+-                    data = rest;
+-                }
++                edit(base.add(self.text.start));
+                 self.mmap
+                     .make_executable(self.text.clone(), self.enable_branch_protection)
+             }
+diff --git a/crates/wasmtime/src/runtime/instantiate.rs b/crates/wasmtime/src/runtime/instantiate.rs
+index 8cfd5411..3a89ad3e 100644
+--- a/crates/wasmtime/src/runtime/instantiate.rs
++++ b/crates/wasmtime/src/runtime/instantiate.rs
+@@ -183,6 +183,12 @@ impl CompiledModule {
+             .expect("defined function should be present")
+     }
+ 
++    /// greent patch: `func_loc`, if the function is in the code
++    /// (`Module::new_part`).
++    pub fn func_loc_if_present(&self, key: FuncKey) -> Option<&FunctionLoc> {
++        self.index.func_loc(key)
++    }
++
+     /// Returns the original binary offset in the file that `index` was defined
+     /// at.
+     pub fn func_start_srcloc(&self, key: FuncKey) -> FilePos {
+diff --git a/crates/wasmtime/src/runtime/module.rs b/crates/wasmtime/src/runtime/module.rs
+index 7b76101c..3fe110e7 100644
+--- a/crates/wasmtime/src/runtime/module.rs
++++ b/crates/wasmtime/src/runtime/module.rs
+@@ -173,6 +173,16 @@ struct ModuleInner {
+ 
+     /// The checksum of the source binary from which this module was compiled.
+     checksum: WasmChecksum,
++
++    /// greent patch: the next of the parts some functions continue in
++    /// (`Module::continue_in`).
++    successor: std::sync::OnceLock<(Module, crate::code::StoreCode)>,
++    /// greent patch: where the code of the parts goes (`Module::new_part`).
++    #[cfg(all(unix, feature = "std", has_virtual_memory))]
++    room: std::sync::Mutex<crate::vm::Room>,
++    /// greent patch: whether the GC safepoint sites are calls now
++    /// (`Module::set_gc_safepoints`).
++    gc_safepoints_on: std::sync::Mutex<bool>,
+ }
+ 
+ impl fmt::Debug for Module {
+@@ -571,6 +581,10 @@ impl Module {
+                 serializable,
+                 offsets,
+                 checksum,
++                successor: Default::default(),
++                #[cfg(all(unix, feature = "std", has_virtual_memory))]
++                room: Default::default(),
++                gc_safepoints_on: Default::default(),
+             })?,
+         })
+     }
+@@ -668,8 +682,10 @@ impl Module {
+     pub fn function_body_ranges(&self) -> Vec<core::ops::Range<usize>> {
+         let base = self.engine_code().text().as_ptr() as usize;
+         let mut ranges: Vec<_> = self
+-            .functions()
+-            .map(|f| base + f.offset..base + f.offset + f.len)
++            .env_module()
++            .defined_func_indices()
++            .filter_map(|f| self.defined_func_loc(f))
++            .map(|f| base + f.start..base + f.end)
+             .collect();
+         ranges.sort_by_key(|r| r.start);
+         ranges
+@@ -688,12 +704,109 @@ impl Module {
+     /// must not handle `SIGSEGV`/`SIGBUS` for it first.
+     #[cfg(all(feature = "std", has_virtual_memory))]
+     pub fn set_gc_safepoints(&self, enable: bool) -> Result<()> {
++        let mut on = self.inner.gc_safepoints_on.lock().unwrap();
+         // SAFETY: the module keeps its published code alive.
+         unsafe {
+             self.engine_code()
+                 .original_code_memory()
+-                .set_gc_safepoints(enable)
++                .set_gc_safepoints(enable)?;
+         }
++        if let Some((successor, _)) = self.successor() {
++            successor.set_gc_safepoints(enable)?;
++        }
++        *on = enable;
++        Ok(())
++    }
++
++    /// greent patch: `new` with little inlining: several times faster to
++    /// compile, and the code slower to run. For `continue_in`.
++    #[cfg(any(feature = "cranelift", feature = "winch"))]
++    pub fn new_quick(engine: &Engine, bytes: impl AsRef<[u8]>) -> Result<Module> {
++        let new = || crate::compile::quickly(|| Self::new(engine, bytes));
++        #[cfg(all(unix, feature = "std", has_virtual_memory))]
++        {
++            let mut room = crate::vm::Room::new()?;
++            let module = room.with(new)?;
++            *module.inner.room.lock().unwrap() = room;
++            Ok(module)
++        }
++        #[cfg(not(all(unix, feature = "std", has_virtual_memory)))]
++        new()
++    }
++
++    /// greent patch: compiles `bytes`, which this module was made from, as
++    /// `new` does, but only the functions of these indices among the defined
++    /// ones. For `continue_in`, and nothing else: calls of the other functions
++    /// trap until then.
++    #[cfg(all(
++        unix,
++        feature = "std",
++        has_virtual_memory,
++        any(feature = "cranelift", feature = "winch")
++    ))]
++    pub fn new_part(&self, bytes: impl AsRef<[u8]>, functions: Vec<u32>) -> Result<Module> {
++        // The one jumps to the other.
++        let mut room = self.inner.room.lock().unwrap();
++        room.with(|| crate::compile::only(functions, || Self::new(self.engine(), bytes)))
++    }
++
++    /// greent patch: where the code of a defined function is in the text.
++    fn defined_func_loc(&self, f: wasmtime_environ::DefinedFuncIndex) -> Option<Range<usize>> {
++        let key = FuncKey::DefinedWasmFunction(self.env_module().module_index, f);
++        let loc = self.compiled_module().func_loc_if_present(key)?;
++        Some(loc.start as usize..(loc.start + loc.length) as usize)
++    }
++
++    /// greent patch: makes the given defined functions of this module, which
++    /// `new_quick` made, continue in the code of `part`, which `new_part` made
++    /// of them, from their next call on, in every store. Calls in progress end
++    /// in the code they are in. Other threads may be running the code
++    /// meanwhile, as in `set_gc_safepoints`. A function is given once at most.
++    #[cfg(all(feature = "std", has_virtual_memory))]
++    pub fn continue_in(&self, part: &Module, functions: &[u32]) -> Result<()> {
++        ensure!(
++            Engine::same(self.engine(), part.engine()) && self.checksum() == part.checksum(),
++            "not a part of the same module"
++        );
++        ensure!(!self.engine().tunables().debug_guest, "stores have code of their own");
++        let functions: crate::hash_set::HashSet<u32> = functions.iter().copied().collect();
++        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
++        for f in self.env_module().defined_func_indices() {
++            let Some(to) = part.defined_func_loc(f) else {
++                continue;
++            };
++            let from = self.defined_func_loc(f).ok_or_else(|| format_err!("not compiled"))?;
++            if functions.contains(&f.as_u32()) {
++                ours.push(jump(self.text(), from.start, part.text(), to.start)?);
++            } else {
++                theirs.push(jump(part.text(), to.start, self.text(), from.start)?);
++            }
++        }
++        ensure!(ours.len() == functions.len(), "not the functions of the part");
++        let code = crate::code::StoreCode::new(self.engine(), part.engine_code())?;
++        // SAFETY: both modules keep their published code alive, this one the
++        // other, which is not used without this one. The functions take the
++        // same arguments and `vmctx`.
++        unsafe { part.engine_code().original_code_memory().patch_text(&theirs)? };
++        let on = self.inner.gc_safepoints_on.lock().unwrap();
++        if *on {
++            part.set_gc_safepoints(true)?;
++        }
++        let mut last = self;
++        while let Some((next, _)) = last.successor() {
++            last = next;
++        }
++        ensure!(
++            last.inner.successor.set((part.clone(), code)).is_ok(),
++            "the part is used already"
++        );
++        // SAFETY: as above.
++        unsafe { self.engine_code().original_code_memory().patch_text(&ours) }
++    }
++
++    /// greent patch: the last part but those after it (`continue_in`).
++    pub(crate) fn successor(&self) -> Option<&(Module, crate::code::StoreCode)> {
++        self.inner.successor.get()
+     }
+ 
+     /// greent patch: whether an instance of this module can be shared by
+@@ -1297,6 +1410,30 @@ impl Module {
+     }
+ }
+ 
++/// greent patch: the instruction that jumps from an offset in one text to one in
++/// another: its offset, its bytes and how many. It replaces one instruction, so
++/// that no thread is in the middle.
++#[cfg(all(feature = "std", has_virtual_memory))]
++fn jump(from: &[u8], at: usize, to: &[u8], target: usize) -> Result<(usize, [u8; 5], usize)> {
++    let distance = (to.as_ptr().addr() + target).wrapping_sub(from.as_ptr().addr() + at) as isize;
++    let mut jump = [0; 5];
++    let len = if cfg!(target_arch = "aarch64") {
++        ensure!(distance.unsigned_abs() < 128 << 20, "the code is too far away");
++        let b = 0x1400_0000 | ((distance >> 2) as u32 & 0x03ff_ffff);
++        jump[..4].copy_from_slice(&b.to_le_bytes());
++        4
++    } else if cfg!(target_arch = "x86_64") {
++        let nop = from.get(at..at + 5);
++        ensure!(nop == Some(&[0x0f, 0x1f, 0x44, 0, 0]), "not a patchable function");
++        jump[0] = 0xe9;
++        jump[1..].copy_from_slice(&i32::try_from(distance - 5)?.to_le_bytes());
++        5
++    } else {
++        bail!("not for this architecture");
++    };
++    Ok((at, jump, len))
++}
++
+ /// Describes a function for a given module.
+ pub struct ModuleFunction {
+     /// The static module index this function belongs to.
+diff --git a/crates/wasmtime/src/runtime/module/registry.rs b/crates/wasmtime/src/runtime/module/registry.rs
+index ae5b29bf..804e308d 100644
+--- a/crates/wasmtime/src/runtime/module/registry.rs
++++ b/crates/wasmtime/src/runtime/module/registry.rs
+@@ -229,10 +229,26 @@ impl ModuleRegistry {
+     /// copy as `pc`, use `pc - offset + other_offset`.
+     #[inline]
+     pub fn code_memory_by_pc(&self, pc: usize) -> Option<(&CodeMemory, usize)> {
+-        let (code, offset) = self
++        if let Some((code, offset)) = self
+             .loaded_code_by_pc(pc)
+-            .or_else(|| self.loaded_code_by_engine_pc(pc))?;
+-        Some((code.code.code_memory(), offset))
++            .or_else(|| self.loaded_code_by_engine_pc(pc))
++        {
++            return Some((code.code.code_memory(), offset));
++        }
++        let (_, code, offset) = self.successor_by_pc(pc)?;
++        Some((code.code_memory(), offset))
++    }
++
++    /// greent patch: the code a registered module continues in
++    /// (`Module::continue_in`) that contains `pc`, and the offset there.
++    fn successor_by_pc(&self, pc: usize) -> Option<(&Module, &StoreCode, usize)> {
++        self.modules.values().find_map(|module| {
++            let mut parts = core::iter::successors(module.successor(), |(m, _)| m.successor());
++            parts.find_map(|(module, code)| {
++                let offset = StoreCodePC::offset_of(code.text_range(), pc)?;
++                Some((module, code, offset))
++            })
++        })
+     }
+ 
+     /// Fetches the `StoreCode` for a given `EngineCode`.
+@@ -461,7 +477,11 @@ impl ModuleRegistry {
+         &'a self,
+         pc: usize,
+     ) -> Option<(FrameInfo, ModuleWithCode<'a>)> {
+-        let (code, text_offset) = self.loaded_code_by_pc(pc)?;
++        let Some((code, text_offset)) = self.loaded_code_by_pc(pc) else {
++            let (module, code, text_offset) = self.successor_by_pc(pc)?;
++            let info = FrameInfo::new(module.clone(), text_offset)?;
++            return Some((info, ModuleWithCode::from_raw(module, code)));
++        };
+         let module_index = match code
+             .index
+             .func_by_text_offset(u32::try_from(text_offset).ok()?)?
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index eaba11cf..e0df122a 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -112,6 +112,10 @@ pub(crate) use sys::{component_async_tls_get, component_async_tls_set};
+ #[cfg(feature = "debug-builtins")]
+ pub use wasmtime_jit_debug::gdb_jit_int::GdbJitImageRegistration;
+ 
++/// greent patch: see `Module::new_part`.
++#[cfg(all(unix, feature = "std", has_virtual_memory))]
++pub(crate) use sys::mmap::Room;
++
+ pub use crate::runtime::vm::always_mut::*;
+ pub use crate::runtime::vm::export::*;
+ pub use crate::runtime::vm::gc::*;
+diff --git a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs b/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
+index 972b0255..a2b55c32 100644
+--- a/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
++++ b/crates/wasmtime/src/runtime/vm/sys/unix/mmap.rs
+@@ -19,6 +19,56 @@ pub fn set_reserve_hint(addr: usize) {
+     let _ = addr;
+ }
+ 
++/// greent patch: reserved addresses for the code of `Module::new_quick` and of
++/// its parts, which jump to each other.
++#[cfg(feature = "std")]
++#[derive(Debug, Default)]
++pub struct Room(Range<usize>);
++
++#[cfg(feature = "std")]
++impl Room {
++    /// An Arm branch reaches 128 MiB.
++    const SIZE: usize = 96 << 20;
++
++    pub fn new() -> Result<Room> {
++        // SAFETY: a new mapping, which takes no memory.
++        let ptr = unsafe {
++            rustix::mm::mmap_anonymous(
++                ptr::null_mut(),
++                Self::SIZE,
++                rustix::mm::ProtFlags::empty(),
++                rustix::mm::MapFlags::PRIVATE | MMAP_NORESERVE_FLAG,
++            )?
++        };
++        Ok(Room(ptr.addr()..ptr.addr() + Self::SIZE))
++    }
++
++    /// Calls `f`, in which this thread's `Mmap::new` take their addresses here.
++    pub fn with<R>(&mut self, f: impl FnOnce() -> R) -> R {
++        ROOM.set(core::mem::take(&mut self.0));
++        let result = f();
++        self.0 = ROOM.take();
++        result
++    }
++}
++
++#[cfg(feature = "std")]
++impl Drop for Room {
++    fn drop(&mut self) {
++        if !self.0.is_empty() {
++            // SAFETY: what is left was given to nobody.
++            unsafe {
++                let _ = rustix::mm::munmap(self.0.start as *mut _, self.0.len());
++            }
++        }
++    }
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static ROOM: core::cell::Cell<Range<usize>> = const { core::cell::Cell::new(0..0) };
++}
++
+ fn take_reserve_hint() -> usize {
+     #[cfg(feature = "std")]
+     return RESERVE_HINT.with(|h| h.replace(0));
+@@ -65,12 +115,28 @@ impl Mmap {
+     }
+ 
+     pub fn new(size: HostAlignedByteCount) -> Result<Self> {
++        // greent patch: see `Room`.
++        #[cfg(feature = "std")]
++        let (addr, flags) = {
++            let room = ROOM.take();
++            let fits = !room.is_empty() && room.len() >= size.byte_count();
++            let start = room.start;
++            let given = if fits { size.byte_count() } else { 0 };
++            ROOM.set(start + given..room.end);
++            if fits {
++                (start, rustix::mm::MapFlags::FIXED)
++            } else {
++                (0, rustix::mm::MapFlags::empty())
++            }
++        };
++        #[cfg(not(feature = "std"))]
++        let (addr, flags) = (0usize, rustix::mm::MapFlags::empty());
+         let ptr = unsafe {
+             rustix::mm::mmap_anonymous(
+-                ptr::null_mut(),
++                addr as *mut core::ffi::c_void,
+                 size.byte_count(),
+                 rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+-                rustix::mm::MapFlags::PRIVATE | MMAP_NORESERVE_FLAG,
++                rustix::mm::MapFlags::PRIVATE | MMAP_NORESERVE_FLAG | flags,
+             )?
+         };
+         let memory = std::ptr::slice_from_raw_parts_mut(ptr.cast(), size.byte_count());

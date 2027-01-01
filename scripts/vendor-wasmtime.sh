@@ -401,4 +401,39 @@ apply . cranelift-aarch64-wide-shift.patch
 # (GREENT_CRANELIFT_RELOAD_ACROSS=0, or GREENT_CRANELIFT_RELOAD_MERGE=0 for
 # blocks that several lead to, turns it off).
 apply . cranelift-aarch64-reload-across.patch
+# aarch64: a 32-bit value that was loaded is added to an address without
+# extending it (GREENT_CRANELIFT_ADD_LOADED=0 turns it off).
+apply . cranelift-aarch64-add-loaded.patch
+# aarch64: the same for the results of 32-bit arithmetic
+# (GREENT_CRANELIFT_ADD_COMPUTED=0 turns it off).
+apply . cranelift-aarch64-add-computed.patch
+# A variable of a short loop without calls keeps its register through the whole
+# loop when its live range is split (GREENT_CRANELIFT_LOOP_VARS=0 turns it off).
+apply . cranelift-regalloc-loop-vars.patch
+# Only in loops of up to 80 instructions, and not for a value that a longer
+# loop around it carries too.
+apply . cranelift-regalloc-loop-vars-short.patch
+# aarch64: a loop computes the next value of a float or vector variable after the
+# last use of the current one (GREENT_CRANELIFT_NEXT_VALUE=0 turns it off).
+apply . wasmtime-next-value.patch
+# A shared GC heap has a young part, and most collections copy only the live
+# objects of that (GREENT_GENERATIONAL_GC=false turns it off).
+apply . wasmtime-generational-gc.patch
+# While more than half of the young objects survive, the young part is not used.
+apply . wasmtime-generational-gc-survival.patch
+# It is tried again without a collection of the whole heap in between.
+apply . wasmtime-generational-gc-retry.patch
+# A large array with many marked cards has its start recorded once, not for each.
+apply . wasmtime-generational-gc-large-array.patch
+# A generational heap for a run's only store, collected without stopping others.
+apply . wasmtime-generational-gc-one-store.patch
+# Inlining within a module: outside loops only callees of up to 600 CLIF
+# instructions (GREENT_CRANELIFT_INLINE_MAX; 0 for no limit).
+apply . wasmtime-inline-outside-loops.patch
+# Start on code that is quick to compile and continue in the usual code for
+# some functions (Module::new_quick, new_part, continue_in).
+apply . wasmtime-quick-start.patch
+# Leave out extensions whose upper half nothing uses (GREENT_CRANELIFT_LOW_BITS),
+# and compute before a check what the program does (GREENT_CRANELIFT_KEEP_PLACE).
+apply . cranelift-low-bits.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

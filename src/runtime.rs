@@ -105,6 +105,9 @@ pub struct Tuning {
     /// module that shares a GC heap with async preemption (docs/17). Set by
     /// `Program`.
     pub gc_safepoint_sites: bool,
+    /// Collect mostly the young objects of the run's shared GC heap (docs/17).
+    /// `Program` turns it off for a module that has no such heap.
+    pub generational_gc: bool,
 }
 
 /// Where `GREENT_FIXED_MEMORY` places the guest memory: 32 TiB, inside the
@@ -1112,6 +1115,8 @@ pub struct GcGate {
     /// has no epoch checks (async preemption). Without it, epoch checks stop
     /// the threads.
     safepoints: Option<SafepointPatcher>,
+    /// The running collection patched them in.
+    patched: AtomicBool,
     /// The executor whose compactor must leave the fiber stacks alone while
     /// a collection reads them (`Executor::pause_compaction`).
     executor: std::sync::OnceLock<Arc<Executor>>,
@@ -1198,6 +1203,9 @@ thread_local! {
     static RECOUNT_AFTER_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How long a collection waits for the other threads to stop by themselves.
+const STOP_GRACE: Duration = Duration::from_micros(50);
+
 impl GcGate {
     fn new(engine: Engine, module: &Module) -> Self {
         let module = module.clone();
@@ -1216,6 +1224,7 @@ impl GcGate {
             collected: std::sync::Condvar::new(),
             engine,
             safepoints,
+            patched: AtomicBool::new(false),
             executor: std::sync::OnceLock::new(),
             collections: AtomicU64::new(0),
             stopping_ns: AtomicU64::new(0),
@@ -1299,7 +1308,19 @@ impl GcGate {
             return false;
         }
         let asked = std::time::Instant::now();
+        // Threads that allocate stop by themselves when they need a new chunk.
+        // Patching the code costs more than waiting a little for that.
+        let own = usize::from(COUNTED.get());
+        let mut stopped = self.in_wasm.load(Ordering::SeqCst) == own;
+        while !stopped && asked.elapsed() < STOP_GRACE {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            stopped = self.in_wasm.load(Ordering::SeqCst) == own;
+        }
+        self.patched.store(!stopped, Ordering::Relaxed);
         match &self.safepoints {
+            _ if stopped => {}
             // Threads running wasm stop at their next GC safepoint site; a
             // signal no longer parks them where frames have no stack maps.
             Some(patch) => patch(true).expect("patching in GC safepoints"),
@@ -1338,7 +1359,9 @@ impl GcGate {
         if let Some(executor) = self.executor.get() {
             executor.resume_compaction();
         }
-        if let Some(patch) = &self.safepoints {
+        if let Some(patch) = &self.safepoints
+            && self.patched.load(Ordering::Relaxed)
+        {
             patch(false).expect("patching out GC safepoints");
         }
         let after = {
@@ -1621,7 +1644,9 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         store.set_shared_gc_heap(heap).unwrap();
     }
     store.set_waitqueue_parker(shared.waitqueue_parker.get_or_init(|| Arc::new(RunWaitqueues(shared))).clone());
-    if shared.max_memory_size.is_some() {
+    if let Some(bytes) = shared.max_memory_size {
+        // A generational heap of the store's own does not ask the limiter.
+        store.max_own_gc_heap_size(bytes);
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
     }

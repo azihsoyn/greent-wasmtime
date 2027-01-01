@@ -426,6 +426,69 @@ Increase in time with it off (+ means it helps; CI runners, mean over 16 code po
 - No Sightglass program's code grows by more than 0.4%. Compile time was not measured.
 - The wast suite ran without inlining. With `GREENT_WAST_PINNED` it now inlines in every module.
 
+## Inlining large functions only in loops (2027-01-01)
+
+`patches/wasmtime-inline-outside-loops.patch`, `GREENT_CRANELIFT_INLINE_MAX` (default 600, `=0` for no limit). Where calls within a module are inlined (`GREENT_INLINING_GC`), Wasmtime's inliner took every callee until the caller reached 2,000 CLIF instructions. Each function of a large TypeScript program grew that far, and compiling it took about ten times the CPU time of compiling without inlining. Outside loops, a callee of more than 600 CLIF instructions now stays a call. Calls in loops are inlined as before.
+
+Change in time and memory (GitHub's runners: three with Neoverse N2, two with V3, one of each of five x86_64 CPUs; no cache, 5 runs each, medians):
+
+| | Neoverse V3 | Neoverse N2 | x86_64 |
+| --- | ---: | ---: | ---: |
+| first run of 7 programs | −45% | −46% | −44 to −47% |
+| of these, the largest (1.6 MB) | −74% | −72% | −72 to −76% |
+| peak memory of the 7 | −25% | −25% | −25 to −27% |
+| running: mean of 13 kernels | −2.9% | −3.0% | −0.8 to −2.1% |
+| running: `richards` | +3.6% | +2.8% | +2.7 to +12.9% |
+| running: a parser | +1.3% | +0.1% | +1.6 to +6.4% |
+
+- On an EPYC 7763 the largest program's first run goes from 16.0 s to 3.9 s. Later runs take the code from the cache.
+- Limits of 200 and 400 made the first run shorter still (by 53-57% and 49-53% on average), but the 13 kernels ran up to 0.3% and 2.5% slower on average.
+- Lost: a large function called outside loops keeps its call, which is what slows `richards` and the parser.
+
+## Starting on quickly compiled code (2027-01-02)
+
+`patches/wasmtime-quick-start.patch`, `src/hot.rs`, `Options::quick_start`, `GREENT_QUICK_START` (`=false` turns it off; on by default in the CLI only). Inlining is most of the time it takes to compile a large TypeScript program, and a program runs few of its functions for long. Without cached code, a module that defines GC types and has at least 64 KiB now starts on code with little inlining. While it runs, the functions it spends its time in are compiled as usual, and the program goes on in them.
+
+- `Module::new_quick` inlines only into functions that are called once, and there only what they call in loops, because such a function doesn't get to other code. Each function's first instruction can be replaced by a jump.
+- A thread interrupts the running threads with `SIGVTALRM` every millisecond (every 5 and then 50 ms once nothing new turns up) and reads the pc and three callers from the frame pointers. A function in two samples is hot.
+- `Module::new_part` compiles the hot functions, which takes tens of milliseconds. Of the other functions it has only jumps to the quick code. `Module::continue_in` then puts a jump at the start of each hot function in the quick code. Calls in progress end in the code they are in. This is done up to 40 times.
+- The quick code and its parts are in one reserved range of 96 MiB, so that Arm's branch reaches from one to the other.
+- Such a run puts nothing into the cache. The CLI starts a process of low priority that compiles the usual code when the run has ended (one at a time). Embedders call `Program::compile_for_next_run`.
+
+First run without cached code (GitHub's runners: 4 arm64, 4 x86_64; medians of 9 rounds each, then over the runners):
+
+| | arm64 before | arm64 after | x86_64 before | x86_64 after |
+| --- | ---: | ---: | ---: | ---: |
+| large, ends at once (`ts-flow-323`) | 2,228 ms | 1,061 ms | 2,607 ms | 1,175 ms |
+| large, short computation | 1,340 ms | 913 ms | 1,420 ms | 877 ms |
+| large, medium computation | 2,273 ms | 1,867 ms | 2,052 ms | 1,580 ms |
+| large, long computation | 4,977 ms | 4,567 ms | 3,963 ms | 3,624 ms |
+| large, four threads | 1,493 ms | 1,020 ms | 1,694 ms | 1,077 ms |
+| 12 kernels | 2,635 ms | 2,523 ms | 2,670 ms | 2,534 ms |
+
+- CPU time of the large programs is 20 to 57% lower, and peak memory 14 to 36%. The process that compiles for the next run is not counted.
+- Nine programs, most of them below 64 KiB, take the same time as before, within 2%.
+- Compiling everything in the background instead, and switching once, was slower than before on x86_64 for programs that run for some seconds: the compilation took CPU time from the program, or ended too late.
+- The 848 test programs were run with every function in a random part, switched at random moments (about 10,000 runs in which it switched). One run failed, of `threads-program-53`, which fails the same way in about 1% of runs without this.
+
+## Extensions nobody needs, and computations kept before a check (2027-01-02)
+
+`patches/cranelift-low-bits.patch`. Both came from SHA-256 written in Ayu, which computes modulo 2^32 in `i64` and has a bounds check in each of the 16 rounds of its loop.
+
+- `GREENT_CRANELIFT_LOW_BITS` (`=0` turns it off): an extension from 32 bits, or a mask with `0xffffffff`, is left out when nothing uses the upper 32 bits of the result. `low_bits.rs` finds that by going back from the uses through additions, logical operations, shifts to the left, `select` and block parameters. 71 of the 106 such instructions of the SHA-256 are gone.
+- `GREENT_CRANELIFT_KEEP_PLACE` (`=0` turns it off): Cranelift's egraph pass computes a value right before the first instruction with an effect that needs it. In the SHA-256 that put all 16 rounds after the last load, so that 16 constants that were loaded for them were live at once. A value that is needed after a check whose other way traps is now computed before the check, if the program did so (`egraph/place.rs`). A round reads the stack twice instead of about 16 times.
+
+Change in time (GitHub's runners: 1 N2, 2 V3, 4 x86_64):
+
+| | Neoverse N2 | Neoverse V3 | x86_64 |
+| --- | ---: | ---: | ---: |
+| SHA-256, message words in locals | −9.2% | −13.6% | −3.5 to −8.2% |
+| SHA-256, message words in an array | −10.4% | −4.5 to −4.6% | −2.6 to −4.3% |
+| mean of Sightglass's 29 programs | −0.0% | −0.0 to −0.1% | −0.1 to +0.2% |
+
+- No other program changes by more than two runs of the same code differ on that runner (up to 10% on x86_64, 1.5% on most arm64 programs).
+- Lost: compiling takes 1 to 2% longer on arm64, and up to 2% longer on x86_64.
+
 ## Folding rotates and right shifts into logical instructions on arm64 (2026-12-20)
 
 `patches/wasmtime-shift-logic.patch`, `GREENT_CRANELIFT_SHIFT_LOGIC` (`=0` turns it off). arm64's `and`, `orr`, `eor`, `bic`, `orn` and `eon` can shift or rotate their second operand. Cranelift only folded left shifts by a constant. Rotates and right shifts by a constant are now folded too when a single operand uses the result. That count ignores how often the using instruction's own result is used (`ValueUseState` counts an operand as used several times when the instruction using it is). siphash's hottest loop goes from 34 to 26 instructions.
@@ -914,6 +977,46 @@ Sightglass on 20 arm64 GitHub runners. Change in run time where greent really pu
 - On x86_64 (4 runners) there was no clear effect, so it stays as it was.
 - The code from LLVM is placed the same way. That was not measured separately.
 
+## A loop computes its next value after the last use of the current one (2026-12-31)
+
+`patches/wasmtime-next-value.patch`, `GREENT_CRANELIFT_NEXT_VALUE` (`=0` turns it off). aarch64 only, floats and vectors only.
+
+The egraph pass places computations in the order in which a jump passes them. Mandelbrot's inner loop passes the next `x` and then the next `y`, which is computed from the current `x`. So both values of `x` were needed at once, in two registers, and every iteration copied one to the other. The copy was a part of the loop's longest computation and takes 2 cycles on Neoverse N2 and V3. Now the next `x` is computed after the last use of the current one and gets its register.
+
+It came from comparing threads between runtimes: on Neoverse N2, Mandelbrot took 702 ms with greent and with Wasmtime 46, and 534 to 547 ms with Wasmer, V8's TurboFan and JavaScriptCore.
+
+Change in run time:
+
+| | N2 | V3 |
+| --- | ---: | ---: |
+| the loop in assembly, without the copy (5 runners each) | −24.5% | −25.6% |
+| `guests/cbench` Mandelbrot on greent, 1, 4 and 8 threads (10 runners) | −26% | not measured |
+
+- With it, greent takes about 2% less time than the native program there.
+- It changes no function of Sightglass's default suite. So far only programs with a Mandelbrot loop are known to gain.
+- Done for integers too, it changed 10 of 31 programs by a few instructions each, so it is left to floats and vectors. A copy between integer registers takes no time on most CPUs.
+- On an Apple M5 the loop in assembly showed no clear difference (−5% to +8% between runs).
+
+## A loop variable keeps its register through the loop (2026-12-31)
+
+`patches/cranelift-regalloc-loop-vars.patch` and `patches/cranelift-regalloc-loop-vars-short.patch`, `GREENT_CRANELIFT_LOOP_VARS` (`=0` turns it off).
+
+The change below keeps a value in its register through a loop only if a single live range covers the loop. A loop variable has several: its value goes from range to range through block parameters. When its live range was split, for example because a call after the loop needs it in a certain register, it was cut at its last use inside the loop. The loop that rehashes hashset's table then ran two moves and one more jump in every iteration. Now it is cut outside the loop, and if a certain register is needed only after the loop, the split goes there too.
+
+Sightglass on 20 GitHub runners, change in run time (%, median over the runners):
+
+| | N2 (7) | V3 (2) | EPYC 7763 (6) | EPYC 9V45 (2) | Intel (3 models, 1 each) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hashset | −1.7 | −0.2 | −1.0 | −0.6 | −1.1 to −1.6 |
+| dotnet-raytracer | +0.5 | +0.2 | +0.7 | −0.3 | −0.4 to −0.8 |
+| mean of 29 programs | −0.03 | −0.01 | −0.11 | −0.01 | −0.65 to +0.65 |
+
+- dotnet-raytracer was slower on all runners with an N2 or an EPYC 7763. The cause is not known: on N2 the functions that take most of its time have the same code at the same addresses.
+- On V3, hashset gained between 0 and 4% in earlier runs with the same code for its two hot functions.
+- Loops of any length: tinygo-regex takes 1.3% more time on N2, and xchacha20 3.4% more on V3.
+- Loops of up to 128 instructions: xchacha20 takes 3.3% more time on Intel 6975P and 1.6% more on EPYC 9V74. Its loop has more values than there are registers.
+- Loops with calls too: rust-wasmprinter takes about 1% less time on x86_64, but dotnet-raytracer 1.1 to 1.5% and rust-protobuf 0.8% more on Intel.
+
 ## Moving a value back to a register outside the loop (2026-12-22, added on 2026-12-23)
 
 `patches/cranelift-regalloc-trim.patch`, `GREENT_CRANELIFT_REGALLOC_TRIM` (`=0` turns it off).
@@ -1138,6 +1241,46 @@ hashset takes 1.2% more on V3: the function it measures only loses a second copy
 The gap to LLVM on starlingmonkey-markdown (about 7.5% on N2) hardly closed, so the reloads are not its main cause.
 
 x86_64 doesn't get this: the mean stayed within the noise, and kotlin-richards took 6 to 8% more on each of three EPYC 7763.
+
+## A loaded 32-bit value is added to an address without extending it (2026-12-31)
+
+`patches/cranelift-aarch64-add-loaded.patch`, `GREENT_CRANELIFT_ADD_LOADED` (`=0` turns it off), aarch64 only.
+
+Pointers in wasm are 32 bits, so following one means extending the value that was read to 64 bits and adding it to the address of the memory. Cranelift did both in one instruction, `add x0, x20, w0, uxtw`. In LLVM's CPU models that takes two cycles on Neoverse N2 and V3, and `add x0, x20, x0`, which doesn't extend, takes one. `ldr w`, `ldrh` and `ldrb` clear the upper 32 bits, so a value that was just loaded needs no extension. Moves between registers and spills keep all 64 bits. Signed loads are left alone.
+
+This came from comparing starlingmonkey-markdown with LLVM's code, which hardly has this form. 54,000 of its 108,000 such instructions change. The number of instructions stays the same, so no other code moves. Extending inside a load's address (`ldr w0, [x20, w0, uxtw]`) takes four cycles, the same as without, and stays as it was.
+
+The change in time on Sightglass's 29 programs:
+
+| | N2 (15 machines) | V3 (5) |
+| --- | --- | --- |
+| kotlin-richards | −3.3% | −4.3% |
+| richards | −3.2% | −2.4% |
+| dart-deltablue | −2.8% | −2.9% |
+| starlingmonkey-markdown | −0.7% | −0.7% |
+| rust-wasmprinter | −0.7% | −0.1% |
+| hoot-earley-boyer | −0.4% | −0.9% |
+| ocaml-raytrace | −0.5% | −0.7% |
+| Mean | −0.43% | −0.50% |
+
+Nothing gets slower beyond the noise.
+
+### Nor are the results of 32-bit arithmetic extended
+
+`patches/cranelift-aarch64-add-computed.patch`, `GREENT_CRANELIFT_ADD_COMPUTED` (`=0` turns it off). A 32-bit `iadd`, `isub`, `imul`, `band`, `bor`, `bxor`, `ishl` or `ushr` becomes a 32-bit instruction, which clears the upper 32 bits, so its result is added without extending it too. That changes half of the 54,000 adds that were left in starlingmonkey-markdown. Arguments, results of calls and of `select` are left alone.
+
+The change in time from the change above:
+
+| | N2 (14 machines) | V3 (6) |
+| --- | --- | --- |
+| richards | −0.8% | −1.0% |
+| dart-deltablue | −0.6% | −0.8% |
+| ocaml-raytrace | −0.2% | −0.8% |
+| starlingmonkey-markdown | −0.2% | −0.5% |
+| tinygo-regex | −0.4% | −0.2% |
+| Mean of the 29 | −0.11% | −0.19% |
+
+Only hex-simd is slower: measured again, it takes 0.26% more on N2 (48 machines) and 0.43% more on V3 (12), as medians, where two runs of the same code differ by 0.1%. In the function it measures only one instruction outside the loops changed, and the reason isn't known.
 
 ## Two float comparisons as masks (2026-12-26)
 

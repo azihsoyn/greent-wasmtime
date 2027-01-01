@@ -388,6 +388,42 @@ Measured on a guest shaped like `guests/wat/component-spawn-gc-live.wat` with 8 
 
 One thread is faster too: headers and sizes are read through raw pointers, with fewer `Result`s and bounds checks per object. gc-many, with few live objects, still takes 0.1–1 ms per collection.
 
+## Collecting the young objects alone (2027-01-01, `wasmtime-generational-gc.patch`)
+
+Every collection copied all live objects, so with a large live set a program that makes garbage spent half its time copying. Most objects die young, so a shared heap now has a young part, and most collections copy only what lives in it.
+
+- The young part is 128 MiB (`copying::YOUNG_MAX`) in front of the two semi-spaces, which are now the old part. Stores take their 64 KiB chunks from it. An object larger than 32 KiB goes to the old part directly.
+- When the young part is full, the threads stop as before. The roots and what old objects refer to are copied to the end of the active semi-space, and the young part is empty again. The whole heap is copied to the other semi-space only when the old part has little room left, or none for a large object.
+- **References from old objects to young ones** are found through a card table, one byte per 512 bytes of heap, mapped in front of the heap with a table of where the object covering each card starts. After storing a reference in an object that exists already, compiled code compares the field's and the value's address with the young part's end, and marks the card if the field is old and the value young. Initializing a new object needs no mark. The host marks the cards of every object it gets to write.
+- Copying threads leave gaps in the old part, which are filled with an object without references, so that a card's objects can be walked.
+- How much of the young part is used follows how much survives: a quarter of it when less than 1/32 survived (at least 8 MiB per thread, for 2 to 8 threads), which keeps it in the caches, and twice as much when more than 1/8 did. It starts with 4 MiB. In a nearly full heap it is a third of the free room.
+- When more than half survived, copying it costs more than it saves. Stores then take their chunks from the old part, as without a young part, for the next 64 MiB. After that 1 MiB of the young part is tried; each time in a row that fails, twice as much is allocated in the old part before the next try, up to 512 MiB (`wasmtime-generational-gc-survival.patch`, `wasmtime-generational-gc-retry.patch`). Without this, a program whose objects nearly all survive took 1.5 to 1.6 times as long.
+- For such a chunk in the old part only its start is recorded, and what is left of it is filled when the store leaves it. A collection that finds a marked card there walks the chunk from its start. That is slow (4 us per card in splay on an M5 Pro), so a try uses only 1 MiB, before many cards are marked. The walk records where each object starts, once per object (`wasmtime-generational-gc-large-array.patch`); doing it again for every marked card made filling one array with 6 million new objects take 1.5 s instead of 0.1 s.
+- **Stopping the threads** patched every safepoint site in and out, about 0.6 ms per collection. Threads that allocate stop by themselves when they need a chunk, so the collecting thread now waits up to 50 us for that, and patches only if one has not stopped.
+- `GREENT_GENERATIONAL_GC=false` turns it off. `GREENT_GC_YOUNG=<bytes>` fixes how much of the young part is used, for tests.
+
+### Programs without threads (2027-01-01, `wasmtime-generational-gc-one-store.patch`)
+
+A module that uses exceptions and no shared globals or tables does not share its instance, so its store has a GC heap of its own. TypeScript programs without `go` are like that. They used Wasmtime's collector, which copies every live object each time. Now such a store makes a generational heap for itself.
+
+- It is the heap described above with one store in it: a collection has no other threads to stop, and the code needs no safepoint sites.
+- The heap spans nearly all that 32-bit references reach, two semi-spaces of about 1.9 GiB, so that as much can be live as before. Untouched pages take no memory. `--max-memory-size` limits it too, to no less than about 40 MiB.
+- In so large a heap the old part would hardly ever fill up. It is therefore also collected as a whole once it reaches 128 MiB or 4 times what the last such collection left, whichever is more. Peak memory is then less than before for programs with much live data, and more for those that keep objects just long enough to reach the old part.
+- Not for modules that import `thread-spawn`, where each thread would map such a heap, nor for those whose function types, globals or imported tables mention `externref`: the heap cannot free what the host put there. They keep Wasmtime's collector.
+- A module with GC types and without exceptions still uses a shared heap, without threads too. Giving it a heap of its own made splay take 1.23 to 1.33 times as long, since that collected the whole heap once and the shared one does not.
+
+Time relative to Wasmtime's collector, and peak memory, on 24 GitHub runners (Xeon 6975P-C, 6973P-C and 8370C, EPYC 7763, 9V45 and 9V74, Neoverse N2; the median of each CPU model):
+
+| | time | peak RSS |
+| --- | ---: | ---: |
+| garbage only | 0.59–0.76 | 32 → 54 MB |
+| garbage, 4 million objects live | 0.32–0.62 | 2,080 → 634 MB |
+| building trees | 0.41–0.64 | 160 → 150 MB |
+| 6 million new objects in one array | 0.48–0.89 | 290 → 468 MB |
+| filtering and sorting records | 0.83–0.98 | 96 → 332 MB |
+| strings | 0.92–1.03 | 160 → 167 MB |
+| hello | 0.87–1.00 | 26 → 26 MB |
+
 ## Modules that write shared tables (2026-12-13, `wasmtime-shared-table-writes.patch`)
 
 A C program (QuickJS) cannot keep a GC reference in linear memory, so it holds a shared struct by the index of a shared table's element (a handle). Making a handle writes the table with `table.grow` or `table.set`.

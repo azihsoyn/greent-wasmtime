@@ -1,0 +1,20 @@
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
+index fdc3a5b0..66c9936f 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
+@@ -1843,7 +1843,14 @@ mod parallel {
+                             bail_bug!("corrupt object size in gc heap");
+                         }
+                         // Until now it may be only the chunk's first object.
+-                        shared.note_object(obj, size);
++                        // Once for each object: a large array may have many
++                        // marked cards.
++                        let last = (obj + size).div_ceil(1 << CARD_SHIFT) - 1;
++                        if last << CARD_SHIFT >= obj
++                            && shared.object_at(last).load(Ordering::Relaxed) != obj
++                        {
++                            shared.note_object(obj, size);
++                        }
+                         obj += size;
+                     }
+                 }

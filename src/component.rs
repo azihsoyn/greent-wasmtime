@@ -167,7 +167,8 @@ fn run_with(
             .pinned_store_context(true)
             .epoch_interruption(true)
             .async_preemption(async_preemption)
-            .gc_safepoint_sites(shared_gc && async_preemption);
+            .gc_safepoint_sites(shared_gc && async_preemption)
+            .generational_gc(shared_gc && std::env::var("GREENT_GENERATIONAL_GC").map_or(true, |v| v != "false"));
         // Each thread's store would map a fiber stack and unmap it after.
         let stacks = Arc::new(greent_wasmtime::stack_cache::StackCache::default());
         config.with_host_stack(Arc::new(greent_wasmtime::stack_cache::CachedStackCreator(stacks)));

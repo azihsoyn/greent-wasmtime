@@ -1,0 +1,171 @@
+diff --git a/crates/cranelift/src/compiler.rs b/crates/cranelift/src/compiler.rs
+index c2cdb00e..4b66fae3 100644
+--- a/crates/cranelift/src/compiler.rs
++++ b/crates/cranelift/src/compiler.rs
+@@ -7,6 +7,8 @@ use crate::{BuiltinFunctionSignatures, builder::LinkOptions, wasm_call_signature
+ use crate::{CompiledFunction, ModuleTextBuilder, array_call_signature};
+ use cranelift_codegen::binemit::CodeOffset;
+ use cranelift_codegen::cursor::FuncCursor;
++use cranelift_codegen::dominator_tree::DominatorTree;
++use cranelift_codegen::flowgraph::ControlFlowGraph;
+ use cranelift_codegen::inline::InlineCommand;
+ use cranelift_codegen::ir::condcodes::IntCC;
+ use cranelift_codegen::ir::{
+@@ -17,6 +19,7 @@ use cranelift_codegen::isa::{
+     OwnedTargetIsa, TargetIsa,
+     unwind::{UnwindInfo, UnwindInfoKind},
+ };
++use cranelift_codegen::loop_analysis::LoopAnalysis;
+ use cranelift_codegen::print_errors::pretty_error;
+ use cranelift_codegen::{
+     CompiledCode, Context, MachBufferDebugTagList, MachBufferFrameLayout, MachCallSiteItem,
+@@ -29,7 +32,7 @@ use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+ use std::any::Any;
+ use std::borrow::Cow;
+ use std::cmp;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::mem;
+ use std::ops::Range;
+ use std::path;
+@@ -1496,6 +1499,21 @@ impl wasmtime_environ::Compiler for Compiler {
+     }
+ }
+ 
++/// greent patch: the calls of `func` in its loops, for the inlining heuristics
++/// (`CallSite::in_loop`).
++fn calls_in_loops(func: &ir::Function) -> HashSet<ir::Inst> {
++    let cfg = ControlFlowGraph::with_function(func);
++    let domtree = DominatorTree::with_function(func, &cfg);
++    let mut loops = LoopAnalysis::new();
++    loops.compute(func, &cfg, &domtree);
++    func.layout
++        .blocks()
++        .filter(|block| loops.innermost_loop(*block).is_some())
++        .flat_map(|block| func.layout.block_insts(block))
++        .filter(|inst| func.dfg.insts[*inst].opcode().is_call())
++        .collect()
++}
++
+ impl InliningCompiler for Compiler {
+     fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
+         // greent patch: code from the external compiler is final.
+@@ -1555,11 +1573,14 @@ impl InliningCompiler for Compiler {
+             .unwrap();
+         let cx = code.as_mut().unwrap();
+ 
+-        cx.codegen_context.inline(Inliner(get_callee))?;
++        let calls_in_loops = calls_in_loops(&cx.codegen_context.func);
++        cx.codegen_context
++            .inline(Inliner(get_callee, calls_in_loops))?;
+         return Ok(());
+ 
+         struct Inliner<'a>(
+             &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
++            HashSet<ir::Inst>,
+         );
+ 
+         impl cranelift_codegen::inline::Inline for Inliner<'_> {
+@@ -1589,7 +1610,8 @@ impl InliningCompiler for Compiler {
+                     .layout
+                     .inst_block(call_inst)
+                     .is_some_and(|block| caller.layout.is_cold(block));
+-                match (self.0)(callee, CallSite { is_cold }) {
++                let in_loop = self.1.contains(&call_inst);
++                match (self.0)(callee, CallSite { is_cold, in_loop }) {
+                     None => InlineCommand::KeepCall,
+                     Some(func_body) if func_body.code.is::<CompiledFunction>() => {
+                         InlineCommand::KeepCall
+diff --git a/crates/environ/src/compile/mod.rs b/crates/environ/src/compile/mod.rs
+index b069bab3..896e531a 100644
+--- a/crates/environ/src/compile/mod.rs
++++ b/crates/environ/src/compile/mod.rs
+@@ -518,6 +518,8 @@ pub struct CallSite {
+     /// Whether this call site is in cold code (e.g. a block that has been
+     /// hinted as unlikely to execute).
+     pub is_cold: bool,
++    /// greent patch: whether this call site is in a loop.
++    pub in_loop: bool,
+ }
+ 
+ /// An inlining compiler.
+diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
+index 8dc09c83..ed4fb042 100644
+--- a/crates/wasmtime/src/compile.rs
++++ b/crates/wasmtime/src/compile.rs
+@@ -333,6 +333,7 @@ struct InlineHeuristicParams<'a> {
+     callee_key: FuncKey,
+     callee_needs_gc_heap: bool,
+     call_site_is_cold: bool,
++    call_site_in_loop: bool,
+ }
+ 
+ /// The collection of things we need to compile for a Wasm module or component.
+@@ -872,6 +873,7 @@ the use case.
+                                 callee_key,
+                                 callee_needs_gc_heap,
+                                 call_site_is_cold: call_site.is_cold,
++                                call_site_in_loop: call_site.in_loop,
+                             }) {
+                                 caller_size = caller_size.saturating_add(callee_size);
+                                 Some(callee)
+@@ -937,6 +939,7 @@ the use case.
+             callee_key,
+             callee_needs_gc_heap,
+             call_site_is_cold,
++            call_site_in_loop,
+         }: InlineHeuristicParams,
+     ) -> bool {
+         log::trace!(
+@@ -947,7 +950,8 @@ the use case.
+              \tcallee = {callee_key:?}\n\
+              \t\tsize = {callee_size}\n\
+              \t\tneeds_gc_heap = {callee_needs_gc_heap}\n\
+-             \tcall_site_is_cold = {call_site_is_cold}"
++             \tcall_site_is_cold = {call_site_is_cold}\n\
++             \tcall_site_in_loop = {call_site_in_loop}"
+         );
+ 
+         debug_assert!(
+@@ -1034,11 +1038,41 @@ the use case.
+             return true;
+         }
+ 
++        // greent patch: a large module has thousands of calls that run once or
++        // never. Copying large callees into all of them made compiling several
++        // times slower, and only the calls in loops paid that back.
++        if let (
++            FuncKey::DefinedWasmFunction(caller_module, _),
++            FuncKey::DefinedWasmFunction(callee_module, _),
++        ) = (caller_key, callee_key)
++        {
++            let max = max_callee_size_outside_loops();
++            if caller_module == callee_module && !call_site_in_loop && callee_size > max {
++                log::trace!("  --> not inlining: a large callee outside loops");
++                return false;
++            }
++        }
++
+         log::trace!("  --> inlining: did not find a reason we should not");
+         true
+     }
+ }
+ 
++/// greent patch: the largest callee, in CLIF instructions, that is inlined into
++/// a function of its module where the call is not in a loop
++/// (`GREENT_CRANELIFT_INLINE_MAX`; 0 for no limit).
++fn max_callee_size_outside_loops() -> u32 {
++    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MAX.get_or_init(|| {
++        let max = std::env::var("GREENT_CRANELIFT_INLINE_MAX");
++        match max.ok().and_then(|v| v.parse().ok()) {
++            None => 600,
++            Some(0) => u32::MAX,
++            Some(max) => max,
++        }
++    })
++}
++
+ /// greent patch: whether the engine's settings allow calls within the module to
+ /// be inlined into the Wasm function `key`.
+ fn inline_key(engine: &Engine, key: FuncKey, needs_gc_heap: bool) -> bool {

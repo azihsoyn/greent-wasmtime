@@ -206,6 +206,8 @@ struct Shared {
     stats: Vec<WorkerStats>,
     /// Each worker's OS thread (`pthread_t`), for asynchronous preemption.
     threads: Vec<AtomicUsize>,
+    /// The threads in `block_on` (`pthread_t`), which run the main program.
+    blocked_on: Mutex<Vec<usize>>,
     /// Whether each worker is polling a task, so a preemption signal can
     /// find a green thread to stop.
     polling: Vec<AtomicBool>,
@@ -1135,6 +1137,7 @@ impl Executor {
             runnext: (0..workers).map(|_| RunNext::default()).collect(),
             stats: (0..workers).map(|_| WorkerStats::default()).collect(),
             threads: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
+            blocked_on: Mutex::new(Vec::new()),
             polling: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             chained: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             idle: Idle::new(workers),
@@ -1377,6 +1380,23 @@ impl Executor {
         }
     }
 
+    /// Calls `f` with every thread that may be running wasm: those in
+    /// `block_on` and the workers polling a task.
+    #[cfg(unix)]
+    pub fn each_running(&self, mut f: impl FnMut(libc::pthread_t)) {
+        let s = &*self.shared;
+        // None of them returns, and ends, before the lock is free.
+        for thread in &*s.blocked_on.lock().unwrap() {
+            f(*thread as libc::pthread_t);
+        }
+        for (thread, polling) in s.threads.iter().zip(&s.polling) {
+            let thread = thread.load(Ordering::Relaxed);
+            if thread != 0 && polling.load(Ordering::Relaxed) {
+                f(thread as libc::pthread_t);
+            }
+        }
+    }
+
     /// Signals every worker polling a task, whether or not other tasks wait:
     /// used while a stopped run still has green threads running wasm.
     #[cfg(unix)]
@@ -1479,8 +1499,19 @@ impl Executor {
         let waker = Waker::from(tw.clone());
         let mut cx = Context::from_waker(&waker);
         let mut fut = std::pin::pin!(fut);
+        #[cfg(unix)]
+        // SAFETY: names the calling thread.
+        let me = unsafe { libc::pthread_self() } as usize;
+        #[cfg(unix)]
+        self.shared.blocked_on.lock().unwrap().push(me);
         loop {
             if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                #[cfg(unix)]
+                {
+                    let mut threads = self.shared.blocked_on.lock().unwrap();
+                    let i = threads.iter().position(|t| *t == me).expect("pushed above");
+                    threads.swap_remove(i);
+                }
                 return v;
             }
             while !tw.1.swap(false, Ordering::Acquire) {
