@@ -758,7 +758,7 @@ fn node_modules_match_node() {
 #[test]
 fn generations_keep_live_objects() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
-    for name in ["gc-old-to-young", "gc-generations"] {
+    for name in ["gc-old-to-young", "gc-generations", "gc-large-array"] {
         let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
         let settings =
             [("GREENT_GC_YOUNG", "1048576"), ("GREENT_GENERATIONAL_GC", "true"), ("GREENT_GENERATIONAL_GC", "false")];
