@@ -1395,6 +1395,11 @@ fn int_sums_match_node() {
     run_file("int-sums", "ts");
 }
 
+#[test]
+fn keys_that_begin_with_a_hash_match_node() {
+    run_file("hash-keys", "ts");
+}
+
 /// `for...of`, spreads and array methods on values without a type.
 #[test]
 fn js_untyped_iteration_matches_node() {

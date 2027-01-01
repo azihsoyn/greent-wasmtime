@@ -3114,7 +3114,7 @@ impl<'a> Compiler<'a> {
 
     /// The fields that a copy of a `k` has and that `c` does not name.
     fn extra_fields(&self, c: usize, k: usize) -> Vec<Member> {
-        let visible = |n: &str| !(n.starts_with('#') || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
+        let visible = |n: &str| !(self.private_field(k, n) || n.starts_with("__") || n == CALL || accessor_of(n).is_some() || self.hidden(k, n));
         let fields = self.named(k).filter(|(n, _)| visible(n) && self.field(c, n).is_none() && self.field(c, &format!("get.{n}")).is_none());
         fields.map(|(n, t)| Member { name: n.clone(), ty: if *t == Ty::Int { Ty::Num } else { *t }, literals: Vec::new(), strings: Vec::new(), given: false }).collect()
     }

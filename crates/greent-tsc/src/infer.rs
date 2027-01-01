@@ -1319,7 +1319,8 @@ impl Infer {
                 continue;
             }
             // `o["#x"]` is not `o.#x`.
-            for x in self.classes[c].fields.iter().filter(|x| !x.starts_with('#')).cloned().collect::<Vec<_>>() {
+            let shape = self.classes[c].name.starts_with(SHAPE);
+            for x in self.classes[c].fields.iter().filter(|x| shape || !x.starts_with('#')).cloned().collect::<Vec<_>>() {
                 self.join(Slot::Field(c, x), &just(ANY));
             }
             for f in self.classes[c].setters.values().copied().collect::<Vec<_>>() {

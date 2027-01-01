@@ -1756,6 +1756,11 @@ impl<'a> Compiler<'a> {
         false
     }
 
+    /// Whether the field is `#x` of a class: an object can have a key `"#x"`.
+    pub(super) fn private_field(&self, c: usize, name: &str) -> bool {
+        name.starts_with('#') && self.classes[c].object.is_none() && !self.classes[c].name.starts_with(super::infer::SHAPE)
+    }
+
     /// Whether field `name` of class `c` is one that an error has and does not
     /// list. A class that stores a `name` itself has it listed. So are the
     /// marked ones.
@@ -2066,7 +2071,7 @@ impl<'a> Compiler<'a> {
         // Without private fields; those of a getter or setter have its name.
         let shown = |f: &(String, Ty)| match (f.0.strip_prefix("get."), f.1) {
             (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
-            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
+            _ => (!self.private_field(id, &f.0) && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
         let fields: Vec<(String, Ty)> = self.named(id).filter_map(shown).collect();
         let sets = self.classes[id].fields.iter().any(|f| self.only_sets(id, &f.0));
@@ -2262,7 +2267,7 @@ impl<'a> Compiler<'a> {
                         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
                         let mut own = Vec::new();
                         for (i, (name, t)) in self.classes[id].fields.clone().into_iter().enumerate() {
-                            if name.starts_with('#') || (name == super::grown::MORE && !self.in_javascript) {
+                            if self.private_field(id, &name) || (name == super::grown::MORE && !self.in_javascript) {
                                 continue;
                             }
                             let of = format!("%field{i}");
@@ -2390,7 +2395,7 @@ impl<'a> Compiler<'a> {
             .collect();
         if taken.len() + 1 != c.args.len() {
             // One rest for each field that the key can name.
-            let fields: Vec<String> = self.named(id).map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
+            let fields: Vec<String> = self.named(id).map(|f| f.0.clone()).filter(|n| !self.private_field(id, n) && !taken.contains(n)).collect();
             let at = c.args.iter().skip(1).position(|a| !a.expr.is_lit()).map(|i| i + 1);
             if let (Some(at), true) = (at.filter(|at| c.args[*at].expr.is_ident()), !self.in_javascript && fields.len() <= 16) {
                 return self.with_value(func, c.span, ty, |this, func, x| {
@@ -2417,7 +2422,7 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let rest = |me: &Self, id: usize, from: ast::Expr| {
-            let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
+            let there = |n: &str| !taken.iter().any(|t| t == n) && !(me.private_field(id, n) && !me.in_javascript);
             // What a getter gives is the value of a field of the rest.
             let names = me.named(id).filter_map(|(n, _)| match (n.strip_prefix("get."), n.strip_prefix("set."), me.in_javascript) {
                 (Some(of), _, false) => Some(of),
@@ -2538,7 +2543,7 @@ impl<'a> Compiler<'a> {
             return self.object_members(c, span);
         }
         let field = |(name, ty): (String, Ty)| Member { name, ty: if ty == Ty::Int { Ty::Num } else { ty }, literals: Vec::new(), strings: Vec::new(), given: false };
-        Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
+        Ok(self.class_fields(c)?.into_iter().filter(|f| !self.private_field(c, &f.0)).map(field).collect())
     }
 
     /// The classes of union `u`, if it has only objects with fields, and maybe

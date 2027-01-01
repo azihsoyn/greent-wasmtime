@@ -430,7 +430,7 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') || name.starts_with("set.") && !self.only_sets(c, name) {
+                if self.private_field(c, name) || name.starts_with("set.") && !self.only_sets(c, name) {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
                 }

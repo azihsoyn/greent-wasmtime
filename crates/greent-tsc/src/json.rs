@@ -410,7 +410,7 @@ impl Compiler<'_> {
                 if name == super::grown::MORE {
                     let _ = writeln!(out, "{get}\n(if (i32.eqz (ref.test (ref null $Und))) (then (return (i32.const 2))))");
                 }
-                if name.starts_with('#') || self.hidden(c, name) {
+                if self.private_field(c, name) || self.hidden(c, name) {
                     continue;
                 }
                 let key = lit(self, &format!(",{}:", quoted(name)));
