@@ -1,8 +1,18 @@
 diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
-index d1d3e63b..1c29a0b9 100644
+index d1d3e63b..bca56a4a 100644
 --- a/crates/wasmtime/src/runtime/store/gc.rs
 +++ b/crates/wasmtime/src/runtime/store/gc.rs
-@@ -96,10 +96,26 @@ impl SharedGcHeap {
+@@ -44,6 +44,9 @@ pub(crate) struct StoreGcData {
+     /// refinement of `VMGcRef`, but rooting APIs right now make it difficult to
+     /// work with that directly so this is stored as `VMGcRef` instead.
+     pending_exception: Option<VMGcRef>,
++    /// greent patch: `Store::max_own_gc_heap_size`.
++    #[cfg(feature = "gc-copying")]
++    max_own_heap: Option<usize>,
+ }
+ 
+ /// greent patch: the embedder's stop-the-world for a [`SharedGcHeap`]. A store
+@@ -96,10 +99,21 @@ impl SharedGcHeap {
                  size,
                  engine.dense_memories(),
                  engine.tunables().generational_gc,
@@ -11,15 +21,10 @@ index d1d3e63b..1c29a0b9 100644
          })
      }
  
-+    /// The same for one store only, which collects it without a
++    /// A generational heap for one store only, which collects it without a
 +    /// [`StopTheWorld`]. `size` may be far more than it needs: the heap is
 +    /// also collected once it has grown to several times what was live.
-+    pub fn for_one_store(engine: &Engine, size: usize) -> Result<Self> {
-+        ensure!(
-+            engine.tunables().collector == Some(wasmtime_environ::Collector::Copying)
-+                && engine.tunables().generational_gc,
-+            "a GC heap for one store needs the copying collector and generational_gc"
-+        );
++    fn for_one_store(engine: &Engine, size: usize) -> Result<Self> {
 +        Ok(Self {
 +            engine: engine.clone(),
 +            inner: vm::SharedGcHeapInner::new(size, engine.dense_memories(), true, true)?,
@@ -29,15 +34,22 @@ index d1d3e63b..1c29a0b9 100644
      /// The heap's size in bytes.
      pub fn size(&self) -> usize {
          self.inner.len()
-@@ -726,6 +742,7 @@ impl StoreOpaque {
-             "the shared GC heap belongs to another engine"
-         );
-         ensure!(self.gc_store.is_none(), "the store already has a GC heap");
-+        ensure!(!heap.inner.taken(), "the GC heap is for one store");
-         let engine = self.engine().clone();
-         let gc_runtime = engine
-             .gc_runtime()
-@@ -805,6 +822,11 @@ impl StoreOpaque {
+@@ -128,6 +142,14 @@ impl<T> Store<T> {
+         self.inner.set_shared_gc_heap(heap)
+     }
+ 
++    /// greent patch: with `Config::generational_gc`, a store that was not given
++    /// a [`SharedGcHeap`] makes a generational heap of its own, which takes
++    /// about `bytes` at most, but at least some 40 MiB.
++    #[cfg(feature = "gc-copying")]
++    pub fn max_own_gc_heap_size(&mut self, bytes: usize) {
++        self.inner.gc_data.max_own_heap = Some(bytes);
++    }
++
+     /// Perform garbage collection.
+     ///
+     /// Note that it is not required to actively call this function. GC will
+@@ -805,6 +827,11 @@ impl StoreOpaque {
          else {
              return Ok(Ok(()));
          };
@@ -49,6 +61,29 @@ index d1d3e63b..1c29a0b9 100644
          let Some(stop_the_world) = shared.stop_the_world() else {
              log::trace!("not collecting a shared GC heap without a stop-the-world");
              return Ok(Ok(()));
+@@ -1357,11 +1384,17 @@ impl StoreOpaque {
+             .gc_runtime()
+             .context("no GC runtime: GC disabled at compile time or configuration time")?;
+ 
+-        // greent patch: compiled code marks cards, which only a shared heap has.
+-        ensure!(
+-            !engine.tunables().generational_gc,
+-            "generational_gc needs a shared GC heap in every store"
+-        );
++        // greent patch: compiled code marks cards, which only the heap kind
++        // that stores can share has.
++        #[cfg(feature = "gc-copying")]
++        if engine.tunables().generational_gc {
++            let engine = engine.clone();
++            // The young part takes up to a sixth of the old one's size besides.
++            let size = self.gc_data.max_own_heap.map_or(usize::MAX, |max| max / 7 * 6);
++            let size = size.clamp(vm::SharedGcHeapInner::MIN_OLD, vm::SharedGcHeapInner::MAX_OLD);
++            self.set_shared_gc_heap(&SharedGcHeap::for_one_store(&engine, size)?)?;
++            return Ok(self.gc_store.as_deref_mut().unwrap());
++        }
+ 
+         // First, allocate the memory that will be our GC heap's storage.
+         let mut request = InstanceAllocationRequest {
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
 index 66c9936f..8a778a83 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/copying.rs
@@ -63,7 +98,7 @@ index 66c9936f..8a778a83 100644
  impl CopyingHeap {
      fn new() -> Result<Self> {
 diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
-index b58fa576..06de4745 100644
+index b58fa576..f8aa7f47 100644
 --- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
 +++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
 @@ -14,8 +14,13 @@
@@ -80,7 +115,17 @@ index b58fa576..06de4745 100644
  use crate::LinearMemory;
  use crate::runtime::vm::{FuncRefTable, Mmap, mmap::AlignedLength};
  use crate::sync::Mutex;
-@@ -56,6 +61,16 @@ fn young_fixed() -> Option<u64> {
+@@ -43,9 +48,6 @@ const RETRY: u64 = 1 << 20;
+ /// survived. It doubles each time in a row that happens.
+ const DIRECT: u64 = 32 << 20;
+ 
+-/// The least size of the old part's two semi-spaces.
+-const MIN_OLD: usize = 32 << 20;
+-
+ /// `GREENT_GC_YOUNG`: how many bytes of the young part to use, whatever
+ /// survives. Tests set little, so that there are many collections.
+ fn young_fixed() -> Option<u64> {
+@@ -56,6 +58,16 @@ fn young_fixed() -> Option<u64> {
      })
  }
  
@@ -97,7 +142,7 @@ index b58fa576..06de4745 100644
  /// With less free in the old part, every collection is one of the whole heap,
  /// so allocate as much as there is before the next.
  const NEARLY_FULL: u64 = 24 << 20;
-@@ -63,8 +78,9 @@ const NEARLY_FULL: u64 = 24 << 20;
+@@ -63,8 +75,9 @@ const NEARLY_FULL: u64 = 24 << 20;
  /// Room in the old part that collecting threads may leave unused.
  const SLACK: u64 = 2 << 20;
  
@@ -109,7 +154,7 @@ index b58fa576..06de4745 100644
  
  /// The storage, allocation finger and function-reference table that every
  /// store attached to one shared GC heap uses.
-@@ -103,6 +119,12 @@ pub struct SharedGcHeapInner {
+@@ -103,6 +116,12 @@ pub struct SharedGcHeapInner {
      failed: AtomicU64,
      /// Whether the next collection must be one of the whole heap.
      want_full: core::sync::atomic::AtomicBool,
@@ -122,8 +167,15 @@ index b58fa576..06de4745 100644
      /// GC objects hold function references as ids in this table, which every
      /// store must resolve the same way.
      pub(crate) func_refs: Arc<Mutex<FuncRefTable>>,
-@@ -113,7 +135,12 @@ pub struct SharedGcHeapInner {
+@@ -111,14 +130,24 @@ pub struct SharedGcHeapInner {
+ }
+ 
  impl SharedGcHeapInner {
++    /// The least size of the old part's two semi-spaces.
++    pub(crate) const MIN_OLD: usize = 32 << 20;
++    /// The most, for a round number of MiB.
++    pub(crate) const MAX_OLD: usize = ((MAX_LEN - YOUNG_MAX as u64) >> 20 << 20) as usize;
++
      /// Map `size` bytes (rounded up to pages, at most 4 GiB) for the heap.
      /// If `generational`, the young part is mapped besides.
 -    pub fn new(size: usize, dense: bool, generational: bool) -> Result<Arc<Self>> {
@@ -136,7 +188,13 @@ index b58fa576..06de4745 100644
          let (nursery, start, size) = if generational {
              // A 32-bit host has no room for the tables.
              let table = usize::try_from(CARD_TABLE_SIZE)?;
-@@ -147,6 +174,9 @@ impl SharedGcHeapInner {
+             ensure!(
+-                size >= MIN_OLD && size as u64 + u64::from(YOUNG_MAX) <= MAX_LEN,
++                size >= Self::MIN_OLD && size as u64 + u64::from(YOUNG_MAX) <= MAX_LEN,
+                 "a generational GC heap of {size} bytes"
+             );
+             (YOUNG_MAX, table * 5, size + YOUNG_MAX as usize)
+@@ -147,6 +176,9 @@ impl SharedGcHeapInner {
              failed: Default::default(),
              direct_end: Default::default(),
              want_full: Default::default(),
@@ -146,7 +204,7 @@ index b58fa576..06de4745 100644
              stores: Default::default(),
              stop_the_world: Default::default(),
              collections: AtomicU64::new(0),
-@@ -225,8 +255,10 @@ impl SharedGcHeapInner {
+@@ -225,8 +257,10 @@ impl SharedGcHeapInner {
          // A collection of the young part may need this much of the old one.
          let end = self.end.load(Ordering::Relaxed);
          let end = end.saturating_sub(self.young_end.load(Ordering::Relaxed) + SLACK);
@@ -157,7 +215,7 @@ index b58fa576..06de4745 100644
              self.want_full.store(true, Ordering::Relaxed);
          }
          let at = at?.start;
-@@ -241,6 +273,7 @@ impl SharedGcHeapInner {
+@@ -241,6 +275,7 @@ impl SharedGcHeapInner {
          let free = self.end.load(Ordering::Relaxed) - next;
          let full = self.want_full.swap(false, Ordering::Relaxed)
              || self.nursery == 0
@@ -165,7 +223,7 @@ index b58fa576..06de4745 100644
              || free < 2 * (self.young_end.load(Ordering::Relaxed) + SLACK);
          (!full).then(|| u32::try_from(next).unwrap())
      }
-@@ -249,6 +282,15 @@ impl SharedGcHeapInner {
+@@ -249,6 +284,15 @@ impl SharedGcHeapInner {
      /// young part, `survived` bytes of that went to the old one.
      pub(crate) fn reset_nursery(&self, survived: Option<u32>, stores: usize) {
          let used = self.young_next.load(Ordering::Relaxed);
@@ -181,7 +239,7 @@ index b58fa576..06de4745 100644
          let mut limit = self.young_limit.load(Ordering::Relaxed);
          let was_direct = self.direct.load(Ordering::Relaxed);
          let mut direct = false;
-@@ -263,6 +305,9 @@ impl SharedGcHeapInner {
+@@ -263,6 +307,9 @@ impl SharedGcHeapInner {
                  let next = self.next.load(Ordering::Relaxed);
                  let end = next + (young_fixed().unwrap_or(DIRECT) << failed);
                  let end = end.min(self.end.load(Ordering::Relaxed));
@@ -191,15 +249,3 @@ index b58fa576..06de4745 100644
                  self.direct_end.store(end, Ordering::Relaxed);
              }
              Some(survived) => {
-@@ -374,6 +419,11 @@ impl SharedGcHeapInner {
-         self.stores.lock().push(crate::vm::SendSyncPtr::new(store));
-     }
- 
-+    /// Whether a store already has this heap, which is for one.
-+    pub(crate) fn taken(&self) -> bool {
-+        self.one_store && !self.stores.lock().is_empty()
-+    }
-+
-     /// `drop_chunk` runs while there is no collection, which may have to walk
-     /// the store's chunk.
-     pub(crate) fn unregister(

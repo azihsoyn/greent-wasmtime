@@ -120,11 +120,6 @@ pub const FIXED_MEMORY_BASE: usize = 0x2000_0000_0000;
 /// first.
 const SHARED_GC_HEAP_SIZE: usize = 1 << 30;
 
-/// The old part of a generational GC heap that one store uses: with the young
-/// part, nearly all that 32-bit references reach. Untouched pages take no
-/// memory.
-const OWN_GC_HEAP_SIZE: usize = (4 << 30) - (129 << 20);
-
 /// Upper bound on idle instances kept for reuse (each holds a fiber stack).
 const MAX_IDLE_INSTANCES: usize = 16 * 1024;
 
@@ -1649,7 +1644,9 @@ fn new_store(shared: &'static Shared, tid: i32, thread: Option<ThreadState>, rol
         store.set_shared_gc_heap(heap).unwrap();
     }
     store.set_waitqueue_parker(shared.waitqueue_parker.get_or_init(|| Arc::new(RunWaitqueues(shared))).clone());
-    if shared.max_memory_size.is_some() {
+    if let Some(bytes) = shared.max_memory_size {
+        // A generational heap of the store's own does not ask the limiter.
+        store.max_own_gc_heap_size(bytes);
         // The memory is shared: each store sees its whole size.
         store.limiter(|host| &mut host.limits);
     }
@@ -2478,17 +2475,9 @@ fn launch(
         None => (None, None, None, false, Duration::ZERO),
     };
     let parallelism = i32::try_from(backend.workers()).unwrap_or(i32::MAX);
-    let gc_heap = if !module.needs_gc_heap() {
-        None
-    } else if tuning.shared_instance {
-        Some(wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE)?)
-    } else if tuning.generational_gc {
-        // The young part takes up to a sixth of the old one's size besides.
-        let size = max_memory_size.map_or(OWN_GC_HEAP_SIZE, |max| (max / 7 * 6).clamp(32 << 20, OWN_GC_HEAP_SIZE));
-        Some(wasmtime::SharedGcHeap::for_one_store(&engine, size)?)
-    } else {
-        None
-    };
+    let gc_heap = (tuning.shared_instance && module.needs_gc_heap())
+        .then(|| wasmtime::SharedGcHeap::new(&engine, SHARED_GC_HEAP_SIZE))
+        .transpose()?;
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         engine: engine.clone(),
         memory: guest_memory.clone(),

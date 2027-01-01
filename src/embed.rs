@@ -280,7 +280,7 @@ impl Options {
 
 /// Starts a module that greent precompiled: the magic, then `Analysis`, then
 /// Wasmtime's own serialized module.
-const PRECOMPILED_MAGIC: &[u8] = b"greent-precompiled\0\x01";
+const PRECOMPILED_MAGIC: &[u8] = b"greent-precompiled\0\x02";
 
 /// What `Program` needs to know of the rewrite, kept with precompiled code.
 struct Analysis {
@@ -293,6 +293,7 @@ struct Analysis {
     parks: bool,
     defines_gc_types: bool,
     one_gc_store: bool,
+    takes_externrefs: bool,
 }
 
 impl Analysis {
@@ -304,6 +305,7 @@ impl Analysis {
         tuning.shared_instance
             && !self.defines_memories
             && !exceptions_alone
+            && !self.one_gc_store
             && (self.uses_gc_types || self.uses_exceptions)
     }
 
@@ -339,8 +341,9 @@ impl Analysis {
         options.tuning.generational_gc &= if self.shares_gc_heap(&options.tuning) {
             options.epoch && !options.llvm
         } else {
-            // The run's only store gets a generational heap of its own.
-            self.one_gc_store && options.large_gc_heap
+            // Each store makes a heap of its own, which cannot free what
+            // `externref`s hold.
+            self.one_gc_store && !self.takes_externrefs && options.large_gc_heap
         };
         options
     }
@@ -357,6 +360,7 @@ impl Analysis {
             parks: r.parks,
             defines_gc_types: r.defines_gc_types,
             one_gc_store: r.one_gc_store,
+            takes_externrefs: r.takes_externrefs,
         }
     }
 
@@ -373,10 +377,11 @@ impl Analysis {
                 | u8::from(self.defines_gc_types) << 6
                 | u8::from(self.one_gc_store) << 7,
         );
+        out.push(u8::from(self.takes_externrefs));
     }
 
     fn read(bytes: &[u8]) -> wasmtime::Result<(Analysis, &[u8])> {
-        let (head, rest) = bytes.split_at_checked(9).ok_or_else(|| wasmtime::format_err!("truncated precompiled module"))?;
+        let (head, rest) = bytes.split_at_checked(10).ok_or_else(|| wasmtime::format_err!("truncated precompiled module"))?;
         let replaced = u64::from_le_bytes(head[..8].try_into().expect("8 bytes")) as usize;
         let flags = head[8];
         let analysis = Analysis {
@@ -389,6 +394,7 @@ impl Analysis {
             parks: flags & 32 != 0,
             defines_gc_types: flags & 64 != 0,
             one_gc_store: flags & 128 != 0,
+            takes_externrefs: head[9] != 0,
         };
         Ok((analysis, rest))
     }
@@ -1148,6 +1154,10 @@ impl Program {
         // stopping every thread at epoch checks instead of async preemption
         // (docs/17); only a module with shared state needs that.
         if tuning.shared_instance && rewritten.uses_exceptions && !rewritten.defines_shared_state {
+            tuning.shared_instance = false;
+        }
+        // Nor does a module that spawns no threads.
+        if rewritten.one_gc_store {
             tuning.shared_instance = false;
         }
         // A memory the module defines is each instance's own (wasi-threads);
