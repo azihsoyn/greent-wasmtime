@@ -77,17 +77,16 @@ jobs:
       - name: Library without default features
         run: cargo check --release --locked --lib --no-default-features
 
-      # Parker and executor stress tests (tests/), without Wasm.
-      - name: Stress tests
-        run: cargo test --release --locked
+      # Every test file but tests/tsc.rs, which the `typescript` job runs.
+      - name: Tests
+        run: |
+          files=$(cd tests && ls *.rs | grep -vx tsc.rs | sed 's/^/--test /; s/\.rs$//')
+          cargo test --release --locked --lib --bins --examples $files
+          cargo test --release --locked --doc
 
       # greent-wasi's own tests (the reactor on epoll and kqueue).
       - name: greent-wasi tests
         run: cargo test --release --locked -p greent-wasi --lib
-
-      # greent-tsc's own tests (what it compiles to); tests/tsc.rs runs the output.
-      - name: greent-tsc tests
-        run: cargo test --release --locked -p greent-tsc --lib
 
       # More random modules through the rewrite than the 300 of the step above
       # (tests/rewrite_fuzz.rs, about 30 s), on both architectures.
@@ -99,12 +98,6 @@ jobs:
       - name: Cross precompile
         if: matrix.os == 'ubuntu-24.04'
         run: cargo test --release --locked --features cross --test embed precompile_for
-
-      # Debug assertions (Wasmtime's and tokio's) catch what release builds
-      # let through, such as an invalid id or a corrupted waiter list.
-      - name: Embedding and scheduler tests in a debug build
-        if: matrix.os == 'ubuntu-24.04-arm'
-        run: cargo test --locked --test embed --test shuttle
 
       - name: Build guests
         run: |
@@ -181,6 +174,86 @@ jobs:
       # Signals ten times as often, so wasm is stopped at many more places.
       - name: Correctness battery with a 100 µs preemption tick
         run: GREENT_TICK_US=100 scripts/check.sh 1
+
+  # tests/tsc.rs compiles and runs some 850 TypeScript programs, which
+  # keeps every CPU of a runner busy for some 20 minutes: in two parts, which
+  # together are all of its tests.
+  typescript:
+    name: typescript ${{ matrix.part }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        part: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      # The `check` job of main saves this cache.
+      - name: Vendored wasmtime commit
+        id: vendor
+        run: echo "rev=$(git rev-parse HEAD:vendor/wasmtime-src)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            guests/*/target
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.vendor.outputs.rev }}-${{ hashFiles('Cargo.lock', 'guests/*/Cargo.lock') }}
+
+      - name: Vendor patched wasmtime
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      # Cargo rebuilds a path dependency whose files are newer than its cached
+      # build, and a checkout makes every file new: without this, every run
+      # compiled all of Wasmtime again. The cache key names the submodule's
+      # commit, so a cached build always matches these files.
+      - name: Pin vendored file times
+        run: find vendor/wasmtime-src -exec touch -h -t 200001010000 {} +
+
+      - name: Numbered programs and threads
+        if: matrix.part == 1
+        run: cargo test --release --locked --test tsc -- ts_ threads_
+
+      - name: The other programs
+        if: matrix.part == 2
+        run: cargo test --release --locked --test tsc -- --skip ts_ --skip threads_
+
+      # greent-tsc's own tests (what it compiles to).
+      - name: greent-tsc tests
+        if: matrix.part == 2
+        run: cargo test --release --locked -p greent-tsc --lib
+
+  # Debug assertions (Wasmtime's and tokio's) catch what release builds let
+  # through, such as an invalid id or a corrupted waiter list. The wasmtime
+  # crate is optimized a little: one test copies a large GC heap many times.
+  debug:
+    name: debug assertions
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Vendor patched wasmtime
+        run: git submodule update --init --depth 1 vendor/wasmtime-src
+
+      - name: Embedding and scheduler tests
+        run: cargo test --locked --config 'profile.dev.package.wasmtime.opt-level=1' --test embed --test shuttle
 
   # Host-side races, with and without a shared instance. TSan needs Linux
   # x86_64 here (docs/09). Its own job, so the other jobs do not wait for it.
