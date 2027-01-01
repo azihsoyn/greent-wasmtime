@@ -1026,8 +1026,7 @@ pub(super) fn like_arrays(files: &mut [Vec<ast::Stmt>]) {
             let span = s.span();
             let methods = members.0.iter().map(|m| (format!(".{m}"), match *m {
                 "concat" => "function (...a) { const all = [this]; return all.concat(...a); }".to_string(),
-                m @ ("sort" | "reverse" | "fill") => format!("function ({0}) {{ const all = Array.from(this); all.{m}({0}); for (let i = 0; i < all.length; i++) this[i] = all[i]; return this; }}", match m { "sort" => "f", "fill" => "x, from, to", _ => "" }),
-                "splice" => "function (...a) { const all = Array.from(this), was = all.length; let at = a.length > 0 ? Math.trunc(Number(a[0])) || 0 : 0; at = at < 0 ? Math.max(was + at, 0) : Math.min(at, was); const n = a.length < 2 ? (a.length > 0 ? was - at : 0) : Math.min(Math.max(Math.trunc(Number(a[1])) || 0, 0), was - at); const next = all.slice(0, at).concat(a.slice(2), all.slice(at + n)); for (let i = 0; i < next.length; i++) this[i] = next[i]; for (let i = next.length; i < was; i++) delete this[i]; this.length = next.length; return all.slice(at, at + n); }".to_string(),
+                m if on_object(m).is_some() => on_object(m).unwrap_or_default(),
                 m => format!("function (...a) {{ return Array.prototype.{m}.apply(this, a); }}"),
             }));
             let walk = "function* () { for (let i = 0; i < this.length; i++) yield this[i]; }".to_string();
@@ -1839,4 +1838,13 @@ pub(super) fn quoted(files: &mut [Vec<ast::Stmt>]) {
     if !names.0.is_empty() {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut names));
     }
+}
+
+/// A method of lists that changes its `this`, for one that is no list.
+pub(super) fn on_object(m: &str) -> Option<String> {
+    Some(match m {
+        m @ ("sort" | "reverse" | "fill") => format!("function ({0}) {{ const all = Array.from(this); all.{m}({0}); for (let i = 0; i < all.length; i++) this[i] = all[i]; return this; }}", match m { "sort" => "f", "fill" => "x, from, to", _ => "" }),
+        "splice" => "function (...a) { const all = Array.from(this), was = all.length; let at = a.length > 0 ? Math.trunc(Number(a[0])) || 0 : 0; at = at < 0 ? Math.max(was + at, 0) : Math.min(at, was); const n = a.length < 2 ? (a.length > 0 ? was - at : 0) : Math.min(Math.max(Math.trunc(Number(a[1])) || 0, 0), was - at); const next = all.slice(0, at).concat(a.slice(2), all.slice(at + n)); for (let i = 0; i < next.length; i++) this[i] = next[i]; for (let i = next.length; i < was; i++) delete this[i]; this.length = next.length; return all.slice(at, at + n); }".to_string(),
+        _ => return None,
+    })
 }

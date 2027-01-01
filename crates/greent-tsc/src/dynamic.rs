@@ -69,6 +69,12 @@ fn arg(e: ast::Expr) -> ast::ExprOrSpread {
     ast::ExprOrSpread { spread: None, expr: Box::new(e) }
 }
 
+/// Argument `i` of a list of arguments, or `or` if it is not there.
+fn number_at(i: usize, or: f64) -> ast::CallExpr {
+    let n = |x: f64| arg(super::library::number(x, DUMMY_SP));
+    call(ident("__numberAt"), vec![arg(ident("%a")), n(i as f64), n(or)])
+}
+
 fn call(f: ast::Expr, args: Vec<ast::ExprOrSpread>) -> ast::CallExpr {
     ast::CallExpr { span: DUMMY_SP, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() }
 }
@@ -914,6 +920,16 @@ impl<'a> Compiler<'a> {
             }
             self.given_proto(&mut func, name)?;
         }
+        if let (Some(p), true, 1) = (name.strip_prefix("set."), self.decls.contains_key("__overSet"), n) {
+            // A setter of a class that extends one of the language.
+            let (unknown, scopes) = (self.unknown(), func.scopes.len());
+            func.scopes.push(Default::default());
+            let v = self.piece_arg(&mut func, 0, unknown)?;
+            func.emit("local.get $p_x");
+            self.library_call(&mut func, DUMMY_SP, "__overSet", unknown, vec![super::records::arg(super::records::text(p, DUMMY_SP)), arg(ident(&v))], None)?;
+            func.emit("if\nglobal.get $undef\nreturn\nend");
+            func.scopes.truncate(scopes);
+        }
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
         }
@@ -1359,12 +1375,28 @@ impl<'a> Compiler<'a> {
             "push" if n != LIST => (vec![e; n], false),
             "push" | "unshift" => (Vec::new(), true),
             "splice" => (vec![Ty::Num, Ty::Num], n > 2),
-            "fill" => (vec![e, Ty::Num, Ty::Num], false),
+            // `array_method` knows what no number means.
+            "fill" => (vec![e, self.unknown(), self.unknown()], false),
             "sort" => (vec![self.unknown()], false),
             _ => (Vec::new(), false),
         };
         let mut args = Vec::new();
         for (i, t) in known.iter().enumerate().take(n) {
+            // How many are given is only known here, as `xs.splice(1)` takes
+            // all that follow out.
+            let given = match (name, i) {
+                _ if n != LIST => None,
+                ("splice", 1) => Some(call(ident("__countAt"), vec![arg(ident("%a"))])),
+                ("splice", 0) | ("fill", 1) => Some(number_at(i, 0.0)),
+                ("fill", 2) => Some(number_at(i, f64::INFINITY)),
+                _ => None,
+            };
+            if let Some(c) = given {
+                let (got, name) = (self.call(&mut func, &c)?, format!("%a{i}"));
+                self.bind_local(&mut func, &name, got);
+                args.push(arg(ident(&name)));
+                continue;
+            }
             args.push(arg(ident(&self.piece_arg(&mut func, i, *t)?)));
         }
         if rest {

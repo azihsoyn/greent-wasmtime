@@ -128,7 +128,7 @@ function __unproxied(x: unknown): unknown {
 }
 function __isList(x: unknown): boolean {
   while (x instanceof __Proxy) { if (x.__made) return false; x = x.__t; }
-  return __kind(x) === 6 || __typeName(x) === "RegExpMatchArray" || __typeName(x) === "__List";
+  return __kind(x) === 6 || __typeName(x) === "RegExpMatchArray" || __typeName(x) === "__List" || __extendsList(x);
 }
 function __listFrom(p: __Proxy): unknown[] {
   const out: unknown[] = [], n = p.__length();
@@ -187,6 +187,7 @@ function __hasIn(x: unknown, key: string): boolean {
   //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
   //%w if (__isLate(x, key)) return true;
   //%z if (__kind(x) === 7 && !__isRecord(x) && __methodNamed(x, key) !== undefined) return true;
+  //%5 if (x instanceof __Prototype && !x.__plain && __namesInPrototype(__typeNamed(x.__of)) !== "") return __ofObject(key) || !__notInPrototype(__typeNamed(x.__of), key);
   return __kind(x) > 1 && __hasKey(x, key);
 }
 // Whether a prototype has a setter for `key`, which is then called.
@@ -443,7 +444,7 @@ function __protoAbove(c: unknown): unknown {
   if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
   if (name === "Buffer") return __protoNamed("Uint8Array");
   if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
-  if (name.endsWith("Error") && name.length > 5 && __isNative(c)) return __protoNamed("Error");
+  if (name.endsWith("Error") && name.length > 5 && (typeof c === "string" || __isNative(c))) return __protoNamed("Error");
   return __protoNamed("Object");
 }
 function __protoOf(x: unknown, c: unknown): unknown {
@@ -455,7 +456,7 @@ function __protoOf(x: unknown, c: unknown): unknown {
   if (__isRecord(x) && (x as Record<string, unknown>).__closed) return null;
   //%z if (__underOf(x) !== undefined) return __underOf(x);
   //%5 // A prototype has a `constructor` of its own, which did not make it.
-  //%5 if (__isRecord(x)) return __protoNamed("Object");
+  //%5 if (__isRecord(x)) return __errorAbove(x) ? __protoNamed("Error") : __protoNamed("Object");
   if (x instanceof __Prototype) return __protoAbove(x.__of);
   if (__kind(x) === 5) {
     const n = __classNumber(x), up: unknown = n < 0 ? undefined : __classMember(n, "%parent"), above: unknown = n < 0 ? undefined : __classMember(n, "%extends");

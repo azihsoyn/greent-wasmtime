@@ -1,0 +1,1 @@
+class Even { static [Symbol.hasInstance](n) { return n % 2 === 0; } } const c = Even; console.log(2 instanceof c, 3 instanceof c, "x" instanceof Even); function F() {} Object.defineProperty(F, Symbol.hasInstance, { value: (x) => x === "f" }); console.log("f" instanceof F, new F() instanceof F);

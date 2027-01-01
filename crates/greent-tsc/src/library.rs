@@ -304,6 +304,25 @@ impl<'a> Compiler<'a> {
             func.non_null = non_null;
             return self.array_method(func, &c, k, name);
         }
+        // `xs.splice(...a)`: how many are given is only known as it runs.
+        if let (true, "splice" | "fill", true) = (args.iter().take(2).any(|a| a.spread.is_some()), method, self.in_javascript) {
+            let span = c.span;
+            self.bind_local(func, SELF, ty);
+            let all = self.array(self.unknown());
+            let got = self.expr_hint(func, &array_lit(args, span), Some(all))?;
+            self.coerce(func, span, all, got)?;
+            self.bind_local(func, ITEMS, all);
+            let of = |name: &str, more: &[f64]| {
+                let args = std::iter::once(ident(ITEMS, span)).chain(more.iter().map(|n| number(*n, span))).collect();
+                arg(super::this::call(name, args, span))
+            };
+            let args = match method {
+                "splice" => vec![of("__numberAt", &[0.0, 0.0]), of("__countAt", &[]), ast::ExprOrSpread { spread: Some(span), ..of("__arguments", &[2.0]) }],
+                _ => vec![of("__argument", &[0.0]), of("__numberAt", &[1.0, 0.0]), of("__numberAt", &[2.0, f64::INFINITY])],
+            };
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(SELF, span)), prop: ast::MemberProp::Ident(name.clone()) })));
+            return self.call(func, &ast::CallExpr { callee, args, ..c.clone() });
+        }
         // `xs.map(f, x)`: `f` with `x` as its `this`.
         let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");
         if let (true, [f, this], false, false) = (calls, &args[..], spread, self.in_javascript) {

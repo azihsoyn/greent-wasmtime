@@ -1,0 +1,1 @@
+const A = Array.prototype; const a = [3, 1, 2]; const s = A.sort, p = A.splice, f = A.fill; console.log(s.call(a), p.call(a, 0, 1), a, f.call([1, 2], 7), A.reverse.call(a)); console.log(A.concat.call([1], [2]));

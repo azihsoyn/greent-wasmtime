@@ -72,6 +72,26 @@ fn count<'p>(params: impl Iterator<Item = &'p ast::Pat>) -> usize {
     params.take_while(|p| !matches!(p, ast::Pat::Assign(_) | ast::Pat::Rest(_))).count()
 }
 
+/// Notes the functions of the library that take their `this`.
+pub(super) struct OfLibrary<'f>(pub(super) &'f mut Functions);
+
+impl Visit for OfLibrary<'_> {
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        if takes_this(a) {
+            self.0.0.insert(a.span.lo.0, (String::new(), count(a.params.iter()) | super::this::TAKES));
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// Whether `a` is a function of the library that starts with
+/// `const t: any = __takeThis();`.
+fn takes_this(a: &ast::ArrowExpr) -> bool {
+    let ast::ArrowFunctionBody::FunctionBody(b) = &*a.body else { return false };
+    let Some(ast::Stmt::Decl(ast::Decl::Var(d))) = b.stmts.first() else { return false };
+    matches!(d.decls[0].init.as_deref(), Some(ast::Expr::Call(c)) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__takeThis")))
+}
+
 impl Functions {
     fn add(&mut self, at: u32, name: &str, params: usize) {
         let new = self.0.entry(at).or_insert_with(|| (String::new(), params));

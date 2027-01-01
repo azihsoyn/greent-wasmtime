@@ -256,6 +256,12 @@ fn functions(methods: &BTreeSet<(String, String)>) -> String {
             ("Object", "valueOf") => ("", "this".into()),
             ("Object", "toString") => ("", "Object.prototype.toString.call(this)".into()),
             ("Object", _) => ("a", format!("Object.prototype.{n}.call(this, a)")),
+            // An object that is no list is one element.
+            ("Array", "concat") => ("...a", "Array.isArray(this) ? Array.prototype.concat.apply(this, a) : [this].concat(...a)".into()),
+            ("Array", n) if super::prototypes::on_object(n).is_some() => {
+                let own = super::prototypes::on_object(n).unwrap_or_default();
+                ("...a", format!("__kind(this) === 6 ? Array.prototype.{n}.apply(this, a) : ({own}).apply(this, a)"))
+            }
             // `untyped.rs` knows which of these take any object with a length.
             ("Array", _) => ("...a", format!("Array.prototype.{n}.apply(this, a)")),
             ("String" | "Number" | "Boolean" | "Symbol", "valueOf" | "toString") => ("...a", format!("__branded(this, __isPrimitive(this, \"{}\"), \"{class}\", \"{n}\").{n}(...a)", class.to_lowercase())),
@@ -267,11 +273,17 @@ fn functions(methods: &BTreeSet<(String, String)>) -> String {
     out
 }
 
+/// Whether it extends `Error`.
+fn of_error(class: &str) -> bool {
+    class.len() > 5 && class.ends_with("Error")
+}
+
 /// The text of those objects.
 fn text(used: &BTreeSet<&'static str>) -> String {
     let mut out = String::new();
     // The others have the methods of this one, too.
-    for class in std::iter::once(&"Object").chain(used.iter().filter(|c| **c != "Object")) {
+    let more = used.iter().any(|c| of_error(c));
+    for class in std::iter::once(&"Object").chain(more.then_some(&"Error")).chain(used.iter().filter(|c| **c != "Object" && !(more && **c == "Error"))) {
         let mut names: BTreeSet<&str> = by_name::methods(class, true).iter().copied().collect();
         names.extend(modules::methods_of(class));
         let mut all: Vec<String> = names.iter().map(|n| format!("[\"{n}\", {}]", function(class, n))).collect();
@@ -281,7 +293,11 @@ fn text(used: &BTreeSet<&'static str>) -> String {
             "Map" | "Set" => all.push(format!("[\"size\", undefined, {}]", getter(class, "size"))),
             _ => {}
         }
-        let _ = writeln!(out, "const {} = __asPrototype({class}, {}, [{}]);", stands(class), if *class == "Object" { "undefined".into() } else { stands("Object") }, all.join(", "));
+        let _ = writeln!(out, "const {} = __asPrototype({class}, {}, [{}]);", stands(class), match *class {
+            "Object" => "undefined".into(),
+            c if of_error(c) => stands("Error"),
+            _ => stands("Object"),
+        }, all.join(", "));
     }
     out
 }

@@ -17,8 +17,8 @@ pub(super) const FIRST: usize = 1 << 20;
 
 /// Functions of the language that can be values. The first ones are also
 /// known where they are given to a function (`desugar.rs`).
-pub(super) const KNOWN: [&str; 55] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView", "Symbol", "Proxy",
-    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "CustomEvent", "Function", "Buffer", "WeakRef", "FinalizationRegistry", "BigInt", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer", "AggregateError", "Iterator", "PerformanceEntry", "MessageChannel", "MessagePort", "Worker"];
+pub(super) const KNOWN: [&str; 56] = ["String", "Number", "Boolean", "Object", "Array", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "ArrayBuffer", "DataView", "Symbol", "Proxy",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "EventTarget", "Event", "CustomEvent", "DOMException", "Function", "Buffer", "WeakRef", "FinalizationRegistry", "BigInt", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer", "AggregateError", "Iterator", "PerformanceEntry", "MessageChannel", "MessagePort", "Worker"];
 
 /// Methods that only call the function that they get.
 const CALLS_BACK: [&str; 13] = ["map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "from", "then", "replace"];

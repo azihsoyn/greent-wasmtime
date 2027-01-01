@@ -1,0 +1,1 @@
+class V extends Error { constructor(m) { super(m); this.name = "V"; this.code = 3; } } const v = new V("x"); console.log(v.constructor === V, v instanceof Error, Object.keys(v), String(v), JSON.stringify(v), v.hasOwnProperty("message"), Object.prototype.toString.call(v));

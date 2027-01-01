@@ -10,7 +10,7 @@ use super::{objects::prop_name, strip, typed_proxies::parsed};
 /// The method `$isIterator` says that an object is of such a class.
 const TEST: &str = "(((x) => __isIterator(x) || __kind(x) === 7 && x.$isIterator !== undefined)())";
 
-const METHODS: &str = r#"class {
+pub(super) const METHODS: &str = r#"class {
     [Symbol.iterator]() { return this; }
     map(f) { return __iteratorFrom(this).map(f); }
     filter(f) { return __iteratorFrom(this).filter(f); }

@@ -769,6 +769,10 @@ pub(super) fn position(cm: &SourceMap, span: Span) -> String {
 }
 
 pub(super) fn join(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
+    super::certain::with(|| join_all(cm, filename, source.clone(), load))
+}
+
+fn join_all(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> R<Joined> {
     let (mut whole, mut lazy) = (HashSet::new(), HashSet::new());
     let bundles = super::bundles::Bundles::new(load);
     let load: Load = &|path| bundles.read(path);
@@ -926,7 +930,7 @@ impl Joiner<'_> {
         let of_program = self.of_program.take();
         let based = javascript && of_program && super::base::on();
         if based {
-            let text = super::base::rewrite(&module, &fm.src, fm.start_pos);
+            let text = super::base::rewrite(&module, name, &fm.src, fm.start_pos);
             fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text);
             module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().or_else(|e| self.err(e.span(), e.kind().msg()))?;
             self.javascript.borrow_mut().push(Span::new(fm.start_pos, fm.end_pos));
@@ -1133,6 +1137,7 @@ impl Joiner<'_> {
             super::symbols::rewrite(&mut module, javascript).or_else(|(span, why)| self.err(span, why))?;
             module.visit_with(&mut super::names::UnderSymbols(&mut self.functions.borrow_mut()));
         } else if name == "library.ts" {
+            module.visit_with(&mut super::names::OfLibrary(&mut self.functions.borrow_mut()));
             super::symbols::interfaces(&mut module);
         }
         if javascript {
@@ -2195,7 +2200,9 @@ impl Joiner<'_> {
                     declared(d, &mut hides);
                 }
             }
-            hides.retain(|n| LANGUAGE.contains(&&**n) || super::globals::is_function(n));
+            // On the common base, a class of the program is a function, which has
+            // no type for what the library names.
+            hides.retain(|n| LANGUAGE.contains(&&**n) || super::globals::is_function(n) || super::base::on() && file.javascript && super::base::is_native(n));
             for name in &file.decls {
                 let entity = Entity::Decl(id, name.clone());
                 let taken = |other: usize| {

@@ -1,0 +1,1 @@
+function F() { this.a = 1; } F.prototype.b = 2; const o = Object.create(new F()); o.c = 3; const k = []; for (const x in o) k.push(x); console.log(k, Object.keys(o), o.hasOwnProperty("a"), "b" in o, o.propertyIsEnumerable("c"), F.prototype.isPrototypeOf(o), o.toString(), o.valueOf() === o, o.toLocaleString());

@@ -1,0 +1,1 @@
+class T extends DOMException { constructor(m) { super(m, "TimeoutError"); } } const e = new T("late"); console.log(e instanceof DOMException, e instanceof T, e instanceof Error, e.name, e.message, String(e));

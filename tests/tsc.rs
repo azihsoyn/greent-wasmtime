@@ -14,7 +14,8 @@ fn run_file(name: &str, extension: &str) {
     let source = std::fs::read_to_string(&file).unwrap();
     // As the command does it, but no statement may be left out.
     let load = |path: &Path| std::fs::read_to_string(path).ok();
-    let (wasm, stops) = greent_tsc::compile_leniently(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{e}"));
+    let compile = if name.starts_with("js-base/") { greent_tsc::compile_on_base } else { greent_tsc::compile_leniently };
+    let (wasm, stops) = compile(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(stops.is_empty(), "{stops:?}");
     let path = std::env::temp_dir().join(format!("greent-tsc-{}-{}.wasm", name.replace('/', "-"), std::process::id()));
     std::fs::write(&path, wasm).unwrap();
@@ -22,7 +23,7 @@ fn run_file(name: &str, extension: &str) {
     let _ = std::fs::remove_file(&path);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}");
 }
 
 #[test]
@@ -2474,4 +2475,44 @@ fn ts_flow_programs_match_node() {
 #[test]
 fn js_class_assigns_matches_node() {
     run_file("js-class-assigns", "js");
+}
+
+/// Programs on the common base of JavaScript (docs/20-javascript-base.md), from
+/// `part` of 4 parts. Each has one form only: what a program has turns parts of
+/// the library on, and other forms would hide that one is missing.
+fn on_the_base(part: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/js-base");
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        if path.is_dir() {
+            names.push(format!("js-base/{name}/main"));
+        } else if path.extension().is_some_and(|e| e == "js") {
+            names.push(format!("js-base/{name}"));
+        }
+    }
+    names.sort();
+    assert!(names.len() > 40);
+    names.iter().skip(part).step_by(4).for_each(|n| run_file(n, "js"));
+}
+
+#[test]
+fn js_on_the_base_matches_node() {
+    on_the_base(0);
+}
+
+#[test]
+fn js_on_the_base_2_matches_node() {
+    on_the_base(1);
+}
+
+#[test]
+fn js_on_the_base_3_matches_node() {
+    on_the_base(2);
+}
+
+#[test]
+fn js_on_the_base_4_matches_node() {
+    on_the_base(3);
 }

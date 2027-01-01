@@ -338,6 +338,7 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     files.iter().for_each(|f| f.visit_with(&mut own));
     let mut extended = Extended(HashSet::new());
     super::base::once(files);
+    super::asked_patterns::rewrite(files);
     super::replaced_statics::rewrite(files);
     super::known::first_of_two(files);
     super::open_functions::mark(files);
@@ -1485,7 +1486,9 @@ impl VisitMut for Types {
             if let ast::Expr::Member(m) = &**f {
                 // Only `map` has a type argument for what it makes.
                 let maps = matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "map") || infer::texts_at(c).is_none();
-                if let Some(elements) = self.infer.elements(infer::map_at(m)).filter(|_| maps) {
+                // And these have none at all.
+                let none = matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "forEach" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex"));
+                if let Some(elements) = self.infer.elements(infer::map_at(m)).filter(|_| maps && !none) {
                     let params = vec![self.element(&elements, c.span)];
                     c.type_args = Some(Box::new(ast::TsTypeParamInstantiation { span: c.span, params }));
                 }
@@ -1626,6 +1629,13 @@ impl Visit for Own {
     }
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
         self.0.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    /// A method on the common base (`base.rs`).
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if super::base::on() {
+            self.0.extend(super::primitives::defined_key(c));
+        }
         c.visit_children_with(self);
     }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
@@ -2224,7 +2234,7 @@ impl VisitMut for Plainer {
                     },
                     _ => None,
                 };
-                let same = bound.is_some_and(|f| same_name(&ast::Expr::Member(to.clone()), f) && self.own.contains(member_prop(to)));
+                let same = !super::base::on() && bound.is_some_and(|f| same_name(&ast::Expr::Member(to.clone()), f) && self.own.contains(member_prop(to)));
                 if same && same_name(&to.obj, &c.args[0].expr) {
                     *e = ast::Expr::Ident(ast::Ident::new_no_ctxt("undefined".into(), a.span));
                     return;

@@ -1,0 +1,1 @@
+function D(a) { this.a = a; } D.prototype = new RangeError(); D.prototype.constructor = RangeError; const e = new D(1); console.log(e.constructor === RangeError, e.constructor.name, D.prototype.constructor === RangeError, Object.keys(D.prototype));

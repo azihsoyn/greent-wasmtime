@@ -41,6 +41,9 @@ impl Sources {
             // One of the language's own (`builtin_protos.rs`).
             return None;
         }
+        if let Some(text) = super::base::original(&text) {
+            return Some(text);
+        }
         Some(text.strip_prefix("static ").map(|t| t.trim_start().to_string()).unwrap_or(text))
     }
 

@@ -127,7 +127,8 @@ struct Tags(&'static str, bool);
 impl Visit for Tags {
     /// `Object.defineProperty(P.prototype, Symbol.toStringTag, { ... })`
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-        self.1 |= defined_key(c).is_some_and(|k| k == self.0);
+        // On the common base, a class can have it from a variable.
+        self.1 |= defined_key(c).is_some_and(|k| k == self.0) || super::base::on() && super::symbols::key_of(&ast::Expr::Call(c.clone())).is_some_and(|k| k == self.0);
         c.visit_children_with(self);
     }
     fn visit_prop_name(&mut self, p: &ast::PropName) {

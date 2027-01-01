@@ -1,0 +1,1 @@
+class E extends Error { constructor(a) { super(); this.a = a; } get message() { return "m" + this.a; } } const e = new E(1); console.log(String(e)); console.log(e + "", `${e}`); console.log(e.toString());

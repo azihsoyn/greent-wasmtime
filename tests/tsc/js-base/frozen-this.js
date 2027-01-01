@@ -1,0 +1,1 @@
+"use strict"; function C() { this.a = 1; Object.freeze(this); } C.prototype.set = function (v) { this.a = v; }; const c = new C(); try { c.set(2); } catch (e) { console.log(e.message); } console.log(c.a, Object.isFrozen(c)); const o = Object.freeze({ a: 1 }); const g = (o) => { o.a = 2; }; try { g(o); } catch (e) { console.log(e.message); }

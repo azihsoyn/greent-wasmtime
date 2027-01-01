@@ -1,0 +1,1 @@
+class A {} new A(); const f = (x) => Object.getPrototypeOf(x) === x.constructor.prototype; console.log(f([]), f(new Map()), f(new Date(0)), f(/a/), f(new Error("x")), f(new Uint8Array(1)), f({}), f(new A()));

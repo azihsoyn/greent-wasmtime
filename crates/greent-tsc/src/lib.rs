@@ -37,6 +37,8 @@ mod aliases;
 mod units;
 mod arms;
 mod asked;
+mod asked_patterns;
+mod certain;
 mod assigns;
 mod auto_or;
 mod base;
@@ -958,6 +960,11 @@ pub fn compile_leniently(filename: &str, source: &str, load: Load) -> Result<(Ve
         // a statement.
         out.map(|wasm| (wasm, STOPS.take()))
     })
+}
+
+/// As `compile_leniently`, with JavaScript on its common base (`base.rs`).
+pub fn compile_on_base(filename: &str, source: &str, load: Load) -> Result<(Vec<u8>, Vec<String>), String> {
+    base::with(|| compile_leniently(filename, source, load))
 }
 
 /// The WebAssembly binary for `source`.

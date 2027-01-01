@@ -1,0 +1,1 @@
+function S(x) { this.t = x; } var f = S.prototype.hasOwnProperty; console.log(f.call(new S(1), "t")); const g = (f) => f.call(new S(1), "t"); console.log(g(f)); const o = { f }; console.log(o.f("f"));

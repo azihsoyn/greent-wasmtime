@@ -1,0 +1,3 @@
+const mk = (B) => class extends B { set c(n) { console.log("set", n); } get c() { return 1; } put() { this.c = 5; } }; const q = new (mk(EventTarget))(); q.c = 3; q.put();
+class M extends Map { set c(n) { console.log("set", n); } put() { this.c = 5; } constructor() { super(); this.c = 2; } } const m = new M(); m.c = 4; m.put(); console.log(m);
+class E extends Error { set message(v) { console.log("no"); } set other(v) { console.log("other", v); } constructor() { super("m"); this.message = "n"; this.other = 1; const k = "other"; this[k] = 2; } } console.log(new E().message, Object.keys(new E()));

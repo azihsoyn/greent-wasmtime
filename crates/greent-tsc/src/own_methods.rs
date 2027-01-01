@@ -202,6 +202,8 @@ struct Change {
     names: HashSet<String>,
     /// Whether it stores in prototypes while it runs.
     protos: bool,
+    /// Whether the files have functions of the common base (`base.rs`).
+    open: bool,
     /// The methods that it stores there again (`patched.rs`).
     patched: HashSet<String>,
     /// What the program declares.
@@ -464,7 +466,7 @@ impl VisitMut for Change {
             let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.as_str().into(), raw: None }));
             let found = call("__methodNow", vec![x.clone(), text, self.declaring(&name, span)], span);
             let plain = or(or(found, member(x.clone(), &own, span)), member(x.clone(), &name, span));
-            if !super::base::on() {
+            if !self.open {
                 return plain;
             }
             let over = |f: &str| call(f, vec![x.clone(), super::records::text(&name, span)], span);
@@ -701,7 +703,7 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], of_node: &OfNode) {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();
-    let mut change = Change { protos: super::grown::protos(files), patched: super::patched::names(files), found, methods, names, by_name, declared: super::undeclared::declared(files), class: None, places: std::cell::Cell::new(u32::MAX - 100) };
+    let mut change = Change { protos: super::grown::protos(files), open: super::base::on() && super::open_functions::marked(files), patched: super::patched::names(files), found, methods, names, by_name, declared: super::undeclared::declared(files), class: None, places: std::cell::Cell::new(u32::MAX - 100) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut change));
     // What overrides one of Node's takes the same types: its calls are in a
     // method that is not seen here.

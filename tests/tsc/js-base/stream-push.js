@@ -1,0 +1,1 @@
+const { Transform } = require("stream"); class T extends Transform { _transform(c, e, cb) { this.push(c + "\n"); cb(); } } const t = new T(); const out = []; t.on("readable", function () { let c; while ((c = this.read()) !== null) out.push(c); }); t.on("end", () => console.log("end", out.join(""))); t.write("a"); t.end();

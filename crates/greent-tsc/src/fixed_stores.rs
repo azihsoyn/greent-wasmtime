@@ -199,7 +199,7 @@ impl Stores<'_> {
             return None;
         }
         // The compiler's own.
-        if matches!(strip(&m.obj), ast::Expr::Ident(i) if i.sym.starts_with("__") || (i.sym.contains('%') && !i.sym.starts_with("%fixed"))) {
+        if matches!(strip(&m.obj), ast::Expr::Ident(i) if i.sym.starts_with("__") || (i.sym.contains('%') && !i.sym.starts_with("%fixed") && &*i.sym != "%this")) {
             return None;
         }
         let class = |e: &ast::Expr| matches!(strip(e), ast::Expr::Ident(i) if self.fixes.classes.contains(&*i.sym) && !self.fixes.names.contains(&*i.sym));

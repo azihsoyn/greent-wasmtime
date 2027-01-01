@@ -1707,7 +1707,7 @@ impl<'a> Compiler<'a> {
         if self.record_value(ty).is_some() {
             return self.accessor(func, span, ty, "__has", vec![key]);
         }
-        self.library_call(func, span, "__hasKey", ty, vec![key], None)
+        self.library_call(func, span, "__hasOwnKey", ty, vec![key], None)
     }
 
     /// Whether `prototypes.rs` marked the field as one that is not enumerable.

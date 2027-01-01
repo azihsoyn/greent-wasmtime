@@ -652,6 +652,19 @@ pub(super) fn in_files(files: &mut [Vec<ast::Stmt>]) {
     }
 }
 
+/// Whether the files have such a function already.
+pub(super) fn marked(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Marked(bool);
+    impl Visit for Marked {
+        fn visit_str(&mut self, s: &ast::Str) {
+            self.0 |= &*s.value.to_string_lossy() == OPEN;
+        }
+    }
+    let mut found = Marked(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
 /// Whether a program has such functions, or changes the prototype of a function
 /// that it is given: `function def(f, m) { for (k in m) f.prototype[k] = m[k]; }`.
 pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
