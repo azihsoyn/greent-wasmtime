@@ -143,10 +143,27 @@ impl Functions {
     }
 }
 
+/// The value in `__callThis(function () { return value; }, C, [])`, which is
+/// that of a static field.
+fn of_field(e: &ast::Expr) -> &ast::Expr {
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = e else { return e };
+    let inner = args.first().filter(|_| f.is_ident_ref_to("__callThis")).and_then(|a| a.expr.as_fn_expr()).and_then(|f| f.function.body.as_ref());
+    match inner.map(|b| &b.stmts[..]) {
+        Some([ast::Stmt::Return(ast::ReturnStmt { arg: Some(value), .. })]) => value,
+        _ => e,
+    }
+}
+
 impl Visit for Functions {
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let ast::Callee::Expr(f) = &c.callee {
             self.calls(f, c.span);
+            // What a field of a class on the base begins with.
+            if let (true, [_, key, _, value]) = (f.is_ident_ref_to("__member"), &c.args[..]) {
+                if let ast::Expr::Lit(ast::Lit::Str(key)) = &*key.expr {
+                    self.stored(&key.value.to_string_lossy(), of_field(&value.expr));
+                }
+            }
         }
         c.visit_children_with(self);
     }

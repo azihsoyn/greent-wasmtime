@@ -1,0 +1,9 @@
+Converting circular structure to JSON
+    --> starting at object with constructor 'N1'
+    |     property 'kids' -> object with constructor 'Array'
+    |     index 1 -> object with constructor 'N1'
+    |     property 'kids' -> object with constructor 'Array'
+    --- index 0 closes the circle
+Converting circular structure to JSON
+    --> starting at object with constructor 'N2'
+    --- property 'a' closes the circle

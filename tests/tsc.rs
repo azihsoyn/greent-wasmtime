@@ -14,8 +14,7 @@ fn run_file(name: &str, extension: &str) {
     let source = std::fs::read_to_string(&file).unwrap();
     // As the command does it, but no statement may be left out.
     let load = |path: &Path| std::fs::read_to_string(path).ok();
-    let compile = if name.starts_with("js-base/") { greent_tsc::compile_on_base } else { greent_tsc::compile_leniently };
-    let (wasm, stops) = compile(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let (wasm, stops) = greent_tsc::compile_leniently(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(stops.is_empty(), "{stops:?}");
     let path = std::env::temp_dir().join(format!("greent-tsc-{}-{}.wasm", name.replace('/', "-"), std::process::id()));
     std::fs::write(&path, wasm).unwrap();

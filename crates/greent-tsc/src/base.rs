@@ -12,9 +12,10 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::open_functions::OPEN;
 
-thread_local!(static ON: Cell<bool> = Cell::new(std::env::var("GREENT_TSC_BASE").is_ok_and(|v| v == "true")));
+thread_local!(static ON: Cell<bool> = Cell::new(std::env::var("GREENT_TSC_BASE").map_or(true, |v| v != "false")));
 
-/// Whether files go through this. It is being tried.
+/// Whether files of JavaScript go through this. `GREENT_TSC_BASE=false` turns
+/// it off, to compare.
 pub(super) fn on() -> bool {
     ON.get()
 }
@@ -28,14 +29,6 @@ pub(super) fn original(text: &str) -> Option<String> {
     let mut numbers = rest.split_once("*/")?.0.split(':').map(|n| n.parse::<usize>().ok());
     let (file, lo, hi) = (numbers.next()??, numbers.next()??, numbers.next()??);
     FILES.with_borrow(|f| f.get(file)?.get(lo..hi).map(str::to_string))
-}
-
-/// What `f` gives with this on, for tests.
-pub(super) fn with<T>(f: impl FnOnce() -> T) -> T {
-    let before = ON.replace(true);
-    let out = f();
-    ON.set(before);
-    out
 }
 
 /// Classes of the language that stay what they are in `new` and `instanceof`.
@@ -156,10 +149,54 @@ struct Names {
     inherits: bool,
 }
 
+/// Whether `visit` comes to the name `name`.
+fn names(name: &str, visit: impl FnOnce(&mut Uses<'_>)) -> bool {
+    let mut uses = Uses(name, false);
+    visit(&mut uses);
+    uses.1
+}
+
+struct Uses<'n>(&'n str, bool);
+
+impl Visit for Uses<'_> {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.1 |= *i.sym == *self.0;
+    }
+}
+
+/// Where `name = x` begins in a class with that name, which throws.
+struct Stores<'n>(&'n str, Vec<BytePos>);
+
+impl Visit for Stores<'_> {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if *i.id.sym == *self.0) {
+            self.1.push(a.span.lo);
+        }
+        a.visit_children_with(self);
+    }
+}
+
+/// Where each name is first.
+#[derive(Default)]
+struct First(HashMap<String, BytePos>);
+
+impl Visit for First {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        let at = self.0.entry(i.sym.to_string()).or_insert(i.span.lo);
+        *at = i.span.lo.min(*at);
+    }
+}
+
 /// Whether something declares the name.
 struct Hides<'n>(&'n str, bool);
 
 impl Visit for Hides<'_> {
+    // `name = x` declares nothing.
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if !matches!(t, ast::SimpleAssignTarget::Ident(_)) {
+            t.visit_children_with(self);
+        }
+    }
     fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
         self.1 |= *i.id.sym == *self.0;
     }
@@ -404,6 +441,10 @@ struct Base<'s> {
     /// For each class of the language or of Node that the program extends: its
     /// text, and a class whose instances can have another prototype.
     bridges: RefCell<Vec<(String, String)>>,
+    /// Where classes store in their own names.
+    constant: RefCell<HashSet<BytePos>>,
+    /// Where each name is first.
+    first: HashMap<String, BytePos>,
 }
 
 /// Replaces what is special in a piece of the program.
@@ -469,6 +510,11 @@ impl Base<'_> {
     }
     fn native(&self, e: &ast::Expr) -> bool {
         matches!(super::strip(e), ast::Expr::Ident(i) if NATIVE.contains(&&*i.sym) && !self.names.declared.contains(&*i.sym)) || matches!(super::strip(e), ast::Expr::Member(m) if self.global(&m.obj, "Intl"))
+    }
+
+    /// One of Node's classes that is missing here (`unions.rs`).
+    fn missing(&self, e: &ast::Expr) -> bool {
+        matches!(super::strip(e), ast::Expr::Ident(i) if super::unions::MISSING.contains(&&*i.sym) && !self.names.declared.contains(&*i.sym))
     }
 
     fn in_kept(&self, span: Span) -> bool {
@@ -626,7 +672,17 @@ impl Base<'_> {
         let inner = Around { home: Some(proto.clone()), ..Around::default() };
         let of_class = Around { home: Some(own.clone()), is_static: true, ..Around::default() };
         let (mut before, mut after, mut init) = (String::new(), String::new(), String::new());
+        // Static fields and blocks run when all methods are there.
+        let mut statics = String::new();
         let mut constructor = None;
+        if let Some(n) = name {
+            let (mut stores, mut hides) = (Stores(n, Vec::new()), Hides(n, false));
+            c.visit_with(&mut stores);
+            if !stores.1.is_empty() {
+                c.visit_with(&mut hides);
+                self.constant.borrow_mut().extend(stores.1.into_iter().filter(|_| !hides.1));
+            }
+        }
         // Names are computed once, also those of fields.
         let key = |k: &Key, before: Option<&mut String>| match k {
             Key::Private(k) => quoted(&format!("#{}", k.name)),
@@ -662,7 +718,7 @@ impl Base<'_> {
                     continue;
                 }
                 ast::ClassMember::StaticBlock(b) => {
-                    after += &format!("__callThis(function () {{ {} }}, {own}, []);\n", self.inside(b.body.span, &b.body.stmts, &of_class));
+                    statics += &format!("__callThis(function () {{ {} }}, {own}, []);\n", self.inside(b.body.span, &b.body.stmts, &of_class));
                     continue;
                 }
                 ast::ClassMember::ClassProp(p) => (Key::Public(&p.key), &p.value, p.is_static),
@@ -672,15 +728,22 @@ impl Base<'_> {
             let kind = if matches!(k, Key::Private(_)) { 3 } else { 4 };
             let value = |within: &Around| value.as_ref().map_or("undefined".into(), |v| self.named(v, within, k.name()));
             if is_static {
-                after += &format!("__member({own}, {}, {kind}, __callThis(function () {{ return {}; }}, {own}, []));\n", key(&k, None), value(&of_class));
+                statics += &format!("__member({own}, {}, {kind}, __callThis(function () {{ return {}; }}, {own}, []));\n", key(&k, None), value(&of_class));
             } else {
                 init += &format!("__member(this, {}, {kind}, {}); ", key(&k, Some(&mut before)), value(&inner));
             }
         }
+        after += &statics;
         if !init.is_empty() {
             before += &format!("const {fields} = function () {{ {init}}};\n");
         }
-        let need = format!("{}{}; const {target} = __takeTarget(); if ({target} === undefined) throw new TypeError({});", self.mark(c.span), quoted(OPEN), quoted(&format!("Class constructor {title} cannot be invoked without 'new'")));
+        // A function can be called before its statement, but a class cannot.
+        let early = name.filter(|n| self.first.get(*n).is_some_and(|at| *at < c.span.lo));
+        let ready = early.map_or(String::new(), |n| {
+            after.insert_str(0, &format!("var r${k} = true;\n"));
+            format!(" if (r${k} !== true) throw new ReferenceError({});", quoted(&format!("Cannot access '{n}' before initialization")))
+        });
+        let need = format!("{}{};{ready} const {target} = __takeTarget(); if ({target} === undefined) throw new TypeError({});", self.mark(c.span), quoted(OPEN), quoted(&format!("Class constructor {title} cannot be invoked without 'new'")));
         let run = |this: &str| if init.is_empty() { String::new() } else { format!(" __callThis({fields}, {this}, []);") };
         let params = |c: &ast::Constructor, within: &Around| {
             let pats = c.params.iter().filter_map(|p| match p {
@@ -777,10 +840,14 @@ impl Pieces<'_, '_> {
         }
         let x = self.base.expr(&m.obj, &self.around);
         match key {
-            "__proto__" => Some(format!("Object.getPrototypeOf({x})")),
+            // It is a getter of `Object.prototype`.
+            "__proto__" if super::untyped::plain(&m.obj) => Some(format!("(__endsBare({x}) ? undefined : Object.getPrototypeOf({x}))")),
+            "__proto__" => Some(format!("((o$) => __endsBare(o$) ? undefined : Object.getPrototypeOf(o$))({x})")),
             "isPrototypeOf" if self.target != Some(m.span) => Some(format!("__sharedBy({x}, \"isPrototypeOf\")")),
+            "pipe" if matches!(super::strip(&m.obj), ast::Expr::Ident(_)) => Some(format!("__streamRead({x}, \"{key}\", {x}.{key})")),
             "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" | "toLocaleString" if matches!(super::strip(&m.obj), ast::Expr::Ident(_) | ast::Expr::This(_)) || matches!(super::strip(&m.obj), ast::Expr::Member(p) if is_prototype(p) && p.obj.is_ident()) => {
-                Some(format!("(__tabled({x}) ? __sharedBy({x}, \"{key}\") : {x}.{key})"))
+                let tabled = if matches!(key, "toString" | "toLocaleString") { "__tabled" } else { "__tabledOrList" };
+                Some(format!("({tabled}({x}) ? __sharedBy({x}, \"{key}\") : {x}.{key})"))
             }
             _ => None,
         }
@@ -795,10 +862,17 @@ impl Pieces<'_, '_> {
             ast::Expr::MetaProp(m) if m.kind == ast::MetaPropKind::NewTarget => around.target.clone()?,
             ast::Expr::Class(c) => {
                 let title = c.ident.as_ref().map(|i| i.sym.to_string()).or(name).unwrap_or_default();
-                let made = base.class(&c.class, c.ident.as_ref().map(|i| &*i.sym), &title, around);
+                // `exports.Map = class Map {}` leaves the language's own alone.
+                let own = c.ident.as_ref().map(|i| &*i.sym).filter(|i| !is_native(i) || names(i, |u| c.class.visit_with(u)));
+                let made = base.class(&c.class, own, &title, around);
                 format!("(() => {{ {}{}\n{}return {}; }})()", made.before, made.function, made.after, made.name)
             }
+            ast::Expr::Fn(ast::FnExpr { ident: Some(i), function }) if is_native(&i.sym) && !names(&i.sym, |u| function.visit_with(u)) => {
+                let (text, k) = (base.function(function, None, Some(&i.sym))?, base.number());
+                format!("(() => {{ const f${k} = {text}; __titled(f${k}, {}); return f${k}; }})()", quoted(&i.sym))
+            }
             ast::Expr::Fn(f) => base.function(&f.function, f.ident.as_ref(), name.as_deref())?,
+            ast::Expr::Assign(a) if base.constant.borrow().contains(&a.span.lo) => format!("__noStore({})", of(&a.right)),
             ast::Expr::New(n) if base.alias(&n.callee).is_some() => format!("new {}({})", base.alias(&n.callee)?, base.list(n.args.as_deref().unwrap_or_default(), around)),
             ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && base.alias(&b.right).is_some() => format!("({} instanceof {})", of(&b.left), base.alias(&b.right)?),
             ast::Expr::New(n) if !base.native(&n.callee) && !base.keeps(&n.callee) => format!("__construct({}, [{}])", of(&n.callee), base.list(n.args.as_deref().unwrap_or_default(), around)),
@@ -807,7 +881,7 @@ impl Pieces<'_, '_> {
                 let side = |e: &ast::Expr| base.of_all(e).unwrap_or_else(|| of(e));
                 format!("({} {} {})", side(&b.left), b.op.as_str(), side(&b.right))
             }
-            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && !base.native(&b.right) && !base.keeps(&b.right) => format!("__isInstance({}, {})", of(&b.left), of(&b.right)),
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && !base.native(&b.right) && !base.keeps(&b.right) && !base.missing(&b.right) => format!("__isInstance({}, {})", of(&b.left), of(&b.right)),
             // An object whose prototype is that of one of the language.
             ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && matches!(super::strip(&b.right), ast::Expr::Ident(c) if EXTENDED.contains(&&*c.sym) || base.source.contains(&format!("{}.prototype", c.sym)) || base.source.contains(&format!(".prototype = new {}(", c.sym))) => {
                 let (x, c) = (of(&b.left), of(&b.right));
@@ -835,12 +909,20 @@ impl Pieces<'_, '_> {
                     // It gets more properties.
                     let proto = match super::strip(&a.right) {
                         ast::Expr::New(n) if base.can_bridge(&n.callee).is_some() => format!("__bridged({}, [{}])", of(&n.callee), base.list(n.args.as_deref().unwrap_or_default(), around)),
+                        ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "create") && matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Null(_)))) => "__create(null, undefined)".into(),
                         e => base.expr(e, &Around { tables: true, ..around.clone() }),
                     };
                     format!("__giveProtoTo({}, {proto})", of(&m.obj))
                 }
                 // It stores in `this`.
-                ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => format!("({}[{}] {} {})", self.this(), self.super_key(&s.prop), a.op.as_str(), of(&a.right)),
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => {
+                    let (home, this, key) = (around.home.as_ref()?, self.this(), self.super_key(&s.prop));
+                    let value = match a.op {
+                        ast::AssignOp::Assign => of(&a.right),
+                        op => format!("__superGet({home}, {key}, {this}) {} ({})", op.to_update()?.as_str(), of(&a.right)),
+                    };
+                    format!("__superSet({home}, {key}, {this}, {value})")
+                }
                 _ => return None,
             },
             ast::Expr::Call(c) => {
@@ -1173,6 +1255,8 @@ pub(super) fn defines(file: &[ast::Stmt]) -> bool {
 pub(super) fn rewrite(module: &ast::Module, name: &str, source: &str, start: BytePos) -> String {
     let mut names = Names::default();
     module.visit_with(&mut names);
+    let mut first = First::default();
+    module.visit_with(&mut first);
     names.more_given = super::more_given::literals(module);
     let file = FILES.with_borrow_mut(|f| {
         f.push(source.to_string());
@@ -1180,7 +1264,7 @@ pub(super) fn rewrite(module: &ast::Module, name: &str, source: &str, start: Byt
     });
     let kept = super::certain::classes(module, name);
     let kept_at = module.body.iter().filter_map(|i| i.as_stmt()?.as_decl()?.as_class()).filter(|c| kept.contains(&*c.ident.sym)).map(|c| c.class.span).collect();
-    let base = Base { file, kept, kept_at, iterators: Default::default(), source, start, names, count: Cell::new(0), bridges: RefCell::default() };
+    let base = Base { file, kept, kept_at, iterators: Default::default(), source, start, names, count: Cell::new(0), bridges: RefCell::default(), constant: RefCell::default(), first: first.0 };
     module.visit_with(&mut Bridges(&base));
     let mut top = super::nested::direct(module.body.iter().filter_map(|i| i.as_stmt()));
     for i in module.body.iter().filter_map(|i| i.as_module_decl()) {

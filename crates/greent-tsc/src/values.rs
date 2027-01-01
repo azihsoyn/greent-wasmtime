@@ -367,6 +367,14 @@ impl<'a> Compiler<'a> {
             }
         }
         if let ast::Expr::Member(m) = super::assign_target(a) {
+            // What a getter gives is not stored again.
+            let same_key = match &m.prop { ast::MemberProp::Computed(c) => super::untyped::plain(&c.expr), _ => true };
+            if self.in_javascript && super::base::on() && super::untyped::plain(&m.obj) && same_key {
+                let ty = self.type_aside(func, &m.obj)?;
+                if self.record_value(ty).is_some() {
+                    return self.logical_store(func, a.span, &m, op, &a.right, keep);
+                }
+            }
             if let Some(ty) = self.record_assign(func, &m, Some(op), &a.right, keep)? {
                 self.stored_by_key(func, &m, Some(op), &a.right);
                 return Ok(ty);

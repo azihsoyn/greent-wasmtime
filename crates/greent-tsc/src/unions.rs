@@ -8,6 +8,11 @@ use swc_ecma_ast as ast;
 
 use super::{Compiler, Func, R, Ty};
 
+/// The classes of Node that are missing here.
+pub(super) const MISSING: [&str; 14] = [
+    "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
+];
+
 /// What `typeof` says of a value of this (non-union) type.
 pub(super) fn type_of(t: Ty) -> &'static str {
     match t {
@@ -549,9 +554,6 @@ impl<'a> Compiler<'a> {
             }
             // One of Node's that is missing here: a program that makes none
             // compiles, and nothing is an instance.
-            const MISSING: [&str; 14] = [
-                "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
-            ];
             if MISSING.contains(&&*c.sym) && !self.class_ids.contains_key(&*c.sym) {
                 self.effect(func, &b.left)?;
                 func.emit("i32.const 0");

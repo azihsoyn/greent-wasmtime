@@ -911,6 +911,12 @@ impl<'a> Compiler<'a> {
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
+        // A getter that gives what is called has calls of its own.
+        let names_site = super::base::on() && !name.contains('.') && !name.starts_with("__");
+        if names_site {
+            func.raw_locals.push(("$at".into(), "i32".into()));
+            func.emit("global.get $site\nlocal.set $at");
+        }
         self.record_first(&mut func, name, n)?;
         if self.has_proxies() && !name.contains('.') && !name.starts_with("__") {
             self.piece_list(&mut func, 0)?;
@@ -1053,6 +1059,15 @@ impl<'a> Compiler<'a> {
             func.emit("block $known (result i32)");
             for c in with.into_iter().take(MOST) {
                 func.emit(&format!("i32.const {c}\nlocal.get $p_x\nref.test (ref ${})\nbr_if $known\ndrop", self.cname(c)));
+            }
+            if in_table && name == "toString" && self.decls.contains_key("__errorsText") {
+                func.emit("local.get $p_x");
+                let unknown = self.unknown();
+                let got = self.library_call(&mut func, DUMMY_SP, "__errorsText", unknown, Vec::new(), None)?;
+                self.coerce(&mut func, DUMMY_SP, unknown, got)?;
+                self.bind_local(&mut func, "%e", unknown);
+                let e = func.local("%e").expect("just bound").0;
+                func.emit(&format!("local.get {e}\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get {e}\nreturn\nend"));
             }
             if in_table {
                 self.table_method(&mut func, name, n)?;
@@ -1255,6 +1270,9 @@ impl<'a> Compiler<'a> {
         } else {
             call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))])
         };
+        if names_site {
+            func.emit("local.get $at\nglobal.set $site");
+        }
         let ty = self.call(&mut func, &last)?;
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
@@ -1443,6 +1461,13 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             args.push(arg(ident(&self.piece_arg(&mut func, i, *t)?)));
+        }
+        // `x.fill()` stores `undefined`.
+        if name == "fill" && n == 0 {
+            func.emit("global.get $undef");
+            self.give(&mut func, e)?;
+            self.bind_local(&mut func, "%a0", if e == Ty::Int { Ty::Num } else { e });
+            args.push(arg(ident("%a0")));
         }
         if rest {
             args.push(self.piece_rest(&mut func, known.len(), ty)?);

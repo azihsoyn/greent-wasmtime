@@ -79,6 +79,19 @@ impl<'a> Compiler<'a> {
             func.emit("call $v_site");
             return Ok(Some(Ty::Str));
         }
+        // The number of the call that runs, and that number again.
+        if name == "__siteNow" {
+            self.views = true;
+            func.emit("global.get $site\nf64.convert_i32_s");
+            return Ok(Some(Ty::Num));
+        }
+        if name == "__siteAgain" {
+            self.views = true;
+            let ty = self.expr_hint(func, &c.args[0].expr, Some(Ty::Num))?;
+            self.coerce(func, c.span, Ty::Num, ty)?;
+            func.emit("i32.trunc_sat_f64_s\nglobal.set $site");
+            return Ok(Some(Ty::Void));
+        }
         if name == "__fnTable" {
             self.views = true;
             let unknown = self.unknown();

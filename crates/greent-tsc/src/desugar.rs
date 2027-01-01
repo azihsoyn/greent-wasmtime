@@ -1055,6 +1055,62 @@ impl Never {
     }
 }
 
+impl Never {
+    /// Forgets the names that something else has, too: `f` can be a parameter
+    /// of another function.
+    fn only_these(&mut self, m: &ast::Module) {
+        struct Others<'n>(&'n Never, HashSet<String>, Vec<Span>);
+        impl Visit for Others<'_> {
+            fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+                let never = match (&d.name, d.init.as_deref().map(super::strip)) {
+                    (ast::Pat::Ident(_), Some(f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)))) => {
+                        Never::throws(f)
+                            || match f {
+                                ast::Expr::Arrow(a) => Never::is(&a.return_type),
+                                ast::Expr::Fn(f) => Never::declares(&f.function),
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                };
+                if never {
+                    self.2.push(d.name.span());
+                }
+                d.visit_children_with(self);
+            }
+            fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+                if self.0 .0.contains(&*i.id.sym) && !self.2.contains(&i.span()) {
+                    self.1.insert(i.id.sym.to_string());
+                }
+            }
+            fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+                self.1.insert(p.key.id.sym.to_string());
+                p.visit_children_with(self);
+            }
+            // `f = x` declares nothing, and a type has no variables.
+            fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+                if !matches!(t, ast::SimpleAssignTarget::Ident(_)) {
+                    t.visit_children_with(self);
+                }
+            }
+            fn visit_ts_type(&mut self, _: &ast::TsType) {}
+            fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+                if f.function.body.is_some() && !Never::declares(&f.function) {
+                    self.1.insert(f.ident.sym.to_string());
+                }
+                f.visit_children_with(self);
+            }
+        }
+        if self.0.is_empty() {
+            return;
+        }
+        let mut others = Others(self, HashSet::new(), Vec::new());
+        m.visit_with(&mut others);
+        let others = others.1;
+        self.0.retain(|n| !others.contains(n));
+    }
+}
+
 impl Visit for Never {
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         if Self::declares(&f.function) {
@@ -1124,6 +1180,7 @@ impl VisitMut for File {
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
+        self.never.only_these(m);
         m.visit_with(&mut Generic(&mut self.generic));
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {

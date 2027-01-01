@@ -183,7 +183,8 @@ pub(super) fn library(text: &str, defined: &BTreeSet<String>, named: &str) -> St
     }
     let given = |f: &str, how: &str| format!(" {{ const f: any = of.{f}; if (typeof f === \"function\") {{ const p: any = __callThis(f, x, [{how}]); if (__kind(p) < 5 || __typeName(p) === \"__BigInt\") return p; }} }}");
     let first = if defined.contains(TO_PRIMITIVE) { given(named, "how") } else { String::new() };
-    let (value, text) = (given("valueOf", ""), given("toString", ""));
+    let of_errors = if text.contains("\nfunction __errorsText(") { " { const e: unknown = __errorsText(x); if (e !== undefined) return e; }" } else { "" };
+    let (value, text) = (given("valueOf", ""), format!("{of_errors}{}", given("toString", "")));
     out.push_str(&format!(
         "function {PRIMITIVE}(x: unknown, how: string): unknown {{\n\
          if (__kind(x) !== 7) return x;\n\

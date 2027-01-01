@@ -1831,6 +1831,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 // What every object has from `Object.prototype`. `base.rs` reads these names
 //%5 // here, so that there is one way to the end of a chain of prototypes.
 //%5 function __tabled(x: unknown): boolean { return __isRecord(x); }
+//%5 function __tabledOrList(x: unknown): boolean { return __isRecord(x) || Array.isArray(x); }
 //%5 // Whether the chain of `x` ends before `Object.prototype`.
 //%5 function __endsBare(x: unknown): boolean {
 //%5   for (let up: unknown = x; __isRecord(up); up = __underOf(up)) {
@@ -1869,6 +1870,12 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   __commons.set("of Error", f);
 //%5   return f;
 //%5 }
+//%5 // `C = x` in a class `C`.
+//%5 function __noStore(x: unknown): any { throw new TypeError("Assignment to constant variable."); }
+//%5 // `x.toString()` of a plain object whose prototype is that of an error.
+//%5 function __errorsText(x: unknown): unknown {
+//%5   return __isRecord(x) && __belowError(x) && !__hasBelow(x, "toString") ? __errorLine(__property(x, "name"), __property(x, "message")) : undefined;
+//%5 }
 //%5 // Whether a table, or one in its chain that the program made, has `key`.
 //%5 function __hasBelow(x: unknown, key: string): boolean {
 //%5   for (let up: unknown = x; __isRecord(up) && __protoTitle(up) === ""; up = __underOf(up)) if ((up as Record<string, unknown>).__has(key)) return true;
@@ -1877,7 +1884,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 function __sharedBy(x: any, key: string): any {
 //%5   if (__kind(x) < 2) return __property(x, key);
 //%5   if (key === "constructor") return __constructorOf(x);
-//%5   if (!__isRecord(x)) return key === "isPrototypeOf" ? __ofAll(key) : __property(x, key);
+//%5   if (!__isRecord(x)) return key === "isPrototypeOf" || Array.isArray(x) && (key === "valueOf" || key === "hasOwnProperty" || key === "propertyIsEnumerable") ? __ofAll(key) : __property(x, key);
 //%5   // What `Map.prototype` and the like have is not asked.
 //%5   if (key === "toString" && __belowError(x) && !__hasBelow(x, key)) return __ofErrors();
 //%5   let at: unknown = x;
@@ -2002,6 +2009,22 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 // `C.prototype = new Error()`, which gets more properties.
 //%5 function __bridged(p: any, a: unknown[]): any { const b = __bases.get(p); return __construct(b === undefined ? p : b, a); }
+//%5 // A method of `Writable.prototype` and the like.
+//%5 function __ofStreams(of: string, key: string): any {
+//%5   const known = __commons.get(of + " " + key);
+//%5   if (known !== undefined) return known;
+//%5   const f: any = (...a: any[]): any => { const t: any = __takeThis(); if (key !== "pipe") return __callThis(__readFor(t, key, t), t, a); __plainly = true; const r: any = t.pipe(...a); __plainly = false; return r; };
+//%5   __titled(f, key);
+//%5   __commons.set(of + " " + key, f);
+//%5   return f;
+//%5 }
+//%5 // `x.pipe` that is not called, given what it is: the same for all streams.
+//%5 function __streamRead(x: any, key: string, v: any): any {
+//%5   if (typeof v !== "function" || __kind(x) !== 7 || __isRecord(x) || __above(x, key)) return v;
+//%5   let name = __typeName(x);
+//%5   if (name.endsWith("$b")) name = name.slice(0, name.length - 2);
+//%5   return " Writable Readable Duplex Transform PassThrough ".includes(" " + name + " ") ? __ofStreams(name === "Writable" ? name : "Readable", key) : v;
+//%5 }
 //%5 // A method of `Map.prototype` or `Set.prototype`.
 //%5 function __ofCollection(key: string): any {
 //%5   const known = __commons.get("of " + key);
@@ -2026,7 +2049,23 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 function __superGet(home: any, k: any, of: any): any {
 //%5   const up = __underOf(home);
+//%5   // The size of the `Map` itself.
+//%5   if (k === "size" && __kind(of) === 7 && !__isRecord(of)) {
+//%5     let at: unknown = up;
+//%5     while (__isRecord(at) && !(at as Record<string, unknown>).__has("size")) at = (at as Record<string, unknown>).__under;
+//%5     const table: unknown = __isRecord(at) || __collection(of) === "" ? undefined : __valueAt(of, 0);
+//%5     if (table !== undefined) return __valueAt(table, 4);
+//%5   }
 //%5   return up === null || up === undefined ? __property(__objectProto(), __keyText(k)) : __readFor(up, __keyText(k), of);
+//%5 }
+//%5 // `super.x = v`, which asks the setters above the class.
+//%5 function __superSet(home: any, k: any, of: any, v: any): any {
+//%5   const key = __keyText(k);
+//%5   if (__inheritedSet(__underOf(home), key, of, v)) return v;
+//%5   let own = false;
+//%5   for (let up: unknown = __underOf(of); __isRecord(up); up = __underOf(up)) if ((up as Record<string, unknown>).__has(key)) { own = true; break; }
+//%5   if (own) __define(of, key, { value: v, writable: true, enumerable: true, configurable: true }); else of[key] = v;
+//%5   return v;
 //%5 }
 //%5 function __madeThis(t: any): any { if (t === undefined) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); return t; }
 //%5 function __givenBack(r: any, t: any): any { return __kind(r) >= 5 ? r : __madeThis(t); }
@@ -2092,6 +2131,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 function __initOf(c: any, x: unknown, a: unknown[]): any {
 //%5   const b = __opens(c) ? undefined : __bases.get(c);
 //%5   if (b === undefined) return __callThis(c, x, a);
+//%5   // It makes another error.
+//%5   if (__functionName(c).endsWith("Error")) return __construct(b, a);
 //%5   if (__isRecord(x) && __plains.has(c)) { const o: any = x; o._events = __create(null, undefined); o._eventsCount = 0; o._maxListeners = undefined; return undefined; }
 //%5   if (__kind(x) !== 7 || __isRecord(x)) return __construct(c, a);
 //%5   const made: any = __construct(b, a), n = Math.min(__size(x), __size(made));
@@ -2147,6 +2188,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return __callThis(f, x, a);
 //%5 }
 //%5 function __overHere(x: unknown, key: string): boolean {
+//%5   // A list has no `push$own`, and is asked again.
+//%5   if (__plainly && key.endsWith("$own") && Array.isArray(x)) return false;
 //%5   if (__plainly) { __plainly = false; return false; }
 //%5   return __above(x, key);
 //%5 }
@@ -2160,7 +2203,19 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   if (more.__has(key)) return true;
 //%5   if (more.__above === undefined) return false;
 //%5   if (key === "message" && x instanceof Error && x.message !== "") return false;
-//%5   for (let at: unknown = more.__above; __isRecord(at) && !__bases.has(at); at = (at as Record<string, unknown>).__under) if ((at as Record<string, unknown>).__has(key)) return true;
+//%5   for (let at: unknown = more.__above; !__bases.has(at);) {
+//%5     if (__isRecord(at)) {
+//%5       if ((at as Record<string, unknown>).__has(key)) return true;
+//%5       at = (at as Record<string, unknown>).__under;
+//%5     } else {
+//%5       // `C.prototype = new Error()`
+//%5       if (__kind(at) === 7 && key !== "name" && key !== "message" && __fieldOf(at, key) !== undefined) return true;
+//%5       const own = __kind(at) < 6 ? undefined : __moreFor(at);
+//%5       if (own === undefined) return false;
+//%5       if (own.__has(key)) return true;
+//%5       at = own.__above;
+//%5     }
+//%5   }
 //%5   return false;
 //%5 }
 //%5 // Whether a setter there took `v`.
@@ -3533,6 +3588,8 @@ function __className(x: unknown): string {
     const c: any = (x as Record<string, unknown>).__get("constructor");
     return __kind(c) === 5 ? __functionName(c) : c.name;
   }
+  //%5 // What the prototypes above it say.
+  //%5 if (__isRecord(x) && __underOf(x) !== undefined) { const c: any = __constructorOf(x); return __kind(c) === 5 ? __functionName(c) : "Object"; }
   const kind = __kind(x);
   //%5 if (kind === 7 && __typeName(x).includes("$b")) return __bridgedName(x, __typeName(x));
   return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? __functionKind(x) : kind === 6 ? "Array" : __objectName(__typeName(x));
@@ -3661,7 +3718,7 @@ class __Inspector {
         //%M   this.indent += 2;
         //%M   for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
         //%M   if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
-        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
+        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k) ?? __property(x, k), level + 1));
         //%M   this.indent -= 2;
         //%M   return this.joined(out, out.length, sized, "[", "]", level);
         //%M }
@@ -4781,7 +4838,7 @@ function __hasKey(x: unknown, key: string): boolean {
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
-  if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  if (key === "length" && (typeof x === "string" || __kind(x) === 6 || __extendsList(x))) return true;
   //%J if (key === "raw") for (const t of __templates) if (t[0] === x) return true;
   //%C if (key === "@iterator" && __kind(x) === 6) return true;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
@@ -5299,7 +5356,9 @@ function __flatten(list: unknown[], depth: number): unknown[] {
 function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')");
+  //%5 const at = __siteNow();
   const f = __property(x, name);
+  //%5 if (__kind(f) !== 5) __siteAgain(at);
   if (__kind(f) !== 5) throw new TypeError(__siteOf(name) + " is not a function");
   return __callThis(f, x, a);
 }
@@ -5862,6 +5921,7 @@ function __property(x: unknown, key: string): unknown {
   //%5 if (x instanceof __Prototype && !x.__plain && (key.startsWith("@@:") || key.endsWith("%own"))) return undefined;
   //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && key !== "size" && !key.startsWith("@") && !__ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofCollection(key);
   //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && __ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofAll(key);
+  //%5 if (x instanceof __Prototype && !x.__plain && __kind(x.__of) === 5 && " Writable Readable Duplex Transform PassThrough ".includes(" " + __functionName(x.__of) + " ") && " pipe unpipe write end destroy read push pause resume cork uncork ".includes(" " + key + " ")) return __ofStreams(__functionName(x.__of) === "Writable" ? "Writable" : "Readable", key);
   //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
   //%5 if (__overHere(x, key)) return __overRead(x, key);
   const kind = __kind(x);
@@ -5872,7 +5932,7 @@ function __property(x: unknown, key: string): unknown {
   }
   //%C if (key === "@iterator" && (kind === 6 || typeof x === "string")) return __listIterator(x);
   //%q const own = kind === 5 ? __ownOf(x) : null;
-  //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
+  //%z if (own !== null && (own.__has(key) || own.__under !== undefined && key !== "name" && key !== "length")) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
   //%Q if (own !== null && own.__up !== undefined && key !== "name" && key !== "length" && key !== "prototype" && __classMember(__classNumber(x), key) === undefined) return __property(own.__up, key);
   //%5 if (kind === 5 && key === "prototype" && __opens(x)) return __ownProto(x);
@@ -6241,7 +6301,9 @@ class __JsonWriter {
   circle(key: string, x: unknown): TypeError {
     const from = this.inside.indexOf(x), n = this.inside.length;
     const of = (i: number): string => {
-      const v = this.inside[i], name = __kind(v) === 6 ? "Array" : __typeName(v);
+      const v = this.inside[i];
+      let name: string = __kind(v) === 6 ? "Array" : __typeName(v);
+      //%5 if (name === "__Record") { const c: any = __constructorOf(v); if (typeof c === "function") name = __functionName(c); }
       return "object with constructor '" + (name === "" || name === "__Record" ? "Object" : name) + "'";
     };
     const step = (name: string, place: number): string => place < 0 ? "property '" + name + "'" : "index " + place;

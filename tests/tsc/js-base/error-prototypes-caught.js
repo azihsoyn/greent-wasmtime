@@ -1,0 +1,2 @@
+// The same for one that is caught.
+function sub(c, p) { function K() { this.constructor = c; } K.prototype = p.prototype; c.prototype = new K(); } function SE(message) { var self = Error.call(this, message); Object.setPrototypeOf(self, SE.prototype); self.name = "SyntaxError"; return self; } sub(SE, Error); SE.prototype.format = function () { return "E: " + this.message; }; try { throw new SE("q"); } catch (e) { console.log(e.name, e.format()); }

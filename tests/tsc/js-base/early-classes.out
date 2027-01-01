@@ -1,0 +1,2 @@
+ReferenceError Cannot access 'K' before initialization
+K { a: 1 }

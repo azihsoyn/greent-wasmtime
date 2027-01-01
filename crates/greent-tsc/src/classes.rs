@@ -3304,6 +3304,15 @@ local.set $x
                 });
             }
         }
+        // `C.hasOwnProperty("x")`
+        if self.in_javascript && super::base::on() && matches!(obj, Ty::Fn(_)) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            if let ("hasOwnProperty", [_]) = (&*p.sym, &c.args[..]) {
+                return self.library_call(func, m.span, "__ownHas", unknown, c.args.clone(), None);
+            }
+            return self.any_method(func, c.span, &p.sym, &c.args);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };

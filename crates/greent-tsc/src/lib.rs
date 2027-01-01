@@ -972,11 +972,6 @@ pub fn compile_leniently(filename: &str, source: &str, load: Load) -> Result<(Ve
     })
 }
 
-/// As `compile_leniently`, with JavaScript on its common base (`base.rs`).
-pub fn compile_on_base(filename: &str, source: &str, load: Load) -> Result<(Vec<u8>, Vec<String>), String> {
-    base::with(|| compile_leniently(filename, source, load))
-}
-
 /// The WebAssembly binary for `source`.
 pub fn compile(filename: &str, source: &str) -> Result<Vec<u8>, String> {
     compile_with(filename, source, &|path| std::fs::read_to_string(path).ok())

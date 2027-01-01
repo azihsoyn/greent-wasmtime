@@ -46,15 +46,17 @@ Besides code made from text (`pug`), the packages that still fail do so because 
 4. Make reading and storing properties on the base faster (shapes of objects, and a memory for each place)
 5. Remove the passes that are no longer needed
 
-## State (2027-01-01)
+## State (2027-01-02)
 
-Steps 1 to 3 are done, and the first part of step 4. The base is only on with `GREENT_TSC_BASE=true`.
+Steps 1 to 3 are done, and the first part of step 4. The base is now the default; `GREENT_TSC_BASE=false` goes back to the old way, to compare. Step 5 is still to come.
 
-| | Today's way | The base |
+| | The old way | The base |
 | --- | --- | --- |
 | The tenth set of 20 packages, new, before any fix | 12 | 13 |
 | The same 20 after fixes to the base | not measured | 19 |
-| JavaScript tests (1,681 programs) | all the same as Node | 1,680 the same as Node |
+| JavaScript tests (1,681 programs) | all the same as Node | all the same as Node |
+| TypeScript tests (848 programs) | all the same as Node | all the same as Node |
+| The packages of the first six sets (129) | 116 | 118 |
 
 - **Classes that stay on the fast path** (`certain.rs`): those at the top of a file whose name is only used in `new`, `instanceof`, `extends` and for static members of their own, if all classes that inheritance connects are like that. If any file looks at prototypes or `constructor`, or stores over a method, they go to the base
 - **Shapes** (`__Shape`): records that got the same names in the same order share one list of names. Where a name is in a shape is remembered, so a read along the prototypes takes one comparison for each level. Records that are used as dictionaries have a list of their own

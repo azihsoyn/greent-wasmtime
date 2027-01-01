@@ -2629,7 +2629,10 @@ impl Joiner<'_> {
         }
         // Symbols are no names of fields.
         let loose_errors = loose_errors || on_errors.iter().any(|x| x.starts_with('@'));
-        on_errors.retain(|x| !x.starts_with('@'));
+        // Nor are those of the methods of the library's class.
+        let of_class = super::base::on() && on_errors.iter().any(|x| x == "toString");
+        let loose_errors = loose_errors || of_class;
+        on_errors.retain(|x| !x.starts_with('@') && !(of_class && x == "toString"));
         if loose_errors {
             // The same for names that are only known at run time.
             library_text = library_text.replace("//%g ", "").replacen("  cause?: unknown;\n", "  cause?: unknown; declare __more?: Record<string, unknown>;\n", 1);
