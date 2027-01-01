@@ -54,7 +54,42 @@ Wall time, including start-up. greent's compiled code is cached before the round
 - **splay** is left out of all means. It allocates GC objects: Wasmer's LLVM does not compile it, and Wasmtime 51 takes 24 to 25 times greent's time because of how it grows the GC heap, which is fixed in the Wasmtime that greent is based on. JavaScriptCore takes 0.70 (x86_64) and 0.82 (arm64) of greent's time, V8 1.68 and 1.73.
 - **Where greent with Cranelift is behind** another runtime by about 5% or more, besides splay: three programs on x86_64, all behind Wasmer. On switch Wasmer takes 0.86 (spec compliant) and 0.88 (default) of greent's time: the program does little but jump through a table, and greent keeps the bounds check of the table safe against Spectre attacks, which costs time there. On tinygo-regex and richards Wasmer's default takes 0.95 (1.03 and 1.05 when spec compliant).
 - greent's own LLVM is faster than its Cranelift by 7 to 9% on hashset, siphash, keccak, heapsort and tinygo-regex on x86_64 and by 6% on keccak on arm64. It takes 1.34 times as long on sieve on x86_64, and 1.27 (x86_64) and 1.19 (arm64) times as long on gcc-loops.
-- These programs use one thread. Threads are not compared between runtimes yet.
+- These programs use one thread. The next section compares threads.
+
+### Threads
+
+The C pthread program of the Threads section on the runtimes that run wasi-threads modules, with the program's own timer, so starting the runtime and compiling are not included. Time as a multiple of greent's; above 1 is slower than greent. Median of 11 runs on each of 12 GitHub runners with 4 CPUs, then the median per CPU model. arm64 is six Neoverse N2; x86_64 is the range over four CPU models (two EPYC 7763, two EPYC 9V74, one Xeon 6973P, one Xeon 6975P). 2026-12-31, greent 1ad4998e with Cranelift ([run](https://github.com/azihsoyn/greent-wasmtime/actions/runs/52970845721), [scripts](https://github.com/azihsoyn/greent-wasmtime/tree/efd2ed86/exp/threads)).
+
+arm64:
+
+| | greent | native | Wasmtime 46 | Wasmer 7.6.0, LLVM | V8, TurboFan only | V8, default | JavaScriptCore |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pingpong, 1 pair x 20,000 | 14.7 ms | 20 | 22 | 21 | 25 | 25 | 25 |
+| pingpong, 100 pairs x 1,000 | 23.6 ms | 6.8 | 30 | 11 | 20 | 21 | 13 |
+| spawn + join 1,000 threads | 8.3 ms | 3.5 | 11 | 44 | 43 | 42 | 19 |
+| spawn + join 10,000 threads | 56.1 ms | 5.1 | 16 | 65 | 69 | over 60 s | 181 |
+| Mandelbrot, 1 thread | 519 ms | 1.02 | 1.36 | 1.03 | 1.06 | 1.70 | 1.05 |
+| Mandelbrot, 4 threads | 530 ms | 1.00 | 1.35 | 1.04 | 1.09 | 1.60 | 1.04 |
+| Mandelbrot, 8 threads | 537 ms | 0.99 | 1.33 | 1.02 | 1.07 | 1.32 | 1.03 |
+
+x86_64:
+
+| | greent | native | Wasmtime 46 | Wasmer 7.6.0, LLVM | WAMR 2.4.6, AOT | V8, TurboFan only | V8, default | JavaScriptCore |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pingpong, 1 pair x 20,000 | 14–16 ms | 6.9–27 | 7.7–26 | 8.0–29 | 10–28 | 11–26 | 11–26 | 10–30 |
+| pingpong, 100 pairs x 1,000 | 25–29 ms | 6.2–13 | 24–35 | 7.7–15 | 45–57 | 18–19 | 18–19 | 11–19 |
+| spawn + join 1,000 threads | 6–12 ms | 2.7–3.4 | 8.3–12 | 31–48 | 13–24 | 18–44 | 18–46 | 11–18 |
+| spawn + join 10,000 threads | 48–86 ms | 3.9–4.8 | 11–13 | 40–65 | 17–29 | 14–58 | 15–57 | 55–92 |
+| Mandelbrot, 1 thread | 465–640 ms | 1.00–1.04 | 1.00–1.01 | 0.97–1.10 | 0.92–1.01 | 1.01–1.11 | 1.80–2.3 | 0.97–1.11 |
+| Mandelbrot, 4 threads | 532–744 ms | 0.89–1.00 | 1.00–1.01 | 0.97–1.03 | 0.82–1.00 | 1.01–1.07 | 2.6–7.9 | 0.96–1.02 |
+| Mandelbrot, 8 threads | 537–752 ms | 0.88–0.99 | 0.99–1.00 | 0.96–1.02 | 0.80–0.99 | 1.00–1.05 | 1.29–2.4 | 0.95–1.00 |
+
+- **Threads that block or start** cost greent the least on every CPU model: the others use an OS thread for each thread of the program.
+- **Where greent is behind.** On Mandelbrot with 4 and 8 threads on EPYC 9V74, native takes 0.88 to 0.89 of greent's time, WAMR 0.80 to 0.82, JavaScriptCore 0.95 to 0.96 and Wasmer 0.96 to 0.97. On the two Xeons Wasmer and JavaScriptCore take 0.96 to 0.98.
+- **Mandelbrot with 1 thread** draws a quarter of the picture that the other two rows draw.
+- **The JavaScript engines** have no wasi-threads, so a small script runs every thread in a Worker. It starts 250 Workers before the timer and uses them again, which helps them in the spawn rows.
+- **WAMR** has no ready-made ahead-of-time compiler for arm64. On one of the six x86_64 runners its code stopped with an illegal instruction; the numbers leave that runner out.
+- Wasmtime 46 is the last comparison point for Wasmtime here, because Wasmtime 51 no longer runs wasi-threads modules.
 
 ## Ayu tasks
 
@@ -71,4 +106,4 @@ Ayu's `bench/concurrent` (Ayu 1f9b642, built against this greent), against the s
 
 ## Not compared
 
-- **Threads on Wasmtime.** Wasmtime 51 no longer runs wasi-threads modules, so it cannot run the threaded programs. The README's tables compare with Wasmtime 46, measured earlier.
+- **Threads on Wasmtime 51.** It no longer runs wasi-threads modules, so it cannot run the threaded programs. The comparisons here and in the README use Wasmtime 46.
