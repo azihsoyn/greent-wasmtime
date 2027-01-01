@@ -101,10 +101,11 @@ jobs:
         run: cargo test --release --locked --features cross --test embed precompile_for
 
       # Debug assertions (Wasmtime's and tokio's) catch what release builds
-      # let through, such as an invalid id or a corrupted waiter list.
-      - name: Embedding and scheduler tests in a debug build
+      # let through, such as an invalid id or a corrupted waiter list. Without
+      # optimizing the wasmtime crate one test that copies a large GC heap took 16 minutes.
+      - name: Embedding and scheduler tests with debug assertions
         if: matrix.os == 'ubuntu-24.04-arm'
-        run: cargo test --locked --test embed --test shuttle
+        run: cargo test --locked --config 'profile.dev.package.wasmtime.opt-level=1' --test embed --test shuttle
 
       - name: Build guests
         run: |

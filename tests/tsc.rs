@@ -17,9 +17,28 @@ fn run_file(name: &str, extension: &str) {
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
     let want = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}");
+}
+
+/// Runs `<name>-1` to `<name>-<count>`, as many at a time as there are CPUs: one
+/// test of hundreds of programs would otherwise use only one.
+fn run_numbered(name: &str, count: usize) {
+    let next = std::sync::atomic::AtomicUsize::new(1);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i > count {
+                        break;
+                    }
+                    run(&format!("{name}-{i}"));
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -2272,9 +2291,7 @@ fn ts_form_programs_match_node() {
 /// one thread.
 #[test]
 fn threads_programs_match_one_thread() {
-    for i in 1..=112 {
-        run(&format!("threads-program-{i}"));
-    }
+    run_numbered("threads-program", 112);
 }
 
 /// Threads that use one pattern, format, date, encoder, map or string at once.
@@ -2290,9 +2307,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    for i in 1..=390 {
-        run(&format!("ts-flow-{i}"));
-    }
+    run_numbered("ts-flow", 390);
 }
 
 /// Classes in functions of JavaScript that only store in the functions'
