@@ -173,6 +173,8 @@ impl Values<'_> {
     fn value(&mut self, e: &mut ast::Expr) {
         match e {
             ast::Expr::Paren(p) => self.value(&mut p.expr),
+            // After the question whether its module is there (`tdz.rs`).
+            ast::Expr::Seq(s) => s.exprs.last_mut().into_iter().for_each(|e| self.value(e)),
             ast::Expr::TsAs(a) => self.value(&mut a.expr),
             ast::Expr::TsSatisfies(a) => self.value(&mut a.expr),
             ast::Expr::Ident(i) if self.can.contains_key(&*i.sym) => {

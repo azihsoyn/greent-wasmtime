@@ -2452,6 +2452,12 @@ fn threads_programs_match_one_thread() {
     }
 }
 
+/// A promise that another thread rejects before the turn that handles it ends.
+#[test]
+fn threads_reject_before_the_handler_is_there() {
+    run("threads-late-handler");
+}
+
 /// Threads that use one pattern, format, date, encoder, map or string at once.
 #[test]
 fn threads_share_objects_of_the_library() {

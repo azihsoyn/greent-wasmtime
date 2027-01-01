@@ -248,6 +248,10 @@ impl<'a> Compiler<'a> {
         if self.has_closures() {
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then (return (i32.const 5))))\n");
         }
+        // Most objects of JavaScript are records.
+        if let Some(c) = (0..count).find(|&c| self.in_javascript_program() && self.record_value(Ty::Obj(c)).is_some_and(|t| self.is_unknown(t))) {
+            let _ = writeln!(out, "(if (ref.test (ref ${}) (local.get $v)) (then (return (i32.const 7))))", self.cname(c));
+        }
         out.push_str(id);
         out.push_str(OBJECT);
         for c in (0..count).filter(|&c| self.is_tuple(c)) {

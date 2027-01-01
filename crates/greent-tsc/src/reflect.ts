@@ -192,6 +192,7 @@ function __hasIn(x: unknown, key: string): boolean {
 }
 // Whether a prototype has a setter for `key`, which is then called.
 function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boolean {
+  if (__defining) return false;
   while (x instanceof __Proxy) {
     if (!x.__made) return false;
     if (__hasKey(x.__t, key)) x = x.__t; else x = x.__h;
@@ -271,6 +272,9 @@ class __Defined {
   __accessor(): boolean { return this.__get !== undefined || this.__set !== undefined; }
 }
 
+// A definition asks no setter of a prototype.
+let __defining = false;
+function __definedAs(x: unknown, key: string, v: unknown): void { __defining = true; __any___put(x, [key, v]); __defining = false; }
 function __define(x: unknown, k: unknown, about: any): unknown {
   const key = __keyText(k);
   if (__kind(x) < 5) throw new TypeError("Object.defineProperty called on non-object");
@@ -300,16 +304,16 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   //%z if (__isRecord(x) && __underOf(x) !== undefined) { (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   // An accessor that this instance got becomes a value.
   //%6 { const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x); if (late !== undefined && late.__special && late.__defined(key) !== null) { late.__define(key, new __Defined(value, get, set, shown, free, again)); return x; } }
-  if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
-  if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
+  if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __definedAs(x, key, value); return x; }
+  if (get === undefined && set === undefined && shown && !__isRecord(x)) { __definedAs(x, key, value); return x; }
   //%g if (get === undefined && set === undefined && __kind(x) === 7 && !__isRecord(x)) {
-  //%g   __any___put(x, [key, value]);
+  //%g   __definedAs(x, key, value);
   //%g   const more = __moreOf(x);
   //%g   if (more !== undefined && more.__has(key)) more.__define(key, new __Defined(value, get, set, shown, free, again));
   //%g   return x;
   //%g }
   // Its fields can always be listed and set again.
-  if (get === undefined && set === undefined && x instanceof Error) { __any___put(x, [key, value]); return x; }
+  if (get === undefined && set === undefined && x instanceof Error) { __definedAs(x, key, value); return x; }
   //%6 if (__lateDefined(x, key, new __Defined(value, get, set, shown, free, again))) return x;
   //%r if (__kind(x) === 6 && !__isIndex(key)) { __putOnList(x, key, value); (__onLists.get(x) as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");

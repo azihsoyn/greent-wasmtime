@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__above" | "__level" | "__env" | "__self" | "__up"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__shape" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__above" | "__level" | "__env" | "__self" | "__up" | "__plainAt"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1727,7 +1727,7 @@ impl<'a> Compiler<'a> {
     /// in JavaScript, regular expressions, promises, iterators and the like
     /// have no properties of their own.
     pub(super) fn inner(&self, c: usize, name: &str) -> bool {
-        if matches!(name, "__map" | "__set" | "__list" | "__url" | "__target_handlers" | "__signal_reason" | "__signal_onabort" | "__signal_after" | "__event_stopped") {
+        if matches!(name, "__map" | "__set" | "__list" | "__url" | "__target_handlers" | "__signal_reason" | "__signal_onabort" | "__signal_after") || name.starts_with("__event_") {
             return true;
         }
         let mut of = c;

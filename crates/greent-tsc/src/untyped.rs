@@ -1495,7 +1495,21 @@ impl VisitMut for Types {
             }
         }
         c.callee.visit_mut_with(self);
-        c.args.iter_mut().for_each(|a| self.argument(a));
+        // What the library calls a function with (`base.rs`): a list of any
+        // type would be made anew for each call.
+        const LISTS: [&str; 7] = ["__construct", "__superNew", "__superCall", "__callThis", "__bridged", "__initOf", "__reflectConstruct"];
+        let lists = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if LISTS.contains(&&*i.sym)));
+        for a in &mut c.args {
+            if let (true, ast::Expr::Array(l)) = (lists, &mut *a.expr) {
+                l.visit_mut_children_with(self);
+                let (span, any) = (l.span, keyword(ast::TsKeywordTypeKind::TsAnyKeyword, l.span));
+                let type_ann = Box::new(ast::TsType::TsArrayType(ast::TsArrayType { span, elem_type: any }));
+                let expr = Box::new(std::mem::replace(&mut *a.expr, ast::Expr::Invalid(ast::Invalid { span })));
+                *a.expr = ast::Expr::TsAs(ast::TsAsExpr { span, expr, type_ann });
+                continue;
+            }
+            self.argument(a);
+        }
     }
 
     fn visit_mut_catch_clause(&mut self, c: &mut ast::CatchClause) {

@@ -189,7 +189,7 @@ fn of_node(e: &ast::Expr, known: &HashMap<String, Node>) -> Option<Node> {
 
 /// What the module itself is.
 fn module(text: String, spec: &str) -> Node {
-    Node { text, kind: if spec.ends_with("stream") { "Stream" } else { "EventEmitter" }.into() }
+    Node { text, kind: if spec.ends_with("stream") { "Stream" } else if spec.ends_with("zlib") { "zlib" } else { "EventEmitter" }.into() }
 }
 
 impl Node {
@@ -204,7 +204,7 @@ impl Node {
             "Readable" => "push pipe unpipe read pause resume destroy _read",
             "Writable" => "write end destroy _write _writev _final",
             "Duplex" => "push pipe unpipe read pause resume destroy _read write end _write _writev _final",
-            "Transform" | "PassThrough" => "push pipe unpipe read pause resume destroy _read write end _write _writev _final _transform _flush",
+            "Transform" | "PassThrough" | "Gzip" | "Gunzip" | "Deflate" | "Inflate" | "DeflateRaw" | "InflateRaw" | "Unzip" => "push pipe unpipe read pause resume destroy _read write end _write _writev _final _transform _flush",
             _ => return None,
         };
         Some(OF_EMITTERS.into_iter().chain(more.split_whitespace()).collect())
@@ -212,7 +212,7 @@ impl Node {
 }
 
 fn of_node_name(spec: &str) -> bool {
-    matches!(spec.strip_prefix("node:").unwrap_or(spec), "events" | "stream")
+    matches!(spec.strip_prefix("node:").unwrap_or(spec), "events" | "stream" | "zlib")
 }
 
 impl Visit for Names {
@@ -1136,8 +1136,18 @@ pub(super) fn rewrite(module: &ast::Module, name: &str, source: &str, start: Byt
     let kept_at = module.body.iter().filter_map(|i| i.as_stmt()?.as_decl()?.as_class()).filter(|c| kept.contains(&*c.ident.sym)).map(|c| c.class.span).collect();
     let base = Base { file, kept, kept_at, iterators: Default::default(), source, start, names, count: Cell::new(0), bridges: RefCell::default() };
     module.visit_with(&mut Bridges(&base));
+    let mut top = super::nested::direct(module.body.iter().filter_map(|i| i.as_stmt()));
+    for i in module.body.iter().filter_map(|i| i.as_module_decl()) {
+        match i {
+            ast::ModuleDecl::Import(d) => top.extend(d.specifiers.iter().map(|s| s.local().sym.to_string())),
+            ast::ModuleDecl::ExportDecl(d) => super::modules::declared(&d.decl, &mut top),
+            _ => {}
+        }
+    }
     for v in base.names.values.iter().filter(|v| !base.names.declared.contains(*v)).collect::<std::collections::BTreeSet<_>>() {
-        base.bridge_of(Node { text: v.clone(), kind: String::new() });
+        // A function may have its own `Event`.
+        let text = v.strip_prefix("globalThis.").filter(|n| !top.contains(*n)).unwrap_or(v);
+        base.bridge_of(Node { text: text.to_string(), kind: String::new() });
     }
     let mut bridges: String = base.bridges.take().into_iter().map(|b| b.1).collect();
     let mut pieces = base.pieces(&Around::default());

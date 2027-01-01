@@ -1924,7 +1924,9 @@ impl Program {
         let mut used: Vec<String> = self.enum_objects.drain().collect();
         used.sort();
         let objects: Vec<ast::ModuleItem> = used.iter().map(|n| ast::ModuleItem::Stmt(self.enum_object(n))).collect();
-        let at = m.body.iter().take_while(|i| i.is_module_decl()).count();
+        // These are records, whose first names are in variables of the library.
+        let found = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.decls.iter().any(|d| matches!(&d.name, ast::Pat::Ident(n) if &*n.id.sym == "__found")));
+        let at = m.body.iter().position(found).map_or_else(|| m.body.iter().take_while(|i| i.is_module_decl()).count(), |i| i + 1);
         m.body.splice(at..at, objects);
     }
 

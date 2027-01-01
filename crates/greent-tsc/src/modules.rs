@@ -1436,7 +1436,7 @@ impl Joiner<'_> {
         file.quiet = silent && file.runs.iter().chain(&file.requires).all(|f| self.files[*f].quiet || self.files[*f].built_in || self.files[*f].lazy || commonjs && self.being_read(*f));
         if (commonjs || late) && self.lazy.contains(path) {
             file.lazy = true;
-            file.stmts = super::lazy::wrap(std::mem::take(&mut file.stmts), |s| run(s).is_some() || file.javascript && super::prototypes::of_class(s), !file.javascript);
+            file.stmts = super::lazy::wrap(std::mem::take(&mut file.stmts), |s| run(s).is_some() || file.javascript && !super::base::on() && super::prototypes::of_class(s), !file.javascript);
             self.export(&mut file, Span::default(), super::lazy::LOAD.into(), From::Local(super::lazy::LOAD.into()))?;
         }
         for s in &file.stmts {

@@ -644,7 +644,9 @@ fn of_classes(files: &mut [Vec<ast::Stmt>], parse: &mut dyn FnMut(&str, String) 
         .iter()
         .enumerate()
         .flat_map(|(f, s)| s.iter().enumerate().filter_map(move |(i, s)| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some((c.ident.sym.to_string(), (f, i))) } else { None }))
-        .filter(|(n, _)| !values.changed.contains(n))
+        // The base keeps the prototypes of its own, which are there once their
+        // file runs.
+        .filter(|(n, _)| !values.changed.contains(n) && !super::base::is_bridge(n))
         .collect();
     let methods: HashMap<String, (Option<String>, HashSet<String>)> = files
         .iter()

@@ -270,7 +270,8 @@ impl VisitMut for Accessors {
             open |= self.described && accessor;
             open |= self.inherited && matches!(p, ast::PropOrSpread::Prop(p) if match &**p {
                 ast::Prop::Getter(g) => super::this::takes(&g.function),
-                ast::Prop::Setter(s) => super::this::takes(&s.function),
+                // A store to an object below it has to find it.
+                ast::Prop::Setter(_) => true,
                 _ => false,
             });
             open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));

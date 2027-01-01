@@ -45,3 +45,29 @@ Besides code made from text (`pug`), the packages that still fail do so because 
 3. Count 20 new packages, both today's way and the base, before fixing anything
 4. Make reading and storing properties on the base faster (shapes of objects, and a memory for each place)
 5. Remove the passes that are no longer needed
+
+## State (2027-01-01)
+
+Steps 1 to 3 are done, and the first part of step 4. The base is only on with `GREENT_TSC_BASE=true`.
+
+| | Today's way | The base |
+| --- | --- | --- |
+| The tenth set of 20 packages, new, before any fix | 12 | 13 |
+| The same 20 after fixes to the base | not measured | 19 |
+| JavaScript tests (1,681 programs) | all the same as Node | 1,680 the same as Node |
+
+- **Classes that stay on the fast path** (`certain.rs`): those at the top of a file whose name is only used in `new`, `instanceof`, `extends` and for static members of their own, if all classes that inheritance connects are like that. If any file looks at prototypes or `constructor`, or stores over a method, they go to the base
+- **Shapes** (`__Shape`): records that got the same names in the same order share one list of names. Where a name is in a shape is remembered, so a read along the prototypes takes one comparison for each level. Records that are used as dictionaries have a list of their own
+
+Time for each, in nanoseconds (the best of 3 runs of a million each; before and after took turns; 1 ns is the least that this can tell):
+
+| | Before shapes | With shapes | Node |
+| --- | --- | --- | --- |
+| `new P(1, 1)` | 430 | 105 | 3 |
+| `new` of a class that extends another | 777 | 236 | 2 |
+| Read | 29 | 10 | at most 1 |
+| Store | 17 | 7 | at most 1 |
+| Call of a method | 62 | 29 | at most 1 |
+| Getter | 93 | 38 | at most 1 |
+
+Classes on the base are still one to two orders of magnitude slower than in Node.

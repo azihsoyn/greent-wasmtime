@@ -2,6 +2,76 @@
 // joined to every program; only what it uses is compiled. `a.map(f)` on an
 // array calls `__array_map(a, f)`.
 
+// --- The names of records (`__Record`), which are made first of all.
+
+// Where the names were that a program reads, by a number for each name: most
+// objects with a name have it in the same place.
+// Name 0 stands for all that have no number of their own.
+const __near: __I32 = __I32(4096);
+// The names of a record, in their order. Records that got the same names in
+// the same order share one that never changes. One without a number belongs to
+// one record, which changes it.
+class __Shape {
+  names: string[];
+  id: number = 0;
+  // The shapes with one name more: first a few, then by name.
+  keys: string[] = [];
+  to: __Shape[] = [];
+  more: Map<string, __Shape> | null = null;
+  // What it was made from, for `__shapeNear`.
+  from: __Shape | null = null;
+  constructor(names: string[]) { this.names = names; }
+}
+let __shapes = 1;
+function __noNames(): __Shape { const s = new __Shape([]); s.id = 1; return s; }
+const __rootShape: __Shape = __noNames();
+// `s` with the name `key`, which it does not have. Programs that use records as
+// dictionaries make too many: those records have names of their own.
+function __shapeWith(s: __Shape, key: string): __Shape {
+  if (s.id === 0) { s.names.push(key); return s; }
+  //%o if (true) { const all = s.names.slice(); all.push(key); return new __Shape(all); }
+  const keys = s.keys;
+  for (let i = 0; i < keys.length; i++) if (keys[i] === key) return s.to[i];
+  const more = s.more;
+  if (more !== null) { const known = more.get(key); if (known !== undefined) return known; }
+  const names = s.names.slice();
+  names.push(key);
+  const out = new __Shape(names);
+  if (__shapes >= 16383 || (more !== null && more.size >= (s.id === 1 ? 1024 : 64))) return out;
+  __shapes++;
+  out.id = __shapes;
+  out.from = s;
+  if (keys.length < 6) { s.to.push(out); keys.push(key); return out; }
+  if (more === null) { const m = new Map<string, __Shape>(); m.set(key, out); s.more = m; } else more.set(key, out);
+  return out;
+}
+//%5 // The same for a name with a number, which remembers what it found.
+//%5 const __nexts: __Shape[] = [];
+//%5 function __shapeNear(s: __Shape, key: string, name: number): __Shape {
+//%5   if (__nexts.length === 0) for (let i = 0; i < 1024; i++) __nexts.push(__rootShape);
+//%5   const slot = ((s.id * 7) ^ name) & 1023, known = __nexts[slot], names = known.names;
+//%5   if (known.from === s && names[names.length - 1] === key) return known;
+//%5   const out = __shapeWith(s, key);
+//%5   if (out.from === s) __nexts[slot] = out;
+//%5   return out;
+//%5 }
+// Where the names of shapes are, by the numbers of both: one number that has
+// the shape, the name, and the place plus 1, where 0 is that it has no such
+// name.
+const __found: __I32 = __I32(8192);
+function __placeIn(s: __Shape, key: string, name: number): number {
+  const id = s.id | 0, n = name | 0, want = (id << 12) | n, slot = (want ^ (id << 5)) & 8191;
+  if (id !== 0 && n !== 0) {
+    const e = __found[slot] | 0;
+    if (e >> 5 === want) return (e & 31) - 1;
+  }
+  const names = s.names;
+  let at = -1;
+  for (let i = 0; i < names.length; i++) if (names[i] === key) { at = i; break; }
+  if (id !== 0 && n !== 0 && at < 31) __found[slot] = (want << 5) | (at + 1);
+  return at;
+}
+
 class Error {
   name: string = "Error";
   message: string;
@@ -1817,11 +1887,16 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return v !== undefined || __endsBare(x) || __hasIn(x, key) && !__ofObject(key) ? v : __ofAll(key);
 //%5 }
 //%5 // `open_functions.rs`: a function that `new` makes a plain object for.
-//%5 function __opens(f: unknown): boolean { return __classNumber(f) < 0 && (__fnKind(f) & 524288) !== 0 && !__isNative(f); }
+//%5 function __opens(f: unknown): boolean { return __classNumber(f) < 0 && (__fnKind(f) & 524288) !== 0; }
 //%5 function __ownProto(f: unknown): any {
 //%5   if (!__opens(f)) return __givenPrototype(f);
 //%5   const own = __ownOf(f);
-//%5   if (own !== null && own.__has("prototype")) return own.__get("prototype");
+//%5   if (own !== null) {
+//%5     // `dynamic.rs` gives this name the number 1.
+//%5     const i = own.__map === null ? __placeIn(own.__shape, "prototype", 1) : -1;
+//%5     if (i >= 0 && !own.__special) return own.__items[i];
+//%5     if (own.__has("prototype")) return own.__get("prototype");
+//%5   }
 //%5   const p: Record<string, unknown> = {};
 //%5   p.__define("constructor", new __Defined(f, undefined, undefined, false, true, true));
 //%5   return __giveProto(f, p);
@@ -1837,6 +1912,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   const p: unknown = __ownProto(made), native = __bases.size === 0 ? undefined : __nativeAbove(p);
 //%5   const o: any = native === undefined ? __plainObject() : __construct(native, []);
 //%5   if (native !== undefined) __putProto(o, p);
+//%5   else if (__isRecord(p)) (o as Record<string, unknown>).__under = p;
 //%5   else if (__kind(p) === 0 || __kind(p) >= 5) __setProto(o, p);
 //%5   __target = made;
 //%5   const r: unknown = __callThis(f, o, a);
@@ -1969,6 +2045,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 // the program: its table of further properties keeps that prototype.
 //%5 const __bases: Map<unknown, unknown> = new Map<unknown, unknown>();
 //%5 function __baseOf(c: unknown, b: unknown, plain?: unknown): void {
+//%5   __protosAt++;
 //%5   __bases.set(c, b);
 //%5   if (__isNative(c) && !__functionName(c).endsWith("Error") && !__functionName(c).startsWith("Event")) __exotic.add(__prototype(c));
 //%5   if (plain !== undefined) __plains.set(c, plain);
@@ -2004,8 +2081,12 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 // The class of the language or of Node whose prototype ends the chain of `p`.
 //%5 function __nativeAbove(p: unknown): unknown {
+//%5   const first = p;
+//%5   if (__isRecord(p) && (p as Record<string, unknown>).__plainAt === __protosAt) return undefined;
 //%5   while (__isRecord(p) && !__bases.has(p)) p = (p as Record<string, unknown>).__under;
-//%5   return __exotic.has(p) ? undefined : __bases.get(p);
+//%5   const out = __exotic.has(p) ? undefined : __bases.get(p);
+//%5   if (out === undefined) for (let at: unknown = first; __isRecord(at); at = (at as Record<string, unknown>).__under) (at as Record<string, unknown>).__plainAt = __protosAt;
+//%5   return out;
 //%5 }
 //%5 // `C.call(x, ...a)` of such a class: `x` gets what a new `C` has.
 //%5 function __initOf(c: any, x: unknown, a: unknown[]): any {
@@ -4268,14 +4349,11 @@ const __performance = new __Performance();
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
-// Where the names were that a program reads, by a number for each name: most
-// objects with a name have it in the same place.
-const __near: __I32 = __I32(1024);
 class __Record<V> {
   // A record of up to 8 keys is two arrays; a larger one is a `Map`.
   // `__pairs` reads these three fields by their numbers, and `console.log`
   // the next one.
-  __names: string[] = [];
+  __shape: __Shape = __rootShape;
   __items: V[] = [];
   __map: Map<string, V> | null = null;
   // Without a prototype, for `console.log`.
@@ -4294,6 +4372,8 @@ class __Record<V> {
   //%w __taken: string[] | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
   //%z __under: unknown = undefined;
+  // `__protosAt` when it was seen that no class of the language is above it.
+  //%5 __plainAt: number = 0;
   // The prototype of the instance that has this table.
   //%5 __above: unknown = undefined;
   // What the constructor of the class that has this table takes first.
@@ -4330,11 +4410,11 @@ class __Record<V> {
   //%p }
   //%p //%w __lately(names: string[]): string[] { const late = this.__late; return late === null ? names : names.concat(late.__every()); }
   //%p __every(): string[] { const map = this.__map;
-  //%p //%w if (this.__late !== null) return __ordered(this.__lately(map !== null ? [...map.keys()] : this.__names.slice()));
-  //%p return __ordered(map !== null ? [...map.keys()] : this.__names.slice()); }
+  //%p //%w if (this.__late !== null) return __ordered(this.__lately(map !== null ? [...map.keys()] : this.__shape.names.slice()));
+  //%p return __ordered(map !== null ? [...map.keys()] : this.__shape.names.slice()); }
   //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
-    const names = this.__names;
+    const names = this.__shape.names;
     for (let i = 0; i < names.length; i++) if (names[i] === key) return i;
     return -1;
   }
@@ -4351,6 +4431,8 @@ class __Record<V> {
   }
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
+    //%5 const found: any = __nearFound(this, key, name);
+    //%5 if (found !== __notNear) return found as V | undefined;
     //%w //%6 if (this.__behind !== null && !this.__has(key)) return this.__behind.__readBehind(key, this.__self) as V | undefined;
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
     //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
@@ -4358,12 +4440,8 @@ class __Record<V> {
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
     if (map === null) {
-      const names = this.__names;
-      if (at < names.length && names[at] === key) return this.__items[at];
-      const i = this.__at(key);
-      if (i < 0) return undefined;
-      __near[name] = i;
-      return this.__items[i];
+      const i = __placeIn(this.__shape, key, name);
+      return i < 0 ? undefined : this.__items[i];
     }
     const table = map.__table;
     if (at < table.used && table.hashes[at] >= 0 && table.keys[at] === key) return map.__items[at];
@@ -4378,13 +4456,14 @@ class __Record<V> {
     //%p if (this.__special) return false;
     const map = this.__map, at = __near[name];
     if (map === null) {
-      const names = this.__names;
-      if (at < names.length && names[at] === key) { this.__items[at] = value; return true; }
-      const i = this.__at(key);
-      if (i < 0) return false;
-      __near[name] = i;
-      this.__items[i] = value;
-      return true;
+      const i = __placeIn(this.__shape, key, name);
+      if (i >= 0) { this.__items[i] = value; return true; }
+      //%5 //%w if (this.__behind !== null || this.__late !== null) return false;
+      //%5 if (this.__closed || this.__items.length >= 8 || !__freeAbove(this.__under, key, name)) return false;
+      //%5 this.__shape = __shapeNear(this.__shape, key, name);
+      //%5 this.__items.push(value);
+      //%5 if (true) return true;
+      return false;
     }
     const table = map.__table;
     let e = at | 0;
@@ -4407,16 +4486,18 @@ class __Record<V> {
     if (map !== null) { map.set(key, value); return value; }
     const i = this.__at(key);
     if (i >= 0) { this.__items[i] = value; return value; }
-    const names = this.__names, items = this.__items;
-    if (names.length < 8) { names.push(key); items.push(value); return value; }
-    const all = new Map<string, V>(), table = new __Table<string>(16);
+    const items = this.__items;
+    // A prototype with many methods stays small.
+    if (items.length < 8 || (items.length < 30 && __isMethod(value))) { this.__shape = __shapeWith(this.__shape, key); items.push(value); return value; }
+    const names = this.__shape.names;
+    const all = new Map<string, V>(), table = new __Table<string>(names.length < 9 ? 16 : 64);
     for (let k = 0; k < names.length; k++) table.add(names[k], __hash(names[k]));
     table.add(key, __hash(key));
     items.push(value);
     all.__table = table;
     all.__items = items;
     this.__map = all;
-    this.__names = [];
+    this.__shape = __rootShape;
     this.__items = [];
     return value;
   }
@@ -4431,23 +4512,25 @@ class __Record<V> {
     //%p if (d !== null && !d.__again) throw new TypeError("Cannot delete property '" + key + "' of #<Object>");
     const map = this.__map;
     if (map !== null) { map.delete(key); return true; }
-    const i = this.__at(key), names = this.__names, items = this.__items;
+    const i = this.__at(key), items = this.__items;
     if (i < 0) return true;
+    const names = this.__shape.names.slice();
     for (let k = i + 1; k < names.length; k++) { names[k - 1] = names[k]; items[k - 1] = items[k]; }
     names.pop();
     items.pop();
+    this.__shape = names.length === 0 ? __rootShape : new __Shape(names);
     return true;
   }
   __keys(): string[] {
     //%p if (this.__special) return __named(this.__shown());
     const map = this.__map;
-    return __ordered(__named(map !== null ? [...map.keys()] : this.__names.slice()));
+    return __ordered(__named(map !== null ? [...map.keys()] : this.__shape.names.slice()));
   }
   // Also those of symbols.
   __all(): string[] {
     //%p if (this.__special) return this.__shown();
     const map = this.__map;
-    return __ordered(map !== null ? [...map.keys()] : this.__names.slice());
+    return __ordered(map !== null ? [...map.keys()] : this.__shape.names.slice());
   }
   __values(): V[] {
     const out: V[] = [];
@@ -4531,11 +4614,48 @@ function __ordered(keys: string[]): string[] {
 }
 
 // The keys and values of a record, whatever its type.
+function __isMethod(v: unknown): boolean { return __kind(v) === 5; }
+//%5 // What `__getNear` finds without asking: a plain value of `r` or of one of
+//%5 // the records that are its prototypes.
+//%5 const __notNear: unknown = new __Shape([]);
+//%5 function __definedFor(d: __Defined, r: unknown): unknown {
+//%5   if (!d.__accessor()) return d.__v;
+//%5   //%6 if (__isRecord(r) && (r as Record<string, unknown>).__self !== undefined) return __notNear;
+//%5   return d.__get === undefined ? undefined : __callThis(d.__get, r, []);
+//%5 }
+//%5 function __nearFound(r: unknown, key: string, name: number): unknown {
+//%5   let at: unknown = r;
+//%5   while (__isRecord(at)) {
+//%5     const o = at as Record<string, unknown>, map = o.__map;
+//%5     //%w if (o.__behind !== null || o.__late !== null) return __notNear;
+//%5     if (map === null) {
+//%5       const i = __placeIn(o.__shape, key, name);
+//%5       if (i >= 0) { const v = o.__items[i]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5     } else {
+//%5       const table = map.__table;
+//%5       let e = __near[name] | 0;
+//%5       if (!(e < table.used && table.hashes[e] >= 0 && table.keys[e] === key)) e = table.find(key, __hash(key)) | 0;
+//%5       if (e >= 0) { __near[name] = e; const v = map.__items[e]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5     }
+//%5     at = o.__under;
+//%5   }
+//%5   return at === undefined ? undefined : __notNear;
+//%5 }
+//%5 // Whether nothing there says what storing a new property does.
+//%5 function __freeAbove(up: unknown, key: string, name: number): boolean {
+//%5   while (__isRecord(up)) {
+//%5     const o = up as Record<string, unknown>;
+//%5     //%w if (o.__behind !== null || o.__late !== null) return false;
+//%5     if (o.__special && (o.__map !== null ? o.__has(key) : __placeIn(o.__shape, key, name) >= 0)) return false;
+//%5     up = o.__under;
+//%5   }
+//%5   return up === undefined || up === null;
+//%5 }
 function __pairs(x: unknown): [string, unknown][] {
   //%y { const all = __proxyPairs.get(x as object); if (all !== undefined) return all(); }
   //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; if (r.__special) return r.__keys().map((k): [string, unknown] => [k, r.__get(k)]); }
   const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
-  const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
+  const keys = small ? __valueAt(__valueAt(x, 0), 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
   const first: [string, unknown][] = [], out: [string, unknown][] = [];
   for (let i = 0; i < n; i++) {
     const hash = small ? 0 : __valueAt(hashes, i), key = __valueAt(keys, i);
@@ -4747,11 +4867,13 @@ function __noEval(x: any): any { if (typeof x === "string") throw new Error("`ev
 function __noOtherClass(name: string): any { throw new Error("a class cannot be made here yet: " + name); }
 // `Object.setPrototypeOf(x, p)`. A class has the static members of what it
 // extends already.
+//%5 let __protosAt = 1;
 function __setProto(x: unknown, p: unknown): any {
   //%b if (__isRecord(x)) (x as Record<string, unknown>).__bare = p === null;
   //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
   //%5 if (__kind(x) >= 6 && !__isRecord(x) && (__protoOf(x, __constructorOf(x)) === p || __putProto(x, p))) return x;
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
+  //%5 if (__isRecord(x) && (x as Record<string, unknown>).__plainAt !== 0) __protosAt++;
   //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
   //%z if (x instanceof __Proxy && x.__made) { x.__h = p; return x; }
   if (__kind(x) === 5 || (p === null && __isRecord(x))) return x;
@@ -5492,7 +5614,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%g // these that is made from it.
 //%g function __extras(x: unknown, names: string, n: number): Record<string, unknown> | undefined {
 //%g   // `n` properties that are always there, and no others.
-//%g   if (n > 0 && __typeName(x) === "__Record" && __valueAt(x, 2) === null && __size(__valueAt(x, 0)) === n) return undefined;
+//%g   if (n > 0 && __typeName(x) === "__Record" && __valueAt(x, 2) === null && __size(__valueAt(__valueAt(x, 0), 0)) === n) return undefined;
 //%g   let out: Record<string, unknown> | undefined = undefined;
 //%g   for (const k of __keysOf(x)) {
 //%g     if (names.includes("," + k + ",")) continue;
@@ -6366,6 +6488,7 @@ class __Loop {
       this.soon = [];
       return true;
     }
+    //%4 if (this.waiting <= 0 && !__inbox.end()) { __receive(); return true; }
     if (this.waiting <= 0) return false;
     __sleep(next - this.now);
     //%o if (__stuck()) __deadlocked();
@@ -6433,6 +6556,25 @@ class __Inbox {
     this.jobs.push(job);
     __unlock(this.at + 200);
     __wake(this.at + 204);
+  }
+  // Whether its thread has nothing more to do.
+  over: boolean = false;
+  // Lets its thread see whether `p`, which another one rejected, is handled.
+  looks(p: __Awaited): boolean {
+    __lock(this.at + 200);
+    const over = this.over;
+    if (!over) this.jobs.push(() => { if (!(p.root ?? p).handled) __loop.rejected.push(p); });
+    __unlock(this.at + 200);
+    if (!over) __wake(this.at + 204);
+    return !over;
+  }
+  // False if something came.
+  end(): boolean {
+    __lock(this.at + 200);
+    const over = this.jobs.length === 0;
+    this.over = over;
+    __unlock(this.at + 200);
+    return over;
   }
 }
 const __inbox: __Inbox = new __Inbox();
@@ -6592,6 +6734,13 @@ class __Awaited {
     this.locked = true;
     this.state = 2;
     this.reason = e;
+    //%4 // The thread that made it may be about to handle it: that one looks once
+    //%4 // its turn is over. If it has ended, this one does.
+    //%4 if (this.home !== __here()) {
+    //%4   this.__settled();
+    //%4   if (!this.home.looks(this)) __loop.rejected.push(this);
+    //%4   return;
+    //%4 }
     if (!(this.root ?? this).handled) __loop.rejected.push(this);
     this.__settled();
   }
@@ -8728,7 +8877,7 @@ function __symbolSlots(x: unknown): [string, unknown][] {
     for (const k of r.__all()) if (__isSymbolKey(k)) out.push([k, r.__get(k)]);
   } else if (__typeName(x) === "__Record") {
     const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0), items = map === null ? __valueAt(x, 1) : __valueAt(map, 1);
-    const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
+    const names = table === null ? __valueAt(__valueAt(x, 0), 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
     for (let i = 0, n = __size(names); i < n; i++) {
       const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
       if (typeof k === "string" && !(typeof hash === "number" && hash < 0) && __isSymbolKey(k)) out.push([k, __valueAt(items, i)]);

@@ -538,6 +538,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             library: BTreeSet::new(),
             hashes: false,
             views: false,
+            near_names: RefCell::new(HashMap::from([("prototype".to_string(), 1)])),
             copies: false,
             quick_json: false,
             primitives: false,
@@ -1202,6 +1203,8 @@ struct Compiler<'a> {
     hashes: bool,
     /// Whether anything asks what an `unknown` is.
     views: bool,
+    /// The numbers of names (`near`).
+    near_names: RefCell<HashMap<String, usize>>,
     /// Whether `structuredClone` is used.
     copies: bool,
     /// Whether `$j_start` is called (`json.rs`).

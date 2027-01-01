@@ -462,7 +462,8 @@ impl Compiler<'_> {
                 _ => None,
             }
         };
-        let (names, na) = list(c, "__names")?;
+        let (shape, sc) = object(c, "__shape")?;
+        let (names, na) = list(sc, "names").map(|(get, na)| (format!("{shape} {get}"), na))?;
         let (items, ia) = list(c, "__items")?;
         let (map, m) = object(c, "__map")?;
         let (table, t) = object(m, "__table")?;

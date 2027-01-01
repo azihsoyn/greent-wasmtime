@@ -59,11 +59,6 @@ fn ident(name: &str) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), DUMMY_SP))
 }
 
-/// The number of `name` in `__near` of the library. Two names can share one.
-fn near(name: &str) -> ast::ExprOrSpread {
-    let n = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
-    arg(ast::Expr::Lit(ast::Lit::Num(f64::from((n ^ n >> 10) & 1023).into())))
-}
 
 fn arg(e: ast::Expr) -> ast::ExprOrSpread {
     ast::ExprOrSpread { spread: None, expr: Box::new(e) }
@@ -779,6 +774,15 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The number of `name` in `__near` and `__found` of the library, or 0 if
+    /// there are too many.
+    fn near(&self, name: &str) -> ast::ExprOrSpread {
+        let mut names = self.near_names.borrow_mut();
+        let next = names.len() + 1;
+        let n = *names.entry(name.to_string()).or_insert(if next < 4096 { next } else { 0 });
+        arg(ast::Expr::Lit(ast::Lit::Num((n as f64).into())))
+    }
+
     /// Pushes argument `i` as a `ty`, and binds it: gives its name.
     fn piece_arg(&mut self, func: &mut Func, i: usize, ty: Ty) -> R<String> {
         self.piece_value(func, i)?;
@@ -907,6 +911,7 @@ impl<'a> Compiler<'a> {
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
+        self.record_first(&mut func, name, n)?;
         if self.has_proxies() && !name.contains('.') && !name.starts_with("__") {
             self.piece_list(&mut func, 0)?;
             self.proxy_method(&mut func, name)?;
@@ -1026,12 +1031,12 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x");
             let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None })));
             if n == 0 {
-                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, near(p)], None)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, self.near(p)], None)?;
                 func.emit("local.tee $own\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get $own\nreturn\nend");
                 func.raw_locals.push(("$own".into(), "eqref".into()));
             } else {
                 let v = self.piece_arg(&mut func, 0, unknown)?;
-                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, near(p), arg(ident(&v))], None)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, self.near(p), arg(ident(&v))], None)?;
                 func.emit("if\nglobal.get $undef\nreturn\nend");
             }
             func.scopes.truncate(scopes);
@@ -1273,6 +1278,46 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether the program is on the common base.
+    pub(super) fn in_javascript_program(&self) -> bool {
+        self.decls.contains_key("__overHere")
+    }
+
+    /// On the common base most objects are records, which are asked before all
+    /// else.
+    fn record_first(&mut self, func: &mut Func, name: &str, n: usize) -> R<()> {
+        let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
+        let p = place.unwrap_or(name);
+        if !self.decls.contains_key("__overHere") || n == LIST || name.starts_with("__") || p.starts_with('@') || p.contains('.') || super::infer::OF_ALL.contains(&p) {
+            return Ok(());
+        }
+        let unknown = self.unknown();
+        let Some(c) = (0..self.classes.len()).find(|&c| self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v))) else { return Ok(()) };
+        let class = self.cname(c);
+        func.emit(&format!("local.get $p_x\nref.test (ref ${class})\nif\nlocal.get $p_x\nref.cast (ref ${class})"));
+        func.scopes.push(Default::default());
+        if place.is_some() {
+            self.any_field(func, c, p, None, name.starts_with("get."))?;
+        } else {
+            let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None })));
+            let number = self.near(name);
+            let got = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, number])?;
+            self.coerce(func, DUMMY_SP, unknown, got)?;
+            self.bind_local(func, "%m", unknown);
+            let f = func.local("%m").expect("just bound").0;
+            self.views = true;
+            func.emit(&format!("local.get {f}\ncall $is_fn\nif\nlocal.get {f}"));
+            func.this_given = self.takes_this().then(|| ("$p_x".into(), unknown));
+            let args: Vec<_> = (0..n).map(|i| arg(ident(&format!("%g{i}")))).collect();
+            let ty = self.any_call(func, DUMMY_SP, &args)?;
+            self.piece_return(func, ty)?;
+            func.emit("end");
+        }
+        func.scopes.pop();
+        func.emit("end");
+        Ok(())
+    }
+
     /// Calls the function that `x`, if it is a table, has as `name`.
     fn table_method(&mut self, func: &mut Func, name: &str, n: usize) -> R<()> {
         let unknown = self.unknown();
@@ -1307,7 +1352,7 @@ impl<'a> Compiler<'a> {
         func.emit(&self.get_field(c, i));
         let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
         self.impure(func);
-        self.library_call(func, span, "__tableNear", table, vec![arg(key), near(name)], None)
+        self.library_call(func, span, "__tableNear", table, vec![arg(key), self.near(name)], None)
     }
 
     /// Whether an object of class `c` has a table, and `name` can only be
@@ -1336,12 +1381,12 @@ impl<'a> Compiler<'a> {
             self.bind_local(func, "%o", Ty::Obj(c));
             if get {
                 self.expr(func, &ident("%o"))?;
-                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, near(p)])?;
+                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, self.near(p)])?;
                 self.piece_return(func, ty)?;
             } else {
                 let v = self.piece_arg(func, 0, value)?;
                 self.expr(func, &ident("%o"))?;
-                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), near(p), arg(ident(&v))])?;
+                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), self.near(p), arg(ident(&v))])?;
                 func.emit("if\nglobal.get $undef\nreturn\nend");
                 self.expr(func, &ident("%o"))?;
                 let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__put", vec![key, arg(ident(&v))])?;

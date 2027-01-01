@@ -3,17 +3,28 @@
 // `Event` of its own, so the others use `__Event`.
 
 class __Event {
-  readonly type: string;
-  readonly cancelable: boolean;
-  defaultPrevented: boolean = false;
-  target: any = null;
+  __event_type: string;
+  __event_flags: number;
+  __event_time: number = performance.now();
+  __event_target: any = null;
+  __event_prevented: boolean = false;
   __event_stopped: boolean = false;
   constructor(type: string, init?: { cancelable?: boolean; bubbles?: boolean; composed?: boolean }) {
-    this.type = type;
-    this.cancelable = init !== undefined && init.cancelable === true;
+    this.__event_type = type;
+    this.__event_flags = init === undefined ? 0 : (init.cancelable === true ? 1 : 0) | (init.bubbles === true ? 2 : 0) | (init.composed === true ? 4 : 0);
   }
-  get currentTarget(): any { return this.target; }
-  preventDefault(): void { if (this.cancelable) this.defaultPrevented = true; }
+  get isTrusted(): boolean { return false; }
+  get type(): string { return this.__event_type; }
+  get cancelable(): boolean { return (this.__event_flags & 1) !== 0; }
+  get bubbles(): boolean { return (this.__event_flags & 2) !== 0; }
+  get composed(): boolean { return (this.__event_flags & 4) !== 0; }
+  get timeStamp(): number { return this.__event_time; }
+  get defaultPrevented(): boolean { return this.__event_prevented; }
+  get returnValue(): boolean { return !this.__event_prevented; }
+  get target(): any { return this.__event_target; }
+  get currentTarget(): any { return this.__event_target; }
+  get srcElement(): any { return this.__event_target; }
+  preventDefault(): void { if (this.cancelable) this.__event_prevented = true; }
   stopPropagation(): void {}
   stopImmediatePropagation(): void { this.__event_stopped = true; }
 }
@@ -47,7 +58,7 @@ class EventTarget {
     }
   }
   dispatchEvent(event: __Event): boolean {
-    event.target = this;
+    event.__event_target = this;
     // Those that are added now are not called for this event.
     for (const h of this.__target_handlers.slice()) {
       if (h.gone || h.type !== event.type) continue;
