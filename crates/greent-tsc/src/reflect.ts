@@ -242,6 +242,8 @@ function __create(proto: unknown, about: unknown): unknown {
       return about === undefined ? e : __defineAll(e, about);
     }
   }
+  //%5 const made: any = __setProto(__plainObject(), proto);
+  //%5 return about === undefined ? made : __defineAll(made, about);
   //%z if (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy") {
   //%z   const o: Record<string, unknown> = {};
   //%z   o.__under = proto;

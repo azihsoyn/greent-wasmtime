@@ -13,6 +13,7 @@ class Error {
   }
   toString(): string {
     //%6 { const of: any = this, name = __text(__property(of, "name")), text = __text(__property(of, "message")); return text === "" ? name : name + ": " + text; }
+    //%5 if (__above(this, "name")) return __errorLine(__overRead(this, "name"), this.message);
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
   // Where it was made is not known.
@@ -1764,8 +1765,16 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5     __define(o, k, { get: kind === 1 ? v : old === undefined ? undefined : old.get, set: kind === 2 ? v : old === undefined ? undefined : old.set, enumerable: false, configurable: true });
 //%5   } else __define(o, k, { value: v, writable: true, configurable: true, enumerable: kind === 4 });
 //%5 }
-//%5 function __superNew(c: any, nt: any, a: unknown[]): any {
-//%5   const p: any = __underOf(c);
+//%5 function __superNew(c: any, nt: any, a: unknown[]): any { return __constructAs(__underOf(c), a, nt); }
+//%5 function __itself(x: any): any { return x; }
+//%5 // `Reflect.construct`
+//%5 function __reflectConstruct(f: any, a: any, nt?: any): any {
+//%5   if (__kind(f) !== 5) throw new TypeError(__show(f) + " is not a constructor");
+//%5   const all: unknown[] = [], n: any = a.length;
+//%5   for (let i = 0; i < n; i++) all.push(a[i]);
+//%5   return nt === undefined || nt === f ? __construct(f, all) : __constructAs(f, all, nt);
+//%5 }
+//%5 function __constructAs(p: any, a: unknown[], nt: any): any {
 //%5   if (__opens(p)) return __constructFrom(p, a, nt);
 //%5   if (__kind(p) !== 5) throw new TypeError("Super constructor " + __show(p) + " of anonymous class is not a constructor");
 //%5   const b = __bases.get(p), r: any = __construct(b === undefined ? p : b, a);
@@ -1824,6 +1833,10 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 }
 //%5 function __overHere(x: unknown, key: string): boolean {
 //%5   if (__plainly) { __plainly = false; return false; }
+//%5   return __above(x, key);
+//%5 }
+//%5 // Whether the program's prototype of such an instance has that.
+//%5 function __above(x: unknown, key: string): boolean {
 //%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
 //%5   const more = __moreOf(x);
 //%5   if (more === undefined || more.__above === undefined || more.__has(key)) return false;
@@ -3071,6 +3084,8 @@ function __text(x: unknown): string {
   }
   //% const p = __primitive(x, "string"); if (__kind(x) === 7 && p !== x) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
+  //%5 if (__above(x, "toString")) return __text(__overCall(x, "toString", []));
+  //%5 if (x instanceof Error && __above(x, "name")) return __errorLine(__overRead(x, "name"), x.message);
   const name = __typeName(x);
   if (name === "__Symbol") throw new TypeError("Cannot convert a Symbol value to a string");
   const own = __ownText(x);

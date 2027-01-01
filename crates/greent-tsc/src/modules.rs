@@ -700,6 +700,9 @@ struct Joiner<'a> {
     formats_json: std::cell::Cell<bool>,
     /// Whether the program compares `process.argv` with its own path.
     asks_path: std::cell::Cell<bool>,
+    /// Whether the next file to parse is one of the program, not one that the
+    /// compiler makes.
+    of_program: std::cell::Cell<bool>,
     /// Whether there is a `new Proxy` in TypeScript.
     proxies: std::cell::Cell<bool>,
     /// Whether a function asks if an `Iterable` is an array (`asked.rs`).
@@ -806,7 +809,7 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
 fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), symbols: &(std::cell::Cell<bool>, std::cell::Cell<bool>), (copies, bases): (&Copies, &std::cell::RefCell<super::bases::Bases>)) -> R<Joined> {
-    let mut j = Joiner { undeclared: Default::default(), copies, bases, copied: Default::default(), streams, small, symbols, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), titles: Default::default(), named: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new(), failed: None };
+    let mut j = Joiner { undeclared: Default::default(), copies, bases, copied: Default::default(), streams, small, symbols, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), of_program: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), titles: Default::default(), named: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new(), failed: None };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -852,21 +855,28 @@ fn constant<'s>(s: &'s ast::Stmt, name: &str) -> Option<&'s ast::Expr> {
 }
 
 /// The first passes for a file of JavaScript, which go by the places of names.
-fn begin(module: &mut ast::Module) {
+/// `based`: a file on the common base (`base.rs`), whose classes are functions.
+fn begin(module: &mut ast::Module, based: bool) {
     super::natives::of_function(module);
-    super::named_makers::rewrite(module);
+    if !based {
+        super::named_makers::rewrite(module);
+    }
     super::early::rewrite(module);
-    super::given_prototypes::rewrite(module);
-    super::init_calls::rewrite(module);
+    if !based {
+        super::given_prototypes::rewrite(module);
+        super::init_calls::rewrite(module);
+    }
     super::own_statics::rewrite(module);
     super::global_classes::rewrite(module);
     super::own_names::rewrite(module);
     super::tdz::rewrite(module, false);
     super::one_name::rewrite(module);
-    super::this_args::borrowed(module);
-    super::open_functions::in_functions(module);
-    super::open_functions::of_values(module);
-    super::bases::of_object(module);
+    if !based {
+        super::this_args::borrowed(module);
+        super::open_functions::in_functions(module);
+        super::open_functions::of_values(module);
+        super::bases::of_object(module);
+    }
 }
 
 /// Whether `e` is a literal, a function, or an object or array of these.
@@ -913,8 +923,9 @@ impl Joiner<'_> {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
-        // Not the files that the compiler makes itself.
-        if javascript && super::base::on() && !["classes.js", "globals.js", "methods.js"].contains(&name) {
+        let of_program = self.of_program.take();
+        let based = javascript && of_program && super::base::on();
+        if based {
             let text = super::base::rewrite(&module, &fm.src, fm.start_pos);
             fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text);
             module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().or_else(|e| self.err(e.span(), e.kind().msg()))?;
@@ -933,11 +944,11 @@ impl Joiner<'_> {
             // First, as it goes by the places of the names.
             let strict = name.ends_with(".mjs") || super::fixed_stores::strict(&module);
             super::constants::rewrite(&mut module, strict);
-            begin(&mut module);
+            begin(&mut module, based);
         } else if name != "library.ts" && !name.starts_with("node:") {
             super::tdz::rewrite(&mut module, true);
         }
-        let text = (name != "library.ts" && !name.starts_with("node:") && (fm.src.contains("extends") || !copied.is_empty())).then(|| fm.src.to_string());
+        let text = (name != "library.ts" && !name.starts_with("node:") && !based && (fm.src.contains("extends") || !copied.is_empty())).then(|| fm.src.to_string());
         if let Some(text) = text {
             let mut again = || {
                 let fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text.clone());
@@ -959,7 +970,7 @@ impl Joiner<'_> {
                     let mut module = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None).parse_module().ok()?;
                     let strict = name.ends_with(".mjs") || super::fixed_stores::strict(&module);
                     super::constants::rewrite(&mut module, strict);
-                    begin(&mut module);
+                    begin(&mut module, based);
                     Some((module, fm.start_pos, fm.end_pos))
                 };
                 super::bases::expand(&mut module, fm.start_pos, name, &mut self.bases.borrow_mut(), &mut whole);
@@ -970,7 +981,9 @@ impl Joiner<'_> {
             super::requires::outside(&mut module, &|spec| node_module(spec).is_some());
             super::natives::rewrite(&mut module, &own);
             super::kinds::in_javascript(&mut module, &own);
-            self.lifted.borrow_mut().extend(super::kept_classes::rewrite(&mut module));
+            if !based {
+                self.lifted.borrow_mut().extend(super::kept_classes::rewrite(&mut module));
+            }
             super::undeclared::of_global(&mut module);
             self.undeclared.borrow_mut().extend(super::undeclared::names(&module));
             super::undeclared::settled(&mut module);
@@ -978,7 +991,9 @@ impl Joiner<'_> {
             super::commonjs::buffers(&mut module);
             super::commonjs::split(&mut module);
             super::quoted::fields(&mut module);
-            super::inherited::rewrite(&mut module);
+            if !based {
+                super::inherited::rewrite(&mut module);
+            }
         }
         if source_requires {
             super::create_require::rewrite(&mut module, &|spec| self.file_of(Path::new(name), spec));
@@ -1156,6 +1171,7 @@ impl Joiner<'_> {
             let of = self.copies.borrow().iter().enumerate().filter(|(_, c)| c.0 == path).map(|(k, c)| (c.1.clone(), super::mixins::copy_name(&c.1, k), c.2.clone())).collect();
             self.copied.replace(of);
         }
+        self.of_program.set(true);
         let mut module = self.parse(name, source)?;
         let spaces = self.spaces.take();
         if uses_crypto {
