@@ -48,8 +48,8 @@ jobs:
           cargo build --release --locked --bin greent
           cp target/release/greent "$RUNNER_TEMP/base"
           echo "BASE=$RUNNER_TEMP/base" >> "$GITHUB_ENV"
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/scale/together-vendor.patch"
-          git apply "$GITHUB_WORKSPACE/exp/scale/together.patch"
+          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/scale/both-vendor.patch"
+          git apply "$GITHUB_WORKSPACE/exp/scale/both.patch"
           cargo build --release --locked --bin greent
           cargo build --release --locked -p greent-tsc
           echo "GREENT=$PWD/target/release/greent" >> "$GITHUB_ENV"
@@ -60,7 +60,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/prof"
-          python3 exp/scale/together.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
+          python3 exp/scale/both.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
