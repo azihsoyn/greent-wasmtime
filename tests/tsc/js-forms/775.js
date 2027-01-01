@@ -1,0 +1,1 @@
+class A{constructor(){this.n=1}} class B extends A{} function later(k){A.prototype.z=k; B.prototype.w=k+1} const b=new B(); later(5); console.log(b.z,b.w,new A().w,"w" in b); for(const k in b)console.log(k);

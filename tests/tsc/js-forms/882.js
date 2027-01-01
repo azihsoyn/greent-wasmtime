@@ -1,0 +1,1 @@
+function make(P, init) { class D extends P {} return (x) => { const i = new D(); init(i, x); return i; } } const M = make(Error, (i, x) => { i.x = x; const p = Object.getPrototypeOf(i); Object.defineProperty(p, "isEmpty", { configurable: true, enumerable: false, get() { return this.x.length === 0; } }); }); const a = M([]); console.log(a.isEmpty);

@@ -1,0 +1,1 @@
+var S = function S(x) { this.t = x; }; var p = S.prototype; var src = { toString: function () { return "T" + this.t; } }; Object.keys(src).forEach(function (k) { Object.defineProperty(p, k, { value: src[k], writable: true, enumerable: true, configurable: true }); }); p.sel = p.toString; console.log(new S("a").sel(), String(new S(2)));

@@ -3,7 +3,7 @@
 //! `if (Error.captureStackTrace)`. Published code does so to run in old
 //! browsers. What is not chosen is dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
@@ -19,7 +19,7 @@ const FUNCTIONS: &str = "setTimeout setInterval setImmediate clearTimeout clearI
 const OBJECTS: &str = "Atomics Math JSON console Reflect Intl performance globalThis process";
 /// Names of Node or of browsers that programs do not have here.
 const ABSENT: &str = "MessageChannel BroadcastChannel fetch window document navigator screen CSS localStorage sessionStorage XMLHttpRequest \
-    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto WebAssembly";
+    ActiveXObject importScripts define Deno Bun requestAnimationFrame msCrypto WebAssembly UIEvent MouseEvent KeyboardEvent";
 /// Members of those that there are.
 const MEMBERS: [(&str, &str); 12] = [
     ("Object", "keys values entries fromEntries freeze isFrozen seal isSealed preventExtensions isExtensible is assign hasOwn create setPrototypeOf defineProperty defineProperties getPrototypeOf \
@@ -160,6 +160,7 @@ impl Known<'_> {
     fn type_of(&self, e: &ast::Expr) -> Option<&'static str> {
         match strip(e) {
             ast::Expr::Ident(i) if self.has(CLASSES, &i.sym) || self.has(FUNCTIONS, &i.sym) => Some("function"),
+            ast::Expr::Ident(i) if self.has("eval", &i.sym) => Some("function"),
             ast::Expr::Ident(i) if self.has(OBJECTS, &i.sym) => Some("object"),
             ast::Expr::Ident(i) if self.has(ABSENT, &i.sym) => Some("undefined"),
             e @ ast::Expr::Member(m) => {
@@ -188,6 +189,8 @@ impl Known<'_> {
         match strip(e) {
             ast::Expr::Lit(ast::Lit::Bool(b)) => Some(b.value),
             ast::Expr::Ident(i) if self.answers.contains_key(&*i.sym) => self.answers.get(&*i.sym).copied(),
+            // `globalThis.UIEvent ? globalThis.UIEvent : require("./UIEvent")`
+            ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if matches!(&**obj, ast::Expr::Ident(g) if &*g.sym == "globalThis" && !(self.declared)("globalThis")) && p.sym.ends_with("Event") && self.has(ABSENT, &p.sym) => Some(false),
             e @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => self.type_of(e).filter(|t| *t != "undefined" && *t != "number").map(|_| true),
             ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.truth(&u.arg).map(|t| !t),
             ast::Expr::Bin(b) => match b.op {
@@ -199,6 +202,14 @@ impl Known<'_> {
                 ast::BinaryOp::LogicalOr => match (self.truth(&b.left), self.truth(&b.right)) {
                     (Some(true), _) => Some(true),
                     (Some(false), r) => r,
+                    _ => None,
+                },
+                // `"captureStackTrace" in Error`
+                ast::BinaryOp::In => match (strip(&b.left), strip(&b.right)) {
+                    (ast::Expr::Lit(ast::Lit::Str(s)), of @ ast::Expr::Ident(_)) => {
+                        let prop = ast::MemberProp::Ident(ast::IdentName::new(s.value.as_str()?.into(), b.span));
+                        member(&ast::Expr::Member(ast::MemberExpr { span: b.span, obj: Box::new(of.clone()), prop }), self.declared).map(|_| true)
+                    }
                     _ => None,
                 },
                 ast::BinaryOp::EqEqEq | ast::BinaryOp::EqEq => self.equal(&b.left, &b.right),
@@ -221,7 +232,9 @@ impl Known<'_> {
             };
             (nothing && strip(l).is_member() && self.type_of(l).is_some()).then_some(false)
         };
-        one(l, r).or_else(|| one(r, l))
+        // `global.Object === Object`
+        let same = matches!((strip(l), strip(r)), (ast::Expr::Ident(a), ast::Expr::Ident(b)) if a.sym == b.sym && (self.has(CLASSES, &a.sym) || self.has(OBJECTS, &a.sym)));
+        one(l, r).or_else(|| one(r, l)).or_else(|| same.then_some(true))
     }
 
     /// What a variable holds that is set to `e`, a question about the
@@ -232,7 +245,10 @@ impl Known<'_> {
 
     /// Whether `e` is something that `truth` answers with more than a name.
     fn asks(e: &ast::Expr) -> bool {
-        matches!(strip(e), ast::Expr::Bin(b) if !matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr)) || matches!(strip(e), ast::Expr::Unary(_))
+        match strip(e) {
+            ast::Expr::Bin(b) if matches!(b.op, ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr) => Self::asks(&b.left) && Self::asks(&b.right),
+            e => matches!(e, ast::Expr::Bin(_) | ast::Expr::Unary(_)),
+        }
     }
 }
 
@@ -275,6 +291,11 @@ impl VisitMut for Known<'_> {
             *e = new;
             self.changed = true;
             return;
+        }
+        // Node has both names.
+        if e.is_ident_ref_to("global") && !(self.declared)("global") && !(self.declared)("globalThis") {
+            *e = ident("globalThis", e.span());
+            self.changed = true;
         }
         // `globalThis.Buffer?.isBuffer(x)`: there is a `Buffer`.
         if let Some(new) = self.global(e).or_else(|| self.there(e)) {
@@ -356,7 +377,9 @@ impl Known<'_> {
     fn global(&self, e: &ast::Expr) -> Option<ast::Expr> {
         let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), span }) = e else { return None };
         let fits = matches!(&**obj, ast::Expr::Ident(g) if &*g.sym == "globalThis") && !(self.declared)("globalThis") && (self.has(CLASSES, &p.sym) || self.has(FUNCTIONS, &p.sym));
-        fits.then(|| ident(&p.sym, *span))
+        // `global.global === global`
+        let itself = obj.is_ident_ref_to("globalThis") && !(self.declared)("globalThis") && matches!(&*p.sym, "global" | "globalThis");
+        (fits || itself).then(|| ident(if itself { "globalThis" } else { &p.sym }, *span))
     }
 
     /// `X?.m` as `X.m`.
@@ -368,6 +391,10 @@ impl Known<'_> {
             // What is around it was part of the chain.
             ast::OptChainBase::Member(m) if !o.optional && !m.obj.is_opt_chain() => Some(ast::Expr::Member(m.clone())),
             ast::OptChainBase::Call(c) if !o.optional && !c.callee.is_opt_chain() => {
+                Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(c.callee.clone()), args: c.args.clone(), type_args: c.type_args.clone() }))
+            }
+            // `Object.hasOwn?.(x, k)`
+            ast::OptChainBase::Call(c) if member(&c.callee, &|n| (self.declared)(n)).is_some() => {
                 Some(ast::Expr::Call(ast::CallExpr { span: c.span, ctxt: c.ctxt, callee: ast::Callee::Expr(c.callee.clone()), args: c.args.clone(), type_args: c.type_args.clone() }))
             }
             _ => None,
@@ -395,9 +422,33 @@ impl Known<'_> {
     }
 }
 
+/// `Util.TextEncoder || TextEncoder`, once the imports are resolved: the first
+/// of the two, which every program has.
+pub(super) fn first_of_two(files: &mut [Vec<ast::Stmt>]) {
+    struct First(HashSet<String>);
+    impl VisitMut for First {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Bin(ast::BinExpr { op: ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing, left, .. }) = strip(e) else { return };
+            let class = |i: &ast::Ident| i.sym.starts_with(|c: char| c.is_ascii_uppercase()) && !self.0.contains(&*i.sym) && kind(&i.sym) == Some("function");
+            if matches!(strip(left), ast::Expr::Ident(i) if class(i)) {
+                *e = strip(left).clone();
+            }
+        }
+        fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
+            n.visit_mut_children_with(self);
+            if let ast::Expr::Ident(c) = strip(&n.callee) {
+                *n.callee = ast::Expr::Ident(c.clone());
+            }
+        }
+    }
+    let mut first = First(super::undeclared::declared(files));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut first));
+}
+
 /// Whether the language has a function or class with this name.
 pub(super) fn is_function(name: &str) -> bool {
-    CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
+    name == "eval" || CLASSES.split_whitespace().chain(FUNCTIONS.split_whitespace()).any(|n| n == name)
 }
 
 /// Whether something asks for the `typeof` of a name of the language.

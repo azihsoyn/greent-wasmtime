@@ -1,0 +1,1 @@
+const E = require("events"); const app = function () { return "app"; }; for (const k of Object.getOwnPropertyNames(E.prototype)) if (k !== "constructor") Object.defineProperty(app, k, Object.getOwnPropertyDescriptor(E.prototype, k)); app.on("x", (v) => console.log("x", v)); app.emit("x", 1); console.log(app());

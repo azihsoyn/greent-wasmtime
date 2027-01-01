@@ -1,0 +1,1 @@
+var W = new WeakMap(); function mk(P) { function L(o) { P.call(this, o); } L.prototype = Object.create(P.prototype); return L; } function E(o) { W.set(this, o); this.v = o; } E.prototype.a = 1; E.prototype.m = function () { return W.get(this); }; var K = [E].map(mk)[0]; console.log(new E(2).m(), new K(4).m(), W.has(new K(5)));

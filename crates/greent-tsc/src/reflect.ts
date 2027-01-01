@@ -128,7 +128,7 @@ function __unproxied(x: unknown): unknown {
 }
 function __isList(x: unknown): boolean {
   while (x instanceof __Proxy) { if (x.__made) return false; x = x.__t; }
-  return __kind(x) === 6 || __typeName(x) === "RegExpMatchArray" || __typeName(x) === "__List";
+  return __kind(x) === 6 || __typeName(x) === "RegExpMatchArray" || __typeName(x) === "__List" || __extendsList(x);
 }
 function __listFrom(p: __Proxy): unknown[] {
   const out: unknown[] = [], n = p.__length();
@@ -185,10 +185,14 @@ function __hasIn(x: unknown, key: string): boolean {
   if (x instanceof __Proxy) return x.__has(key);
   //%z const under = __underOf(x);
   //%z if (under !== undefined && under !== null && !__hasKey(x, key)) return __hasIn(under, key);
+  //%w if (__isLate(x, key)) return true;
+  //%z if (__kind(x) === 7 && !__isRecord(x) && __methodNamed(x, key) !== undefined) return true;
+  //%5 if (x instanceof __Prototype && !x.__plain && __namesInPrototype(__typeNamed(x.__of)) !== "") return __ofObject(key) || !__notInPrototype(__typeNamed(x.__of), key);
   return __kind(x) > 1 && __hasKey(x, key);
 }
 // Whether a prototype has a setter for `key`, which is then called.
 function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boolean {
+  if (__defining) return false;
   while (x instanceof __Proxy) {
     if (!x.__made) return false;
     if (__hasKey(x.__t, key)) x = x.__t; else x = x.__h;
@@ -200,6 +204,7 @@ function __inheritedSet(x: unknown, key: string, of: unknown, v: unknown): boole
 }
 //%z function __underOf(x: unknown): unknown {
 //%z   if (__kind(x) === 5) x = __ownOf(x);
+//%z   //%5 if (__kind(x) >= 6 && !__isRecord(x)) { const more = __moreFor(x); return more === undefined ? undefined : more.__above; }
 //%z   return __isRecord(x) ? (x as Record<string, unknown>).__under : undefined;
 //%z }
 // All that `for...in` goes through.
@@ -239,6 +244,13 @@ function __create(proto: unknown, about: unknown): unknown {
       return about === undefined ? e : __defineAll(e, about);
     }
   }
+  //%5 const made: any = __setProto(__plainObject(), proto);
+  //%5 return about === undefined ? made : __defineAll(made, about);
+  //%z if (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy") {
+  //%z   const o: Record<string, unknown> = {};
+  //%z   o.__under = proto;
+  //%z   return about === undefined ? o : __defineAll(o, about);
+  //%z }
   if (kind === 5 || kind === 6 || (kind === 7 && name !== "" && name !== "__Record" && name !== "__Proxy")) throw new TypeError("Object.create with this prototype is not supported yet");
   const own: Record<string, unknown> = {};
   if (kind === 0) own.__bare = true;
@@ -260,6 +272,9 @@ class __Defined {
   __accessor(): boolean { return this.__get !== undefined || this.__set !== undefined; }
 }
 
+// A definition asks no setter of a prototype.
+let __defining = false;
+function __definedAs(x: unknown, key: string, v: unknown): void { __defining = true; __any___put(x, [key, v]); __defining = false; }
 function __define(x: unknown, k: unknown, about: any): unknown {
   const key = __keyText(k);
   if (__kind(x) < 5) throw new TypeError("Object.defineProperty called on non-object");
@@ -274,25 +289,33 @@ function __define(x: unknown, k: unknown, about: any): unknown {
   //%q   return x;
   //%q }
   if (__kind(x) === 5) throw new TypeError("Object.defineProperty of a function is not supported here");
-  const old = __describe(x, key), get = about.get, set = about.set;
-  if (old !== undefined && !__truthy(old.configurable) && (get !== undefined || set !== undefined || !__truthy(old.writable))) throw new TypeError("Cannot redefine property: " + key);
+  const old = __describe(x, key), data = __hasKey(about, "value") || __hasKey(about, "writable");
+  // What `about` does not name stays, of an accessor too.
+  const get = data || old === undefined || __hasKey(about, "get") ? about.get : old.get, set = data || old === undefined || __hasKey(about, "set") ? about.set : old.set;
+  const accessor = old !== undefined && (old.get !== undefined || old.set !== undefined);
+  const changes = (): boolean => accessor ? data || !Object.is(get, old.get) || !Object.is(set, old.set) : get !== undefined || set !== undefined || !__truthy(old.writable) && (__truthy(about.writable) || __hasKey(about, "value") && !Object.is(about.value, old.value));
+  if (old !== undefined && !__truthy(old.configurable) && (changes() || __truthy(about.configurable) || __hasKey(about, "enumerable") && __truthy(about.enumerable) !== __truthy(old.enumerable))) throw new TypeError("Cannot redefine property: " + key);
   const flag = (name: string): boolean => {
     const given = __property(about, name);
     return given !== undefined || __hasKey(about, name) ? __truthy(given) : old !== undefined && __truthy(__property(old, name));
   };
   const shown = flag("enumerable"), free = flag("writable"), again = flag("configurable");
-  const value = __hasKey(about, "value") || old === undefined ? about.value : old.value;
+  const value = __hasKey(about, "value") || __hasKey(about, "get") || __hasKey(about, "set") || old === undefined ? about.value : old.value;
   //%z if (__isRecord(x) && __underOf(x) !== undefined) { (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
-  if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __any___put(x, [key, value]); return x; }
-  if (get === undefined && set === undefined && shown && !__isRecord(x)) { __any___put(x, [key, value]); return x; }
+  // An accessor that this instance got becomes a value.
+  //%6 { const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x); if (late !== undefined && late.__special && late.__defined(key) !== null) { late.__define(key, new __Defined(value, get, set, shown, free, again)); return x; } }
+  if (get === undefined && set === undefined && shown && free && again && (!__isRecord(x) || (x as Record<string, unknown>).__defined(key) === null)) { __definedAs(x, key, value); return x; }
+  if (get === undefined && set === undefined && shown && !__isRecord(x)) { __definedAs(x, key, value); return x; }
   //%g if (get === undefined && set === undefined && __kind(x) === 7 && !__isRecord(x)) {
-  //%g   __any___put(x, [key, value]);
+  //%g   __definedAs(x, key, value);
   //%g   const more = __moreOf(x);
   //%g   if (more !== undefined && more.__has(key)) more.__define(key, new __Defined(value, get, set, shown, free, again));
   //%g   return x;
   //%g }
   // Its fields can always be listed and set again.
-  if (get === undefined && set === undefined && x instanceof Error) { __any___put(x, [key, value]); return x; }
+  if (get === undefined && set === undefined && x instanceof Error) { __definedAs(x, key, value); return x; }
+  //%6 if (__lateDefined(x, key, new __Defined(value, get, set, shown, free, again))) return x;
+  //%r if (__kind(x) === 6 && !__isIndex(key)) { __putOnList(x, key, value); (__onLists.get(x) as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again)); return x; }
   if (!__isRecord(x)) throw new TypeError("Object.defineProperty of this object is not supported yet");
   (x as Record<string, unknown>).__define(key, new __Defined(value, get, set, shown, free, again));
   return x;
@@ -311,6 +334,10 @@ function __describe(x: unknown, k: unknown): any {
     const of: any = { value: __property(x, key), writable: false, enumerable: false, configurable: true };
     return of;
   }
+  //%6 const late = __isRecord(x) || __kind(x) !== 7 ? undefined : __moreOf(x);
+  //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
+  if (x instanceof Error && key === "stack") { const of: any = { get: () => x.stack, set: (v: any) => { const o: any = x; o.stack = v; }, enumerable: false, configurable: true }; return of; }
+  if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};
@@ -351,17 +378,51 @@ function __asPrototype(c: unknown, under: unknown, all: unknown[][]): any {
   }
   own.__closed = true;
   const p = under === undefined ? own : new __Proxy(own, under, true);
+  __protoParts.set(p, [under, all]);
   __prototypes.set(__isNative(c) ? "of " + __functionName(c) : c, p);
   return p;
 }
+const __protoParts = new Map<unknown, unknown[]>();
+// The prototype of a class `c` that a function has just made. `base` stands for
+// those of all that the same source makes, which has the name `name`.
+const __protoWaits = new Map<unknown, [() => unknown, string]>();
+function __protoMade(c: unknown, base: () => unknown, name: string): void { __protoWaits.set(c, [base, name]); }
+function __protoNew(c: unknown, base: unknown, name: string): unknown {
+  const parts = __protoParts.get(base)!;
+  let under = parts[0];
+  //%Q const table = __ownOf(c), up: unknown = table === null ? undefined : table.__up;
+  //%Q if (up !== undefined) under = __prototype(up);
+  const p = __asPrototype(c, under, parts[1] as unknown[][]);
+  //%w const own = (p instanceof __Proxy ? p.__t : p) as Record<string, unknown>, from = (base instanceof __Proxy ? base.__t : base) as Record<string, unknown>;
+  //%w if (from.__taken !== null) {
+  //%w   const t: Record<string, unknown> = {}, above = __lateOf(under);
+  //%w   t.__behind = above === null ? __protoTable(name) : above;
+  //%w   own.__late = t;
+  //%w   own.__taken = from.__taken;
+  //%w }
+  return p;
+}
+//%w function __lateOf(p: unknown): Record<string, unknown> | null {
+//%w   const own: any = p instanceof __Proxy ? p.__t : p;
+//%w   return __isRecord(own) ? (own as Record<string, unknown>).__late : null;
+//%w }
+// `x` is an instance of the class that `of` holds.
+//%w function __protoOn(x: unknown, of: any): void {
+//%w   const more = __moreOf(x), late = __lateOf(__prototype(of.f));
+//%w   if (more !== undefined && late !== null) more.__behind = late;
+//%w }
 // The prototype of a class of the language is kept by its name, as there may be
 // no value for the class.
 function __prototype(c: unknown): unknown {
+  //%q const given = __kind(c) === 5 ? __ownOf(c) : null;
+  //%q if (given !== null && given.__has("prototype")) return given.__get("prototype");
   const key = __isNative(c) ? "of " + __functionName(c) : c, old = __prototypes.get(key);
   if (old !== undefined) {
     if (key !== c && old instanceof __Prototype && (typeof old.__of === "string" || __classNumber(old.__of) < 0)) old.__of = c;
     return old;
   }
+  const wait = __protoWaits.get(c);
+  if (wait !== undefined) { __protoWaits.delete(c); return __protoNew(c, wait[0](), wait[1]); }
   const p = new __Prototype(c);
   if (c === "of Object") p.__plain = true;
   __prototypes.set(key, p);
@@ -387,10 +448,11 @@ function __protoAbove(c: unknown): unknown {
   if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
   if (name === "Buffer") return __protoNamed("Uint8Array");
   if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
-  if (name.endsWith("Error") && name.length > 5 && __isNative(c)) return __protoNamed("Error");
+  if (name.endsWith("Error") && name.length > 5 && (typeof c === "string" || __isNative(c))) return __protoNamed("Error");
   return __protoNamed("Object");
 }
 function __protoOf(x: unknown, c: unknown): unknown {
+  if (x === null || x === undefined) throw new TypeError("Cannot convert undefined or null to object");
   x = __asProxy(x);
   if (x instanceof __Prototype && x.__plain) return null;
   if (__isRecord(x) && (x as Record<string, unknown>).__bare) return null;
@@ -398,6 +460,8 @@ function __protoOf(x: unknown, c: unknown): unknown {
   // `Object.prototype`
   if (__isRecord(x) && (x as Record<string, unknown>).__closed) return null;
   //%z if (__underOf(x) !== undefined) return __underOf(x);
+  //%5 // A prototype has a `constructor` of its own, which did not make it.
+  //%5 if (__isRecord(x)) return __errorAbove(x) ? __protoNamed("Error") : __protoNamed("Object");
   if (x instanceof __Prototype) return __protoAbove(x.__of);
   if (__kind(x) === 5) {
     const n = __classNumber(x), up: unknown = n < 0 ? undefined : __classMember(n, "%parent"), above: unknown = n < 0 ? undefined : __classMember(n, "%extends");
@@ -410,6 +474,16 @@ function __protoOf(x: unknown, c: unknown): unknown {
   const p = __prototype(!plain && __functionName(c) === "Object" ? "of " + (__kind(x) === 6 ? "Array" : name) : c);
   if (plain && p instanceof __Prototype) p.__plain = true;
   return p;
+}
+// `C.isPrototypeOf(x)` of a class.
+function __isAbove(c: unknown, x: unknown): boolean {
+  if (__kind(c) !== 5) { const f: any = c; return f.isPrototypeOf(x); }
+  let n = 0;
+  for (let p: unknown = x; __kind(p) === 5 && n < 1000; n++) {
+    p = __protoOf(p, undefined);
+    if (p === c) return true;
+  }
+  return false;
 }
 function __getFor(x: unknown, k: unknown, of: unknown): unknown { return __readFor(x, __keyText(k), of); }
 function __setOf(x: unknown, k: unknown, v: unknown): boolean { __any___put(x, [k, v]); return true; }

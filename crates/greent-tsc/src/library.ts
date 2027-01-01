@@ -2,6 +2,76 @@
 // joined to every program; only what it uses is compiled. `a.map(f)` on an
 // array calls `__array_map(a, f)`.
 
+// --- The names of records (`__Record`), which are made first of all.
+
+// Where the names were that a program reads, by a number for each name: most
+// objects with a name have it in the same place.
+// Name 0 stands for all that have no number of their own.
+const __near: __I32 = __I32(4096);
+// The names of a record, in their order. Records that got the same names in
+// the same order share one that never changes. One without a number belongs to
+// one record, which changes it.
+class __Shape {
+  names: string[];
+  id: number = 0;
+  // The shapes with one name more: first a few, then by name.
+  keys: string[] = [];
+  to: __Shape[] = [];
+  more: Map<string, __Shape> | null = null;
+  // What it was made from, for `__shapeNear`.
+  from: __Shape | null = null;
+  constructor(names: string[]) { this.names = names; }
+}
+let __shapes = 1;
+function __noNames(): __Shape { const s = new __Shape([]); s.id = 1; return s; }
+const __rootShape: __Shape = __noNames();
+// `s` with the name `key`, which it does not have. Programs that use records as
+// dictionaries make too many: those records have names of their own.
+function __shapeWith(s: __Shape, key: string): __Shape {
+  if (s.id === 0) { s.names.push(key); return s; }
+  //%o if (true) { const all = s.names.slice(); all.push(key); return new __Shape(all); }
+  const keys = s.keys;
+  for (let i = 0; i < keys.length; i++) if (keys[i] === key) return s.to[i];
+  const more = s.more;
+  if (more !== null) { const known = more.get(key); if (known !== undefined) return known; }
+  const names = s.names.slice();
+  names.push(key);
+  const out = new __Shape(names);
+  if (__shapes >= 16383 || (more !== null && more.size >= (s.id === 1 ? 1024 : 64))) return out;
+  __shapes++;
+  out.id = __shapes;
+  out.from = s;
+  if (keys.length < 6) { s.to.push(out); keys.push(key); return out; }
+  if (more === null) { const m = new Map<string, __Shape>(); m.set(key, out); s.more = m; } else more.set(key, out);
+  return out;
+}
+//%5 // The same for a name with a number, which remembers what it found.
+//%5 const __nexts: __Shape[] = [];
+//%5 function __shapeNear(s: __Shape, key: string, name: number): __Shape {
+//%5   if (__nexts.length === 0) for (let i = 0; i < 1024; i++) __nexts.push(__rootShape);
+//%5   const slot = ((s.id * 7) ^ name) & 1023, known = __nexts[slot], names = known.names;
+//%5   if (known.from === s && names[names.length - 1] === key) return known;
+//%5   const out = __shapeWith(s, key);
+//%5   if (out.from === s) __nexts[slot] = out;
+//%5   return out;
+//%5 }
+// Where the names of shapes are, by the numbers of both: one number that has
+// the shape, the name, and the place plus 1, where 0 is that it has no such
+// name.
+const __found: __I32 = __I32(8192);
+function __placeIn(s: __Shape, key: string, name: number): number {
+  const id = s.id | 0, n = name | 0, want = (id << 12) | n, slot = (want ^ (id << 5)) & 8191;
+  if (id !== 0 && n !== 0) {
+    const e = __found[slot] | 0;
+    if (e >> 5 === want) return (e & 31) - 1;
+  }
+  const names = s.names;
+  let at = -1;
+  for (let i = 0; i < names.length; i++) if (names[i] === key) { at = i; break; }
+  if (id !== 0 && n !== 0 && at < 31) __found[slot] = (want << 5) | (at + 1);
+  return at;
+}
+
 class Error {
   name: string = "Error";
   message: string;
@@ -12,6 +82,8 @@ class Error {
     if (options !== undefined) this.cause = options.cause;
   }
   toString(): string {
+    //%6 { const of: any = this, name = __text(__property(of, "name")), text = __text(__property(of, "message")); return text === "" ? name : name + ": " + text; }
+    //%5 if (__above(this, "name") || __above(this, "message")) return __errorLine(__property(this, "name"), __property(this, "message"));
     return this.message === "" ? this.name : this.name + ": " + this.message;
   }
   // Where it was made is not known.
@@ -39,13 +111,13 @@ class ReferenceError extends Error {
 
 function __array_forEach<T>(a: T[], f: (x: T, i: number, a: T[]) => void): void {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) f(a[i], i, a);
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i])) f(a[i], i, a);
 }
 
 function __array_map<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U): U[] {
   const n = a.length;
   const out = new Array<U>(n);
-  for (let i = 0; i < n; i++) out[i] = f(a[i], i, a);
+  for (let i = 0; i < n; i++) if (__isHole(a[i])) __makeHole(out, i); else out[i] = f(a[i], i, a);
   return out;
 }
 
@@ -54,7 +126,7 @@ function __array_filter<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): T[] {
   const n = a.length;
   for (let i = 0; i < n && i < a.length; i++) {
     const x = a[i];
-    if (f(x, i, a)) out.push(x);
+    if (!__isHole(x) && f(x, i, a)) out.push(x);
   }
   return out;
 }
@@ -62,15 +134,25 @@ function __array_filter<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): T[] {
 function __array_reduce<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A, init: A): A {
   let acc = init;
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
+// The first element that is no hole, and the last.
+function __firstOf<T>(a: T[]): number {
+  for (let i = 0; i < a.length; i++) if (!__isHole(a[i])) return i;
+  throw new TypeError("Reduce of empty array with no initial value");
+}
+function __lastOf<T>(a: T[]): number {
+  for (let i = a.length - 1; i >= 0; i--) if (!__isHole(a[i])) return i;
+  throw new TypeError("Reduce of empty array with no initial value");
+}
 function __array_reduce1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[0];
+  const from = __firstOf(a);
+  let acc = a[from];
   const n = a.length;
-  for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = from + 1; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
@@ -84,39 +166,42 @@ function __array_copyWithin<T>(a: T[], to: number, from: number = 0, end: number
 
 function __array_reduceAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[0] as unknown as A;
+  const from = __firstOf(a);
+  let acc = a[from] as unknown as A;
   const n = a.length;
-  for (let i = 1; i < n && i < a.length; i++) acc = f(acc, a[i], i, a);
+  for (let i = from + 1; i < n && i < a.length; i++) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
 function __array_reduceRight1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[a.length - 1];
-  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  const from = __lastOf(a);
+  let acc = a[from];
+  for (let i = from - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 function __array_reduceRightAs<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A): A {
   if (a.length === 0) throw new TypeError("Reduce of empty array with no initial value");
-  let acc = a[a.length - 1] as unknown as A;
-  for (let i = a.length - 2; i >= 0; i--) acc = f(acc, a[i], i, a);
+  const from = __lastOf(a);
+  let acc = a[from] as unknown as A;
+  for (let i = from - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 function __array_reduceRight<T, A>(a: T[], f: (acc: A, x: T, i: number, a: T[]) => A, init: A): A {
   let acc = init;
-  for (let i = a.length - 1; i >= 0; i--) acc = f(acc, a[i], i, a);
+  for (let i = a.length - 1; i >= 0; i--) if (!__isHole(a[i])) acc = f(acc, a[i], i, a);
   return acc;
 }
 
 function __array_some<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): boolean {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) if (f(a[i], i, a)) return true;
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i]) && f(a[i], i, a)) return true;
   return false;
 }
 
 function __array_every<T, B>(a: T[], f: (x: T, i: number, a: T[]) => B): boolean {
   const n = a.length;
-  for (let i = 0; i < n && i < a.length; i++) if (!f(a[i], i, a)) return false;
+  for (let i = 0; i < n && i < a.length; i++) if (!__isHole(a[i]) && !f(a[i], i, a)) return false;
   return true;
 }
 
@@ -155,13 +240,13 @@ function __index(i: number, n: number): number {
 }
 
 function __array_indexOf<T>(a: T[], v: T, from: number = 0): number {
-  for (let i = __index(from, a.length); i < a.length; i++) if (a[i] === v) return i;
+  for (let i = __index(from, a.length); i < a.length; i++) if (a[i] === v && !__isHole(a[i])) return i;
   return -1;
 }
 
 function __array_lastIndexOf<T>(a: T[], v: T, from: number = Infinity): number {
   const n = a.length, k = from !== from ? 0 : Math.trunc(from);
-  for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (a[i] === v) return i;
+  for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (a[i] === v && !__isHole(a[i])) return i;
   return -1;
 }
 
@@ -232,27 +317,33 @@ function __array_filterAs<T, U>(a: T[]): U[] {
 }
 
 // `Object.values(a)` and `Object.entries(a)`.
-function __array_valuesList<T>(a: T[]): T[] { return __array_slice(a); }
+function __array_valuesList<T>(a: T[]): T[] { return __array_filter(a, () => true); }
 function __array_entriesList<T>(a: T[]): [string, T][] {
   const n = a.length, out: [string, T][] = [];
-  for (let i = 0; i < n; i = (i + 1) | 0) out.push(__pair(String(i), a[i]));
+  for (let i = 0; i < n; i = (i + 1) | 0) if (!__isHole(a[i])) out.push(__pair(String(i), a[i]));
   return out;
 }
 
 function __array_sortBy<T>(a: T[], cmp: unknown): T[] {
   if (cmp === undefined) return __array_sort0(a);
-  if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined [" + __text(cmp) + "]");
+  if (__kind(cmp) !== 5) throw new TypeError("The comparison function must be either a function or undefined: " + __text(cmp));
   return __array_sort(a, (x, y) => __valueToNumber(__call(cmp, [x, y])));
 }
-function __array_toSortedBy<T>(a: T[], cmp: unknown): T[] { return __array_sortBy(__array_slice(a), cmp); }
-function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__array_slice(a), cmp); }
-function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__array_slice(a)); }
-function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__array_slice(a)); }
+function __array_toSortedBy<T>(a: T[], cmp: unknown): T[] { return __array_sortBy(__solid(a), cmp); }
+function __array_toSorted<T>(a: T[], cmp: (x: T, y: T) => number): T[] { return __array_sort(__solid(a), cmp); }
+function __array_toSorted0<T>(a: T[]): T[] { return __array_sort0(__solid(a)); }
+function __array_toReversed<T>(a: T[]): T[] { return __array_reverse(__solid(a)); }
+// A copy with `undefined` for each hole.
+function __solid<T>(a: T[]): T[] {
+  const out = __array_slice(a);
+  for (let i = 0; i < out.length; i++) if (__isHole(out[i])) __emptyAt(out, i);
+  return out;
+}
 
 function __array_with<T>(a: T[], i: number, v: T): T[] {
   const n = a.length, at = Math.trunc(i) || 0, k = at < 0 ? at + n : at;
   if (k < 0 || k >= n) throw new RangeError("Invalid index : " + i);
-  const out = __array_slice(a);
+  const out = __solid(a);
   out[k] = v;
   return out;
 }
@@ -272,7 +363,7 @@ function __array_unshift<T>(a: T[], items: T[]): number {
 }
 
 function __array_toSpliced<T>(a: T[], start: number, count: number, items: T[]): T[] {
-  const out = __array_slice(a);
+  const out = __solid(a);
   __array_splice(out, start, count, items);
   return out;
 }
@@ -294,17 +385,34 @@ function __array_splice<T>(a: T[], start: number, count: number, items: T[]): T[
   return out;
 }
 
+// `n` of `new Array(n)`.
+function __arrayLength(n: number): number {
+  if (n !== n >>> 0) throw new RangeError("Invalid array length");
+  return n;
+}
+
+function __arrayOfOne(x: unknown): any[] {
+  if (typeof x !== "number") return [x];
+  const out: any[] = [];
+  __array_setLength(out, x, true);
+  return out;
+}
+
 // Only an array whose elements can be undefined has `holes`.
 function __array_setLength<T>(a: T[], n: number, holes: boolean): void {
   if (n !== n >>> 0) throw new RangeError("Invalid array length");
   if (n > a.length && !holes) throw new Error("greent-tsc: this array's length can only be made smaller, as its elements cannot be undefined");
   while (a.length > n) a.pop();
-  while (a.length < n) a.push(undefined as unknown as T);
+  while (a.length < n) { a.push(undefined as unknown as T); __makeHole(a, a.length - 1); }
 }
 
 function __array_flat<T>(a: T[][]): T[] {
   const out: T[] = [];
-  for (const xs of a) for (const x of xs) out.push(x);
+  for (let i = 0; i < a.length; i++) {
+    if (__isHole(a[i])) continue;
+    const xs = a[i];
+    for (let k = 0; k < xs.length; k++) if (!__isHole(xs[k])) out.push(xs[k]);
+  }
   return out;
 }
 
@@ -318,13 +426,13 @@ function __trimmed<T>(a: T[], least: number): T[] {
 // `xs.flat(depth)`, and that of arrays with other values between them.
 function __array_flatAs<T, U>(a: T[], depth: number): U[] {
   const out: U[] = [];
-  for (const x of a) __flatInto<U>(x, depth - 1, out);
+  for (let i = 0; i < a.length; i++) if (!__isHole(a[i])) __flatInto<U>(a[i], depth - 1, out);
   return out;
 }
 
 function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
   if (depth >= 0 && Array.isArray(v)) {
-    for (const x of v) __flatInto<U>(x, depth - 1, out);
+    for (let i = 0; i < v.length; i++) if (!__isHole(v[i])) __flatInto<U>(v[i], depth - 1, out);
   } else {
     out.push(v as U);
   }
@@ -332,14 +440,17 @@ function __flatInto<U>(v: unknown, depth: number, out: U[]): void {
 
 function __array_flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[] {
   const out: U[] = [];
-  for (let i = 0; i < a.length; i++) for (const x of f(a[i], i, a)) out.push(x);
+  for (let i = 0; i < a.length; i++) if (!__isHole(a[i])) for (const x of f(a[i], i, a)) if (!__isHole(x)) out.push(x);
   return out;
 }
 
 // A merge sort, which keeps the order of equal elements: runs of 8 by
 // insertion, then merged back and forth between two arrays.
 function __array_sort<T>(a: T[], cmp: (x: T, y: T) => number): T[] {
-  const n = a.length;
+  // Each `undefined` goes to the end, without a call, and holes after them.
+  let n = 0, holes = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] === undefined) { if (__isHole(a[i])) holes++; } else { if (n < i) a[n] = a[i]; n++; }
+  for (let i = n; i < a.length; i++) if (i >= a.length - holes) __makeHole(a, i); else __emptyAt(a, i);
   for (let from = 0; from < n; from += 8) {
     const to = Math.min(from + 8, n);
     for (let i = from + 1; i < to; i++) {
@@ -376,8 +487,6 @@ function __array_sort<T>(a: T[], cmp: (x: T, y: T) => number): T[] {
 
 function __array_sort0<T>(a: T[]): T[] {
   return __array_sort(a, (x, y) => {
-    if (x === undefined) return y === undefined ? 0 : 1;
-    if (y === undefined) return -1;
     const s = `${x}`;
     const t = `${y}`;
     return s < t ? -1 : s > t ? 1 : 0;
@@ -490,6 +599,7 @@ function __iter_reduce1<T>(it: __Iterator<T>, f: (a: T, x: T, i: number) => T): 
   return a;
 }
 function __iter_map<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U): __Iterator<U> { return new __Mapped<T, U>(it, f); }
+function __iter_flatMap<T, U>(it: __Iterator<T>, f: (x: T, i: number) => U[]): __Iterator<U> { return new __Flattened<T, U>(it, f); }
 function __iter_filter<T, B>(it: __Iterator<T>, f: (x: T, i: number) => B): __Iterator<T> { return new __Filtered<T, B>(it, f); }
 function __iter_take<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, 0, n); }
 function __iter_drop<T>(it: __Iterator<T>, n: number): __Iterator<T> { return new __Part<T>(it, n, Infinity); }
@@ -502,6 +612,25 @@ class __Mapped<T, U> extends __Iterator<U> {
   constructor(from: __Iterator<T>, f: (x: T, i: number) => U) { super(); this.from = from; this.f = f; }
   __more(): boolean { return this.from.__more(); }
   __value(): U { const f = this.f; return f(this.from.__value(), this.at++); }
+  __close(): void { this.from.__close(); }
+}
+class __Flattened<T, U> extends __Iterator<U> {
+  from: __Iterator<T>;
+  f: (x: T, i: number) => U[];
+  at: number = 0;
+  part: U[] = [];
+  next_: number = 0;
+  constructor(from: __Iterator<T>, f: (x: T, i: number) => U[]) { super(); this.from = from; this.f = f; }
+  __more(): boolean {
+    const f = this.f;
+    while (this.next_ >= this.part.length) {
+      if (!this.from.__more()) return false;
+      this.part = f(this.from.__value(), this.at++);
+      this.next_ = 0;
+    }
+    return true;
+  }
+  __value(): U { return this.part[this.next_++]; }
   __close(): void { this.from.__close(); }
 }
 class __Filtered<T, B> extends __Iterator<T> {
@@ -567,7 +696,7 @@ class Generator<T, R = any, N = any> extends __Iterator<T> {
     this.started = true;
     __toNext = undefined;
     const more = body();
-    if (more) this.done = false; else { this.body = null; __ended = undefined; }
+    if (more) this.done = false; else { this.body = null; __ended = this.result; }
     return more;
   }
   __value(): T { return this.item; }
@@ -1482,7 +1611,7 @@ function __compared(a: unknown, b: unknown, op: number): boolean {
   if (typeof a !== "number" || typeof b !== "number") {
     //% const p = __primitive(a, "number"), q = __primitive(b, "number"); if (__kind(a) === 7 && p !== a || __kind(b) === 7 && q !== b) return __compared(p, q, op);
     //%n if (a instanceof __BigInt || b instanceof __BigInt) return __bigCompared(a, b, op);
-    const text = (x: unknown): boolean => typeof x === "string" || (__kind(x) >= 5 && __typeName(x) !== "Date");
+    const text = (x: unknown): boolean => typeof x === "string" || (__kind(x) >= 5 && __typeName(x) !== "Date" && !__typeName(x).startsWith("Date$b"));
     if (text(a) && text(b)) {
       const s = __text(a), t = __text(b);
       return op === 0 ? s < t : op === 1 ? s <= t : op === 2 ? s > t : s >= t;
@@ -1604,6 +1733,15 @@ function __functionName(f: unknown): string {
   for (const n of __natives) if (n[1] === f) return n[0];
   return __fnName(f);
 }
+// Whether a function has a property that the program did not give it.
+function __functionHas(f: unknown, key: string): boolean {
+  if (key === "name" || key === "length") return true;
+  const n = __classNumber(f);
+  if (key !== "prototype") return n >= 0 && __classMember(n, key) !== undefined;
+  if (n >= 0 || (__fnKind(f) & 524288) !== 0) return true;
+  for (const k of __natives) if (k[1] === f) return k[0] >= "A" && k[0] < "[";
+  return false;
+}
 function __functionKind(f: unknown): string {
   const kind = (__fnKind(f) >> 16) & 3;
   return kind === 0 ? "Function" : kind === 1 ? "AsyncFunction" : kind === 2 ? "GeneratorFunction" : "AsyncGeneratorFunction";
@@ -1619,24 +1757,514 @@ function __construct(f: unknown, a: unknown[]): any {
   //%p const p = __asProxy(f);
   //%p if (p instanceof __Proxy) return __constructFor(p, a, f);
   if (__kind(f) !== 5) throw new TypeError((__siteText() || __show(f)) + " is not a constructor");
+  //%5 if (__opens(f)) return __constructOpen(f, a);
   return __call(f, a);
 }
 function __plainObject(): unknown { const o: Record<string, unknown> = {}; return o; }
+// Whether `assert.throws` asks if `e` is an instance of `f`, and does not call it.
+function __isExpected(f: unknown, e: unknown): boolean {
+  //%5 if (__opens(f)) return __madeByClass.has(f as object) || __isInstance(e, f);
+  return __classNumber(f) >= 0;
+}
+// The `prototype` that the program gave `f`.
+function __givenPrototype(f: unknown): unknown {
+  //%q const own = __ownOf(f);
+  //%q if (own !== null && own.__has("prototype")) return own.__get("prototype");
+  //%5 if (__opens(f)) return __ownProto(f);
+  throw new TypeError("the prototype of a function that is no class is not supported yet");
+}
 function __isInstance(x: unknown, f: unknown): boolean {
   const n = __classNumber(f);
   if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
   //%p x = __unproxied(x);
+  //%p //%q // `f.prototype = C.prototype`
+  //%p //%q const own = n < 0 ? __ownOf(f) : null, p = own === null ? undefined : own.__get("prototype");
+  //%p //%q const c: any = p instanceof __Prototype ? p.__of : p === undefined || p === null ? undefined : __property(p, "constructor");
+  //%p //%q if (c !== f && __kind(c) === 5 && __prototype(c) === p) return __isInstance(x, c);
+  //%5 if (__opens(f)) return __isOpen(x, f);
+  //%5 if (__plains.has(f) && __isRecord(x)) { for (let up: unknown = __underOf(x); up !== undefined && up !== null; up = __underOf(up)) if (up === __plains.get(f)) return true; return false; }
+  //%5 // `x instanceof y.constructor`, where the program does not name the class.
+  //%5 if (n < 0) for (const k of __natives) if (k[1] === f) return __isOfNative(x, k[0]);
+  //%z x = __endOfChain(x);
   return __classIs(n, x, f);
 }
+//%5 function __isOfNative(x: unknown, name: string): boolean {
+//%5   const kind = __kind(x);
+//%5   if (kind < 5) return false;
+//%5   if (name === "Object") return !__endsBare(x);
+//%5   return name === "Function" ? kind === 5 : name === "Array" ? kind === 6 : __typeName(x) === name;
+//%5 }
+//%5 // `Object.create(Error.prototype) instanceof Error`
+//%5 function __isBelow(x: unknown, f: unknown): boolean {
+//%5   if (!__isRecord(x) || __underOf(x) === undefined) return false;
+//%5   const p = __prototype(f);
+//%5   for (let up: unknown = __underOf(x); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === p || (__protoTitle(up) !== "" && __protoTitle(up) === __protoTitle(p))) return true;
+//%5   return false;
+//%5 }
+//%5 // Whether `p` is the prototype, as an object with methods
+//%5 // (`builtin_protos.rs`), of a class of errors below `Error`.
+//%5 function __errorAbove(p: unknown): boolean {
+//%5   const t = __protoTitle(p);
+//%5   return t.length > 5 && t.endsWith("Error");
+//%5 }
+//%5 function __protoTitle(p: unknown): string {
+//%5   if (p instanceof __Proxy && p.__made) { const c: unknown = __property(p.__t, "constructor"); return __kind(c) === 5 && __prototype(c) === p ? __functionName(c) : ""; }
+//%5   if (__isRecord(p)) {
+//%5     const c: unknown = (p as Record<string, unknown>).__has("constructor") ? (p as Record<string, unknown>).__get("constructor") : undefined;
+//%5     return __kind(c) === 5 && !__opens(c) && __functionName(c).endsWith("Error") && __prototype(c) === p ? __functionName(c) : "";
+//%5   }
+//%5   if (!(p instanceof __Prototype)) return "";
+//%5   const of: unknown = p.__of;
+//%5   return typeof of !== "string" ? __functionName(of) : of.startsWith("of ") ? of.slice(3) : of.startsWith("above") ? of.slice(5) : of;
+//%5 }
+//%5 // Whether the chain of prototypes of a table has an error.
+//%5 function __belowError(x: unknown): boolean {
+//%5   let up: unknown = x;
+//%5   while (__isRecord(up) && __protoTitle(up) === "") up = __underOf(up);
+//%5   return up instanceof Error || __protoTitle(up).endsWith("Error") || (up instanceof __Prototype && __typeNamed(up.__of).endsWith("Error"));
+//%5 }
+//%5 // Whether the program stored a `name` in this instance of a bridge.
+//%5 function __hasOwnName(x: Error): boolean {
+//%5   const of = __typeName(x), at = of.indexOf("$b"), more = at > 0 ? __moreOf(x) : undefined;
+//%5   return more !== undefined && more.__above !== undefined && x.name !== of.slice(0, at);
+//%5 }
+//%5 // What every object has from `Object.prototype`. `base.rs` reads these names
+//%5 // here, so that there is one way to the end of a chain of prototypes.
+//%5 function __tabled(x: unknown): boolean { return __isRecord(x); }
+//%5 function __tabledOrList(x: unknown): boolean { return __isRecord(x) || Array.isArray(x); }
+//%5 // Whether the chain of `x` ends before `Object.prototype`.
+//%5 function __endsBare(x: unknown): boolean {
+//%5   for (let up: unknown = x; __isRecord(up); up = __underOf(up)) {
+//%5     if (__valueAt(up, 3) === true || __underOf(up) === null) return true;
+//%5     if (__underOf(up) === undefined) return false;
+//%5   }
+//%5   return false;
+//%5 }
+//%5 const __commons: Map<string, unknown> = new Map<string, unknown>();
+//%5 function __ofAll(key: string): any {
+//%5   const known = __commons.get(key);
+//%5   if (known !== undefined) return known;
+//%5   let f: any;
+//%5   if (key === "toString") f = (): any => { const t: any = __takeThis(); return __tag(t); };
+//%5   else if (key === "toLocaleString") f = (): any => { const t: any = __takeThis(); return __text(t); };
+//%5   else if (key === "valueOf") f = (): any => { const t: any = __takeThis(); return t; };
+//%5   else if (key === "hasOwnProperty") f = (k: any): any => { const t: any = __takeThis(); return __ownHas(t, k); };
+//%5   else if (key === "propertyIsEnumerable") f = (k: any): any => { const t: any = __takeThis(); return __ownHas(t, k) && Object.keys(t).includes(__keyText(k)); };
+//%5   else if (key === "isPrototypeOf") f = (v: any): any => { const t: any = __takeThis(); return __standsAbove(t, v); };
+//%5   else return undefined;
+//%5   __titled(f, key);
+//%5   __commons.set(key, f);
+//%5   return f;
+//%5 }
+//%5 function __standsAbove(t: unknown, v: unknown): boolean {
+//%5   if (__kind(v) < 5) return false;
+//%5   for (let up: unknown = __protoOf(v, __constructorOf(v)); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === t) return true;
+//%5   return false;
+//%5 }
+//%5 // `Error.prototype.toString`
+//%5 function __ofErrors(): any {
+//%5   const known = __commons.get("of Error");
+//%5   if (known !== undefined) return known;
+//%5   const f: any = (): any => { const t: any = __takeThis(); return __errorLine(__property(t, "name"), __property(t, "message")); };
+//%5   __titled(f, "toString");
+//%5   __commons.set("of Error", f);
+//%5   return f;
+//%5 }
+//%5 // `C = x` in a class `C`.
+//%5 function __noStore(x: unknown): any { throw new TypeError("Assignment to constant variable."); }
+//%5 // `x.toString()` of a plain object whose prototype is that of an error.
+//%5 function __errorsText(x: unknown): unknown {
+//%5   return __isRecord(x) && __belowError(x) && !__hasBelow(x, "toString") ? __errorLine(__property(x, "name"), __property(x, "message")) : undefined;
+//%5 }
+//%5 // Whether a table, or one in its chain that the program made, has `key`.
+//%5 function __hasBelow(x: unknown, key: string): boolean {
+//%5   for (let up: unknown = x; __isRecord(up) && __protoTitle(up) === ""; up = __underOf(up)) if ((up as Record<string, unknown>).__has(key)) return true;
+//%5   return false;
+//%5 }
+//%5 function __sharedBy(x: any, key: string): any {
+//%5   if (__kind(x) < 2) return __property(x, key);
+//%5   if (key === "constructor") return __constructorOf(x);
+//%5   if (!__isRecord(x)) return key === "isPrototypeOf" || Array.isArray(x) && (key === "valueOf" || key === "hasOwnProperty" || key === "propertyIsEnumerable") ? __ofAll(key) : __property(x, key);
+//%5   // What `Map.prototype` and the like have is not asked.
+//%5   if (key === "toString" && __belowError(x) && !__hasBelow(x, key)) return __ofErrors();
+//%5   let at: unknown = x;
+//%5   while (__isRecord(at) && !(at as Record<string, unknown>).__has(key)) at = __underOf(at);
+//%5   if (at instanceof __Prototype && !__typeNamed(at.__of).endsWith("Error")) return __ofAll(key);
+//%5   const v: unknown = (x as Record<string, unknown>).__get(key);
+//%5   return v !== undefined || __endsBare(x) || __hasIn(x, key) && !__ofObject(key) ? v : __ofAll(key);
+//%5 }
+//%5 // `open_functions.rs`: a function that `new` makes a plain object for.
+//%5 function __opens(f: unknown): boolean { return __classNumber(f) < 0 && (__fnKind(f) & 524288) !== 0; }
+//%5 function __ownProto(f: unknown): any {
+//%5   if (!__opens(f)) return __givenPrototype(f);
+//%5   const own = __ownOf(f);
+//%5   if (own !== null) {
+//%5     // `dynamic.rs` gives this name the number 1.
+//%5     const i = own.__map === null ? __placeIn(own.__shape, "prototype", 1) : -1;
+//%5     if (i >= 0 && !own.__special) return own.__items[i];
+//%5     if (own.__has("prototype")) return own.__get("prototype");
+//%5   }
+//%5   const p: Record<string, unknown> = {};
+//%5   p.__define("constructor", new __Defined(f, undefined, undefined, false, true, true));
+//%5   return __giveProto(f, p);
+//%5 }
+//%5 function __giveProto(f: unknown, p: unknown): any {
+//%5   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%5   const own = __ownOf(f);
+//%5   if (own !== null) own.__define("prototype", new __Defined(p, undefined, undefined, false, false, true));
+//%5   return p;
+//%5 }
+//%5 function __constructOpen(f: unknown, a: unknown[]): any { return __constructFrom(f, a, f); }
+//%5 function __constructFrom(f: unknown, a: unknown[], made: unknown): any {
+//%5   const p: unknown = __ownProto(made), native = __bases.size === 0 ? undefined : __nativeAbove(p);
+//%5   const o: any = native === undefined ? __plainObject() : __construct(native, []);
+//%5   if (native !== undefined) __putProto(o, p);
+//%5   else if (__isRecord(p)) (o as Record<string, unknown>).__under = p;
+//%5   else if (__kind(p) === 0 || __kind(p) >= 5) __setProto(o, p);
+//%5   __target = made;
+//%5   const r: unknown = __callThis(f, o, a);
+//%5   __target = undefined;
+//%5   return __kind(r) >= 5 ? r : o;
+//%5 }
+//%5 // `base.rs`: classes of JavaScript as the specification has them.
+//%5 let __target: unknown = undefined;
+//%5 function __takeTarget(): any { const t = __target; __target = undefined; return t; }
+//%5 function __protoOfParent(p: unknown): any { return __plains.has(p) ? __plains.get(p) : __opens(p) ? __ownProto(p) : __prototype(p); }
+//%5 // The functions that were classes.
+//%5 const __madeByClass: WeakMap<object, boolean> = new WeakMap<object, boolean>();
+//%5 // `[class A extends B]`, or nothing for another function.
+//%5 function __classTitle(c: any): string {
+//%5   if (!__madeByClass.has(c)) return "";
+//%5   const own = __functionName(c), up: unknown = __underOf(c), above = up === undefined ? "" : up === null ? "null" : __kind(up) === 5 ? __functionName(up) : "";
+//%5   return "[class " + (own === "" ? "(anonymous)" : own) + (above === "" ? "" : " extends " + above) + "]";
+//%5 }
+//%5 // The name that an instance of a bridge shows.
+//%5 function __bridgedName(x: unknown, name: string): string {
+//%5   if (!name.includes("$b")) return name;
+//%5   const c: unknown = __above(x, "constructor") ? __overRead(x, "constructor") : undefined;
+//%5   return __kind(c) === 5 ? __functionName(c) : name.slice(0, name.indexOf("$b"));
+//%5 }
+//%5 // `C.from(x)` and `C.of(x)` of a class that extends `Array`.
+//%5 function __makesLists(c: any): void {
+//%5   const from = (x: any, f?: any, t?: any): any => { const of: any = __takeThis(); return __filledList(of, f === undefined ? Array.from(x) : Array.from(x, (v: any, i: number): any => __callThis(f, t, [v, i]))); };
+//%5   const made = (...a: any[]): any => { const of: any = __takeThis(); return __filledList(of, a); };
+//%5   __define(c, "from", { value: from, writable: true, enumerable: false, configurable: true });
+//%5   __define(c, "of", { value: made, writable: true, enumerable: false, configurable: true });
+//%5 }
+//%5 function __filledList(c: any, items: any): any {
+//%5   if (__kind(c) !== 5) return items;
+//%5   const out: any = __construct(c, []);
+//%5   for (let i = 0; i < items.length; i++) out[i] = items[i];
+//%5   return out;
+//%5 }
+//%5 // What a method of the list `x` made, as a list of the class of `x`.
+//%5 function __isNativeList(c: any): boolean { return c === __nativeNamed("Array"); }
+//%5 function __alike(x: any, items: any): any {
+//%5   const more = __moreFor(x);
+//%5   if (more === undefined || more.__above === undefined) return items;
+//%5   const c: any = __overRead(x, "constructor"), species: any = __property(c, "@@:Symbol.species"), of: any = species === undefined ? c : species;
+//%5   return of === null || __isNativeList(of) ? items : __filledList(of, items);
+//%5 }
+//%5 function __classLink(c: any, derived: boolean, parent: any, name: string): any {
+//%5   const p: any = __ownProto(c);
+//%5   __madeByClass.set(c, true);
+//%5   __titled(c, name);
+//%5   if (derived) {
+//%5     if (parent === null) __setProto(p, null);
+//%5     else {
+//%5       if (__kind(parent) !== 5) throw new TypeError("Class extends value " + __show(parent) + " is not a constructor or null");
+//%5       __setProto(p, __protoOfParent(parent));
+//%5       __setProto(c, parent);
+//%5       if (__functionName(parent) === "Array" && __isNative(parent)) __makesLists(c);
+//%5     }
+//%5   }
+//%5   return p;
+//%5 }
+//%5 function __titled(f: any, name: string): void {
+//%5   if (__functionName(f) !== name) __define(f, "name", { value: name, writable: false, enumerable: false, configurable: true });
+//%5 }
+//%5 // 0: a method, 1: a getter, 2: a setter, 3: a private field, 4: a field.
+//%5 function __member(o: any, k: any, kind: number, v: any): void {
+//%5   if (kind < 3 && __functionName(v) === "") __titled(v, typeof k === "symbol" ? "[" + k.description + "]" : __keyText(k));
+//%5   if (kind === 1 || kind === 2) {
+//%5     const old: any = __describe(o, k);
+//%5     __define(o, k, { get: kind === 1 ? v : old === undefined ? undefined : old.get, set: kind === 2 ? v : old === undefined ? undefined : old.set, enumerable: false, configurable: true });
+//%5   } else __define(o, k, { value: v, writable: true, configurable: true, enumerable: kind === 4 });
+//%5 }
+//%5 function __superNew(c: any, nt: any, a: unknown[]): any { return __constructAs(__underOf(c), a, nt); }
+//%5 function __itself(x: any): any { return x; }
+//%5 // `Reflect.construct`
+//%5 function __reflectConstruct(f: any, a: any, nt?: any): any {
+//%5   if (__kind(f) !== 5) throw new TypeError(__show(f) + " is not a constructor");
+//%5   const all: unknown[] = [], n: any = a.length;
+//%5   for (let i = 0; i < n; i++) all.push(a[i]);
+//%5   return nt === undefined || nt === f ? __construct(f, all) : __constructAs(f, all, nt);
+//%5 }
+//%5 function __constructAs(p: any, a: unknown[], nt: any): any {
+//%5   if (__opens(p)) return __constructFrom(p, a, nt);
+//%5   if (__kind(p) !== 5) throw new TypeError("Super constructor " + __show(p) + " of anonymous class is not a constructor");
+//%5   const b = __bases.get(p), r: any = __construct(b === undefined ? p : b, a);
+//%5   if (!__putProto(r, __ownProto(nt))) __setProto(r, __ownProto(nt));
+//%5   return r;
+//%5 }
+//%5 // `C.prototype = new Error()`, which gets more properties.
+//%5 function __bridged(p: any, a: unknown[]): any { const b = __bases.get(p); return __construct(b === undefined ? p : b, a); }
+//%5 // A method of `Writable.prototype` and the like.
+//%5 function __ofStreams(of: string, key: string): any {
+//%5   const known = __commons.get(of + " " + key);
+//%5   if (known !== undefined) return known;
+//%5   const f: any = (...a: any[]): any => { const t: any = __takeThis(); if (key !== "pipe") return __callThis(__readFor(t, key, t), t, a); __plainly = true; const r: any = t.pipe(...a); __plainly = false; return r; };
+//%5   __titled(f, key);
+//%5   __commons.set(of + " " + key, f);
+//%5   return f;
+//%5 }
+//%5 // `x.pipe` that is not called, given what it is: the same for all streams.
+//%5 function __streamRead(x: any, key: string, v: any): any {
+//%5   if (typeof v !== "function" || __kind(x) !== 7 || __isRecord(x) || __above(x, key)) return v;
+//%5   let name = __typeName(x);
+//%5   if (name.endsWith("$b")) name = name.slice(0, name.length - 2);
+//%5   return " Writable Readable Duplex Transform PassThrough ".includes(" " + name + " ") ? __ofStreams(name === "Writable" ? name : "Readable", key) : v;
+//%5 }
+//%5 // A method of `Map.prototype` or `Set.prototype`.
+//%5 function __ofCollection(key: string): any {
+//%5   const known = __commons.get("of " + key);
+//%5   if (known !== undefined) return known;
+//%5   const f: any = (...a: any[]): any => {
+//%5     const t: any = __takeThis();
+//%5     if (key === "get") return t.get(a[0]);
+//%5     if (key === "set") return t.set(a[0], a[1]);
+//%5     if (key === "add") return t.add(a[0]);
+//%5     if (key === "has") return t.has(a[0]);
+//%5     if (key === "delete") return t.delete(a[0]);
+//%5     if (key === "clear") return t.clear();
+//%5     if (key === "forEach") return t.forEach(a[0], a[1]);
+//%5     if (key === "keys") return t.keys();
+//%5     if (key === "values") return t.values();
+//%5     if (key === "entries") return t.entries();
+//%5     throw new TypeError("`" + key + "` of the prototype of a collection is not supported yet");
+//%5   };
+//%5   __titled(f, key);
+//%5   __commons.set("of " + key, f);
+//%5   return f;
+//%5 }
+//%5 function __superGet(home: any, k: any, of: any): any {
+//%5   const up = __underOf(home);
+//%5   // The size of the `Map` itself.
+//%5   if (k === "size" && __kind(of) === 7 && !__isRecord(of)) {
+//%5     let at: unknown = up;
+//%5     while (__isRecord(at) && !(at as Record<string, unknown>).__has("size")) at = (at as Record<string, unknown>).__under;
+//%5     const table: unknown = __isRecord(at) || __collection(of) === "" ? undefined : __valueAt(of, 0);
+//%5     if (table !== undefined) return __valueAt(table, 4);
+//%5   }
+//%5   return up === null || up === undefined ? __property(__objectProto(), __keyText(k)) : __readFor(up, __keyText(k), of);
+//%5 }
+//%5 // `super.x = v`, which asks the setters above the class.
+//%5 function __superSet(home: any, k: any, of: any, v: any): any {
+//%5   const key = __keyText(k);
+//%5   if (__inheritedSet(__underOf(home), key, of, v)) return v;
+//%5   let own = false;
+//%5   for (let up: unknown = __underOf(of); __isRecord(up); up = __underOf(up)) if ((up as Record<string, unknown>).__has(key)) { own = true; break; }
+//%5   if (own) __define(of, key, { value: v, writable: true, enumerable: true, configurable: true }); else of[key] = v;
+//%5   return v;
+//%5 }
+//%5 function __madeThis(t: any): any { if (t === undefined) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); return t; }
+//%5 function __givenBack(r: any, t: any): any { return __kind(r) >= 5 ? r : __madeThis(t); }
+//%5 function __deriveFrom(c: any, p: any): void {
+//%5   if (typeof p !== "function" && p !== null) throw new TypeError("Class extends value " + String(p) + " is not a constructor or null");
+//%5   __setProto(c, p);
+//%5   const proto: any = __create(p === null ? null : __protoOfParent(p), undefined);
+//%5   if (p !== null) proto.constructor = c;
+//%5   __giveProtoTo(c, proto);
+//%5 }
+//%5 function __inheritsFrom(c: any, p: any): void {
+//%5   c.super_ = p;
+//%5   __setProto(__opens(c) ? __ownProto(c) : c.prototype, __protoOfParent(p));
+//%5 }
+//%5 // An instance of a class of the language or of Node that has a prototype of
+//%5 // the program: its table of further properties keeps that prototype.
+//%5 const __bases: Map<unknown, unknown> = new Map<unknown, unknown>();
+//%5 function __baseOf(c: unknown, b: unknown, plain?: unknown): void {
+//%5   __protosAt++;
+//%5   __bases.set(c, b);
+//%5   if (__isNative(c) && !__functionName(c).endsWith("Error") && !__functionName(c).startsWith("Event")) __exotic.add(__prototype(c));
+//%5   if (plain !== undefined) __plains.set(c, plain);
+//%5   __bases.set(plain === undefined ? __prototype(c) : plain, b);
+//%5 }
+//%5 // `function A() {}` with such a prototype makes ordinary objects.
+//%5 const __none: any = undefined;
+//%5 const __exotic: Set<unknown> = new Set<unknown>();
+//%5 // `EventEmitter.prototype` for all objects (`emitters.rs`).
+//%5 const __plains: Map<unknown, unknown> = new Map<unknown, unknown>();
+//%5 // Whether some array has a prototype of the program.
+//%5 let __raised = false;
+//%5 function __moreFor(x: unknown): Record<string, unknown> | undefined {
+//%5   //%r if (__kind(x) === 6) return __raised ? __onLists.get(x) as Record<string, unknown> | undefined : undefined;
+//%5   return __moreOf(x);
+//%5 }
+//%5 function __putProto(x: unknown, p: unknown): boolean {
+//%5   //%r if (__kind(x) === 6) {
+//%5   //%r   let t = __onLists.get(x);
+//%5   //%r   if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); }
+//%5   //%r   (t as Record<string, unknown>).__above = p;
+//%5   //%r   __raised = true;
+//%5   //%r   return true;
+//%5   //%r }
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%5   const n = __size(x);
+//%5   let table = -1;
+//%5   for (let i = 0; i < n; i++) if (__slotAt(x, i) === "__more") table = i;
+//%5   if (table < 0) return false;
+//%5   if (__valueAt(x, table) === undefined) __putAt(x, table, new __Record<unknown>());
+//%5   (__valueAt(x, table) as Record<string, unknown>).__above = p;
+//%5   return true;
+//%5 }
+//%5 // The class of the language or of Node whose prototype ends the chain of `p`.
+//%5 function __nativeAbove(p: unknown): unknown {
+//%5   const first = p;
+//%5   if (__isRecord(p) && (p as Record<string, unknown>).__plainAt === __protosAt) return undefined;
+//%5   while (__isRecord(p) && !__bases.has(p)) p = (p as Record<string, unknown>).__under;
+//%5   const out = __exotic.has(p) ? undefined : __bases.get(p);
+//%5   if (out === undefined) for (let at: unknown = first; __isRecord(at); at = (at as Record<string, unknown>).__under) (at as Record<string, unknown>).__plainAt = __protosAt;
+//%5   return out;
+//%5 }
+//%5 // `C.call(x, ...a)` of such a class: `x` gets what a new `C` has.
+//%5 function __initOf(c: any, x: unknown, a: unknown[]): any {
+//%5   const b = __opens(c) ? undefined : __bases.get(c);
+//%5   if (b === undefined) return __callThis(c, x, a);
+//%5   // It makes another error.
+//%5   if (__functionName(c).endsWith("Error")) return __construct(b, a);
+//%5   if (__isRecord(x) && __plains.has(c)) { const o: any = x; o._events = __create(null, undefined); o._eventsCount = 0; o._maxListeners = undefined; return undefined; }
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return __construct(c, a);
+//%5   const made: any = __construct(b, a), n = Math.min(__size(x), __size(made));
+//%5   for (let i = 0; i < n; i++) { const k = __slotAt(x, i); if (k !== "__more" && k === __slotAt(made, i) && !(__valueAt(made, i) === null && __valueAt(x, i) === null)) __putAt(x, i, __valueAt(made, i)); }
+//%5   return undefined;
+//%5 }
+//%5 // The next look-up in an instance is for the method of its class.
+//%5 let __plainly = false;
+//%5 function __superCall(home: any, key: any, x: any, a: any, own: (x: any, a: any) => any): any {
+//%5   if (__kind(x) === 7 && !__isRecord(x)) {
+//%5     let at: unknown = __underOf(home);
+//%5     while (__isRecord(at) && !__bases.has(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
+//%5     if (!__isRecord(at) || __bases.has(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
+//%5   }
+//%5   const f = __superGet(home, key, x);
+//%5   if (typeof f !== "function") throw new TypeError("(intermediate value)." + __text(key) + " is not a function");
+//%5   return __callThis(f, x, a);
+//%5 }
+//%5 // `asked_patterns.rs`
+//%5 function __patterned(s: any, how: string, x: any, y?: any): any {
+//%5   if (typeof s === "string" && __kind(x) === 7 && !(x instanceof RegExp)) {
+//%5     const f: any = __property(x, "@@:Symbol." + (how === "replaceAll" ? "replace" : how));
+//%5     if (f !== undefined && f !== null) return __callThis(f, x, how === "replace" || how === "replaceAll" || how === "split" ? [s, y] : [s]);
+//%5   }
+//%5   if (how === "split") return s.split(x, y);
+//%5   if (how === "replace") return s.replace(x, y);
+//%5   if (how === "replaceAll") return s.replaceAll(x, y);
+//%5   return how === "match" ? s.match(x) : how === "matchAll" ? s.matchAll(x) : s.search(x);
+//%5 }
+//%5 function __concatenated(x: any): any {
+//%5   if (__kind(x) < 6) return x;
+//%5   const spreads: any = __kind(x) === 6 ? undefined : __property(x, "@@:Symbol.isConcatSpreadable");
+//%5   if (!spreads) return x;
+//%5   const out: any[] = [], n: any = __property(x, "length");
+//%5   for (let i = 0; i < n; i++) out.push(__property(x, "" + i));
+//%5   return out;
+//%5 }
+//%5 function __callNamed(x: any, key: string, a: any): any {
+//%5   const f: any = __property(x, key);
+//%5   if (typeof f !== "function") throw new TypeError("(intermediate value)." + key + " is not a function");
+//%5   return __callThis(f, x, a);
+//%5 }
+//%5 // `C.prototype.on.call(x, ...a)`
+//%5 function __protoCall(c: any, key: any, x: any, a: any, own: (x: any, a: any) => any): any {
+//%5   const p: unknown = __protoIn(c);
+//%5   if (__kind(x) === 7 && !__isRecord(x)) {
+//%5     let at: unknown = p;
+//%5     while (__isRecord(at) && !__bases.has(at) && !(at as Record<string, unknown>).__has(key)) at = (at as Record<string, unknown>).__under;
+//%5     if (!__isRecord(at) || __bases.has(at)) { __plainly = true; const r: any = own(x, a); __plainly = false; return r; }
+//%5   }
+//%5   const f: any = __property(p, key);
+//%5   if (typeof f !== "function") throw new TypeError("Cannot read properties of undefined (reading 'call')");
+//%5   return __callThis(f, x, a);
+//%5 }
+//%5 function __overHere(x: unknown, key: string): boolean {
+//%5   // A list has no `push$own`, and is asked again.
+//%5   if (__plainly && key.endsWith("$own") && Array.isArray(x)) return false;
+//%5   if (__plainly) { __plainly = false; return false; }
+//%5   return __above(x, key);
+//%5 }
+//%5 // Whether the program's prototype of such an instance has that.
+//%5 function __above(x: unknown, key: string): boolean {
+//%5   if (__kind(x) === 5) { const own = __ownOf(x); return own !== null && own.__has(key); }
+//%5   if (__kind(x) < 6 || __isRecord(x)) return false;
+//%5   const more = __moreFor(x);
+//%5   // What the program stored in it comes first.
+//%5   if (more === undefined) return false;
+//%5   if (more.__has(key)) return true;
+//%5   if (more.__above === undefined) return false;
+//%5   if (key === "message" && x instanceof Error && x.message !== "") return false;
+//%5   for (let at: unknown = more.__above; !__bases.has(at);) {
+//%5     if (__isRecord(at)) {
+//%5       if ((at as Record<string, unknown>).__has(key)) return true;
+//%5       at = (at as Record<string, unknown>).__under;
+//%5     } else {
+//%5       // `C.prototype = new Error()`
+//%5       if (__kind(at) === 7 && key !== "name" && key !== "message" && __fieldOf(at, key) !== undefined) return true;
+//%5       const own = __kind(at) < 6 ? undefined : __moreFor(at);
+//%5       if (own === undefined) return false;
+//%5       if (own.__has(key)) return true;
+//%5       at = own.__above;
+//%5     }
+//%5   }
+//%5   return false;
+//%5 }
+//%5 // Whether a setter there took `v`.
+//%5 function __overSet(x: unknown, key: string, v: unknown): boolean {
+//%5   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%5   const more = __moreFor(x);
+//%5   if (more === undefined || more.__above === undefined || more.__has(key) || __hasOwnKey(x as any, key)) return false;
+//%5   return __inheritedSet(more.__above, key, x, v);
+//%5 }
+//%5 function __overRead(x: unknown, key: string): any {
+//%5   if (__kind(x) === 5) return __ownOf(x)!.__read(key, x);
+//%5   const more = __moreFor(x);
+//%5   if (more !== undefined && more.__has(key)) return __readFor(more, key, x);
+//%5   return __readFor(more!.__above, key, x);
+//%5 }
+//%5 function __overCall(x: unknown, key: string, a: any): any {
+//%5   const f = __overRead(x, key);
+//%5   if (typeof f !== "function") throw new TypeError("x." + key + " is not a function");
+//%5   return __callThis(f, x, a);
+//%5 }
+//%5 function __isOpen(x: unknown, f: unknown): boolean {
+//%5   const own = __ownOf(f), has: unknown = own === null ? undefined : own.__get("@@:Symbol.hasInstance");
+//%5   if (__kind(has) === 5) return !!__callThis(has, f, [x]);
+//%5   if (__kind(x) < 5) return false;
+//%5   const p: unknown = __ownProto(f);
+//%5   for (let up: unknown = __protoOf(x, __constructorOf(x)); __kind(up) >= 5; up = __protoOf(up, __constructorOf(up))) if (up === p) return true;
+//%5   return false;
+//%5 }
 function __constructorOf(x: unknown): any {
+  //%p if (x instanceof __Proxy && x.__made && __isRecord(x.__t) && (x.__t as Record<string, unknown>).__has("constructor")) return (x.__t as Record<string, unknown>).__get("constructor");
   //%p if (x instanceof __Proxy) return x.__made && __kind(x.__h) === 0 ? undefined : __constructorOf(x.__made ? x.__h : x.__t);
-  //%p if (x instanceof __Prototype) return x.__of;
+  //%p if (x instanceof __Prototype) return typeof x.__of === "string" && x.__of.startsWith("of ") ? __nativeNamed(x.__of.slice(3)) : x.__of;
+  //%5 if (__above(x, "constructor")) return __overRead(x, "constructor");
   if (__isRecord(x)) {
     if ((x as Record<string, unknown>).__has("constructor")) return (x as Record<string, unknown>).__get("constructor");
+    //%5 const under = __underOf(x);
+    //%5 if (under !== undefined) return under === null ? undefined : __constructorOf(under);
     if (!__recordInherits(x, "constructor")) return undefined;
   }
   const c = __classOf(x);
+  //%5 if (c !== undefined && __functionName(c).endsWith("$b")) for (const b of __bases) if (b[1] === c && __kind(b[0]) === 5) return b[0];
   return c === undefined ? __nativeClass(x) : c;
+}
+// `util.inherits` as a value. Only the common base (`base.rs`) has one.
+let __inheritsToo: boolean = false;
+function __inheritsNow(c: any, p: any): void {
+  //%5 __inheritsToo = true;
+  //%5 __inheritsFrom(c, p);
+  if (!__inheritsToo) throw new Error("util.inherits is only supported as a statement with the names of two classes");
 }
 // The class of `x` where the program does not name it: a function that is the
 // same for all of that class, and that makes nothing.
@@ -1644,9 +2272,12 @@ const __natives: [string, any][] = [];
 function __nativeClass(x: unknown): any {
   if (x === undefined || x === null) return undefined;
   const name = __kind(x) === 7 && !__isPlain(x) ? __className(x) : __kind(x) === 5 ? __functionKind(x) : __tag(x).slice(8, -1);
-  for (const n of __natives) if (n[0] === name) return n[1];
+  return __nativeNamed(name);
+}
+function __nativeNamed(name: string): any {
+  for (const n of __natives) if (n[0] === name || "__" + n[0] === name) return n[1];
   const made: any = (...a: any[]): any => { throw new TypeError("`" + name + "` as the `constructor` of a value is not supported here"); };
-  __natives.push([name, made]);
+  __natives.push([name === "__BigInt" || name === "__Symbol" ? name.slice(2) : name, made]);
   return made;
 }
 function __noFunctionMade(): any { throw new TypeError("functions cannot be made from text"); }
@@ -1661,6 +2292,16 @@ function __typeofConstructor(x: unknown): string {
 }
 //%q // The properties that the program gave a function, or null.
 //%q function __ownOf(f: unknown): Record<string, unknown> | null { const t = __fnTable(f); return t === null ? null : t as Record<string, unknown>; }
+//%q // Without the private ones of a class (`private.rs`).
+//%q function __shownOwn(f: unknown): Record<string, unknown> | null {
+//%q   const own = __ownOf(f);
+//%q   let plain = own === null || !own.__keys().some(k => k.startsWith("%#"));
+//%z   if (own !== null && own.__under !== undefined) plain = false;
+//%q   if (plain || own === null) return own;
+//%q   const t: Record<string, unknown> = {};
+//%q   for (const k of own.__keys()) if (!k.startsWith("%#")) t.__put(k, own.__get(k));
+//%q   return t;
+//%q }
 //%q function __giveOwn(f: unknown, key: string, v: unknown): void {
 //%q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
 //%q   const t = __ownOf(f);
@@ -1678,11 +2319,44 @@ function __typeofConstructor(x: unknown): string {
 //%q   const own = __ownOf(f);
 //%q   return own !== null && own.__putNear(key, name, v);
 //%q }
+//%Q // `bases.rs`: whether `f` is the class with this name, what its constructor
+//%Q // takes besides its own arguments, and what a class cannot extend.
+//%Q function __isBase(f: unknown, name: string): boolean { const n = __classNumber(f); return n >= 0 && __classMember(n, "%name") === name; }
+function __lostThis(): any { throw new TypeError("`this` in a static method of a class in a function is not supported here yet"); }
+//%Q function __giveEnv(f: unknown, env: unknown[]): void {
+//%Q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%Q   const own = __ownOf(f);
+//%Q   if (own !== null) own.__env = env;
+//%Q }
+//%Q function __giveUp(f: unknown, up: unknown): void {
+//%Q   if (__ownOf(f) === null) { const t: Record<string, unknown> = {}; __setFnTable(f, t); }
+//%Q   const own = __ownOf(f);
+//%Q   if (own !== null) own.__up = up;
+//%Q }
+//%Q function __envOf(f: unknown, i: number): any {
+//%Q   const own = __ownOf(f), env = own === null ? null : own.__env;
+//%Q   if (env === null) throw new TypeError("a class that uses variables of a function is not supported here");
+//%Q   return env[i];
+//%Q }
+//%Q function __noBase(f: unknown): any {
+//%Q   if (__kind(f) !== 5) throw new TypeError("Class extends value " + __show(f) + " is not a constructor or null");
+//%Q   throw new TypeError("a class that extends `" + __functionName(f) + "`, which is known only as the program runs, is not supported yet");
+//%Q }
 function __functionLength(f: unknown): number {
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("length")) return __valueToNumber(own.__get("length"));
   return __fnLength(f);
 }
+
+// An argument of a function of the language that is given a list.
+function __nthOf(all: any[], i: number): any { return i < all.length ? all[i] : undefined; }
+// The same for `String(...all)` and `Number(...all)`.
+function __firstOr(all: any[], of: string): any { return all.length > 0 ? all[0] : of === "String" ? "" : 0; }
+
+// `Error.stackTraceLimit`
+let __stackLimit: any = 10;
+function __stackTraceLimit(): any { return __stackLimit; }
+function __setStackTraceLimit(v: any): any { __stackLimit = v; return v; }
 
 // What the function that is called next has as `this`; see `this.rs`.
 let __this: unknown = undefined;
@@ -1709,6 +2383,16 @@ function __callThis(f: unknown, t: unknown, a: unknown[]): any {
 function __bindThis(f: unknown, t: unknown, first: unknown[]): (...a: any[]) => any {
   return (...a: any[]): any => __callThis(f, t, [...first, ...a]);
 }
+//%5 // `xs.map(f, t)`, where a class of the program has a `map`, too.
+//%5 function __hasEach(o: unknown): boolean { const n = __kind(o) === 7 && !__isRecord(o) ? __typeName(o) : ""; return Array.isArray(o) || n === "Map" || n === "Set" || n.endsWith("Array"); }
+//%5 function __each_forEach(o: any, f: any, t: any): any { return __hasEach(o) ? o.forEach(__bindThis(f, t, [])) : o.forEach(f, t); }
+//%5 function __each_map(o: any, f: any, t: any): any { return __hasEach(o) ? o.map(__bindThis(f, t, [])) : o.map(f, t); }
+//%5 function __each_filter(o: any, f: any, t: any): any { return __hasEach(o) ? o.filter(__bindThis(f, t, [])) : o.filter(f, t); }
+//%5 function __each_some(o: any, f: any, t: any): any { return __hasEach(o) ? o.some(__bindThis(f, t, [])) : o.some(f, t); }
+//%5 function __each_every(o: any, f: any, t: any): any { return __hasEach(o) ? o.every(__bindThis(f, t, [])) : o.every(f, t); }
+//%5 function __each_find(o: any, f: any, t: any): any { return __hasEach(o) ? o.find(__bindThis(f, t, [])) : o.find(f, t); }
+//%5 function __each_findIndex(o: any, f: any, t: any): any { return __hasEach(o) ? o.findIndex(__bindThis(f, t, [])) : o.findIndex(f, t); }
+//%5 function __each_flatMap(o: any, f: any, t: any): any { return __hasEach(o) ? o.flatMap(__bindThis(f, t, [])) : o.flatMap(f, t); }
 // Object.prototype.toString.call(x)
 function __tag(x: unknown): string {
   let of = "Object";
@@ -1721,6 +2405,7 @@ function __tag(x: unknown): string {
   else if (typeof x === "symbol") of = "Symbol";
   else if (typeof x === "bigint") of = "BigInt";
   else if (typeof x === "function") of = __functionKind(x);
+  //%R else if (__isArguments(x)) of = "Arguments";
   else if (Array.isArray(x)) of = "Array";
   //%W else if (x instanceof __Wrapped) return __tag(x.__v);
   else if (x instanceof Error) of = "Error";
@@ -2042,7 +2727,7 @@ class __ArrayEntries<T> extends __Iterator<[number, T]> {
   at: number = -1;
   constructor(list: T[]) { super(); this.list = list; }
   __more(): boolean { this.at++; return this.at < this.list.length; }
-  __value(): [number, T] { return [this.at, this.list[this.at]]; }
+  __value(): [number, T] { return [this.at, __unhole(this.list[this.at])]; }
 }
 
 class __ArrayKeys<T> extends __Iterator<number> {
@@ -2797,6 +3482,7 @@ function __text(x: unknown): string {
   //%p if (x instanceof __Proxy && __isList(x)) return __text(__listFrom(x));
   //%q if (kind === 5) { const own = __ownOf(x), to: any = own !== null && own.__has("toString") ? own.__get("toString") : undefined; if (typeof to === "function") return __text(to()); }
   if (kind === 5) return __sourceOf(x);
+  //%6 if (__lateHas(x, "toString")) return __text(__lateCall(x, "toString", []));
   if (kind === 6) {
     let s = "";
     const n = __size(x);
@@ -2809,6 +3495,9 @@ function __text(x: unknown): string {
   }
   //% const p = __primitive(x, "string"); if (__kind(x) === 7 && p !== x) return __text(p);
   //%t if (__tagOf(x) !== "") return "[object " + __tagOf(x) + "]";
+  //%5 if (__above(x, "toString")) return __text(__overCall(x, "toString", []));
+  //%5 if (x instanceof Error && (__typeName(x).indexOf("$b") > 0 || ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"].includes(__typeName(x))) && (__above(x, "name") || __above(x, "message"))) return __errorLine(__property(x, "name"), __property(x, "message"));
+  //%5 if (__isRecord(x) && __belowError(x)) return __errorLine(__property(x, "name"), __property(x, "message"));
   const name = __typeName(x);
   if (name === "__Symbol") throw new TypeError("Cannot convert a Symbol value to a string");
   const own = __ownText(x);
@@ -2869,10 +3558,40 @@ function __collection(x: unknown): string {
 }
 
 // `x.constructor.name`.
-function __objectName(name: string): string { return name === "" || name === "__Record" ? "Object" : name; }
+//%z // The last object in the chain of plain objects that starts with `x`.
+//%z function __endOfChain(x: unknown): any {
+//%z   const up = __underOf(x);
+//%z   return !__isRecord(x) || up === undefined || up === null ? x : __endOfChain(up);
+//%z }
+//%z // What `console.log` calls a plain object whose prototype was given: by the
+//%z // first `constructor` in the chain, or "" for `Object`.
+//%z function __underName(x: unknown): string {
+//%z   let up = __underOf(x);
+//%z   if (up === null) return "[Object: null prototype]";
+//%z   while (up !== undefined && up !== null) {
+//%z     const made = up instanceof __Proxy && up.__made;
+//%z     if (!__isRecord(up) && !(made && __isRecord((up as __Proxy).__t))) { const c: unknown = up instanceof __Proxy && !made ? undefined : __constructorOf(up); return __kind(c) === 5 && __functionName(c) !== "Object" ? __functionName(c) : ""; }
+//%z     const own = (made ? (up as __Proxy).__t : up) as Record<string, unknown>, c = own.__has("constructor") ? own.__get("constructor") : undefined;
+//%z     if (__kind(c) === 5 && __functionName(c) !== "") return __functionName(c) === "Object" ? "" : __functionName(c);
+//%z     up = made ? (up as __Proxy).__h : own.__under;
+//%z   }
+//%z   return "";
+//%z }
+function __objectName(name: string): string { return name === "" || name === "__Record" ? "Object" : __ownTitle(name); }
+// The name of a class: that of one of the program with the name of one of the
+// language has a mark (`views.rs`).
+function __ownTitle(name: string): string { return name.endsWith("%") ? name.slice(0, -1) : name === "__BigInt" || name === "__Symbol" ? name.slice(2) : name; }
 function __className(x: unknown): string {
   //%W if (x instanceof __Wrapped) return __className(x.__v);
+  //%p if (x instanceof __Prototype || (x instanceof __Proxy && x.__made)) { const c: unknown = __constructorOf(x); return __kind(c) === 5 ? __functionName(c) : "Object"; }
+  if (__isRecord(x) && (x as Record<string, unknown>).__has("constructor")) {
+    const c: any = (x as Record<string, unknown>).__get("constructor");
+    return __kind(c) === 5 ? __functionName(c) : c.name;
+  }
+  //%5 // What the prototypes above it say.
+  //%5 if (__isRecord(x) && __underOf(x) !== undefined) { const c: any = __constructorOf(x); return __kind(c) === 5 ? __functionName(c) : "Object"; }
   const kind = __kind(x);
+  //%5 if (kind === 7 && __typeName(x).includes("$b")) return __bridgedName(x, __typeName(x));
   return kind === 2 ? "Boolean" : kind === 3 ? "Number" : kind === 4 ? "String" : kind === 5 ? __functionKind(x) : kind === 6 ? "Array" : __objectName(__typeName(x));
 }
 
@@ -2907,16 +3626,21 @@ class __Inspector {
     if (kind === 1) return "undefined";
     if (kind === 7 && __typeName(x) === "__Symbol") return __textOfAny(x);
     //%n if (x instanceof __BigInt) return __bigText(x, 10) + "n";
+    //%5 if (kind === 5 && __classTitle(x) !== "") {
+    //%5   const own = __shownOwn(x);
+    //%5   return own !== null && own.__keys().length > 0 ? __classTitle(x) + " " + this.value(own, level) : __classTitle(x);
+    //%5 }
     const extended = kind === 5 && __classNumber(x) >= 0 ? __classMember(__classNumber(x), "%extends") : "%";
-    if (extended !== "%") {
+    if (extended !== "%" && __classMember(__classNumber(x), "%function") !== true) {
       const shown = "[class " + (__functionName(x) === "" ? "(anonymous)" : __functionName(x)) + __text(extended ?? "") + "]", fields = __classMember(__classNumber(x), "%fields");
-      //%q const own = __ownOf(x);
+      //%q const own = __shownOwn(x);
       //%q if (own !== null && own.__keys().length > 0) return shown + " " + this.value(own, level);
       return fields === undefined ? shown : shown + " " + this.value(fields, level);
     }
     if (kind === 5) {
-      const shown = "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]");
-      //%q const own = __ownOf(x);
+      const shown = "[" + __functionKind(x) + (__functionName(x) === "" ? " (anonymous)]" : ": " + __functionName(x) + "]"), fields = extended !== "%" ? __classMember(__classNumber(x), "%fields") : undefined;
+      if (fields !== undefined) return shown + " " + this.value(fields, level);
+      //%q const own = __shownOwn(x);
       //%q if (own !== null && own.__keys().length > 0) return shown + " " + this.value(own, level);
       return shown;
     }
@@ -2931,10 +3655,14 @@ class __Inspector {
   }
 
   object(x: unknown, kind: number, level: number): string {
-    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : "Boolean") + ": " + this.value(v, level) + "]"; }
-    const name = __typeName(x), size = __size(x), out: string[] = [];
+    //%R if (__isArguments(x)) return "[Arguments] " + this.value(__argumentsRecord(x), level);
+    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : typeof v === "symbol" ? "Symbol" : "Boolean") + ": " + this.value(v, level) + "]"; }
+    let name = __typeName(x);
+    //%5 if (kind === 7) name = __bridgedName(x, name);
+    const size = __size(x), out: string[] = [];
     let open = "{", close = "}", base = "", isArray = false, numbers = true, more = false;
     //%r const named = __onLists.get(x) as Record<string, unknown> | undefined, none: string[] = [], onX: string[] = named === undefined ? none : named.__keys();
+    //%r //%3 if (named !== undefined) for (const p of __symbolSlots(named)) onX.push(p[0]);
     //%r if (name === "RegExp" && onX.length > 0 && level <= this.most) return __text(x) + " " + this.value(named, level);
     if (name === "RegExp") return __text(x);
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
@@ -2966,8 +3694,21 @@ class __Inspector {
     //%i }
     const all = __ownItems(x);
     if (all !== x) {
-      const n = __size(all);
+      // Of a class without a name.
+      const n = __size(all), sized = name === "" ? "" : name + "(" + n + ")";
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
+        //%r if (onX.length > 0 && __isNumbers(name)) {
+        //%r   if (level > this.most) return "[" + name + "]";
+        //%r   const bytes = name === "Buffer";
+        //%r   this.indent += 2;
+        //%r   for (let i = 0; i < n && i < (bytes ? 50 : 100/*items*/); i++) { const v = __valueAt(all, i); out.push(bytes && typeof v === "number" ? (v < 16 ? "0" : "") + v.toString(16) : this.value(v, level + 1)); }
+        //%r   if (!bytes && n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
+        //%r   const fields = onX.map((k) => this.key(k) + ": " + this.value(__onList(x, k), level + 1));
+        //%r   this.indent -= 2;
+        //%r   if (bytes) return "<Buffer" + (n > 0 ? " " + out.join(" ") : "") + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + (n > 0 ? ", " : " ") + fields.join(", ") + ">";
+        //%r   for (const f of fields) out.push(f);
+        //%r   return this.joined(out, out.length, sized, "[", "]", level);
+        //%r }
         //%f if (name === "Buffer") { let s = "<Buffer"; for (let i = 0; i < n && i < 50; i++) { const b = __valueAt(all, i); if (typeof b === "number") s += (b < 16 ? " 0" : " ") + b.toString(16); } return s + (n > 50 ? " ... " + (n - 50) + " more byte" + (n > 51 ? "s" : "") : "") + ">"; }
         //%M let more: string[] = [];
         //%l if (x instanceof __List) more = __keysOf(x).filter((k) => !__isIndex(k));
@@ -2977,17 +3718,17 @@ class __Inspector {
         //%M   this.indent += 2;
         //%M   for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
         //%M   if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
-        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k), level + 1));
+        //%M   for (const k of more) out.push(this.key(k) + ": " + this.value(__fieldOf(x, k) ?? __property(x, k), level + 1));
         //%M   this.indent -= 2;
-        //%M   return this.joined(out, out.length, name + "(" + n + ")", "[", "]", level);
+        //%M   return this.joined(out, out.length, sized, "[", "]", level);
         //%M }
-        if (n === 0) return name + "(0) []";
+        if (n === 0) return name === "" ? "[]" : name + "(0) []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
         for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
         if (n > 100/*items*/) out.push(this.rest(n - 100/*items*/));
         this.indent -= 2;
-        return this.joined(out.length > 6 ? this.grouped(out, n > 100/*items*/, true) : out, out.length, name + "(" + n + ")", "[", "]", level);
+        return this.joined(out.length > 6 ? this.grouped(out, n > 100/*items*/, true) : out, out.length, sized, "[", "]", level);
       }
       if (level > this.most) return "[" + name + "]";
       const bytes: string[] = [];
@@ -3038,42 +3779,60 @@ class __Inspector {
     } else if (collection !== "") {
       table = __valueAt(x, 0);
       const count = __valueAt(table, 4);
-      open = name + "(" + __text(count) + ")" + (name === collection ? "" : " [" + collection + "]") + " {";
+      open = (name === "" ? collection : name) + "(" + __text(count) + ")" + (name === collection || name === "" ? "" : " [" + collection + "]") + " {";
       hashes = __valueAt(table, 1);
       if (collection === "Map") items = __valueAt(x, 1);
     } else if (name === "__Record") {
+      //%p const special = __isRecord(x) && (x as Record<string, unknown>).__special, of = x as Record<string, unknown>;
+      //%p if (special) for (const k of of.__keys()) { const d = of.__defined(k); pairs.push([k, d !== null && d.__accessor() ? d : of.__get(k)]); }
+      //%p if (!special)
       pairs = __pairs(x);
       //%b if (__valueAt(x, 3) === true) open = "[Object: null prototype] {";
-      //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; for (const p of pairs) { const d = r.__defined(p[0]); if (d !== null && d.__accessor()) p[1] = d; } }
+      //%z if (__underName(x) !== "") open = __underName(x) + " {";
     } else if (this.isError(x)) {
       base = "[" + this.errorText(x) + "]";
-    } else if (name !== "") open = name + " {";
+    } else if (name !== "") open = __ownTitle(name) + " {";
     //%2 if (kind === 7 && __slotAt(x, 0) === "%call") base = this.value(__valueAt(x, 0), level);
     //%3 const symbols: [string, unknown][] = kind === 7 && collection === "" && base === "" ? __symbolSlots(x) : [];
     //%t let tag = kind === 7 && base === "" ? __tagOf(x) : "";
     //%t //%3 if (symbols.some((p) => p[0] === "@@:Symbol.toStringTag")) tag = "";
-    //%t if (tag !== "" && tag !== name) open = (name === "" || name === "__Record" ? "Object" : name) + " [" + tag + "] {";
+    //%t //%z if (tag !== "" && name === "__Record" && __underName(x) !== "") open = __underName(x) + (tag === __underName(x) ? " {" : " [" + tag + "] {"); else
+    //%t if (tag !== "" && tag !== __ownTitle(name)) open = __objectName(name) + " [" + tag + "] {";
     const fields: number[] = [];
+    //%3 const got: string[] = [], hows: string[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
       for (let i = 0; i < size; i++) {
         const key = __keyAt(x, i);
+        //%3 if (__isSymbolKey(key)) { got.push(key); hows.push(__accessorAt(x, i) === 1 ? "[Getter]" : __accessorAt(x, i) === 3 ? "[Setter]" : "[Getter/Setter]"); continue; }
         if (key !== "" && !(base !== "" && (key === "name" || key === "message"))) fields.push(i);
       }
     //%g const table_ = __moreOf(x); let grown: [string, unknown][] = []; if (table_ !== undefined) grown = __pairs(table_);
     //%g for (let i = 0; i < grown.length; i++) if (__isIndex(grown[i][0])) pairs.push(grown[i]); else fields.push(-1 - i);
     //%3 if (symbols.length === 0)
     if (kind === 7 && fields.length + pairs.length === 0 && (table === null || __valueAt(table, 4) === 0)) return base !== "" ? base : open + "}";
-    if (level > this.most) return isArray ? "[Array]" : "[" + (name === "" || name === "__Record" ? "Object" : name) + "]";
+    //%z if (level > this.most && name === "__Record" && __underName(x) !== "") return "[" + __underName(x) + "]";
+    if (level > this.most) return isArray ? "[Array]" : "[" + __objectName(name) + "]";
     this.seen.push(x);
     this.depth = level;
     this.indent += 2;
     if (isArray) {
-      for (let i = 0; i < size && i < 100/*items*/; i++) {
+      let holes = 0, shown = 0;
+      for (let i = 0; i < size && out.length < 100/*items*/; i++) {
         const v = __valueAt(x, i);
+        if (__isHole(v)) {
+          holes++;
+          if (i + 1 < size && __isHole(__valueAt(x, i + 1))) continue;
+          out.push("<" + holes + " empty item" + (holes > 1 ? "s>" : ">"));
+          shown += holes;
+          holes = 0;
+          numbers = false;
+          continue;
+        }
+        shown++;
         if (typeof v !== "number") numbers = false;
         out.push(this.value(v, level + 1));
       }
-      if (size > 100/*items*/) { more = true; out.push(this.rest(size - 100/*items*/)); }
+      if (size > shown) { more = true; out.push(this.rest(size - shown)); }
       //%r for (const k of onX) { numbers = false; out.push((__isIndex(k.slice(1)) && k.startsWith("-") ? "'" + k + "'" : this.key(k)) + ": " + this.value(__onList(x, k), level + 1)); }
     } else if (table !== null) {
       const keys = __valueAt(table, 0), n = __size(keys);
@@ -3094,7 +3853,7 @@ class __Inspector {
         const how = __accessorAt(x, i);
         out.push(this.key(__keyAt(x, i)) + ": " + (how === 0 ? this.value(__valueAt(x, i), level + 1) : how === 1 ? "[Getter]" : how === 3 ? "[Setter]" : "[Getter/Setter]"));
       }
-      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + this.value(p[1], level + 1));
+      //%3 for (const p of symbols) out.push(__symbolText(p[0]) + ": " + (got.includes(p[0]) ? hows[got.indexOf(p[0])] : this.value(p[1], level + 1)));
     }
     //%O if (this.sorted && !isArray) out.sort();
     this.indent -= 2;
@@ -3169,6 +3928,7 @@ class __Inspector {
   }
 
   key(s: string): string {
+    //%3 if (__isSymbolKey(s)) return __symbolText(s);
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
       if (!(c === 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && c >= 48 && c <= 57))) return this.escaped(s, __quoteOf(s));
@@ -3332,6 +4092,11 @@ function __console_assert(ok: unknown, ...what: unknown[]): void {
   else console.warn("Assertion failed: " + __text(what[0]), ...what.slice(1));
 }
 
+function __console_trace(...what: unknown[]): void {
+  if (what.length === 0) console.error("Trace");
+  else console.error("Trace: " + __text(what[0]), ...what.slice(1));
+}
+
 function __console_dir(x: unknown, options: { depth?: number | null } = {}): void {
   const depth = options.depth;
   console.log(new __Inspector().value(x, depth === null || depth === Infinity ? -1e9 : depth === undefined ? 0 : 2 - depth));
@@ -3383,11 +4148,29 @@ interface Disposable { [Symbol.dispose](): void }
 interface AsyncDisposable { [Symbol.asyncDispose](): Promise<void> }
 
 // --- The own properties of an object, for typed code.
+// `Reflect.ownKeys(x)`: symbols come last.
+function __ownKeys(x: any): any {
+  const out: any[] = [];
+  for (const k of __ownNames(x)) if (k.charCodeAt(0) !== 64 || k !== "@iterator" && k !== "@asyncIterator" && !k.startsWith("@@:")) out.push(k);
+  //%3 for (const s of __symbolsOf(x)) out.push(s);
+  return out;
+}
+// What an error has that `Object.keys` does not show.
+function __errorKeys(e: Error): string[] {
+  const out = ["stack"];
+  if (e.message !== "") out.push("message");
+  if (e.cause !== undefined) out.push("cause");
+  return out;
+}
+//%p function __typeNamed(of: any): string { return typeof of === "string" ? of.slice(3) : __isNative(of) ? __functionName(of) : ""; }
 function __ownNames(x: any): string[] { return __Object_getOwnPropertyNames(x); }
 function __Object_getOwnPropertyNames(x: unknown): string[] {
   //%p if (x instanceof __Proxy && x.__made) return __Object_getOwnPropertyNames(x.__t);
   //%p if (__isRecord(x)) return (x as Record<string, unknown>).__every();
+  //%p if (x instanceof __Prototype && __typeNamed(x.__of).endsWith("Error")) return __typeNamed(x.__of) === "Error" ? ["constructor", "name", "message", "toString"] : ["constructor", "name", "message"];
+  //%5 if (x instanceof __Prototype && !x.__plain && __namesInPrototype(__typeNamed(x.__of)) !== "") return ["constructor"].concat(__namesInPrototype(__typeNamed(x.__of)).trim().split(" "));
   const out = __namesOf(x);
+  if (x instanceof Error) { const own = __errorKeys(x); return own.concat(out.filter(k => !own.includes(k))); }
   if (__kind(x) === 6) out.push("length");
   return out;
 }
@@ -3396,6 +4179,8 @@ type TypedPropertyDescriptor<T> = PropertyDescriptor;
 type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
 function __Object_getOwnPropertyDescriptor(x: unknown, k: unknown): PropertyDescriptor | undefined {
   const name = "" + k;
+  if (x instanceof Error && name === "stack") return { get: () => x.stack, set: (v: any) => { (x as any).stack = v; }, enumerable: false, configurable: true };
+  if (x instanceof Error && __errorKeys(x).includes(name)) return { value: (x as any)[name], writable: true, enumerable: false, configurable: true };
   if (!__namesOf(x).includes(name)) return undefined;
   const o = x as any;
   if (__kind(x) === 7) for (let i = 0; i < __size(x); i++) {
@@ -3631,14 +4416,11 @@ const __performance = new __Performance();
 
 // --- Records: `Record<string, V>` and `{ [k: string]: V }`.
 
-// Where the names were that a program reads, by a number for each name: most
-// objects with a name have it in the same place.
-const __near: __I32 = __I32(1024);
 class __Record<V> {
   // A record of up to 8 keys is two arrays; a larger one is a `Map`.
   // `__pairs` reads these three fields by their numbers, and `console.log`
   // the next one.
-  __names: string[] = [];
+  __shape: __Shape = __rootShape;
   __items: V[] = [];
   __map: Map<string, V> | null = null;
   // Without a prototype, for `console.log`.
@@ -3651,33 +4433,62 @@ class __Record<V> {
   //%G __level: number = 0;
   // Where to look for what is not here: methods with computed names.
   //%w __behind: __Record<V> | null = null;
+  // The same for what stands for the prototype, with the names that the class
+  // has.
+  //%w __late: __Record<V> | null = null;
+  //%w __taken: string[] | null = null;
   // The prototype that `Object.setPrototypeOf` gave it.
   //%z __under: unknown = undefined;
+  // `__protosAt` when it was seen that no class of the language is above it.
+  //%5 __plainAt: number = 0;
+  // The prototype of the instance that has this table.
+  //%5 __above: unknown = undefined;
+  // What the constructor of the class that has this table takes first.
+  //%Q __env: unknown[] | null = null;
+  // The class that it extends, if that has static members of its own.
+  //%Q __up: unknown = undefined;
   //%p __raw(key: string): unknown { const map = this.__map; if (map !== null) return map.get(key); const i = this.__at(key); return i < 0 ? undefined : this.__items[i]; }
-  //%p __defined(key: string): __Defined | null { if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
+  //%p __defined(key: string): __Defined | null {
+  //%p //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__defined(key);
+  //%p if (!this.__special) return null; const d = this.__raw(key); return d instanceof __Defined ? d : null; }
+  // The instance whose table this is.
+  //%6 __self: unknown = undefined;
+  //%w //%6 __readBehind(key: string, of: unknown): unknown { let at: any = this; while (at !== null) { if (at.__has(key)) return at.__read(key, of); at = at.__behind; } return undefined; }
   //%p __read(key: string, of: unknown): unknown {
-  //%z   if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
+  //%p //%6 if (this.__self !== undefined && of === this) of = this.__self;
+  //%p //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
+  //%p //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, of);
   //%p   const v = this.__raw(key); return !(v instanceof __Defined) ? v : !v.__accessor() ? v.__v : v.__get === undefined ? undefined : __callThis(v.__get, of, []);
   //%p }
-  //%p __setter(key: string, of: unknown, v: unknown): boolean { const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
+  //%p __setter(key: string, of: unknown, v: unknown): boolean {
+  //%p //%6 if (this.__self !== undefined && of === this) of = this.__self;
+  //%p   const d = this.__defined(key); if (d === null || !d.__accessor()) return false; if (d.__set === undefined) throw new TypeError("Cannot set property " + key + " of #<Object> which has only a getter"); __callThis(d.__set, of, [v]); return true; }
   //%p __define(key: string, d: __Defined): void {
+  //%p //%w const late = this.__late, taken = this.__taken;
+  //%p //%w //%6 if (late !== null && taken !== null && d.__accessor() && !taken.includes(key)) { late.__define(key, d); return; }
+  //%p //%w if (late !== null && taken !== null && !d.__accessor() && !taken.includes(key)) { late.__define(key, d); return; }
   //%p   if (this.__closed) __noNew(key);
-  //%z   const under = this.__under;
-  //%z   this.__under = undefined;
+  //%p //%z const under = this.__under;
+  //%p //%z this.__under = undefined;
   //%p   this.__special = false;
   //%p   this.__put(key, d as unknown as V);
   //%p   this.__special = true;
-  //%z   this.__under = under;
+  //%p //%z this.__under = under;
   //%p }
-  //%p __every(): string[] { const map = this.__map; return __ordered(map !== null ? [...map.keys()] : this.__names.slice()); }
+  //%p //%w __lately(names: string[]): string[] { const late = this.__late; return late === null ? names : names.concat(late.__every()); }
+  //%p __every(): string[] { const map = this.__map;
+  //%p //%w if (this.__late !== null) return __ordered(this.__lately(map !== null ? [...map.keys()] : this.__shape.names.slice()));
+  //%p return __ordered(map !== null ? [...map.keys()] : this.__shape.names.slice()); }
   //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
-    const names = this.__names;
+    const names = this.__shape.names;
     for (let i = 0; i < names.length; i++) if (names[i] === key) return i;
     return -1;
   }
   __get(key: string): V | undefined {
+    //%w //%6 if (this.__behind !== null && !this.__has(key)) return this.__behind.__readBehind(key, this.__self) as V | undefined;
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map;
@@ -3687,17 +4498,17 @@ class __Record<V> {
   }
   // The same for a name in the program, with its number.
   __getNear(key: string, name: number): V | undefined {
+    //%5 const found: any = __nearFound(this, key, name);
+    //%5 if (found !== __notNear) return found as V | undefined;
+    //%w //%6 if (this.__behind !== null && !this.__has(key)) return this.__behind.__readBehind(key, this.__self) as V | undefined;
     //%w if (this.__behind !== null && !this.__has(key)) return this.__behind.__get(key);
+    //%w if (this.__late !== null && this.__late.__has(key)) return this.__late.__get(key);
     //%z if (this.__under !== undefined && !this.__has(key)) return __readFor(this.__under, key, this) as V | undefined;
     //%p if (this.__special) return this.__read(key, this) as V | undefined;
     const map = this.__map, at = __near[name];
     if (map === null) {
-      const names = this.__names;
-      if (at < names.length && names[at] === key) return this.__items[at];
-      const i = this.__at(key);
-      if (i < 0) return undefined;
-      __near[name] = i;
-      return this.__items[i];
+      const i = __placeIn(this.__shape, key, name);
+      return i < 0 ? undefined : this.__items[i];
     }
     const table = map.__table;
     if (at < table.used && table.hashes[at] >= 0 && table.keys[at] === key) return map.__items[at];
@@ -3712,13 +4523,14 @@ class __Record<V> {
     //%p if (this.__special) return false;
     const map = this.__map, at = __near[name];
     if (map === null) {
-      const names = this.__names;
-      if (at < names.length && names[at] === key) { this.__items[at] = value; return true; }
-      const i = this.__at(key);
-      if (i < 0) return false;
-      __near[name] = i;
-      this.__items[i] = value;
-      return true;
+      const i = __placeIn(this.__shape, key, name);
+      if (i >= 0) { this.__items[i] = value; return true; }
+      //%5 //%w if (this.__behind !== null || this.__late !== null) return false;
+      //%5 if (this.__closed || this.__items.length >= 8 || !__freeAbove(this.__under, key, name)) return false;
+      //%5 this.__shape = __shapeNear(this.__shape, key, name);
+      //%5 this.__items.push(value);
+      //%5 if (true) return true;
+      return false;
     }
     const table = map.__table;
     let e = at | 0;
@@ -3731,6 +4543,8 @@ class __Record<V> {
     return true;
   }
   __put(key: string, value: V): V {
+    //%w const late = this.__late, taken = this.__taken;
+    //%w if (late !== null && taken !== null && !taken.includes(key)) return late.__put(key, value);
     //%p if (this.__closed) __noNew(key);
     //%p const d = this.__defined(key);
     //%p if (d !== null) { if (this.__setter(key, this, value)) return value; if (!d.__free) throw new TypeError("Cannot assign to read only property '" + key + "' of object '#<Object>'"); d.__v = value; return value; }
@@ -3739,20 +4553,23 @@ class __Record<V> {
     if (map !== null) { map.set(key, value); return value; }
     const i = this.__at(key);
     if (i >= 0) { this.__items[i] = value; return value; }
-    const names = this.__names, items = this.__items;
-    if (names.length < 8) { names.push(key); items.push(value); return value; }
-    const all = new Map<string, V>(), table = new __Table<string>(16);
+    const items = this.__items;
+    // A prototype with many methods stays small.
+    if (items.length < 8 || (items.length < 30 && __isMethod(value))) { this.__shape = __shapeWith(this.__shape, key); items.push(value); return value; }
+    const names = this.__shape.names;
+    const all = new Map<string, V>(), table = new __Table<string>(names.length < 9 ? 16 : 64);
     for (let k = 0; k < names.length; k++) table.add(names[k], __hash(names[k]));
     table.add(key, __hash(key));
     items.push(value);
     all.__table = table;
     all.__items = items;
     this.__map = all;
-    this.__names = [];
+    this.__shape = __rootShape;
     this.__items = [];
     return value;
   }
   __has(key: string): boolean {
+    //%w if (this.__late !== null && this.__late.__has(key)) return true;
     const map = this.__map;
     return map !== null ? map.has(key) : this.__at(key) >= 0;
   }
@@ -3762,23 +4579,25 @@ class __Record<V> {
     //%p if (d !== null && !d.__again) throw new TypeError("Cannot delete property '" + key + "' of #<Object>");
     const map = this.__map;
     if (map !== null) { map.delete(key); return true; }
-    const i = this.__at(key), names = this.__names, items = this.__items;
+    const i = this.__at(key), items = this.__items;
     if (i < 0) return true;
+    const names = this.__shape.names.slice();
     for (let k = i + 1; k < names.length; k++) { names[k - 1] = names[k]; items[k - 1] = items[k]; }
     names.pop();
     items.pop();
+    this.__shape = names.length === 0 ? __rootShape : new __Shape(names);
     return true;
   }
   __keys(): string[] {
     //%p if (this.__special) return __named(this.__shown());
     const map = this.__map;
-    return __ordered(__named(map !== null ? [...map.keys()] : this.__names.slice()));
+    return __ordered(__named(map !== null ? [...map.keys()] : this.__shape.names.slice()));
   }
   // Also those of symbols.
   __all(): string[] {
     //%p if (this.__special) return this.__shown();
     const map = this.__map;
-    return __ordered(map !== null ? [...map.keys()] : this.__names.slice());
+    return __ordered(map !== null ? [...map.keys()] : this.__shape.names.slice());
   }
   __values(): V[] {
     const out: V[] = [];
@@ -3862,11 +4681,48 @@ function __ordered(keys: string[]): string[] {
 }
 
 // The keys and values of a record, whatever its type.
+function __isMethod(v: unknown): boolean { return __kind(v) === 5; }
+//%5 // What `__getNear` finds without asking: a plain value of `r` or of one of
+//%5 // the records that are its prototypes.
+//%5 const __notNear: unknown = new __Shape([]);
+//%5 function __definedFor(d: __Defined, r: unknown): unknown {
+//%5   if (!d.__accessor()) return d.__v;
+//%5   //%6 if (__isRecord(r) && (r as Record<string, unknown>).__self !== undefined) return __notNear;
+//%5   return d.__get === undefined ? undefined : __callThis(d.__get, r, []);
+//%5 }
+//%5 function __nearFound(r: unknown, key: string, name: number): unknown {
+//%5   let at: unknown = r;
+//%5   while (__isRecord(at)) {
+//%5     const o = at as Record<string, unknown>, map = o.__map;
+//%5     //%w if (o.__behind !== null || o.__late !== null) return __notNear;
+//%5     if (map === null) {
+//%5       const i = __placeIn(o.__shape, key, name);
+//%5       if (i >= 0) { const v = o.__items[i]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5     } else {
+//%5       const table = map.__table;
+//%5       let e = __near[name] | 0;
+//%5       if (!(e < table.used && table.hashes[e] >= 0 && table.keys[e] === key)) e = table.find(key, __hash(key)) | 0;
+//%5       if (e >= 0) { __near[name] = e; const v = map.__items[e]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5     }
+//%5     at = o.__under;
+//%5   }
+//%5   return at === undefined ? undefined : __notNear;
+//%5 }
+//%5 // Whether nothing there says what storing a new property does.
+//%5 function __freeAbove(up: unknown, key: string, name: number): boolean {
+//%5   while (__isRecord(up)) {
+//%5     const o = up as Record<string, unknown>;
+//%5     //%w if (o.__behind !== null || o.__late !== null) return false;
+//%5     if (o.__special && (o.__map !== null ? o.__has(key) : __placeIn(o.__shape, key, name) >= 0)) return false;
+//%5     up = o.__under;
+//%5   }
+//%5   return up === undefined || up === null;
+//%5 }
 function __pairs(x: unknown): [string, unknown][] {
   //%y { const all = __proxyPairs.get(x as object); if (all !== undefined) return all(); }
   //%p if (__isRecord(x)) { const r = x as Record<string, unknown>; if (r.__special) return r.__keys().map((k): [string, unknown] => [k, r.__get(k)]); }
   const map = __valueAt(x, 2), small = map === null, table = small ? null : __valueAt(map, 0), items = small ? __valueAt(x, 1) : __valueAt(map, 1);
-  const keys = small ? __valueAt(x, 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
+  const keys = small ? __valueAt(__valueAt(x, 0), 0) : __valueAt(table, 0), hashes = small ? null : __valueAt(table, 1), n = __size(keys);
   const first: [string, unknown][] = [], out: [string, unknown][] = [];
   for (let i = 0; i < n; i++) {
     const hash = small ? 0 : __valueAt(hashes, i), key = __valueAt(keys, i);
@@ -3896,22 +4752,29 @@ function __namesOf(x: unknown): string[] {
 function __keysOf(x: unknown): string[] {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__keys();
-  //%p if (x instanceof __Prototype) throw new TypeError("the methods of a prototype cannot be listed yet");
+  //%p // Those of the language's classes are not enumerable.
+  //%p if (x instanceof __Prototype && (x.__plain || typeof x.__of === "string" || __isNative(x.__of))) return [];
+  //%p if (x instanceof __Prototype) throw new TypeError("the methods of the prototype of `" + (__kind(x.__of) === 5 ? __functionName(x.__of) : __text(x.__of)) + "` cannot be listed yet");
   if (__kind(x) === 5) {
     const fields = __classNumber(x) < 0 ? undefined : __classMember(__classNumber(x), "%fields");
-    //%q const own = __ownOf(x);
+    //%q const own = __shownOwn(x);
     //%q if (own !== null) return fields === undefined ? own.__keys() : __keysOf(fields).concat(own.__keys());
     return fields === undefined ? [] : __keysOf(fields);
   }
+  //%p // Without a call of any getter.
+  //%p if (__isRecord(x) && (x as Record<string, unknown>).__special) return (x as Record<string, unknown>).__keys();
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
+  //%r const named = __onLists.get(x);
   //%a if (x instanceof __Typed) x = __ownItems(x);
   //%1 if (x instanceof __BigTyped) x = __ownItems(x);
   const out: string[] = [], n = __typeName(x) === "RegExp" ? 0 : __size(x), isArray = __kind(x) === 6;
+  //%5 // `this.name = "E"` in the constructor of a class that extends `Error`.
+  //%5 if (x instanceof Error && __hasOwnName(x)) out.push("name");
   for (let i = 0; i < n; i++) {
+    if (isArray && __isHole(__valueAt(x, i))) continue;
     const key = isArray ? "" + i : __keyAt(x, i);
     if (key !== "") out.push(key);
   }
-  //%r const named = __onLists.get(x);
   //%r if (named !== undefined) for (const k of (named as Record<string, unknown>).__keys()) out.push(k);
   //%l if (x instanceof __List) { const at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < x.__l.length; i++) out.push("" + i); }
   //%L if (!isArray && __isListed(x)) { const l = __ownItems(x), n = l === x ? 0 : __size(l), at = out.indexOf("__l"); if (at >= 0) out.splice(at, 1); for (let i = 0; i < n; i++) out.push("" + i); }
@@ -3926,7 +4789,26 @@ function __holder(x: unknown, key: string): unknown {
   return x;
 }
 // `key in x`
+//%z function __hasChains(): boolean { return true; }
+//%w // What `P.prototype` got in place of a method, or `undefined`.
+//%w function __protoNow(name: string, key: string): any { const t = __protos.get(name); return t === undefined || !t.__has(key) ? undefined : t.__get(key); }
+//%w // The names that `for...in` finds there.
+//%w function __lateKeys(x: unknown): string[] {
+//%w   const more = __kind(x) === 7 && !__isRecord(x) ? __moreOf(x) : undefined, out: string[] = [];
+//%w   for (let at = more === undefined ? null : more.__behind; at !== null; at = at.__behind) for (const k of at.__keys()) if (!out.includes(k)) out.push(k);
+//%w   return out;
+//%w }
+//%w // Whether the prototype of `x` got it as the program ran.
+//%w function __isLate(x: unknown, key: string): boolean {
+//%w   const more = __kind(x) === 7 && !__isRecord(x) ? __moreOf(x) : undefined;
+//%w   let at = more === undefined ? null : more.__behind;
+//%w   while (at !== null) { if (at.__has(key)) return true; at = at.__behind; }
+//%w   return false;
+//%w }
 function __within(x: unknown, key: string): boolean {
+  //%w if (__isLate(x, key)) return true;
+  //%z const over = (__kind(x) === 5 ? __ownOf(x) : __isRecord(x) ? x : null) as Record<string, unknown> | null;
+  //%z if (over !== null && over.__under !== undefined && over.__under !== null && __within(over.__under, key)) return true;
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return __hasIn(x, key);
   return __hasKey(x, key) || (__kind(x) === 5 && (key === "name" || key === "length" || __classMember(__classNumber(x), key) !== undefined));
@@ -3941,18 +4823,32 @@ function __everyItem(xs: unknown, fits: (x: unknown) => boolean): boolean {
   for (let i = 0; i < items.length; i++) if (!fits(items[i])) return false;
   return true;
 }
+// An instance of a class that extends `Array`.
+function __extendsList(x: unknown): boolean {
+  //%l if (x instanceof __List) return true;
+  return false;
+}
+// `Object.hasOwn(x, key)`. Every error has `message` from a prototype.
+function __hasOwnKey(x: unknown, key: string): boolean {
+  if (x instanceof Error && (key === "message" || key === "stack")) return __errorKeys(x).includes(key);
+  return __hasKey(x, key);
+}
 function __hasKey(x: unknown, key: string): boolean {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return __hasKey(x.__t, key);
   //%p if (x instanceof __Prototype && key === "constructor") return true;
   if (__isRecord(x)) return (x as Record<string, unknown>).__has(key);
-  if (key === "length" && (typeof x === "string" || __kind(x) === 6)) return true;
+  if (key === "length" && (typeof x === "string" || __kind(x) === 6 || __extendsList(x))) return true;
+  //%J if (key === "raw") for (const t of __templates) if (t[0] === x) return true;
   //%C if (key === "@iterator" && __kind(x) === 6) return true;
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return true;
   //%r const named = __onLists.get(x);
   //%r if (named !== undefined && (named as Record<string, unknown>).__has(key)) return true;
+  //%g const more = __kind(x) === 7 ? __moreOf(x) : undefined;
+  //%g if (more !== undefined && more.__has(key)) return true;
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length;
+  if (__kind(x) === 5) return __functionHas(x, key);
   // Those that `Object.keys` does not give.
   if (x instanceof Error && (key === "message" || key === "name" || (key === "cause" && x.cause !== undefined))) return true;
   if (__isSymbolKey(key)) {
@@ -4021,16 +4917,34 @@ function __Object_assign<V>(to: Record<string, V>, ...from: Record<string, V>[])
 }
 
 // A function that makes a class, called again (`factories.rs`).
+// `B.prototype = p` and `B.prototype` for what a variable holds (`open_functions.rs`).
+function __giveProtoTo(f: any, p: any): any {
+  //%5 if (__opens(f)) return __giveProto(f, p);
+  f.prototype = p;
+  return p;
+}
+function __protoIn(f: any): any {
+  //%5 if (__plains.has(f)) return __plains.get(f);
+  //%5 if (__kind(f) === 5 && !__opens(f)) { const own = __ownOf(f); if (own === null || !own.__has("prototype")) return __classNumber(f) < 0 ? f.prototype : __prototype(f); }
+  return f.prototype;
+}
+// Any class can have a `toJSON` that the program gives it when it runs.
+//%S function __lateJson(): void {}
+function __noEval(x: any): any { if (typeof x === "string") throw new Error("`eval` is not supported"); return x; }
 function __noOtherClass(name: string): any { throw new Error("a class cannot be made here yet: " + name); }
 // `Object.setPrototypeOf(x, p)`. A class has the static members of what it
 // extends already.
+//%5 let __protosAt = 1;
 function __setProto(x: unknown, p: unknown): any {
+  //%b if (__isRecord(x)) (x as Record<string, unknown>).__bare = p === null;
   //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
+  //%5 if (__kind(x) >= 6 && !__isRecord(x) && (__protoOf(x, __constructorOf(x)) === p || __putProto(x, p))) return x;
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
+  //%5 if (__isRecord(x) && (x as Record<string, unknown>).__plainAt !== 0) __protosAt++;
   //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
   //%z if (x instanceof __Proxy && x.__made) { x.__h = p; return x; }
   if (__kind(x) === 5 || (p === null && __isRecord(x))) return x;
-  throw new TypeError("Object.setPrototypeOf of this object is not supported yet");
+  throw new TypeError("Object.setPrototypeOf of this object is not supported yet: " + __className(x) + ((): string => { let t = ""; for (let i = 0; i < __size(x); i++) t += " " + __slotAt(x, i); return t; })());
 }
 function __errorLine(name: unknown, message: unknown): string { return __text(message) === "" ? __text(name) : __text(name) + ": " + __text(message); }
 function __noHeir(x: unknown, name: string): boolean {
@@ -4045,6 +4959,7 @@ function __notThere(name: string): any { throw new TypeError(name + " is not a f
 function __noExtends(): any { throw new TypeError("a class that is only known when the program runs cannot be extended here"); }
 //%W class __Wrapped {
 //%W   __v: unknown;
+//%W   //%g __more: Record<string, unknown> | undefined = undefined;
 //%W   constructor(v: unknown) { this.__v = v; }
 //%W   toString(): string { return __text(this.__v); }
 //%W   valueOf(): unknown { return this.__v; }
@@ -4055,6 +4970,19 @@ function __wrapped(v: unknown): any {
   //%W if (true) return new __Wrapped(v);
   return v;
 }
+// `arguments` (`arguments.rs`).
+//%R const __allArguments: WeakMap<any, boolean> = new WeakMap<any, boolean>();
+//%R let __someArguments = false;
+//%R function __markArguments(x: any): void { __someArguments = true; __allArguments.set(x, true); }
+//%R function __isArguments(x: any): boolean { return __someArguments && __kind(x) === 6 && __allArguments.has(x); }
+//%R function __isRealArray(x: any): boolean { return Array.isArray(x) && !__isArguments(x); }
+//%R function __argumentsRecord(x: any): Record<string, unknown> { const out: Record<string, unknown> = {}; for (let i = 0; i < x.length; i++) out["" + i] = x[i]; return out; }
+// `Object(x)` of what can be a symbol, and `k in Object(x)` of a string.
+function __objectOf(x: any): any {
+  //%W if (typeof x === "symbol") return new __Wrapped(x);
+  return x;
+}
+function __inText(x: any, k: any): boolean { const key = __text(k), i = Number(key); return key === "length" || (i >= 0 && i < x.length && "" + i === key); }
 function __isPrimitive(x: unknown, kind: string): boolean { return typeof x === kind || __isWrapped(x, kind); }
 // `C.prototype.name.call(x)`, where `is` says whether `x` is a `C`.
 function __branded(x: any, is: boolean, of: string, name: string): any {
@@ -4149,7 +5077,7 @@ function __endOf(x: any): any {
     // `next` has taken it, or not.
     const r = x.__left();
     if (r !== undefined) return r;
-  } else if (__collection(x) !== "" || __kind(__ownItems(x)) === 6) return undefined;
+  } else if (__collection(x) !== "" || __kind(__ownItems(x)) === 6 || __isIterator(x)) return undefined;
   const v = __ended;
   __ended = undefined;
   return v;
@@ -4223,6 +5151,19 @@ function __itemsFor(x: unknown): unknown[] | null {
   if (typeof x === "number" || typeof x === "boolean") throw new TypeError(typeof x + " " + __text(x) + " is not iterable (cannot read property Symbol(Symbol.iterator))");
   return plain !== null ? plain : __itemsOf(x);
 }
+// And those of a `Map`.
+function __entriesFor(x: unknown): [unknown, unknown][] | null {
+  const items = __itemsFor(x);
+  if (items === null) return null;
+  const out: [unknown, unknown][] = [];
+  for (let i = 0; i < items.length; i++) out.push(__entryOf(items[i]));
+  return out;
+}
+function __entryOf(e: unknown): [unknown, unknown] {
+  if (__kind(e) < 5) throw new TypeError("Iterator value " + __text(e) + " is not an entry object");
+  if (__kind(e) === 6) { const n = __size(e); return [n > 0 ? __valueAt(e, 0) : undefined, n > 1 ? __valueAt(e, 1) : undefined]; }
+  return [__property(e, "0"), __property(e, "1")];
+}
 // All that an `any` gives when it is iterated, as it is now.
 function __itemsOf(x: unknown): unknown[] {
   //%p if (x instanceof __Proxy && __isList(x)) return __listFrom(x);
@@ -4269,6 +5210,8 @@ function __numberAt(a: unknown[], i: number, or: number): number {
   const v = __argument(a, i);
   return v === undefined ? or : __valueToNumber(v);
 }
+// How many elements `xs.splice(...a)` takes out.
+function __countAt(a: unknown[]): number { return a.length === 1 ? 1 / 0 : __numberAt(a, 1, 0); }
 function __numberOr(x: unknown, or: number): number { return x === undefined ? or : __valueToNumber(x); }
 function __truthy(x: unknown): boolean { return x ? true : false; }
 function __asNumber(x: unknown): number {
@@ -4310,6 +5253,14 @@ function __asCallback(x: unknown): unknown {
   return x;
 }
 function __asReviver(x: unknown): unknown { return __kind(x) === 5 ? x : undefined; }
+function __asListener(x: unknown): unknown { return __asOneOf(x, "listener"); }
+function __asJob(x: unknown): unknown { return __asOneOf(x, "callback"); }
+function __asOneOf(x: unknown, name: string): unknown {
+  const kind = __kind(x);
+  if (kind === 5) return x;
+  const is = typeof x === "string" ? "'" + (x.length > 28 ? x.slice(0, 25) + "..." : x) + "'" : typeof x === "bigint" ? __text(x) + "n" : kind < 5 ? __text(x) : __show(x);
+  throw new __TypeCode("The \"" + name + "\" argument must be of type function. Received " + (kind < 2 ? __text(x) : kind < 5 || typeof x !== "object" ? "type " + typeof x + " (" + is + ")" : "an instance of " + __className(x)));
+}
 function __asOrder(x: unknown): unknown {
   if (x !== undefined && __kind(x) !== 5) throw new TypeError("The comparison function must be either a function or undefined: " + __text(x));
   return x;
@@ -4327,6 +5278,51 @@ function __iteratorIn(x: unknown): __Each | null { return __kind(x) === 7 && x i
 function __listOf(x: unknown, name: string): unknown[] {
   if (__kind(x) !== 6) throw new TypeError(__siteOf(name) + " is not a function");
   return x as unknown[];
+}
+// How often `repeat` repeats.
+function __timesOf(n: number): number {
+  if (n <= -1 || n === Infinity) throw new RangeError("Invalid count value: " + n);
+  return n;
+}
+// `Array.prototype.push.call(x, ...a)` and the like. `x` can be any object.
+function __changeLike(x: unknown, name: string, a: unknown[]): any {
+  const o: any = x;
+  if (__kind(x) === 6 || __kind(x) === 7 && __kind(__ownItems(x)) === 6) return name === "push" ? o.push(...a) : name === "pop" ? o.pop() : name === "shift" ? o.shift() : o.unshift(...a);
+  if (__kind(x) < 2) throw new TypeError("Array.prototype." + name + " called on null or undefined");
+  let n = Math.trunc(__valueToNumber(__property(x, "length")));
+  if (!(n > 0)) n = 0;
+  if (name === "push") {
+    for (let i = 0; i < a.length; i++) __any___put(x, ["" + (n + i), a[i]]);
+    __any___put(x, ["length", n + a.length]);
+    return n + a.length;
+  }
+  if (name === "unshift") {
+    const by = a.length;
+    if (by > 0) for (let i = n - 1; i >= 0; i--) __moveIn(x, i, i + by);
+    for (let i = 0; i < by; i++) __any___put(x, ["" + i, a[i]]);
+    __any___put(x, ["length", n + by]);
+    return n + by;
+  }
+  let out: unknown = undefined;
+  if (n > 0) {
+    out = __property(x, name === "pop" ? "" + (n - 1) : "0");
+    if (name === "shift") for (let i = 1; i < n; i++) __moveIn(x, i, i - 1);
+    __any___remove(x, ["" + (n - 1)]);
+    n--;
+  }
+  __any___put(x, ["length", n]);
+  return out;
+}
+function __moveIn(x: unknown, from: number, to: number): void {
+  if (__hasKey(x, "" + from)) __any___put(x, ["" + to, __property(x, "" + from)]);
+  else __any___remove(x, ["" + to]);
+}
+// `Array.from(x)` of an object that cannot be iterated: what it has at the
+// indices below its length.
+function __fromLike(x: unknown): any {
+  if (__kind(x) < 2 || __kind(x) === 7 && __kind(__ownItems(x)) !== 6 && __collection(x) === "" && typeof (x as any)[Symbol.iterator] !== "function") return __arrayLikeOf(x);
+  if (__kind(x) !== 7 && __kind(x) !== 6 && typeof x !== "string") return [];
+  return x;
 }
 // What the methods of arrays see in `x`: `Array.prototype.map.call(x, f)`.
 function __arrayLikeOf(x: unknown): any {
@@ -4349,7 +5345,9 @@ function __stringOf(x: unknown, name: string): string {
 }
 function __flatten(list: unknown[], depth: number): unknown[] {
   const out: unknown[] = [];
-  for (const v of list) {
+  for (let i = 0; i < list.length; i++) {
+    if (__isHole(list[i])) continue;
+    const v = list[i];
     if (__kind(v) === 6 && depth >= 1) for (const w of __flatten(v as unknown[], depth - 1)) out.push(w);
     else out.push(v);
   }
@@ -4358,18 +5356,25 @@ function __flatten(list: unknown[], depth: number): unknown[] {
 function __otherMethod(x: unknown, name: string, a: unknown[]): unknown {
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')");
+  //%5 const at = __siteNow();
   const f = __property(x, name);
+  //%5 if (__kind(f) !== 5) __siteAgain(at);
+  if (__kind(f) !== 5) throw new TypeError(__siteOf(name) + " is not a function");
+  return __callThis(f, x, a);
+}
+// `f` is what the getter `name` of `x` gave.
+function __gotMethod(f: unknown, x: unknown, name: string, a: unknown[]): unknown {
   if (__kind(f) !== 5) throw new TypeError(__siteOf(name) + " is not a function");
   return __callThis(f, x, a);
 }
 function __any_map(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_map(it, (v, i) => __call(a[0], [v, i])); return __listOf(x, "map").map((v, i) => __call(a[0], [v, i, x])); }
 function __any_filter(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_filter(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "filter").filter((v, i) => __truthy(__call(a[0], [v, i, x]))); }
 function __any_toHex(x: unknown, a: unknown[]): unknown {
-  if (x instanceof Uint8Array) return __u8_toHex(x);
+  //%a if (x instanceof Uint8Array) return __u8_toHex(x);
   return __otherMethod(x, "toHex", a);
 }
 function __any_toBase64(x: unknown, a: unknown[]): unknown {
-  if (x instanceof Uint8Array) return __u8_toBase64(x, a.length > 0 && a[0] !== undefined ? { alphabet: __property(a[0], "alphabet") as string | undefined, omitPadding: __property(a[0], "omitPadding") as boolean | undefined } : undefined);
+  //%a if (x instanceof Uint8Array) return __u8_toBase64(x, a.length > 0 && a[0] !== undefined ? { alphabet: __property(a[0], "alphabet") as string | undefined, omitPadding: __property(a[0], "omitPadding") as boolean | undefined } : undefined);
   return __otherMethod(x, "toBase64", a);
 }
 function __any_find(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return __iter_find(it, (v, i) => __truthy(__call(a[0], [v, i]))); return __listOf(x, "find").find((v, i) => __truthy(__call(a[0], [v, i, x]))); }
@@ -4402,20 +5407,21 @@ class __Flat extends __Iterator<unknown> {
 function __any_toArray(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_toArray(it) : __otherMethod(x, "toArray", a); }
 function __any_take(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_take(it, __asNumber(a[0])) : __otherMethod(x, "take", a); }
 function __any_drop(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); return it !== null ? __iter_drop(it, __asNumber(a[0])) : __otherMethod(x, "drop", a); }
-function __any_flatMap(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return new __Flat(it, a[0]); const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) for (const w of v) out.push(w); else out.push(v); } return out; }
+function __any_flatMap(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) return new __Flat(it, a[0]); const out: unknown[] = []; const list = __listOf(x, "flatMap"); for (let i = 0; i < list.length; i++) { if (__isHole(list[i])) continue; const v = __call(a[0], [list[i], i, x]); if (__kind(v) === 6) { for (const w of v) if (!__isHole(w)) out.push(w); } else out.push(v); } return out; }
 function __any_flat(x: unknown, a: unknown[]): unknown { return __flatten(__listOf(x, "flat"), a.length > 0 ? __asNumber(a[0]) : 1); }
-function __any_reduce(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { const f = (sum: unknown, v: unknown, i: number) => __call(a[0], [sum, v, i]); return a.length > 1 ? __iter_reduce(it, f, a[1]) : __iter_reduce1(it, f); } const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[0]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
-function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a.length > 1 ? a[1] : list[n - 1]; if (a.length < 2) i = 1; for (; i < n; i++) { const k = n - 1 - i; sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_reduce(x: unknown, a: unknown[]): unknown { const it = __iteratorIn(x); if (it !== null) { const f = (sum: unknown, v: unknown, i: number) => __call(a[0], [sum, v, i]); return a.length > 1 ? __iter_reduce(it, f, a[1]) : __iter_reduce1(it, f); } const list = __listOf(x, "reduce"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a[1]; if (a.length < 2) { i = __firstOf(list); sum = list[i++]; } for (; i < n; i++) { const k = i; if (!__isHole(list[k])) sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
+function __any_reduceRight(x: unknown, a: unknown[]): unknown { const list = __listOf(x, "reduceRight"), n = list.length; let i = 0; if (a.length < 2 && n === 0) throw new TypeError("Reduce of empty array with no initial value"); let sum: unknown = a[1]; if (a.length < 2) { i = __lastOf(list); sum = list[i]; i = n - i; } for (; i < n; i++) { const k = n - 1 - i; if (!__isHole(list[k])) sum = __call(a[0], [sum, list[k], k, x]); } return sum; }
 function __any_includes(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.includes(__textAt(a, 0), from); return __listOf(x, "includes").includes(__argument(a, 0), from); }
 function __any_indexOf(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 1, 0); if (typeof x === "string") return x.indexOf(__textAt(a, 0), from); return __listOf(x, "indexOf").indexOf(__argument(a, 0), from); }
 function __any_lastIndexOf(x: unknown, a: unknown[]): unknown { if (typeof x === "string") return x.lastIndexOf(__textAt(a, 0), __numberAt(a, 1, Infinity)); return __listOf(x, "lastIndexOf").lastIndexOf(__argument(a, 0), a.length > 1 ? __numberAt(a, 1, 0) : Infinity); }
 function __any_join(x: unknown, a: unknown[]): unknown { return __listOf(x, "join").map((v) => __kind(v) < 2 ? "" : __text(v)).join(a.length > 0 && a[0] !== undefined ? __text(a[0]) : ","); }
 function __any_slice(x: unknown, a: unknown[]): unknown { const from = __numberAt(a, 0, 0), to = __numberAt(a, 1, Infinity); if (typeof x === "string") return x.slice(from, to); return __listOf(x, "slice").slice(from, to); }
-function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = [...__listOf(x, "concat")]; for (const v of a) { if (Array.isArray(v)) for (const w of __itemsOf(v)) out.push(w); else out.push(v); } return out; }
+function __any_concat(x: unknown, a: unknown[]): unknown { if (typeof x === "string") { let s: string = x; for (const v of a) s += __text(v); return s; } const out: unknown[] = []; __joinTo(out, __listOf(x, "concat")); for (const v of a) { if (Array.isArray(v)) __joinTo(out, __itemsOf(v)); else out.push(v); } return out; }
+function __joinTo(out: unknown[], list: unknown[]): void { for (const v of list) { out.push(v); if (__isHole(v)) __makeHole(out, out.length - 1); } }
 function __any_at(x: unknown, a: unknown[]): unknown { const i = __numberAt(a, 0, 0); if (typeof x === "string") return x.at(i); return __listOf(x, "at").at(i); }
 function __any_keys(x: unknown, a: unknown[]): unknown { const out: unknown[] = []; for (let i = 0; i < __listOf(x, "keys").length; i++) out.push(i); return out.values(); }
 function __any_values(x: unknown, a: unknown[]): unknown { return __listOf(x, "values").values(); }
-function __any_entries(x: unknown, a: unknown[]): unknown { const out: unknown[] = [], list = __listOf(x, "entries"); for (let i = 0; i < list.length; i++) { const e: unknown[] = [i, list[i]]; out.push(e); } return out.values(); }
+function __any_entries(x: unknown, a: unknown[]): unknown { const out: unknown[] = [], list = __listOf(x, "entries"); for (let i = 0; i < list.length; i++) { const e: unknown[] = [i]; e.push(list[i]); out.push(e); } return out.values(); }
 function __any_toUpperCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toUpperCase"); return s.toUpperCase(); }
 function __any_toLowerCase(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "toLowerCase"); return s.toLowerCase(); }
 function __any_trim(x: unknown, a: unknown[]): unknown { const s = __stringOf(x, "trim"); return s.trim(); }
@@ -4498,6 +5504,8 @@ function __any_call(x: unknown, a: unknown[]): unknown { if (typeof x !== "funct
 function __any_bind(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("bind") + " is not a function"); return __bindThis(x, a[0], a.slice(1)); }
 function __any_apply(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("apply") + " is not a function"); return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
 // `a` is the key and the value.
+// Arrays have room for all of their elements, also for holes.
+function __notFar(more: number): void { if (more > 100000000) throw new RangeError("an array with a gap of " + more + " elements is not supported yet"); }
 function __any___put(x: unknown, a: unknown[]): unknown {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) { x.__write(__keyText(a[0]), a[1]); return undefined; }
@@ -4505,15 +5513,18 @@ function __any___put(x: unknown, a: unknown[]): unknown {
   if (kind < 2) throw new TypeError("Cannot set properties of " + (kind === 0 ? "null" : "undefined") + " (setting '" + __text(k) + "')");
   if (kind === 6) {
     const n = __size(x);
-    if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v); return undefined; }
+    if (typeof k === "number" && k >= 0 && k < n && Math.floor(k) === k) { __putAt(x, k, v === undefined ? undefined : v); return undefined; }
     const key = __keyText(k);
     if (key === "length") {
       for (let i = n; i > __asNumber(v); i--) __popOf(x);
+      __notFar(__asNumber(v) - n);
+      for (let i = n; i < __asNumber(v); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       return undefined;
     }
-    if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v); return undefined; }
+    if (__isIndex(key) && __small(key) < n) { __putAt(x, __small(key), v === undefined ? undefined : v); return undefined; }
     if (__isIndex(key)) {
-      for (let i = n; i < __small(key); i++) __pushTo(x, undefined);
+      __notFar(Number(key) - n);
+      for (let i = n; i < __small(key); i++) { __pushTo(x, undefined); __putAt(x, i, __hole()); }
       __pushTo(x, v);
       return undefined;
     }
@@ -4533,21 +5544,25 @@ function __popOf(x: any): void { x.pop(); }
 function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 //%r // The properties with names that the program gave its arrays.
-//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
+//%r function __isNumbers(name: string): boolean { return name === "Buffer" || (name.endsWith("Array") && " Uint8Array Uint8ClampedArray Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array ".includes(" " + name + " ")); }
+//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return __isNumbers(name) || name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
 //%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
-//%d // `x[i]` for an `i` below 0, which programs can store in.
+//%d // `x[i]` for an `i` that is `NaN` or below 0, which programs can store in.
 //%d function __belowList(x: unknown, i: number): unknown { return __onList(x, __text(i)); }
 function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%p x = __asProxy(x);
   //%r if (__kind(x) === 6) { __putOnList(x, key, a[0]); return undefined; }
   //%p if (x instanceof __Proxy) { x.__write(key, a[0]); return undefined; }
+  //%5 if (__overSet(x, key, a[0])) return undefined;
   if (__isRecord(x)) { (x as Record<string, unknown>).__put(key, a[0]); return undefined; }
   //%c if (__kind(x) === 5 && __classStore(__classNumber(x), key, a[0])) return undefined;
   //%z if (__kind(x) === 5 && __inheritedSet(x, key, x, a[0])) return undefined;
   //%q if (__kind(x) === 5 && key !== "name" && key !== "length" && __classMember(__classNumber(x), key) === undefined) { __giveOwn(x, key, a[0]); return undefined; }
   //%B if (key === "stack" && x instanceof Error) { x.stack = __text(a[0]); return undefined; }
+  //%6 const late = __kind(x) === 7 ? __moreOf(x) : undefined;
+  //%6 if (late !== undefined && late.__special && late.__has(key)) { late.__put(key, a[0]); return undefined; }
   if (__kind(x) === 7) {
     const n = __size(x);
     //%g let table = -1;
@@ -4566,18 +5581,109 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
   //%r if (__opaque(x)) { __putOnList(x, key, a[0]); return undefined; }
   throw new TypeError("cannot add property " + key + ": the object has only those of its type");
 }
+//%6 // `late_accessors.rs`: the names whose every use asks for getters.
+//%6 const __lateNames = "";
+//%6 function __lateGet(x: unknown, key: string): any { const v = __property(x, key); return v === undefined && __kind(x) === 7 ? __methodNamed(x, key) : v; }
+//%6 function __lateSet(x: unknown, key: string, v: unknown): any {
+//%w //%6 if (__lateHas(x, key) && !__hasSlot(x, key) && !(__moreOf(x) as Record<string, unknown>).__has(key)) for (let at = (__moreOf(x) as Record<string, unknown>).__behind; at !== null; at = at.__behind) if (at.__has(key)) { if (at.__setter(key, x, v)) return v; break; }
+//%6   __any___put(x, [key, v]);
+//%6   return v;
+//%6 }
+//%6 function __hasSlot(x: unknown, key: string): boolean { const n = __size(x); for (let i = 0; i < n; i++) if (__slotAt(x, i) === key) return true; return false; }
+//%6 // Whether `x`, an instance of a class, or its prototype got `key` as the
+//%6 // program ran, and the call of a method for which that is so.
+//%6 function __lateHas(x: unknown, key: string): boolean {
+//%6   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%6   const more = __moreOf(x);
+//%w //%6 if (more !== undefined && __isLate(x, key)) return true;
+//%6   return more !== undefined && more.__has(key);
+//%6 }
+//%6 function __lateCall(x: unknown, key: string, a: unknown[]): any {
+//%6   const f = __lateGet(x, key);
+//%6   if (typeof f !== "function") throw new TypeError("x." + key + " is not a function");
+//%6   return __callThis(f, x, a);
+//%6 }
+//%6 // Whether `x`, an instance of a class, got the getter or setter.
+//%6 function __lateDefined(x: unknown, key: string, d: __Defined): boolean {
+//%6   if (__kind(x) !== 7 || __isRecord(x)) return false;
+//%6   const n = __size(x);
+//%6   let table = -1, own = false;
+//%6   for (let i = 0; i < n; i++) { const slot = __slotAt(x, i); if (slot === "__more") table = i; if (slot === key) own = true; }
+//%6   if (table < 0 || (own && !__lateNames.includes("," + key + ","))) return false;
+//%6   if (__valueAt(x, table) === undefined) __putAt(x, table, new __Record<unknown>());
+//%6   const more = __valueAt(x, table) as Record<string, unknown>;
+//%6   more.__define(key, d);
+//%6   more.__self = x;
+//%6   return true;
+//%6 }
 //%g // The properties that an object has besides those of its class.
 //%g function __moreOf(x: unknown): Record<string, unknown> | undefined { const more = __tableOf(x); return more === undefined ? undefined : more as Record<string, unknown>; }
 //%w // The methods that `P.prototype[k] = f` gave the class with each name.
 //%w const __protos: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
 //%w function __protoTable(name: string): Record<string, unknown> { let t = __protos.get(name); if (t === undefined) { t = {}; __protos.set(name, t); } return t; }
-//%w function __protoPut(name: string, key: unknown, v: any): any { __protoTable(name).__put(__keyText(key), v); return v; }
-//%w function __moreOn(name: string): Record<string, unknown> { const t: Record<string, unknown> = {}; t.__behind = __protoTable(name); return t; }
+//%w // `of` stands for the function that made the class, as often as it runs.
+//%w function __protoPut(name: string, key: unknown, v: any, of?: unknown): any {
+//%w   __protoTable(name).__put(__keyText(key), v);
+//%w   if (of !== undefined) {
+//%w     let t = __protoMakers.get(of);
+//%w     if (t === undefined) { t = {}; __protoMakers.set(of, t); __protoOwn.add(t); __protoNames.set(t, name); }
+//%w     t.__put(__keyText(key), v);
+//%w   }
+//%w   return v;
+//%w }
+//%w // The tables in it.
+//%w const __protoOwn: Set<unknown> = new Set<unknown>();
+//%w const __protoMakers: Map<unknown, Record<string, unknown>> = new Map<unknown, Record<string, unknown>>();
+//%w // `x` is made by a class that the function of `of` made.
+//%w function __protoHere(x: unknown, of: unknown): void {
+//%w   const more = __moreOf(x), t = __protoMakers.get(of);
+//%w   if (more === undefined || t === undefined || more.__behind === null) return;
+//%w   if (t.__behind === null) t.__behind = more.__behind;
+//%w   if (t.__behind === more.__behind) more.__behind = t;
+//%w }
+// `line` has the names of the classes that `P` extends after its own.
+//%w function __protoLine(line: string): Record<string, unknown> {
+//%w   const old = __protoLines.get(line);
+//%w   if (old !== undefined) return old;
+//%w   const at = line.indexOf(","), name = at < 0 ? line : line.slice(0, at), t = __protoTable(name);
+//%w   __protoNames.set(t, name);
+//%w   if (at >= 0) t.__behind = __protoLine(line.slice(at + 1));
+//%w   __protoLines.set(line, t);
+//%w   return t;
+//%w }
+//%w const __protoLines: Map<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>();
+//%w const __protoNames: Map<Record<string, unknown>, string> = new Map<Record<string, unknown>, string>();
+//%w // What the prototypes of these classes got while the program runs.
+//%w function __protoGot(line: string, key: string, x?: unknown): unknown {
+//%w   const more = x === undefined || __protoMakers.size === 0 ? undefined : __moreOf(x);
+//%w   for (const name of line.split(",")) {
+//%w     let t = __protos.get(name);
+//%w     if (more !== undefined) for (let at = more.__behind; at !== null; at = at.__behind) if (__protoOwn.has(at) && __protoNames.get(at) === name) { t = at; break; }
+//%w     if (t !== undefined && t.__has(key)) return t.__get(key);
+//%w   }
+//%w   return undefined;
+//%w }
+//%w function __superNow(f: any, older: (args: any[]) => any, self: any, args: any[]): any { return f === undefined ? older(args) : f.apply(self, args); }
+//%w function __patches(x: string): string { return x; }
+//%w function __moreOn(line: string, x: unknown): Record<string, unknown> { const t: Record<string, unknown> = {}; return __moreTo(t, line, x); }
+//%w function __moreTo(t: Record<string, unknown> | undefined, line: string, x: unknown): Record<string, unknown> {
+//%w   if (t === undefined) return __moreOn(line, x);
+//%w   t.__behind = __protoLine(line);
+//%w //%6 t.__self = x;
+//%w   return t;
+//%w }
+//%w // Lets the program store in what stands for `P.prototype`, but not what the
+//%w // class has already.
+//%w function __protoOpen(name: string, p: any, taken: string[]): void {
+//%w   const own: Record<string, unknown> = p instanceof __Proxy ? p.__t : p;
+//%w   own.__late = __protoTable(name);
+//%w   own.__taken = taken;
+//%w }
 //%g // What `x` has besides the properties `names`, for an object of a type with
 //%g // these that is made from it.
 //%g function __extras(x: unknown, names: string, n: number): Record<string, unknown> | undefined {
 //%g   // `n` properties that are always there, and no others.
-//%g   if (n > 0 && __typeName(x) === "__Record" && __valueAt(x, 2) === null && __size(__valueAt(x, 0)) === n) return undefined;
+//%g   if (n > 0 && __typeName(x) === "__Record" && __valueAt(x, 2) === null && __size(__valueAt(__valueAt(x, 0), 0)) === n) return undefined;
 //%g   let out: Record<string, unknown> | undefined = undefined;
 //%g   for (const k of __keysOf(x)) {
 //%g     if (names.includes("," + k + ",")) continue;
@@ -4600,7 +5706,20 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%g }
 //%g function __tableGet(more: Record<string, unknown> | undefined, key: string): unknown { return more === undefined ? undefined : more.__get(key); }
 //%g // A method of an object that a program replaces in some.
-//%g function __methodNow(x: unknown, key: string): unknown { return __tableGet(__moreOf(x), key); }
+//%g function __methodNow(x: unknown, key: string, of: string): unknown { return __tableUnder(__moreOf(x), key, of); }
+//%g // `of` names the classes that declare method `key`: such a method hides what
+//%g // the prototypes above got.
+//%g function __tableUnder(more: Record<string, unknown> | undefined, key: string, of: string): unknown {
+//%g   if (more === undefined) return undefined;
+//%w   if (!more.__has(key)) {
+//%w     for (let at = more.__behind; at !== null; at = at.__behind) {
+//%w       if (at.__has(key)) break;
+//%w       const name = __protoNames.get(at);
+//%w       if (name !== undefined && of.includes("," + name + ",")) return undefined;
+//%w     }
+//%w   }
+//%g   return more.__get(key);
+//%g }
 //%g function __tableNear(more: Record<string, unknown> | undefined, key: string, name: number): unknown { return more === undefined ? undefined : more.__getNear(key, name); }
 //%g function __tablePut(more: Record<string, unknown> | undefined, key: string, v: unknown): boolean {
 //%g   if (more === undefined) return false;
@@ -4613,8 +5732,11 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   //%p if (x instanceof __Proxy) return x.__remove(key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__remove(key);
   if (!__hasKey(x, key)) return true;
-  // Arrays have no holes here, only elements that are `undefined`.
-  if (__kind(x) === 6 && key !== "length") return __any___put(x, [key, undefined]) === undefined;
+  if (__kind(x) === 6 && key !== "length") {
+    __any___put(x, [key, undefined]);
+    if (__isIndex(key)) __putAt(x, __small(key), __hole());
+    return true;
+  }
   //%q const own = __kind(x) === 5 ? __ownOf(x) : null;
   //%q if (own !== null && own.__has(key)) return own.__remove(key);
   //%r const onX = __onLists.get(x);
@@ -4628,7 +5750,7 @@ function __any___remove(x: unknown, a: unknown[]): unknown {
   throw new TypeError("cannot delete " + key + ": the object always has it");
 }
 function __indexed(x: unknown, k: unknown): unknown {
-  //%d if (typeof k === "number" && k < 0 && __kind(x) === 6) return __belowList(x, k);
+  //%d if (typeof k === "number" && !(k >= 0 && Math.floor(k) === k) && __kind(x) === 6) return __belowList(x, k);
   if (typeof k === "number" && __kind(x) === 6) return k >= 0 && k < __size(x) && Math.floor(k) === k ? __valueAt(x, k) : undefined;
   //%l if (typeof k === "number" && x instanceof __List) { const l = x.__l; return k >= 0 && k < l.length && Math.floor(k) === k ? l[k] : undefined; }
   //%L if (typeof k === "number" && __isListed(x)) { const l = __ownItems(x); if (l !== x) return k >= 0 && k < __size(l) && Math.floor(k) === k ? __valueAt(l, k) : undefined; }
@@ -4640,9 +5762,12 @@ function __indexed(x: unknown, k: unknown): unknown {
   return v === undefined ? __methodNamed(x, key) : v;
 }
 // `Object.assign(x, ...from)`.
+// `Object.assign(...all)`
+function __assignList(all: any[]): any { return __assignAny(all[0], all.slice(1)); }
 function __assignAny(x: unknown, from: unknown[]): unknown {
   //%G for (const f of from) __mayAssign(x, f);
   for (const f of from) if (__kind(f) > 1) for (const k of __isRecord(f) ? (f as Record<string, unknown>).__all() : __keysOf(f)) __any___put(x, [k, __property(f, k)]);
+  //%3 for (const f of from) if (__kind(f) > 1 && !__isRecord(f)) for (const [k, v] of __symbolSlots(f)) __any___put(x, [k, v]);
   return x;
 }
 function __keysOfText(s: string): string[] { return s.split("").map((_, i) => "" + i); }
@@ -4709,13 +5834,17 @@ function __fromAny(entries: unknown): unknown {
 function __restOf(x: unknown, ...names: string[]): unknown {
   const out: any = {};
   for (const k of __keysOf(x)) if (!names.includes(k)) out[k] = __property(x, k);
+  //%3 for (const [k, v] of __symbolSlots(x)) if (!names.includes(k)) __setNamed(out, k, [v]);
   return out;
 }
+// The `x` of `{ ...x }`, where nothing has no properties.
+function __spreadable(x: unknown): unknown { return x === undefined || x === null ? {} : x; }
 function __spreadInto(to: unknown, x: unknown): void {
   if (typeof x === "string") { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.charAt(i)]); return; }
   //%a if (x instanceof __Typed) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__num(i)]); return; }
   //%1 if (x instanceof __BigTyped) { for (let i = 0; i < x.length; i++) __setNamed(to, "" + i, [x.__big(i)]); return; }
   if (__kind(x) >= 4) for (const k of __keysOf(x)) __setNamed(to, k, [__property(x, k)]);
+  //%3 if (__kind(x) === 7) for (const [k, v] of __symbolSlots(x)) __setNamed(to, k, [v]);
 }
 
 // `x.key` for an `any`.
@@ -4736,13 +5865,65 @@ function __ownOrOfObject(x: unknown, key: string, f: unknown): any { return __or
 function __hasMethod(x: any, key: string): boolean {
   return false;
 }
+//%p // Whether the prototype of class `of` of the language is known to lack `key`.
+//%5 function __namesInPrototype(of: string): string {
+//%5   if (of === "Map") return "get set has delete clear entries forEach keys size values getOrInsert getOrInsertComputed";
+//%5   return of === "Set" ? "has add delete difference clear entries forEach intersection isSubsetOf isSupersetOf isDisjointFrom size symmetricDifference union values keys" : "";
+//%5 }
+//%p function __notInPrototype(of: string, key: string): boolean {
+//%p   if (key === "constructor") return false;
+//%p   if (of.endsWith("Error") && of !== "Error") return key !== "name" && key !== "message" && __notInPrototype("Error", key);
+//%p   if (of !== "Array" && of !== "TypedArray" && of.endsWith("Array")) return key !== "BYTES_PER_ELEMENT" && __notInPrototype("TypedArray", key);
+//%p   let own = "";
+//%p   if (of === "Object") own = " __defineGetter__ __defineSetter__ hasOwnProperty __lookupGetter__ __lookupSetter__ isPrototypeOf propertyIsEnumerable toString valueOf __proto__ toLocaleString ";
+//%p   if (of === "Function") own = " length name apply bind call toString arguments caller ";
+//%p   if (of === "Array") own = " length at concat copyWithin fill find findIndex findLast findLastIndex lastIndexOf pop push reverse shift unshift slice sort splice includes indexOf join keys entries values forEach filter flat flatMap map every some reduce reduceRight toReversed toSorted toSpliced with toLocaleString toString ";
+//%p   if (of === "String") own = " length anchor at big blink bold charAt charCodeAt codePointAt concat endsWith fontcolor fontsize fixed includes indexOf isWellFormed italics lastIndexOf link localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice small split strike sub substr substring sup startsWith toString toWellFormed trim trimStart trimLeft trimEnd trimRight toLocaleLowerCase toLocaleUpperCase toLowerCase toUpperCase valueOf ";
+//%p   if (of === "Number") own = " toExponential toFixed toPrecision toString valueOf toLocaleString ";
+//%p   if (of === "Boolean") own = " toString valueOf ";
+//%p   if (of === "BigInt") own = " toLocaleString toString valueOf ";
+//%p   if (of === "Symbol") own = " toString valueOf description ";
+//%p   if (of === "Date") own = " toString toDateString toTimeString toISOString toUTCString toGMTString getDate setDate getDay getFullYear setFullYear getHours setHours getMilliseconds setMilliseconds getMinutes setMinutes getMonth setMonth getSeconds setSeconds getTime setTime getTimezoneOffset getUTCDate setUTCDate getUTCDay getUTCFullYear setUTCFullYear getUTCHours setUTCHours getUTCMilliseconds setUTCMilliseconds getUTCMinutes setUTCMinutes getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf getYear setYear toJSON toLocaleString toLocaleDateString toLocaleTimeString toTemporalInstant ";
+//%p   if (of === "RegExp") own = " exec dotAll flags global hasIndices ignoreCase multiline source sticky unicode unicodeSets compile toString test ";
+//%p   if (of === "Map") own = " get set has delete clear entries forEach keys size values getOrInsert getOrInsertComputed ";
+//%p   if (of === "Set") own = " has add delete difference clear entries forEach intersection isSubsetOf isSupersetOf isDisjointFrom size symmetricDifference union values keys ";
+//%p   if (of === "WeakMap") own = " delete get set has getOrInsert getOrInsertComputed ";
+//%p   if (of === "WeakSet") own = " delete has add ";
+//%p   if (of === "Promise") own = " then catch finally ";
+//%p   if (of === "Stream") return key !== "pipe" && __notInPrototype("EventEmitter", key);
+//%p   if (of === "EventEmitter") own = " on once off emit addListener removeListener removeAllListeners listenerCount listeners rawListeners eventNames prependListener prependOnceListener setMaxListeners getMaxListeners _eventsCount ";
+//%p   if (of === "Error") own = " name message toString ";
+//%p   if (of === "ArrayBuffer") own = " byteLength slice maxByteLength resizable resize transfer transferToFixedLength detached ";
+//%p   if (of === "DataView") own = " buffer byteLength byteOffset getInt8 setInt8 getUint8 setUint8 getInt16 setInt16 getUint16 setUint16 getInt32 setInt32 getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64 getBigInt64 setBigInt64 getBigUint64 setBigUint64 getFloat16 setFloat16 ";
+//%p   if (of === "TypedArray") own = " buffer byteLength byteOffset length entries keys values at copyWithin every fill filter find findIndex findLast findLastIndex forEach includes indexOf join lastIndexOf map reverse reduce reduceRight set slice some sort subarray toReversed toSorted with toLocaleString toString ";
+//%p   if (own === "") return false;
+//%p   if (key.startsWith("@")) return key.startsWith("@@:for:");
+//%p   return !own.includes(" " + key + " ") && (of === "Object" || __notInPrototype("Object", key));
+//%p }
+//%5 function __ofFunction(f: unknown, key: string): unknown {
+//%5   if (key === "call") return (t?: unknown, ...a: unknown[]): unknown => __callThis(f, t, a);
+//%5   if (key === "apply") return (t?: unknown, a?: any): unknown => { const all: unknown[] = []; if (a !== undefined && a !== null) for (let i = 0; i < a.length; i++) all.push(a[i]); return __callThis(f, t, all); };
+//%5   return (t?: unknown, ...a: unknown[]): unknown => (...b: unknown[]): unknown => __callThis(f, t, a.concat(b));
+//%5 }
 function __refused(text: string): void { throw new TypeError(text); }
 function __property(x: unknown, key: string): unknown {
   //%p x = __asProxy(x);
   //%p if (x instanceof __Proxy) return x.__read(key, x);
+  //%5 if (__isRecord(x) && __recordInherits(x, key)) return key === "__proto__" ? __protoOf(x, __constructorOf(x)) : __sharedBy(x, key);
   if (__isRecord(x)) return (x as Record<string, unknown>).__get(key);
   //%p if (x instanceof __Prototype && !x.__plain && key === "isPrototypeOf" && typeof x.__of !== "string") { const f: any = x.__of; return (v: any) => typeof v === "object" && v !== null && __isInstance(v, f); }
+  //%5 if (x instanceof __Prototype && !x.__plain && (__bases.has(x.__of) || __typeNamed(x.__of) === "Stream" || __typeNamed(x.__of) === "EventEmitter") && __notInPrototype(__functionName(x.__of), key)) return undefined;
+  //%p if (x instanceof __Prototype && !x.__plain && __notInPrototype(typeof x.__of === "string" ? x.__of.slice(3) : __isNative(x.__of) ? __functionName(x.__of) : "", key)) return undefined;
+  //%p if (x instanceof __Prototype && !x.__plain && (key === "name" || key === "message") && __typeNamed(x.__of).endsWith("Error")) return key === "name" ? __typeNamed(x.__of) : "";
+  //%5 // `typeof x.constructor.prototype.next`
+  //%5 if (x instanceof __Prototype && !x.__plain && (typeof x.__of === "string" ? x.__of : __functionName(x.__of)).endsWith("Generator") && (key === "next" || key === "return" || key === "throw")) return (...a: any[]): any => { const t: any = __takeThis(); return key === "next" ? t.next(...a) : key === "return" ? t.return(...a) : t.throw(...a); };
+  //%5 // A symbol of the program.
+  //%5 if (x instanceof __Prototype && !x.__plain && (key.startsWith("@@:") || key.endsWith("%own"))) return undefined;
+  //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && key !== "size" && !key.startsWith("@") && !__ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofCollection(key);
+  //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && __ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofAll(key);
+  //%5 if (x instanceof __Prototype && !x.__plain && __kind(x.__of) === 5 && " Writable Readable Duplex Transform PassThrough ".includes(" " + __functionName(x.__of) + " ") && " pipe unpipe write end destroy read push pause resume cork uncork ".includes(" " + key + " ")) return __ofStreams(__functionName(x.__of) === "Writable" ? "Writable" : "Readable", key);
   //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
+  //%5 if (__overHere(x, key)) return __overRead(x, key);
   const kind = __kind(x);
   if (kind < 2) throw new TypeError("Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + (key.startsWith("@") && key.endsWith("terator") ? "Symbol(Symbol." + key.slice(1) + ")" : key) + "')");
   if (key === "length") {
@@ -4751,13 +5932,21 @@ function __property(x: unknown, key: string): unknown {
   }
   //%C if (key === "@iterator" && (kind === 6 || typeof x === "string")) return __listIterator(x);
   //%q const own = kind === 5 ? __ownOf(x) : null;
-  //%z if (own !== null && (own.__has(key) || own.__under !== undefined)) return own.__read(key, x);
+  //%z if (own !== null && (own.__has(key) || own.__under !== undefined && key !== "name" && key !== "length")) return own.__read(key, x);
   //%q if (own !== null && own.__has(key)) return own.__get(key);
+  //%Q if (own !== null && own.__up !== undefined && key !== "name" && key !== "length" && key !== "prototype" && __classMember(__classNumber(x), key) === undefined) return __property(own.__up, key);
+  //%5 if (kind === 5 && key === "prototype" && __opens(x)) return __ownProto(x);
+  //%p if (kind === 5 && key === "prototype" && __isNative(x) && __functionHas(x, key)) { const p = __classMember(__classNumber(x), key); return p === undefined ? __prototype(x) : p; }
+  //%5 if (kind === 5 && (key === "apply" || key === "call" || key === "bind") && __classMember(__classNumber(x), key) === undefined) return __ofFunction(x, key);
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);
   if (kind === 6) return __isIndex(key) && __small(key) < __size(x) ? __valueAt(x, __small(key)) : undefined;
   const name = __typeName(x);
+  //%T if (key === "size" && (name === "Map" || name === "Set")) { const m: any = x; return m.size; }
+  //%6 const late = __moreOf(x);
+  //%6 if (late !== undefined && late.__special && late.__has(key)) return late.__read(key, x);
+  //%w //%6 if (__lateHas(x, key) && !__hasSlot(x, key)) return __moreOf(x)!.__get(key);
   if (name !== "__Record") {
     if ((key === "length" || __isIndex(key)) && name !== "ArrayBuffer") {
       // A match, or a typed array.
@@ -4766,7 +5955,8 @@ function __property(x: unknown, key: string): unknown {
     }
     //%r if (__opaque(x) && __fieldOf(x, key) === undefined) return __onList(x, key);
     //%g const more = __fieldOf(x, key) === undefined ? __moreOf(x) : undefined;
-    //%g if (more !== undefined) return __tableGet(more, key);
+    //%g if (more !== undefined && (key !== "stack" || !(x instanceof Error))) return __tableGet(more, key);
+    if (key === "stack" && x instanceof Error) return x.stack;
     return __fieldOf(x, key);
   }
   for (const p of __pairs(x)) if (p[0] === key) return p[1];
@@ -5111,7 +6301,9 @@ class __JsonWriter {
   circle(key: string, x: unknown): TypeError {
     const from = this.inside.indexOf(x), n = this.inside.length;
     const of = (i: number): string => {
-      const v = this.inside[i], name = __kind(v) === 6 ? "Array" : __typeName(v);
+      const v = this.inside[i];
+      let name: string = __kind(v) === 6 ? "Array" : __typeName(v);
+      //%5 if (name === "__Record") { const c: any = __constructorOf(v); if (typeof c === "function") name = __functionName(c); }
       return "object with constructor '" + (name === "" || name === "__Record" ? "Object" : name) + "'";
     };
     const step = (name: string, place: number): string => place < 0 ? "property '" + name + "'" : "index " + place;
@@ -5129,8 +6321,11 @@ class __JsonWriter {
     let asked = false;
     //%p if (x instanceof __Proxy) { const of: any = x; if (typeof of.toJSON === "function") { x = of.toJSON(key); asked = true; } }
     //%p if (x instanceof __Proxy) x = x.__plain();
+    //%S __lateJson();
     //%j if (!asked && __kind(x) === 7) { const of: any = x; if (typeof of.toJSON === "function") { x = of.toJSON(key); asked = true; } }
+    //%z if (!asked && __isRecord(x) && (x as Record<string, unknown>).__under !== undefined) { const f: any = __property(x, "toJSON"); if (typeof f === "function") { x = __callThis(f, x, [key]); asked = true; } }
     if (!asked && __kind(x) === 7) x = __ownJson(x);
+    //%R if (__isArguments(x)) x = __argumentsRecord(x);
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;
     if (f !== null) x = f(key, x);
@@ -5168,6 +6363,7 @@ class __JsonWriter {
       for (const p of __pairs(x)) if (this.entry(p[0], p[1], any)) any = true;
     } else if (name !== "Map" && name !== "Set" && name !== "ArrayBuffer") {
       // Of a typed array.
+      //%5 if (x instanceof Error && __hasOwnName(x) && this.entry("name", x.name, any)) any = true;
       const items = __ownItems(x), n = items === x ? __size(x) : 0;
       if (items !== x) for (let i = 0; i < __size(items); i++) if (this.entry("" + i, __valueAt(items, i), any)) any = true;
       for (let i = 0; i < n; i++) {
@@ -5365,6 +6561,7 @@ class __Loop {
       this.soon = [];
       return true;
     }
+    //%4 if (this.waiting <= 0 && !__inbox.end()) { __receive(); return true; }
     if (this.waiting <= 0) return false;
     __sleep(next - this.now);
     //%o if (__stuck()) __deadlocked();
@@ -5432,6 +6629,25 @@ class __Inbox {
     this.jobs.push(job);
     __unlock(this.at + 200);
     __wake(this.at + 204);
+  }
+  // Whether its thread has nothing more to do.
+  over: boolean = false;
+  // Lets its thread see whether `p`, which another one rejected, is handled.
+  looks(p: __Awaited): boolean {
+    __lock(this.at + 200);
+    const over = this.over;
+    if (!over) this.jobs.push(() => { if (!(p.root ?? p).handled) __loop.rejected.push(p); });
+    __unlock(this.at + 200);
+    if (!over) __wake(this.at + 204);
+    return !over;
+  }
+  // False if something came.
+  end(): boolean {
+    __lock(this.at + 200);
+    const over = this.jobs.length === 0;
+    this.over = over;
+    __unlock(this.at + 200);
+    return over;
   }
 }
 const __inbox: __Inbox = new __Inbox();
@@ -5591,6 +6807,13 @@ class __Awaited {
     this.locked = true;
     this.state = 2;
     this.reason = e;
+    //%4 // The thread that made it may be about to handle it: that one looks once
+    //%4 // its turn is over. If it has ended, this one does.
+    //%4 if (this.home !== __here()) {
+    //%4   this.__settled();
+    //%4   if (!this.home.looks(this)) __loop.rejected.push(this);
+    //%4   return;
+    //%4 }
     if (!(this.root ?? this).handled) __loop.rejected.push(this);
     this.__settled();
   }
@@ -5914,22 +7137,39 @@ class AsyncGenerator<T, R = any, N = any> {
   __serve(): void {
     while (this.asked.length > 0 && !this.running) {
       const a = this.asked[0];
+      if (a.how === 2) {
+        // `return(v)` waits for `v`, whether anything is left to run or not.
+        this.running = true;
+        const p = __promise_from<unknown>(a.extra);
+        p.__on(() => this.__comeBack(p));
+        return;
+      }
       if (this.done || (!this.started && a.how !== 0)) {
         this.done = true;
         this.asked.shift();
         if (a.how === 1) a.promise.__reject(a.extra);
-        else if (a.how === 2) a.promise.__fulfill({ value: a.extra as R | undefined, done: true });
         else a.promise.__fulfill({ value: undefined, done: true });
         continue;
       }
       this.how = a.how;
       this.input = a.input;
       if (a.how === 1) this.error = a.extra;
-      if (a.how === 2) this.result = a.extra as R | undefined;
       this.started = true;
       this.running = true;
       this.__step();
     }
+  }
+  __comeBack(p: Promise<unknown>): void {
+    if (this.done || !this.started) {
+      this.__finish();
+      const a = this.asked.shift() as __Asked<T, R, N>;
+      if (p.state === 1) a.promise.__fulfill({ value: p.value as R | undefined, done: true }); else a.promise.__reject(p.reason);
+      this.__serve();
+      return;
+    }
+    this.input = undefined;
+    if (p.state === 1) { this.how = 2; this.result = p.value as R | undefined; } else { this.how = 1; this.error = p.reason; }
+    this.__step();
   }
   __step(): void {
     const body = this.body;
@@ -5956,11 +7196,41 @@ class AsyncGenerator<T, R = any, N = any> {
     this.__serve();
   }
   __finish(): void { this.done = true; this.running = false; this.body = null; this.result = undefined; }
-  next(x?: N): Promise<IteratorResult<T, R>> { return this.__ask(0, x, undefined); }
-  return(x?: R): Promise<IteratorResult<T, R>> { return this.__ask(2, undefined, x); }
-  throw(e: unknown): Promise<IteratorResult<T, R>> { return this.__ask(1, undefined, e); }
+  //%H // The methods that the program gave it (`generator_methods.rs`).
+  //%H __own: any[] = [undefined, undefined, undefined];
+  //%H __ownStep(how: number, x: unknown): Promise<IteratorResult<T, R>> {
+  //%H   const f = this.__own[how];
+  //%H   __giveThis(f, this);
+  //%H   const p: any = f(x);
+  //%H   return __asStep(__promise_from<unknown>(p)) as Promise<IteratorResult<T, R>>;
+  //%H }
+  next(x?: N): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[0] !== undefined) return this.__ownStep(0, x);
+    return this.__ask(0, x, undefined);
+  }
+  return(x?: R): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[2] !== undefined) return this.__ownStep(2, x);
+    return this.__ask(2, undefined, x);
+  }
+  throw(e: unknown): Promise<IteratorResult<T, R>> {
+    //%H if (this.__own[1] !== undefined) return this.__ownStep(1, e);
+    return this.__ask(1, undefined, e);
+  }
   [Symbol.asyncIterator](): AsyncGenerator<T, R, N> { return this; }
 }
+//%H function __genKey(key: string): number { return key === "next" ? 0 : key === "throw" ? 1 : 2; }
+//%H function __genSet(x: any, key: string, f: any): any {
+//%H   if (x instanceof AsyncGenerator) x.__own[__genKey(key)] = f; else x[key] = f;
+//%H   return f;
+//%H }
+//%H function __genGet(x: any, key: string): any {
+//%H   if (!(x instanceof AsyncGenerator)) return x[key];
+//%H   const own = x.__own[__genKey(key)];
+//%H   if (own !== undefined) return own;
+//%H   // Programs only call these for `x`.
+//%H   const how = __genKey(key);
+//%H   return (v?: any) => x.__ask(how, how === 0 ? v : undefined, how === 0 ? undefined : v);
+//%H }
 // An `AsyncGenerator<T, number, undefined>` where the types of the last value
 // and of what `next` takes are not given, as in `AsyncIterable<T>`.
 class __AsyncAny<T, R, N> extends AsyncGenerator<T> {
@@ -5982,7 +7252,11 @@ interface AsyncIterable<T, R = any, N = any> { [Symbol.asyncIterator](): AsyncIt
 type AsyncIterableIterator<T, R = any, N = any> = AsyncGenerator<T, R, N>;
 
 // The end of something that is not async takes one more job, as its values do.
-function __asyncDone<T>(out: Promise<IteratorResult<T>>): void { __loop.add(() => out.__fulfill({ value: undefined, done: true })); }
+function __asyncDone<T>(out: Promise<IteratorResult<T>>): void {
+  const p = __promise_from<unknown>(__ended);
+  __ended = undefined;
+  p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: true }); else out.__reject(p.reason); });
+}
 
 // `for await` over things that are not async.
 class __AsyncFrom<E, T> {
@@ -5991,6 +7265,7 @@ class __AsyncFrom<E, T> {
   constructor(from: __Iterator<E>, make: (x: E) => Promise<T>) { this.from = from; this.make = make; }
   next(): Promise<IteratorResult<T>> {
     const out = new Promise<IteratorResult<T>>();
+    __ended = undefined;
     if (!this.from.__more()) { __asyncDone<T>(out); return out; }
     const make = this.make;
     const p = make(this.from.__value());
@@ -6000,6 +7275,21 @@ class __AsyncFrom<E, T> {
   return(): Promise<undefined> { this.from.__close(); return __promise_new<undefined>(undefined); }
 }
 // `for await` over an `any`.
+// `got` with the type of a step of an iterator: it settles at the same time.
+function __asStep(got: Promise<unknown>): Promise<IteratorResult<unknown>> {
+  const out = new Promise<IteratorResult<unknown>>(), more = got.same;
+  const settle = () => {
+    if (more !== null) more();
+    if (got.state !== 1) { out.__reject(got.reason); return; }
+    const r: any = got.value;
+    if (__truthy(r.done)) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
+  };
+  out.root = got.root ?? got;
+  //%4 if (!got.__first()) { settle(); return out; }
+  if (got.state !== 0) settle(); else got.same = settle;
+  //%4 __unlock(got.home.at + 236);
+  return out;
+}
 class __EachAsync {
   from: any = undefined;
   each: __Each | null = null;
@@ -6009,22 +7299,10 @@ class __EachAsync {
     else this.each = new __Each(x);
   }
   next(v?: unknown): Promise<IteratorResult<unknown>> {
-    const out = new Promise<IteratorResult<unknown>>(), each = this.each;
-    if (each === null) {
-      const got = __promise_from<unknown>(v === undefined ? this.from.next() : this.from.next(v)), more = got.same;
-      const settle = () => {
-        if (more !== null) more();
-        if (got.state !== 1) { out.__reject(got.reason); return; }
-        const r: any = got.value;
-        if (__truthy(r.done)) out.__fulfill({ value: r.value, done: true }); else out.__fulfill({ value: r.value, done: false });
-      };
-      // `out` is `got` with another type: it settles at the same time.
-      out.root = got.root ?? got;
-      //%4 if (!got.__first()) { settle(); return out; }
-      if (got.state !== 0) settle(); else got.same = settle;
-      //%4 __unlock(got.home.at + 236);
-      return out;
-    }
+    const each = this.each;
+    if (each === null) return __asStep(__promise_from<unknown>(v === undefined ? this.from.next() : this.from.next(v)));
+    const out = new Promise<IteratorResult<unknown>>();
+    __ended = undefined;
     if (!each.__more()) { __asyncDone<unknown>(out); return out; }
     const p = __promise_from<unknown>(each.__value());
     p.__on(() => { if (p.state === 1) out.__fulfill({ value: p.value, done: false }); else out.__reject(p.reason); });
@@ -6836,7 +8114,15 @@ class __Pattern {
     if (!lazy && !this.back && ((op === 1 && a.length === 2) || (op === 3 && a.length === a[1] + 1))) return [18, min, max, a.length + 4, ...a];
     if (this.groups > from) a = [9, from * 2, this.groups * 2, ...a];
     const out: number[] = [];
-    if ((min + Math.max(max - min, 1)) * a.length > 1000000) this.fail("Regular expression too large");
+    if ((min + Math.max(max - min, 1)) * a.length > 5000) {
+      // Too much to have a copy for each time: a slot counts them.
+      const slot = (this.total + this.loops++) * 2;
+      if (this.empty(a)) a = [8, slot, ...a, 22, slot, min];
+      out.push(19, slot + 1, 20, slot + 1, min, max, lazy ? 1 : 0, a.length + 10, 21, slot + 1);
+      for (const x of a) out.push(x);
+      out.push(5, -a.length - 8);
+      return out;
+    }
     for (let i = 0; i < min; i++) for (const x of a) out.push(x);
     if (max < 0) {
       // An iteration that matches nothing ends the loop.
@@ -6869,6 +8155,7 @@ class __Pattern {
       if (op === 18 && a[i + 1] > 0) return false;
       if (op === 8) i += 2;
       else if (op === 9) i += 3;
+      else if (op === 19 && a[i + 4] > 0) i += 10;
       else if (op === 18) i += a[i + 3];
       else if (op === 16) i += a[i + 2];
       else if (op >= 10 && op <= 13) i++;
@@ -7169,9 +8456,12 @@ class __Pattern {
         for (let i = 0; i < 8; i++) bits[i] = bits[i] | code[pc + 2 + i];
         return true;
       }
-      if (op === 8) pc += 2;
+      if (op === 8 || op === 19 || op === 21) pc += 2;
       else if (op === 9) pc += 3;
-      else if (op >= 10 && op <= 13) pc += 1;
+      else if (op === 20) {
+        if (code[pc + 2] === 0 && !this.starts(pc + code[pc + 5], bits, depth + 1)) return false;
+        pc += 6;
+      } else if (op >= 10 && op <= 13) pc += 1;
       else if (op === 16) pc += code[pc + 2];
       else if (op === 17) pc += 2;
       else if (op === 5) { if (code[pc + 1] < 0) return false; pc += code[pc + 1]; }
@@ -7393,6 +8683,33 @@ class __Pattern {
         case 17:
           if (caps[code[(pc + 1) | 0]] === at) ok = false; else pc = (pc + 2) | 0;
           break;
+        case 22:
+          if (caps[code[(pc + 1) | 0]] === at && caps[(code[(pc + 1) | 0] + 1) | 0] > code[(pc + 2) | 0]) ok = false; else pc = (pc + 3) | 0;
+          break;
+        // A loop that counts: from 0, whether to go on, and one more.
+        case 19:
+        case 21: {
+          const slot = code[(pc + 1) | 0], old = caps[slot];
+          stack[sp] = (-1 - slot) | 0;
+          stack[(sp + 1) | 0] = old;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          caps[slot] = code[pc] === 19 ? 0 : (old + 1) | 0;
+          pc = (pc + 2) | 0;
+          break;
+        }
+        case 20: {
+          const times = caps[code[(pc + 1) | 0]], max = code[(pc + 3) | 0], out = (pc + code[(pc + 5) | 0]) | 0;
+          if (times < code[(pc + 2) | 0]) { pc = (pc + 6) | 0; break; }
+          if (max >= 0 && times >= max) { pc = out; break; }
+          const lazy = code[(pc + 4) | 0] === 1;
+          stack[sp] = lazy ? (pc + 6) | 0 : out;
+          stack[(sp + 1) | 0] = at;
+          stack[(sp + 2) | 0] = -1;
+          sp = (sp + 3) | 0;
+          pc = lazy ? out : (pc + 6) | 0;
+          break;
+        }
         default: {
           const max = code[(pc + 2) | 0], item = (pc + 4) | 0, next = (pc + code[(pc + 3) | 0]) | 0;
           const stop = max >= 0 && max < n - at ? (at + max) | 0 : n | 0;
@@ -7578,6 +8895,8 @@ function __rawStrings(x: unknown): any {
   return __property(x, "raw");
 }
 
+/// What `process.hrtime` gives as the text of one number.
+function __nanoseconds(t: number[]): string { return t[0] + String(t[1]).padStart(9, "0"); }
 class __Symbol {
   __key: string;
   description: string | undefined;
@@ -7631,7 +8950,7 @@ function __symbolSlots(x: unknown): [string, unknown][] {
     for (const k of r.__all()) if (__isSymbolKey(k)) out.push([k, r.__get(k)]);
   } else if (__typeName(x) === "__Record") {
     const map = __valueAt(x, 2), table = map === null ? null : __valueAt(map, 0), items = map === null ? __valueAt(x, 1) : __valueAt(map, 1);
-    const names = table === null ? __valueAt(x, 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
+    const names = table === null ? __valueAt(__valueAt(x, 0), 0) : __valueAt(table, 0), hashes = table === null ? null : __valueAt(table, 1);
     for (let i = 0, n = __size(names); i < n; i++) {
       const k = __valueAt(names, i), hash = table === null ? 0 : __valueAt(hashes, i);
       if (typeof k === "string" && !(typeof hash === "number" && hash < 0) && __isSymbolKey(k)) out.push([k, __valueAt(items, i)]);
@@ -7640,6 +8959,8 @@ function __symbolSlots(x: unknown): [string, unknown][] {
     const k = __slotAt(x, i);
     if (__isSymbolKey(k) && !(__optionalAt(x, i) && __valueAt(x, i) === undefined)) out.push([k, __valueAt(x, i)]);
   }
+  //%g const more = __isRecord(x) || __typeName(x) === "__Record" ? undefined : __moreOf(x);
+  //%g if (more !== undefined) for (const p of __symbolSlots(more)) out.push(p);
   return out;
 }
 // As `Symbol(name)`, for the key of a symbol.
@@ -7650,11 +8971,18 @@ function __symbolText(key: string): string {
   return "Symbol(" + key.slice(key.indexOf(":", 3) + 1) + ")";
 }
 // The symbols that are names of properties of `x`.
+function __symbolKeys(x: unknown): string[] {
+  //%p if (x instanceof __Proxy && x.__made) return __symbolKeys(x.__t);
+  //%p if (__isRecord(x) && (x as Record<string, unknown>).__special) return (x as Record<string, unknown>).__every().filter((k) => __isSymbolKey(k));
+  return __symbolSlots(x).map((s) => s[0]);
+}
 function __symbolsOf(x: unknown): any {
   const out: any[] = [];
   if (__kind(x) === 7) {
-    for (const [k] of __symbolSlots(x)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
+    for (const k of __symbolKeys(x)) out.push(!k.startsWith("@@:") ? __symbolAt(k, "Symbol." + k.slice(1)) : k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   }
+  //%r const named = __onLists.get(x);
+  //%r if (named !== undefined) for (const [k] of __symbolSlots(named)) if (k.startsWith("@@:")) out.push(k.startsWith("@@:for:") ? __symbolAt(k, k.slice(7)) : __symbolNamed(k));
   return out;
 }
 // `const {} = x` and `const { ...rest } = x`
@@ -7663,6 +8991,7 @@ function __present(x: unknown): boolean {
   return true;
 }
 // `x; let x = 1;`
+function __constant(): any { throw new TypeError("Assignment to constant variable."); }
 function __early(name: string): any { throw new ReferenceError("Cannot access '" + name + "' before initialization"); }
 // Whether `Object.prototype` has this property.
 function __ofObject(name: unknown): boolean {
@@ -7694,6 +9023,7 @@ function __recordInherits(x: unknown, key: string): boolean {
   const c = key.charCodeAt(0);
   if (c !== 116 && c !== 118 && c !== 104 && c !== 105 && c !== 112 && c !== 99 && c !== 95 || !__ofObject(key)) return false;
   //%b if (__valueAt(x, 3) === true) return false;
+  //%5 if (__endsBare(x)) return false;
   return true;
 }
 function __inNames(key: string, names: string): boolean { return names.includes(" " + key + " "); }
@@ -8166,6 +9496,14 @@ function __raw(from: Uint8Array): __I8 {
 function __noThis(name: string, v: any): any { throw new TypeError("Cannot set properties of undefined (setting '" + name + "')"); }
 
 // Ends the program where it gets to a statement that could not be compiled.
+// The arguments of a call: `first` ends with those that were not given.
+function __argumentsOf(first: any[], more: any[]): any[] {
+  if (more.length > 0) return first.concat(more);
+  while (first.length > 0 && first[first.length - 1] === undefined) first.pop();
+  return first;
+}
+// The same as a value.
+function __notHere(why: string): any { __unsupported(why); return undefined; }
 function __unsupported(why: string): void {
   console.error("greent-tsc cannot compile this yet: " + why);
   __wasi_proc_exit(1);
@@ -8686,6 +10024,9 @@ class Date {
   getSeconds(): number { return this.__part(6); }
   getMilliseconds(): number { return this.__part(7); }
   getUTCFullYear(): number { return this.__part(0); }
+  getYear(): number { return this.__part(0) - 1900; }
+  setYear(y: number): number { const n = Math.trunc(y); return this.setFullYear(n >= 0 && n <= 99 ? 1900 + n : y); }
+  toGMTString(): string { return this.toUTCString(); }
   getUTCMonth(): number { return this.__part(1); }
   getUTCDate(): number { return this.__part(2); }
   getUTCDay(): number { return this.__part(3); }
@@ -8813,6 +10154,13 @@ function __copyAll(x: unknown, made: __Copies): unknown {
       }
     }
   }
+  //%z // The copy of an object is a plain one.
+  //%z if (__isRecord(x)) {
+  //%z   const plain: Record<string, unknown> = {};
+  //%z   made.set(x, plain);
+  //%z   for (const k of __keysOf(x)) plain[k] = __copyAll(__property(x, k), made);
+  //%z   return plain;
+  //%z }
   const flat = __flat(x);
   if (flat === 2) __notCloned("an object with getters or setters");
   const out = __copyOf(x);
@@ -8861,6 +10209,7 @@ function __changes(x: unknown, how: number): boolean {
 function __fixedName(x: unknown): string {
   if (__kind(x) === 6) return "[object Array]";
   //%b if (__isRecord(x) && (x as Record<string, unknown>).__bare) return "[object Object]";
+  //%5 if (__isRecord(x) && __underName(x) !== "") return "#<" + __underName(x) + ">";
   return __kind(x) === 5 || x instanceof Error ? __text(x) : "#<" + __className(x) + ">";
 }
 function __readOnly(x: unknown, key: string): boolean {
@@ -8878,6 +10227,12 @@ function __mayPut(x: unknown, key: unknown, strict: boolean, sets: boolean): boo
 function __putsIn(x: unknown, level: number, key: unknown, strict: boolean, sets: boolean): boolean {
   const k = __keyText(key);
   //%p if (__isRecord(x)) { const d = (x as Record<string, unknown>).__defined(k); if (d !== null && d.__accessor()) return true; }
+  //%p //%z if (__isRecord(x) && !(x as Record<string, unknown>).__has(k)) for (let at: unknown = (x as Record<string, unknown>).__under; __isRecord(at); at = (at as Record<string, unknown>).__under) {
+  //%p //%z   if (!(at as Record<string, unknown>).__has(k)) continue;
+  //%p //%z   const d = (at as Record<string, unknown>).__defined(k);
+  //%p //%z   if (d !== null && d.__accessor()) return true;
+  //%p //%z   break;
+  //%p //%z }
   const kind = __kind(x);
   if (kind === 7 && !__isRecord(x)) {
     // A field that its class has, or one with a setter.
@@ -8991,6 +10346,19 @@ class __NoModule extends Error {
 }
 // A function of one of Node's modules that is not there yet.
 function __lacks(name: string): any { return (...a: any[]): any => { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }; }
+// What `import()` gives for a file of CommonJS or a module of Node.
+function __asModule(x: any): any {
+  const all: Record<string, unknown> = {};
+  if (typeof x === "object" && x !== null || typeof x === "function") for (const k of Object.keys(x)) all[k] = x[k];
+  all["default"] = x;
+  return all;
+}
+class __NoImport extends Error {
+  code: string = "ERR_MODULE_NOT_FOUND";
+}
+// The options of an error, which can be anything in JavaScript.
+function __causeOf(o: unknown): { cause?: unknown } | undefined { const of: any = o; return __kind(o) === 7 && "cause" in of ? { cause: of.cause } : undefined; }
+function __noImport(name: string): any { throw new __NoImport("Cannot find " + (name.startsWith(".") || name.startsWith("/") ? "module" : "package") + " '" + name + "'"); }
 function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
 
 // What a `for...in` of JavaScript goes through (`shown.rs`).

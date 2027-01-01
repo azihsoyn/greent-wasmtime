@@ -1,0 +1,1 @@
+function B() { this.b = 1; } B.prototype.constructor = Map; B.prototype.z = 1; const b = new B(); const f = (x) => { const c = typeof x === "object" && x !== null ? x["%constructor"] : undefined; return c === undefined ? 1 : c; }; console.log(typeof f(b));

@@ -1,0 +1,1 @@
+class E1 extends Error { } const J = (n) => { class A extends E1 { static n = n; static is(e) { return e instanceof A && n; } } return A; }; const A = J(3); console.log(A.n, A.is(new A("x")), A.is(new E1("x")), String(new A("m")));

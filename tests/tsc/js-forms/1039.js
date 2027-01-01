@@ -1,0 +1,1 @@
+const c = { a: 1 }; function f() { c = 5; } try { f(); } catch (e) { console.log(e.message); } try { c += 1; } catch (e) { console.log(e.message); } try { c++; } catch (e) { console.log(e.message); } console.log(c);

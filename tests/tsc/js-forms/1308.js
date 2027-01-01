@@ -1,0 +1,1 @@
+const Q = require("events"); const J = (n) => { const is = (r) => r instanceof ee; class ta { constructor(x) { this.x = x; this.e = n; } } class tb extends ta { go() { return n; } } var ee = class extends Q.EventEmitter { go() { return new tb(this).x === this; } }; n.A = ee; }; const n = {}; J(n); const { A } = n; console.log(new A("a").go());

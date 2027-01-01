@@ -1,0 +1,1 @@
+class A { k() { return 1; } } class B extends A {} var ps = [A.prototype, B.prototype, new B(), new A(), {}]; for (const p of ps) console.log(p.constructor === A, p.constructor === B, p.constructor === Object, typeof p.constructor, p.constructor.name);

@@ -41,6 +41,9 @@ impl Sources {
             // One of the language's own (`builtin_protos.rs`).
             return None;
         }
+        if let Some(text) = super::base::original(&text) {
+            return Some(text);
+        }
         Some(text.strip_prefix("static ").map(|t| t.trim_start().to_string()).unwrap_or(text))
     }
 
@@ -65,6 +68,12 @@ impl Visit for Sources {
     fn visit_class(&mut self, c: &ast::Class) {
         self.add(c.span);
         c.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Fn(_) | ast::Expr::Class(_))) = (&d.name, d.init.as_deref()) {
+            self.names.push(i.id.sym.to_string());
+        }
+        d.visit_children_with(self);
     }
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         self.names.push(f.ident.sym.to_string());

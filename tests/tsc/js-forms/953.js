@@ -1,0 +1,1 @@
+function P(o, i) { this.i = i; } Object.defineProperties(P.prototype, { left: { get() { return this.i.length; } } }); P.make = function (i) { return new this({}, i).left; }; const f = (m) => (B) => class extends B { hi() { return m; } }; const C = f(1)(P); console.log(C.make("abc"), P.make("a"));

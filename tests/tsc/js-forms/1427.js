@@ -1,0 +1,1 @@
+class W { _w() { return "W"; } go() { return this._w(); } } class D { } for (const q of Object.keys({ _w: 1, go: 1 })) if (!D.prototype[q]) D.prototype[q] = W.prototype[q]; class X extends D { _w() { return "X"; } } console.log(new D().go(), new X().go(), new X()._w());

@@ -1,0 +1,1 @@
+const s = Symbol("any"); class B { m() { return 1; } } B.prototype[s] = { v: 1 }; const b = new B(); function cl(x) { const o = {}; for (const k of Reflect.ownKeys(x)) Object.defineProperty(o, k, Object.getOwnPropertyDescriptor(x, k)); return o; } const o = Object.create(cl(Object.getPrototypeOf(b))); console.log(o[s], o.m());

@@ -1,0 +1,1 @@
+class A { m() { return 1; } } class B extends A { n() { return 2; } } function all(o) { const out = []; for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) out.push(...Object.getOwnPropertyNames(p)); return out; } console.log(all(new B()), all({ q: 1 }));

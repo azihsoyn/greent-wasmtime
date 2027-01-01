@@ -1,0 +1,1 @@
+class D extends Date { getTime() { return Date.prototype.getTime.call(this) + 1; } } console.log(new D(5).getTime(), new D(5) < new D(6), new D(5) < new Date(6)); const f = (a, b) => a < b; console.log(f(new D(5), new D(6)));

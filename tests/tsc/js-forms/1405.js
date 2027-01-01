@@ -1,0 +1,1 @@
+function mk(f) { class N { constructor() { this.v = 7; } get m() { return f; } } return new N(); } const n = mk(function (a) { return this.v + a; }); const g = (x) => x.m(3); console.log(g(n), g({ v: 1, m(a) { return a; } }), typeof n.m);

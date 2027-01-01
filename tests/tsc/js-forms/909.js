@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i.d = d; return i; } return _; } const A = mk(), B = mk(); const a = new A(1); console.log(a instanceof A, a instanceof B, a, Object.keys(a), a.constructor === A);

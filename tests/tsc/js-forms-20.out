@@ -1,0 +1,72 @@
+4
+5 { '~s': [Getter/Setter], k: 5 }
+4
+9
+2
+1 2 3
+a1
+3
+4
+1
+1
+{ x: 1 }
+1 true
+1 true
+1 true
+[] 1 2
+2 _ {}
+5
+5
+undefined
+_ { _z: 5 }
+2
+2
+4
+pp
+pp
+pp
+a
+b
+c
+d
+e
+called [ '_z' ]
+f 1
+[ 'g', 'h' ] true true
+g
+h
+{ g: [Getter], h: 2 }
+[ 'g', 'h' ]
+called
+{"g":1,"h":2}
+called
+[ [ 'g', 1 ], [ 'h', 2 ] ]
+called
+1 { h: 2 }
+called
+{ g: 1, h: 2 }
+called
+{ g: 1, h: 2 }
+called
+[ { g: [Getter] } ] { o: { g: [Getter] } } [ 1 ]
+{}
+yo1!
+functionyo1
+yo!
+true
+A1 BA1 A1
+run 2 stop true
+stop true
+stop true
+function function true true
+stop true
+function
+x
+1
+a1 b2 a
+1 undefined true A
+true undefined B A function
+4 8 5 true false [ 'c', 'd' ]
+_ 2
+true false false
+true false

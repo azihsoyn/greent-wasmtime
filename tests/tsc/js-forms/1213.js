@@ -1,0 +1,1 @@
+const I = {}; I.Base = class { go() { return "base"; } }; I.Sub = class extends I.Base { go() { return super.go() + "sub"; } }; I.Sub.prototype.type = "sub"; I.Base.prototype.type = "base"; const mk = (n) => new I[n](); console.log(mk("Sub").go(), mk("Sub").type, mk("Base").type, new I.Sub() instanceof I.Base);

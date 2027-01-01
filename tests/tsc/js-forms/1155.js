@@ -1,0 +1,1 @@
+var ext = {}; function set(reg) { function L(o) { reg.call(this, o); this.o = o; } L.prototype = Object.create(reg.prototype); L.prototype.stop = function () { return this.o; }; ext.a = L; } function A(o) { this.a = o; } A.prototype.go = function () { return 1; }; set(A); console.log(new ext.a(3).stop());

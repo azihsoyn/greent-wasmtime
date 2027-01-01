@@ -1,0 +1,1 @@
+const h = (p, v) => p.finally(v).then((x) => console.log("c", x), (e) => console.log("d", e)); h(Promise.reject(4), 5); h(Promise.resolve(4), undefined); h(Promise.resolve(4), () => { console.log("fin"); });

@@ -1,0 +1,1 @@
+var d = () => 0; var u = (function s(source) { function r(a) { if (arguments.length === 1) a = a + 1; return function () { return source() + a; }; } r.source = s; return r; })(d); const f = u.source(() => 5)(1); console.log(f());

@@ -186,11 +186,10 @@ impl VisitMut for Stored {
 /// `stored` for a file.
 pub(super) fn functions(m: &mut ast::Module) {
     m.visit_mut_with(&mut Stored);
-    if m.body.iter().all(|i| matches!(i, ast::ModuleItem::Stmt(_))) {
-        let mut stmts = std::mem::take(&mut m.body).into_iter().map(ast::ModuleItem::expect_stmt).collect();
+    super::accessors::statements(m, |mut stmts, _| {
         stored(&mut stmts);
-        m.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
-    }
+        stmts
+    });
 }
 
 pub(super) fn rewrite(m: &mut ast::Module) {
@@ -219,6 +218,15 @@ pub(super) struct Rests;
 impl Rests {
     fn apart(p: &mut ast::Pat, stmts: &mut Vec<ast::Stmt>) {
         let ast::Pat::Rest(r) = p else { return };
+        if r.arg.is_array() || r.arg.is_object() {
+            // `(...[a, b])`
+            let span = r.dot3_token;
+            let given = ast::Ident::new_no_ctxt(format!("%r{}", span.lo.0).into(), span);
+            let name = std::mem::replace(&mut *r.arg, ast::Pat::Ident(given.clone().into()));
+            let d = ast::VarDeclarator { span, name, init: Some(Box::new(ast::Expr::Ident(given))), definite: false };
+            stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Let, decls: vec![d], ..Default::default() }))));
+            return;
+        }
         let ast::Pat::Ident(i) = &mut *r.arg else { return };
         if !super::nested::changes(stmts, &i.id.sym) {
             return;

@@ -1,0 +1,1 @@
+class A {} class B extends A {} function f(p) { return A.isPrototypeOf(p); } console.log(f(B), f(A), f({}), A.prototype.isPrototypeOf(new B()), Error.prototype.isPrototypeOf(new TypeError("x")), Error.prototype.isPrototypeOf({}));

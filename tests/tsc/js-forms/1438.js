@@ -1,0 +1,1 @@
+class X { w(a) { return a + 1; } } class Y extends X { w(a) { return "y" + super.w(a); } } const y = new Y(); console.log(y.w(1)); X.prototype.w = function (a) { return "new" + a; }; console.log(y.w(2));

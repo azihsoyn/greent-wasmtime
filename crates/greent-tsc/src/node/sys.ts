@@ -5,39 +5,44 @@
 const BASE = 65536;
 
 export class SystemError extends Error {
+  errno: number;
   code: string;
   syscall: string;
-  path: string;
-  constructor(errno: number, syscall: string, path: string) {
-    const [code, text] = described(errno);
-    super(code + ": " + text + ", " + syscall + (path === "" ? "" : " '" + path + "'"));
+  declare path?: string;
+  declare dest?: string;
+  constructor(errno: number, syscall: string, path: string, dest?: string) {
+    const [code, text, number] = described(errno);
+    super(code + ": " + text + ", " + syscall + (path === "" ? "" : " '" + path + "'") + (dest === undefined ? "" : " -> '" + dest + "'"));
+    this.errno = -number;
     this.code = code;
     this.syscall = syscall;
-    this.path = path;
+    if (path !== "") this.path = path;
+    if (dest !== undefined) this.dest = dest;
   }
 }
 
-function described(errno: number): [string, string] {
+// The name, the text and the number that Linux has for it.
+function described(errno: number): [string, string, number] {
   switch (errno) {
-    case 2: return ["EACCES", "permission denied"];
-    case 8: return ["EBADF", "bad file descriptor"];
-    case 10: return ["EBUSY", "resource busy or locked"];
-    case 20: return ["EEXIST", "file already exists"];
-    case 28: return ["EINVAL", "invalid argument"];
-    case 31: return ["EISDIR", "illegal operation on a directory"];
-    case 32: return ["ELOOP", "too many symbolic links encountered"];
-    case 33: return ["EMFILE", "too many open files"];
-    case 37: return ["ENAMETOOLONG", "name too long"];
-    case 44: return ["ENOENT", "no such file or directory"];
-    case 51: return ["ENOSPC", "no space left on device"];
-    case 54: return ["ENOTDIR", "not a directory"];
-    case 55: return ["ENOTEMPTY", "directory not empty"];
-    case 62: return ["EPERM", "operation not permitted"];
-    case 63: return ["EPIPE", "broken pipe"];
-    case 68: return ["EROFS", "read-only file system"];
-    case 74: return ["EXDEV", "cross-device link not permitted"];
-    case 76: return ["EACCES", "no directory that was given to the program holds it (`greent --dir`)"];
-    default: return ["EIO", "i/o error (WASI errno " + errno + ")"];
+    case 2: return ["EACCES", "permission denied", 13];
+    case 8: return ["EBADF", "bad file descriptor", 9];
+    case 10: return ["EBUSY", "resource busy or locked", 16];
+    case 20: return ["EEXIST", "file already exists", 17];
+    case 28: return ["EINVAL", "invalid argument", 22];
+    case 31: return ["EISDIR", "illegal operation on a directory", 21];
+    case 32: return ["ELOOP", "too many symbolic links encountered", 40];
+    case 33: return ["EMFILE", "too many open files", 24];
+    case 37: return ["ENAMETOOLONG", "name too long", 36];
+    case 44: return ["ENOENT", "no such file or directory", 2];
+    case 51: return ["ENOSPC", "no space left on device", 28];
+    case 54: return ["ENOTDIR", "not a directory", 20];
+    case 55: return ["ENOTEMPTY", "directory not empty", 39];
+    case 62: return ["EPERM", "operation not permitted", 1];
+    case 63: return ["EPIPE", "broken pipe", 32];
+    case 68: return ["EROFS", "read-only file system", 30];
+    case 74: return ["EXDEV", "cross-device link not permitted", 18];
+    case 76: return ["EACCES", "no directory that was given to the program holds it (`greent --dir`)", 13];
+    default: return ["EIO", "i/o error (WASI errno " + errno + ")", 5];
   }
 }
 

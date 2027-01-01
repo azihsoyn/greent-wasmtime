@@ -1,0 +1,1 @@
+const g = (p, v, w) => p.then(v, w).then((x) => console.log("ok", x), (e) => console.log("no", e)); g(Promise.resolve(1), null, undefined); g(Promise.reject(2), 3, "x"); g(Promise.reject(2), undefined, (e) => e + 1); const h = (p, v) => p.catch(v).then((x) => console.log("c", x), (e) => console.log("d", e)); h(Promise.reject(4), 5); h(Promise.reject(4), (e) => e);

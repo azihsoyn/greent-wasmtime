@@ -54,7 +54,7 @@ fn target(a: &ast::AssignExpr) -> Option<ast::Expr> {
     }
 }
 
-fn statement(e: ast::Expr) -> ast::Stmt {
+pub(super) fn statement(e: ast::Expr) -> ast::Stmt {
     ast::Stmt::Expr(ast::ExprStmt { span: e.span(), expr: Box::new(e) })
 }
 
@@ -108,11 +108,10 @@ impl VisitMut for Put<'_> {
     }
 }
 
-/// How properties are read: with a call (`x.f(1)`) or without.
+/// The properties that are called (`x.f(1)`), and how often each is stored.
 #[derive(Default)]
 struct Reads {
     called: HashSet<String>,
-    plain: HashSet<String>,
     stored: HashMap<String, usize>,
 }
 
@@ -131,11 +130,12 @@ impl Visit for Reads {
         }
         c.args.visit_with(self);
     }
-    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
-        if let ast::MemberProp::Ident(p) = &m.prop {
-            self.plain.insert(p.sym.to_string());
+    /// `super.m()`
+    fn visit_super_prop_expr(&mut self, s: &ast::SuperPropExpr) {
+        if let ast::SuperProp::Ident(p) = &s.prop {
+            self.called.insert(p.sym.to_string());
         }
-        m.visit_children_with(self);
+        s.visit_children_with(self);
     }
     fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
         if let ast::SimpleAssignTarget::Member(m) = t {
@@ -152,10 +152,14 @@ impl Visit for Reads {
 #[derive(Default)]
 pub(super) struct Spread {
     count: usize,
+    /// How the file reads properties.
+    whole: Reads,
+    /// The parameters of the functions around.
+    params: HashSet<String>,
 }
 
 /// `a, b, c` one by one.
-fn parts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
+pub(super) fn parts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
     match e {
         ast::Expr::Paren(p) if matches!(strip(&p.expr), ast::Expr::Seq(_)) => parts(*p.expr, out),
         ast::Expr::Seq(s) => s.exprs.into_iter().for_each(|e| parts(*e, out)),
@@ -169,6 +173,54 @@ impl Spread {
     fn name(&mut self) -> String {
         self.count += 1;
         format!("{MADE}{}", self.count)
+    }
+
+    /// Variables with a function `P` of the same list, for whose prototype the
+    /// program asks through them: `var B = P; B.prototype.m = ...`.
+    fn other_names(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        #[derive(Default)]
+        struct Asked(HashSet<String>);
+        impl Visit for Asked {
+            fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+                m.visit_children_with(self);
+                self.0.extend(prototype(&ast::Expr::Member(m.clone())).map(str::to_string));
+            }
+        }
+        fn is_function(s: &ast::Stmt, name: &str) -> bool {
+            match s {
+                ast::Stmt::Decl(ast::Decl::Fn(f)) => *f.ident.sym == *name,
+                ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().any(|d| matches!((&d.name, d.init.as_deref().map(strip)), (ast::Pat::Ident(i), Some(ast::Expr::Fn(_))) if *i.id.sym == *name)),
+                _ => false,
+            }
+        }
+        let mut found = Vec::new();
+        for (at, s) in stmts.iter().enumerate() {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+            let [ast::VarDeclarator { name: ast::Pat::Ident(i), init: Some(init), .. }] = &v.decls[..] else { continue };
+            let ast::Expr::Ident(class) = strip(init) else { continue };
+            if class.sym != i.id.sym && stmts.iter().any(|s| is_function(s, &class.sym)) {
+                found.push((at, i.id.sym.to_string(), class.sym.to_string()));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let mut asked = Asked::default();
+        stmts.iter().for_each(|s| s.visit_with(&mut asked));
+        for (at, old, class) in found {
+            if !asked.0.contains(&old) || nested::changes(stmts, &class) {
+                continue;
+            }
+            // The declaration stays, for what is outside of the list.
+            let own = std::mem::replace(&mut stmts[at], ast::Stmt::Empty(ast::EmptyStmt { span: Default::default() }));
+            let new = self.name();
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut nested::Global::one(&old, &new)));
+            let mut unfit = Unfit { var: &new, class: &class, hidden: false, found: false };
+            stmts.iter().for_each(|s| s.visit_with(&mut unfit));
+            let to = if unfit.found { &old } else { &class };
+            stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut nested::Global::one(&new, to)));
+            stmts[at] = own;
+        }
     }
 
     /// Variables with `P.prototype` for a function `P` of the same list.
@@ -185,7 +237,7 @@ impl Spread {
         }
         for (old, new, class, value) in found {
             for s in stmts.iter_mut() {
-                s.visit_mut_with(&mut nested::Global(&old, &new));
+                s.visit_mut_with(&mut nested::Global::one(&old, &new));
             }
             let mut unfit = Unfit { var: &new, class: &class, hidden: false, found: false };
             stmts.visit_with(&mut unfit);
@@ -222,7 +274,6 @@ impl Spread {
             })
             .collect();
         let constants = super::proto_values::constants(stmts.iter());
-        let mut reads = None;
         // The functions that are there already.
         let mut known: HashMap<(String, String), ast::Expr> = HashMap::new();
         let mut out = Vec::new();
@@ -260,17 +311,16 @@ impl Spread {
             }
             let mut value = value.clone();
             if !matches!(value, ast::Expr::Fn(_) | ast::Expr::Lit(_)) {
-                let reads: &Reads = reads.get_or_insert_with(|| {
-                    let mut r = Reads::default();
-                    all.visit_with(&mut r);
-                    r
-                });
                 let name_of = |t: &ast::Expr| property(t).expect("it is one").1.to_string();
-                let more = targets.iter().any(|t| reads.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
+                let more = targets.iter().any(|t| self.whole.stored.get(&name_of(t)).copied().unwrap_or(0) > 1);
+                let called = targets.iter().any(|t| self.whole.called.contains(&name_of(t)));
+                let given = matches!(&value, ast::Expr::Ident(i) if self.params.contains(&*i.sym) && !functions.contains(&*i.sym));
                 let is_value = matches!(value, ast::Expr::Object(_) | ast::Expr::Array(_) | ast::Expr::New(_) | ast::Expr::Tpl(_) | ast::Expr::Bin(_) | ast::Expr::Unary(_))
-                    || !more && targets.iter().all(|t| reads.plain.contains(&name_of(t)) && !reads.called.contains(&name_of(t)) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym)));
+                    // What nothing here calls can be a value: a call from
+                    // elsewhere calls what the getter gives.
+                    || !more && (given || !called) && !matches!(&value, ast::Expr::Ident(i) if functions.contains(&*i.sym));
                 let span = e.span;
-                if more && (is_value || matches!(&value, ast::Expr::Ident(i) if constants.contains(&*i.sym))) {
+                if more && (is_value || given && !called || matches!(&value, ast::Expr::Ident(i) if constants.contains(&*i.sym))) {
                     // Instances get their own; see `proto_values.rs`.
                     let new = self.name();
                     let name = ast::Pat::Ident(ast::Ident::new_no_ctxt(new.as_str().into(), span).into());
@@ -348,6 +398,7 @@ impl Spread {
         }
         let out: Vec<ast::Stmt> = out.into_iter().flat_map(prototype_first).flat_map(|s| statics_first(s, &functions, &own_this, &makers.0)).collect();
         let mut out: Vec<ast::Stmt> = out.into_iter().flat_map(prototypes_apart).collect();
+        self.other_names(&mut out);
         self.aliases(&mut out);
         let out = unrolled(plain_literals(out));
         *stmts = self.members(out);
@@ -370,7 +421,15 @@ fn to_prototype(e: &ast::Expr) -> Option<&ast::AssignExpr> {
 /// `var P = F.prototype = { ... };` as `F.prototype = { ... }; var P =
 /// F.prototype;`, and the same with `G.prototype` for the object.
 fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
-    let whole = |e: &ast::Expr| to_prototype(e).filter(|a| strip(&a.right).is_object() || prototype(&a.right).is_some()).cloned();
+    let whole = |e: &ast::Expr| to_prototype(e).filter(|a| strip(&a.right).is_object() || prototype(&a.right).is_some() || to_prototype(&a.right).is_some()).cloned();
+    if let ast::Stmt::Expr(e) = &s {
+        // `F.prototype = G.prototype = { ... };`: `G`'s first.
+        let Some((a, b)) = to_prototype(&e.expr).and_then(|a| Some((a, to_prototype(&a.right)?))) else { return vec![s] };
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &b.left else { unreachable!("it is one") };
+        let mut out = prototype_first(statement(ast::Expr::Assign(b.clone())));
+        out.push(statement(ast::Expr::Assign(ast::AssignExpr { right: Box::new(ast::Expr::Member(m.clone())), ..a.clone() })));
+        return out;
+    }
     let ast::Stmt::Decl(ast::Decl::Var(v)) = &s else { return vec![s] };
     if !v.decls.iter().any(|d| d.init.as_deref().is_some_and(|e| whole(e).is_some())) {
         return vec![s];
@@ -381,7 +440,7 @@ fn prototype_first(s: ast::Stmt) -> Vec<ast::Stmt> {
         if let Some(a) = d.init.as_deref().and_then(whole) {
             let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { unreachable!("it is one") };
             let to = ast::Expr::Member(m.clone());
-            out.push(statement(ast::Expr::Assign(a)));
+            out.extend(prototype_first(statement(ast::Expr::Assign(a))));
             d.init = Some(Box::new(to));
         }
         out.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind: v.kind, decls: vec![d], ..Default::default() }))));
@@ -702,8 +761,27 @@ pub(super) fn getter(t: &ast::Expr, v: ast::Expr, span: Span) -> ast::Stmt {
     statement(ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(define))), args, ..Default::default() }))
 }
 
+/// `P.prototype === P.prototype`, where a variable stood for one of them.
+struct Equal;
+
+impl VisitMut for Equal {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Bin(b) = e else { return };
+        let value = match b.op {
+            ast::BinaryOp::EqEq | ast::BinaryOp::EqEqEq => true,
+            ast::BinaryOp::NotEq | ast::BinaryOp::NotEqEq => false,
+            _ => return,
+        };
+        if prototype(&b.left).is_some_and(|p| prototype(&b.right) == Some(p)) {
+            *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: b.span, value }));
+        }
+    }
+}
+
 impl VisitMut for Spread {
     fn visit_mut_module(&mut self, m: &mut ast::Module) {
+        m.visit_with(&mut self.whole);
         m.visit_mut_children_with(self);
         // An `import` or `export` ends a list.
         let mut out = Vec::new();
@@ -721,6 +799,13 @@ impl VisitMut for Spread {
         self.list(&mut stmts);
         out.extend(stmts.into_iter().map(ast::ModuleItem::Stmt));
         m.body = out;
+        m.visit_mut_with(&mut Equal);
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        let before = self.params.clone();
+        self.params.extend(f.params.iter().filter_map(|p| p.pat.as_ident()).map(|i| i.id.sym.to_string()));
+        f.visit_mut_children_with(self);
+        self.params = before;
     }
     fn visit_mut_function_body(&mut self, b: &mut ast::FunctionBody) {
         b.visit_mut_children_with(self);

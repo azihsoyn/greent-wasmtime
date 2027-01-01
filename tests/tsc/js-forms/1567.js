@@ -1,0 +1,1 @@
+const o = [Object.isFrozen, Object.isSealed, Object.isExtensible, Object.seal, Object.preventExtensions]; console.log(o.map((f) => f({ a: 1 })), Object.groupBy.name, ArrayBuffer.isView.length, [new Uint8Array(1), 2].map(ArrayBuffer.isView));

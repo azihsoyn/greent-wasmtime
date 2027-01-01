@@ -168,7 +168,10 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
             c.class.body.insert(0, ast::ClassMember::PrivateProp(ast::PrivateProp { span, key, ..Default::default() }));
             let either = ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: Box::new(ast::Expr::Member(back(span))), right: Box::new(ast::Expr::This(ast::ThisExpr { span })) };
             let stmts = vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Bin(either))) })];
-            let function = ast::Function { span, body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() };
+            // The inference knows functions by where they are. A function that
+            // became a class starts where its constructor does.
+            let place = swc_common::BytePos(0x6000_0000 + found.len() as u32);
+            let function = ast::Function { span: Span::new(place, place), body: Some(ast::FunctionBody { span, stmts, ..Default::default() }), ..Default::default() };
             let key = ast::PropName::Ident(ast::IdentName::new(MADE.into(), span));
             c.class.body.push(ast::ClassMember::Method(ast::ClassMethod { span, key, function: Box::new(function), ..Default::default() }));
         }

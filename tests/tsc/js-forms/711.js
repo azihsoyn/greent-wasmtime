@@ -1,0 +1,1 @@
+class x{m(){return 1}} class f{} class n{} class v{} class key{static q=3} const l=[x,f,n,v,key]; console.log(l.map(c=>new c().constructor===c), l.map(c=>new x() instanceof c), l[4].q); l[4].q=5; console.log(key.q, l.map(c=>c.name).join());

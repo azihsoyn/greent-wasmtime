@@ -1,0 +1,1 @@
+class A { constructor() { this.x = 1; } m() { return 2; } } const a = new A(); for (const k of ["x", "m", "constructor", "toString", "hasOwnProperty", "nope", "__proto__"]) console.log(k, typeof a[k], k in a, Object.hasOwn(a, k));

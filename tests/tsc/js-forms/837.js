@@ -1,0 +1,1 @@
+function S(e) { this._e = e; } S.prototype = Object.create(Object.prototype, { p: { get: function () { if (!this._q) { this._q = { a: 1 }; delete this._n; } return this._q; } }, len: { get: function () { if (!this._n) this._n = Object.getOwnPropertyNames(this.p); return this._n.length; } } }); const s = new S(1); console.log(s.len, s.p.a);

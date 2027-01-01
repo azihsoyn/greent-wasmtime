@@ -1,0 +1,1 @@
+function A(n){this.n=n} A.prototype.hi=function(){return this.n}; const a=new A(2); const o={fn:A.prototype}; const fn=o.fn; fn.tz=function(x){return "tz"+x+this.n}; console.log(a.tz(1), typeof a.nope);

@@ -78,8 +78,9 @@ fn known(e: &ast::Expr) -> bool {
 }
 
 /// The statements of a file with those that do something in the function.
-/// `stays` says which are not to be moved.
-pub(super) fn wrap(stmts: Vec<ast::Stmt>, stays: impl Fn(&ast::Stmt) -> bool) -> Vec<ast::Stmt> {
+/// `stays` says which are not to be moved. In a file with types, a variable
+/// that gets its value later needs one.
+pub(super) fn wrap(stmts: Vec<ast::Stmt>, stays: impl Fn(&ast::Stmt) -> bool, typed: bool) -> Vec<ast::Stmt> {
     let span = Span::default();
     let mut out = Vec::new();
     let mut body = vec![set(LOADED, Box::new(ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }))), span)];
@@ -112,6 +113,17 @@ pub(super) fn wrap(stmts: Vec<ast::Stmt>, stays: impl Fn(&ast::Stmt) -> bool) ->
             }
             s @ ast::Stmt::Decl(_) => out.push(s),
             s => body.push(s),
+        }
+    }
+    if typed {
+        for s in &mut out {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+            for d in v.decls.iter_mut().filter(|d| d.init.is_none()) {
+                if let ast::Pat::Ident(i) = &mut d.name {
+                    let any = || Box::new(ast::TsTypeAnn { span, type_ann: Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword })) });
+                    i.type_ann.get_or_insert_with(any);
+                }
+            }
         }
     }
     let test = Box::new(ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: read(LOADED, span) }));

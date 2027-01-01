@@ -1,0 +1,17 @@
+require("./js-forms/766");
+require("./js-forms/767");
+require("./js-forms/768");
+require("./js-forms/769");
+require("./js-forms/770");
+require("./js-forms/771");
+require("./js-forms/772");
+require("./js-forms/773");
+require("./js-forms/774");
+require("./js-forms/775");
+require("./js-forms/776");
+require("./js-forms/777");
+require("./js-forms/778");
+require("./js-forms/779");
+require("./js-forms/780");
+require("./js-forms/781");
+require("./js-forms/782");

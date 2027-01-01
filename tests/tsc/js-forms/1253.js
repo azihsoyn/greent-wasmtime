@@ -1,0 +1,1 @@
+const add = (o, k, v) => { o[k] = v; return o; }; class A { x = 1; } const s = Symbol.for("q"); const a = add(new A(), s, 3); add(a, "y", 4); console.log(a, Reflect.ownKeys(a), JSON.stringify(a), Object.assign({}, a), s in a, Object.entries(a)); for (const k in a) console.log(k); delete a[s]; console.log(a);

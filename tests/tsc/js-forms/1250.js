@@ -1,0 +1,1 @@
+let K = Symbol("k"); K = Symbol("z"); class A { constructor() { this[K] = 1; this.b = 2; } } console.log(Object.getOwnPropertySymbols(new A()), Reflect.ownKeys(new A()), new A(), Object.keys(new A()));

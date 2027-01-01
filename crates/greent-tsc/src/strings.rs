@@ -444,6 +444,9 @@ impl Compiler<'_> {
             }
             "repeat" => {
                 num(self, func, 0, "0")?;
+                if !matches!(args.first().map(|a| super::strip(&a.expr)), None | Some(ast::Expr::Lit(ast::Lit::Num(_)))) {
+                    self.library_call(func, c.span, "__timesOf", Ty::Num, Vec::new(), None)?;
+                }
                 self.call_str_fn(func, "$str_repeat");
                 Ok(Ty::Str)
             }

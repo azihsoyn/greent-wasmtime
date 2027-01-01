@@ -347,7 +347,9 @@ fn iterator_of(m: &ast::MemberExpr) -> Option<&ast::Expr> {
         ast::MemberProp::Ident(p) => &*p.sym == "@iterator",
         _ => false,
     };
-    is.then_some(&*m.obj)
+    // `C.prototype[Symbol.iterator]` is a method of the class.
+    let of_class = matches!(super::strip(&m.obj), ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == "prototype" && matches!(&**obj, ast::Expr::Ident(c) if !matches!(&*c.sym, "Array" | "String")));
+    (is && !of_class).then_some(&*m.obj)
 }
 
 /// Whether a file of TypeScript looks for `Symbol.iterator` in something,
@@ -881,6 +883,10 @@ impl VisitMut for Instances {
         let not = |x| ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: x }));
         let new = match &*class.sym {
             "Array" => {
+                // Two parentheses tell `prototypes.rs` that the program did
+                // not write `isArray`.
+                let paren = |e| ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(e) });
+                let x = if self.1 { paren(paren(x)) } else { x };
                 let f = ast::MemberExpr { span, obj: Box::new(ident("Array", span)), prop: ast::MemberProp::Ident(ast::IdentName::new("isArray".into(), span)) };
                 ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ast::Expr::Member(f))), args: vec![arg(x)], ..Default::default() })
             }

@@ -1,0 +1,1 @@
+var J = (w) => { var G = { M: class { x = 1; } }, In = (r) => {}, ot = class { #l = []; constructor() { this.#l = [1]; } parse(n) { let c = new G.M(); return [n || In, c]; } go() { return this.#l; } }; w.M = ot; }; var R = {}; J(R); console.log(typeof R.M, new R.M().go(), new R.M().parse(2));

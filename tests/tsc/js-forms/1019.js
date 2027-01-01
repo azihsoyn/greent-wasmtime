@@ -1,0 +1,1 @@
+const it = [1, 2, 3, 4].values().filter((x) => x % 2 === 0).map((x) => x * 10); console.log([...it], Iterator.from([5, 6]).take(1).toArray(), [1, 2, 3].values().drop(1).reduce((a, b) => a + b), [1, 2].values().flatMap((x) => [x, x]).toArray(), [1, 2].values().some((x) => x > 1));

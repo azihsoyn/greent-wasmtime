@@ -1,0 +1,1 @@
+class V extends Error { toString() { return this.message; } } function show(x) { return Object.getPrototypeOf(x); } const e = new V("a"); Object.defineProperty(e, "message", { get() { return "mm"; } }); console.log(show(e) === V.prototype, String(e), e.message);

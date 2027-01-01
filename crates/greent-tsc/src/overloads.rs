@@ -149,10 +149,18 @@ impl<'a> Compiler<'a> {
                 wants.push(want);
                 fits = fits
                     && match got {
-                        Some(got) if any && (self.is_unknown(*got) || self.in_javascript && self.assignable(*got, want)) => true,
+                        Some(got) if any && (self.is_unknown(*got) || self.in_javascript && (self.assignable(*got, want) || self.could_be(*got, want))) => true,
                         Some(got) => (self.assignable(want, *got) || self.made_as(func, &args[i].expr, want)) && literal_fits(&f.params[i.min(last)].pat, &args[i].expr),
                         None => self.literal_is(func, &args[i].expr, want),
                     };
+            }
+            if fits && f.type_params.is_none() && self.untold(func, args, &given, &wants) {
+                // `readFile(path, { encoding: e })` can give a string or a
+                // buffer: only the running program tells which.
+                let others: Vec<&'a ast::Function> = all.iter().filter(|o| !std::ptr::eq(**o, *f)).copied().collect();
+                if !others.is_empty() && self.overload(func, c, name, &others, this).is_ok_and(|(ret, _)| ret != sig.ret) {
+                    return Ok((self.unknown(), Vec::new()));
+                }
             }
             if fits {
                 return Ok((sig.ret, if f.type_params.is_some() { wants } else { Vec::new() }));
@@ -172,6 +180,46 @@ impl<'a> Compiler<'a> {
             return Err(e);
         }
         self.err(span, format!("no overload of `{name}` takes these arguments"))
+    }
+
+    /// Whether an object, made in JavaScript, can be a `want` as the program
+    /// runs, though its type says less.
+    fn could_be(&self, got: Ty, want: Ty) -> bool {
+        let members = if let Ty::Union(u) = want { self.members(u) } else { vec![want] };
+        let Ty::Obj(g) = got else { return false };
+        self.classes[g].object.is_some()
+            && members.iter().any(|w| {
+                let Ty::Obj(w) = w else { return false };
+                self.classes[*w].object.is_some()
+                    && self.classes[*w].fields.iter().all(|f| match self.classes[g].fields.iter().find(|x| x.0 == f.0) {
+                        Some(x) => self.is_unknown(x.1) || self.assignable(x.1, f.1) || matches!(f.1, Ty::Union(u) if self.members(u).iter().any(|m| self.assignable(x.1, *m))) || self.takes_undefined(f.1) && self.takes_undefined(x.1),
+                        None => self.takes_undefined(f.1),
+                    })
+            })
+    }
+
+    /// Whether JavaScript does not say what some argument is, or a property of
+    /// one that is written out. `given` has the types of the others, and
+    /// `wants` those that they are taken as.
+    fn untold(&mut self, func: &mut Func, args: &[ast::ExprOrSpread], given: &[Option<Ty>], wants: &[Ty]) -> bool {
+        self.in_javascript
+            && args.iter().zip(given).zip(wants).any(|((a, t), want)| match (t, strip(&a.expr)) {
+                // An object made by `(e) => ({ encoding: e })`
+                (Some(Ty::Obj(c)), _) if self.classes[*c].object.is_some() && self.classes[*c].fields.iter().any(|f| self.is_unknown(f.1) || matches!(f.1, Ty::Union(_))) => true,
+                (Some(t), _) => self.is_unknown(*t) || !self.assignable(*want, *t),
+                (None, ast::Expr::Object(o)) => o.props.iter().any(|p| {
+                    let value = match p {
+                        ast::PropOrSpread::Prop(p) => match &**p {
+                            ast::Prop::KeyValue(kv) => (*kv.value).clone(),
+                            ast::Prop::Shorthand(i) => ast::Expr::Ident(i.clone()),
+                            _ => return false,
+                        },
+                        ast::PropOrSpread::Spread(_) => return true,
+                    };
+                    !matches!(strip(&value), ast::Expr::Arrow(_) | ast::Expr::Fn(_) | ast::Expr::Object(_) | ast::Expr::Array(_)) && self.aside(func, &value).is_ok_and(|(t, _)| self.is_unknown(t))
+                }),
+                _ => false,
+            })
     }
 
     /// Whether `e`, such as `xs.map(f)`, makes an array that can be a `want`
@@ -201,7 +249,34 @@ impl<'a> Compiler<'a> {
         let before = std::mem::take(&mut func.code);
         let got = self.expr_hint(func, e, Some(want));
         func.code = before;
-        got.is_ok_and(|got| self.assignable(want, got))
+        got.is_ok_and(|got| self.assignable(want, got)) && self.props_fit(func, e, &members)
+    }
+
+    /// Whether what the properties of the object literal `e` are given can be
+    /// in one of `wants`: JavaScript converts them without asking. In
+    /// TypeScript only `{ encoding?: null }` is asked, as `null` tells overloads
+    /// apart.
+    fn props_fit(&mut self, func: &mut Func, e: &ast::Expr, wants: &[Ty]) -> bool {
+        let ast::Expr::Object(o) = strip(e) else { return true };
+        let mut given = Vec::new();
+        for p in &o.props {
+            let ast::PropOrSpread::Prop(p) = p else { return true };
+            let ast::Prop::KeyValue(kv) = &**p else { continue };
+            let Some(name) = super::objects::prop_name(&kv.key) else { continue };
+            if matches!(strip(&kv.value), ast::Expr::Lit(_) | ast::Expr::Tpl(_)) {
+                if let Ok((t, _)) = self.aside(func, &kv.value) {
+                    given.push((name, t));
+                }
+            }
+        }
+        let nothing = |t: Ty| match t {
+            Ty::Union(u) => self.members(u).iter().all(|m| matches!(m, Ty::Null | Ty::Undef)),
+            t => matches!(t, Ty::Null | Ty::Undef),
+        };
+        wants.iter().any(|w| match w {
+            Ty::Obj(c) => given.iter().all(|(n, t)| self.classes[*c].fields.iter().find(|f| f.0 == *n).is_none_or(|f| !self.in_javascript && !nothing(f.1) || self.assignable(f.1, *t))),
+            _ => true,
+        })
     }
 
     /// The arguments of `c` as what an overload with type parameters takes,

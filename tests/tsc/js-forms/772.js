@@ -1,0 +1,1 @@
+function A(n){this.n=n} A.prototype.hi=function(){return this.n}; function plug(proto){proto.late=function(){return "late "+this.hi()}; proto.count=0} plug(A.prototype); const a=new A(2); console.log(a.late(), a.count++, a.count, new A(1).count);

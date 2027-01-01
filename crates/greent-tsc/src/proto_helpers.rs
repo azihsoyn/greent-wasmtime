@@ -330,7 +330,7 @@ impl Puts {
         let mut out = Vec::new();
         for b in h.bound.clone() {
             let new = self.name(&b);
-            let mut g = nested::Global(&b, &new);
+            let mut g = nested::Global::one(&b, &new);
             h.stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut g));
             h.gives.iter_mut().for_each(|e| e.visit_mut_with(&mut g));
         }

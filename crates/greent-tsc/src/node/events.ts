@@ -12,7 +12,7 @@ export class EventEmitter {
   #add(name: string, f: Listener, once: boolean, first: boolean): this {
     if (typeof f !== "function") throw new __TypeCode("The \"listener\" argument must be of type function. Received " + __received(f));
     if (this.#all.has("newListener")) this.emit("newListener", name, f);
-    const old = this.#all.get(name) ?? [], e = new Entry(f, once);
+    const old = this.#all.get(name) ?? [], e = new Entry(f, once || this.#once === f);
     // `emit` goes on with the array it started with.
     this.#all.set(name, first ? [e, ...old] : [...old, e]);
     return this;
@@ -20,13 +20,30 @@ export class EventEmitter {
   on(name: string, f: Listener): this { return this.#add(name, f, false, false); }
   addListener(name: string, f: Listener): this { return this.#add(name, f, false, false); }
   prependListener(name: string, f: Listener): this { return this.#add(name, f, false, true); }
-  once(name: string, f: Listener): this { return this.#add(name, f, true, false); }
-  prependOnceListener(name: string, f: Listener): this { return this.#add(name, f, true, true); }
-  off(name: string, f: Listener): this { return this.removeListener(name, f); }
-  removeListener(name: string, f: Listener): this {
+  // What `once` adds with a class's own `on`, and the one that is taken away.
+  #once: Listener | null = null;
+  #spent: Entry | null = null;
+  once(name: string, f: Listener): this {
+    if (typeof f !== "function") return this.#add(name, f, true, false);
+    const before = this.#once;
+    this.#once = f;
+    try { this.on(name, f); } finally { this.#once = before; }
+    return this;
+  }
+  prependOnceListener(name: string, f: Listener): this {
+    if (typeof f !== "function") return this.#add(name, f, true, true);
+    const before = this.#once;
+    this.#once = f;
+    try { this.prependListener(name, f); } finally { this.#once = before; }
+    return this;
+  }
+  // The same function in Node: a class that has its own of one keeps the other.
+  off(name: string, f: Listener): this { return this.#remove(name, f); }
+  removeListener(name: string, f: Listener): this { return this.#remove(name, f); }
+  #remove(name: string, f: Listener): this {
     const old = this.#all.get(name) ?? [];
     for (let i = old.length - 1; i >= 0; i--) {
-      if (old[i].f !== f) continue;
+      if (this.#spent !== null && this.#spent.f === f ? old[i] !== this.#spent : old[i].f !== f) continue;
       const left = old.filter((_, k) => k !== i);
       if (left.length === 0) this.#all.delete(name);
       else this.#all.set(name, left);
@@ -35,9 +52,20 @@ export class EventEmitter {
     }
     return this;
   }
-  removeAllListeners(name?: string): this {
-    if (name === undefined) this.#all.clear();
-    else this.#all.delete(name);
+  removeAllListeners(...names: any[]): this {
+    if (!this.#all.has("removeListener")) {
+      if (names.length === 0) this.#all.clear();
+      else this.#all.delete(__text(names[0]));
+      return this;
+    }
+    if (names.length === 0) {
+      for (const n of this.eventNames()) if (n !== "removeListener") this.removeAllListeners(n);
+      this.removeAllListeners("removeListener");
+      this.#all.clear();
+      return this;
+    }
+    const name = __text(names[0]);
+    for (const e of [...(this.#all.get(name) ?? [])].reverse()) this.removeListener(name, e.f);
     return this;
   }
   emit(name: string, ...args: any[]): boolean {
@@ -51,19 +79,33 @@ export class EventEmitter {
       return false;
     }
     for (const e of all) {
-      if (e.once) this.removeListener(name, e.f);
-      e.f(...args);
+      if (e.once) {
+        this.#spent = e;
+        this.removeListener(name, e.f);
+        this.#spent = null;
+      }
+      // Not as a method of `e`.
+      const f = e.f;
+      __giveThis(f, this);
+      f(...args);
     }
     return true;
   }
-  listenerCount(name: string): number { return (this.#all.get(name) ?? []).length; }
+  listenerCount(name: string, f?: Listener | null): number {
+    const all = this.#all.get(name) ?? [];
+    return f === undefined || f === null ? all.length : all.filter((e) => e.f === f).length;
+  }
   listeners(name: string): Listener[] { return (this.#all.get(name) ?? []).map((e) => e.f); }
-  eventNames(): string[] { return [...this.#all.keys()]; }
+  // Symbols come last.
+  eventNames(): string[] {
+    const all = [...this.#all.keys()];
+    return [...all.filter((n) => typeof n !== "symbol"), ...all.filter((n) => typeof n === "symbol")];
+  }
   setMaxListeners(n: number): this { this.#most = n; return this; }
   getMaxListeners(): number { return this.#most; }
 }
 
-function __received(x: unknown): string {
+export function __received(x: unknown): string {
   return x === undefined || x === null ? "" + x : "type " + typeof x + " (" + __inspect(x) + ")";
 }
 

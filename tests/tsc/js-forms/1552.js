@@ -1,0 +1,1 @@
+var P = { a: 1 }; P.abs = function () { return this.s; }; P.neg = P.n = function () { return -this.s; }; function clone(obj) { var i; function D(v) { var x = this; x.s = v; } D.prototype = P; D.set = D.config = config; D.config(obj); return D; } function config(o) { this.pr = o.pr; return this; } var D = clone({ pr: 5 }); console.log(new D(-2).n(), D.pr, new D(7));

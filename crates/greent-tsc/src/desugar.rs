@@ -177,16 +177,31 @@ pub(super) fn reflect(e: &mut ast::Expr) {
         return;
     }
     let span = c.span;
-    let args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+    let mut args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+    // `new.target ? new.target : C` for the class `C`: what is made is a `C`
+    // where nothing extends the function around it, which is an error.
+    let same = |t: &ast::Expr, c: &ast::Expr| match (super::strip(t), c) {
+        (ast::Expr::Ident(a), ast::Expr::Ident(b)) => a.sym == b.sym,
+        (ast::Expr::Cond(t), ast::Expr::Ident(b)) => matches!(super::strip(&t.cons), ast::Expr::MetaProp(_)) && matches!(super::strip(&t.alt), ast::Expr::Ident(a) if a.sym == b.sym),
+        _ => false,
+    };
+    if &*p.sym == "construct" && args.len() == 3 && same(&args[2], &args[0]) {
+        args.pop();
+    }
     let at = |x: &ast::Expr, k: &ast::Expr| ast::MemberExpr { span, obj: Box::new(x.clone()), prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(k.clone()) }) };
     let of = |x: &ast::Expr, name: &str| ast::Expr::Member(ast::MemberExpr { span: p.span, obj: Box::new(x.clone()), prop: ast::MemberProp::Ident(ast::IdentName::new(name.into(), p.span)) });
     *e = match (&*p.sym, &args[..]) {
-        ("ownKeys", [x]) => call(ident("__ownNames", span), vec![x.clone()], span),
+        ("ownKeys", [x]) => call(ident("__ownKeys", span), vec![x.clone()], span),
         ("has", [x, k]) => ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::In, left: Box::new(k.clone()), right: Box::new(x.clone()) }),
         ("get", [x, k]) => ast::Expr::Member(at(x, k)),
         ("isExtensible", [x]) => call(of(&ident("Object", span), "isExtensible"), vec![x.clone()], span),
         ("preventExtensions", [x]) => {
             let does = call(of(&ident("Object", span), "preventExtensions"), vec![x.clone()], span);
+            let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
+            ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
+        }
+        ("setPrototypeOf", [x, p]) => {
+            let does = call(of(&ident("Object", span), "setPrototypeOf"), vec![x.clone(), p.clone()], span);
             let done = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span, value: true }));
             ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Seq(ast::SeqExpr { span, exprs: vec![Box::new(does), Box::new(done)] })) })
         }
@@ -908,6 +923,8 @@ impl File {
                         let found = || stmts[..i].iter().position(|s| uses_outer(s, &b.id.sym) && super::own_name::used_inside(s, &b.id.sym));
                         match t {
                             None if self.typed && !empty => found().map(|at| (at, None, b.id.clone(), init.as_deref().cloned())),
+                            // In JavaScript it can be anything.
+                            None if !self.typed && init.is_some() => found().map(|at| (at, Some(ann(keyword(ast::TsKeywordTypeKind::TsAnyKeyword, b.id.span))), b.id.clone(), init.as_deref().cloned())),
                             t => first.zip(t).map(|(at, t)| (at, Some(t), b.id.clone(), init.as_deref().cloned())),
                         }
                     }
@@ -1038,6 +1055,62 @@ impl Never {
     }
 }
 
+impl Never {
+    /// Forgets the names that something else has, too: `f` can be a parameter
+    /// of another function.
+    fn only_these(&mut self, m: &ast::Module) {
+        struct Others<'n>(&'n Never, HashSet<String>, Vec<Span>);
+        impl Visit for Others<'_> {
+            fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+                let never = match (&d.name, d.init.as_deref().map(super::strip)) {
+                    (ast::Pat::Ident(_), Some(f @ (ast::Expr::Arrow(_) | ast::Expr::Fn(_)))) => {
+                        Never::throws(f)
+                            || match f {
+                                ast::Expr::Arrow(a) => Never::is(&a.return_type),
+                                ast::Expr::Fn(f) => Never::declares(&f.function),
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                };
+                if never {
+                    self.2.push(d.name.span());
+                }
+                d.visit_children_with(self);
+            }
+            fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+                if self.0 .0.contains(&*i.id.sym) && !self.2.contains(&i.span()) {
+                    self.1.insert(i.id.sym.to_string());
+                }
+            }
+            fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+                self.1.insert(p.key.id.sym.to_string());
+                p.visit_children_with(self);
+            }
+            // `f = x` declares nothing, and a type has no variables.
+            fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+                if !matches!(t, ast::SimpleAssignTarget::Ident(_)) {
+                    t.visit_children_with(self);
+                }
+            }
+            fn visit_ts_type(&mut self, _: &ast::TsType) {}
+            fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+                if f.function.body.is_some() && !Never::declares(&f.function) {
+                    self.1.insert(f.ident.sym.to_string());
+                }
+                f.visit_children_with(self);
+            }
+        }
+        if self.0.is_empty() {
+            return;
+        }
+        let mut others = Others(self, HashSet::new(), Vec::new());
+        m.visit_with(&mut others);
+        let others = others.1;
+        self.0.retain(|n| !others.contains(n));
+    }
+}
+
 impl Visit for Never {
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         if Self::declares(&f.function) {
@@ -1107,6 +1180,7 @@ impl VisitMut for File {
         super::cycles::rewrite(m);
         m.visit_mut_with(&mut super::private::Private::default());
         m.visit_with(&mut self.never);
+        self.never.only_these(m);
         m.visit_with(&mut Generic(&mut self.generic));
         // `const f = (x: A): R => ...` at the top is a function like others.
         for item in &mut m.body {
@@ -1537,7 +1611,7 @@ impl VisitMut for File {
                         "groupCollapsed" => "group",
                         m => m,
                     };
-                    if matches!(method, "group" | "groupEnd" | "time" | "timeEnd" | "timeLog" | "count" | "countReset" | "assert" | "table" | "dir") {
+                    if matches!(method, "group" | "groupEnd" | "time" | "timeEnd" | "timeLog" | "count" | "countReset" | "assert" | "table" | "dir" | "trace") {
                         **f = ident(&format!("__console_{method}"), p.span);
                     }
                 }
@@ -1907,7 +1981,9 @@ impl Program {
         let mut used: Vec<String> = self.enum_objects.drain().collect();
         used.sort();
         let objects: Vec<ast::ModuleItem> = used.iter().map(|n| ast::ModuleItem::Stmt(self.enum_object(n))).collect();
-        let at = m.body.iter().take_while(|i| i.is_module_decl()).count();
+        // These are records, whose first names are in variables of the library.
+        let found = |i: &ast::ModuleItem| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.decls.iter().any(|d| matches!(&d.name, ast::Pat::Ident(n) if &*n.id.sym == "__found")));
+        let at = m.body.iter().position(found).map_or_else(|| m.body.iter().take_while(|i| i.is_module_decl()).count(), |i| i + 1);
         m.body.splice(at..at, objects);
     }
 

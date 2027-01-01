@@ -1,0 +1,1 @@
+import { Tag, U } from "./a.mjs"; class V extends Tag("v") { hi() { return this.t + this.message; } } const W = Tag("w"); console.log(new U("m").t, new V("n").hi(), new W("o").t, new U("p") instanceof Error, new V("n") instanceof U);

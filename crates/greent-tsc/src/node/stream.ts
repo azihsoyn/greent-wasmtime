@@ -100,6 +100,49 @@ class WriteState {
   encoding: string = "utf8";
 }
 
+// `s._readableState` and `s._writableState`, which older packages look at.
+class ReadView {
+  #of: Readable;
+  #r: ReadState;
+  constructor(of: Readable, r: ReadState) { this.#of = of; this.#r = r; }
+  get objectMode(): boolean { return this.#r.objects; }
+  set objectMode(on: boolean) { this.#r.objects = on; }
+  get highWaterMark(): number { return this.#r.most; }
+  set highWaterMark(most: number) { this.#r.most = most; }
+  get length(): number { return this.#r.length; }
+  get flowing(): boolean | null { return this.#r.flowing; }
+  get ended(): boolean { return this.#r.ended; }
+  get endEmitted(): boolean { return this.#r.endEmitted; }
+  get reading(): boolean { return this.#r.reading; }
+  get needReadable(): boolean { return this.#r.needReadable; }
+  get encoding(): string | null { return this.#r.encoding; }
+  get destroyed(): boolean { return this.#of.destroyed; }
+  get closed(): boolean { return this.#of.closed; }
+  get errored(): any { return this.#of.errored; }
+}
+
+class WriteView {
+  #of: Readable;
+  #w: WriteState;
+  constructor(of: Readable, w: WriteState) { this.#of = of; this.#w = w; }
+  get objectMode(): boolean { return this.#w.objects; }
+  set objectMode(on: boolean) { this.#w.objects = on; }
+  get highWaterMark(): number { return this.#w.most; }
+  set highWaterMark(most: number) { this.#w.most = most; }
+  get length(): number { return this.#w.length; }
+  get corked(): number { return this.#w.corked; }
+  get needDrain(): boolean { return this.#w.needDrain; }
+  get ending(): boolean { return this.#w.ending; }
+  get ended(): boolean { return this.#w.ended; }
+  get prefinished(): boolean { return this.#w.prefinished; }
+  get finished(): boolean { return this.#w.finished; }
+  get decodeStrings(): boolean { return this.#w.decode; }
+  get defaultEncoding(): string { return this.#w.encoding; }
+  get destroyed(): boolean { return this.#of.destroyed; }
+  get closed(): boolean { return this.#of.closed; }
+  get errored(): any { return this.#of.errored; }
+}
+
 type Common = { highWaterMark?: number; objectMode?: boolean; emitClose?: boolean; autoDestroy?: boolean };
 
 export type ReadableOptions = Common & {
@@ -182,6 +225,8 @@ export class Readable extends Stream {
   _destroys(f: (error: Error | null, callback: Callback) => void): void { this.#destroy = f; }
 
   get readable(): boolean { const r = this._r; return r !== null && !this.destroyed && this.errored === null && !r.endEmitted; }
+  get _readableState(): ReadView | undefined { const r = this._r; return r === null ? undefined : new ReadView(this, r); }
+  get _writableState(): WriteView | undefined { const w = this._w; return w === null ? undefined : new WriteView(this, w); }
   get readableEnded(): boolean { return this._r?.endEmitted ?? false; }
   get readableFlowing(): boolean | null { return this._r?.flowing ?? null; }
   get readableLength(): number { return this._r?.length ?? 0; }
@@ -466,10 +511,13 @@ export class Readable extends Stream {
   isPaused(): boolean { return this._r!.paused || this._r!.flowing === false; }
 
   pipe<T>(to: T, options?: { end?: boolean }): T {
-    const pipe = new Pipe(this, to, options?.end ?? true);
+    this._pipes(to, options?.end ?? true);
+    return to;
+  }
+  _pipes(to: any, end: boolean): void {
+    const pipe = new Pipe(this, to, end);
     this._r!.pipes.push(pipe);
     pipe.start();
-    return to;
   }
   unpipe(to?: any): this {
     const r = this._r!;
@@ -654,6 +702,10 @@ export class Writable extends Readable {
       if (destroy !== undefined) this._destroys((error, callback) => destroy.call(this, error, callback));
     }
   }
+  pipe<T>(to: T, options?: { end?: boolean }): T {
+    this._fail(new StreamError("ERR_STREAM_CANNOT_PIPE", "Cannot pipe, not readable"));
+    return to;
+  }
   _writeSide(objects: boolean | undefined, most: number | undefined, decode: boolean | undefined, encoding: string | undefined): void {
     const w = this._w!;
     w.objects = objects ?? false;
@@ -682,7 +734,8 @@ export class Writable extends Readable {
     else this.#final(callback);
   }
 
-  write(chunk: any, encoding?: any, callback?: Callback): boolean {
+  write(chunk: any, encoding?: any, callback?: Callback): boolean { return this.#put(chunk, encoding, callback); }
+  #put(chunk: any, encoding?: any, callback?: Callback): boolean {
     const w = this._w!;
     const done: Callback = typeof encoding === "function" ? encoding as Callback : callback ?? (() => {});
     let named: string = typeof encoding === "string" ? encoding : w.encoding;
@@ -786,7 +839,7 @@ export class Writable extends Readable {
     let why: any = null;
     if (part !== undefined && part !== null) {
       if (w.ending) why = ended();
-      this.write(part, typeof encoding === "string" ? encoding : undefined);
+      this.#put(part, typeof encoding === "string" ? encoding : undefined);
     }
     if (w.corked > 0) { w.corked = 1; this.uncork(); }
     if (why === null) {
@@ -892,6 +945,10 @@ export class Duplex extends Writable {
     this._halfOpen = o.allowHalfOpen ?? true;
   }
   get allowHalfOpen(): boolean { return this._halfOpen; }
+  pipe<T>(to: T, options?: { end?: boolean }): T {
+    this._pipes(to, options?.end ?? true);
+    return to;
+  }
 }
 
 export type TransformCallback = (error?: Error | null, data?: any) => void;

@@ -1,0 +1,1 @@
+function mk(pm, params) { const seen = pm && new WeakSet(); function init(i) { if (seen) { seen.add(i); } } const Parent = params?.Parent ?? Object; class D extends Parent {} function _(d) { const i = params?.Parent ? new D() : this; init(i); return i; } return _; } const A = mk({}); const E = mk(undefined, { Parent: Error }); console.log(new A(1), new E(2) instanceof Error);

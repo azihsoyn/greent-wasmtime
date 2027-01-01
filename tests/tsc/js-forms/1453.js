@@ -1,0 +1,1 @@
+const assert = require("assert"); class My extends Error {} const f = () => { throw new My("a"); }; assert.throws(f, My); assert.throws(f, { message: "a" }); assert.throws(f, /a/); assert.throws(f, (e) => e instanceof My); try { assert.throws(() => {}, My); } catch (e) { console.log(e.name, e.message); } console.log("ok");

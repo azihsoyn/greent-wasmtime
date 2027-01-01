@@ -1,0 +1,1 @@
+const p = require("path"); class A { constructor(t = "/x", q, s, { nocase: n } = {}) { this.r = q.resolve(t); this.s = s; this.n = n; } } class B extends A { constructor(t = "/y", e = {}) { let { nocase: s = !1 } = e; super(t, p.posix, "/", { ...e, nocase: s }); } } console.log(new B().r, new B("/a/../c", { nocase: true }));

@@ -1,0 +1,1 @@
+const e = new SyntaxError(); Object.defineProperty(e, "message", { configurable: true, get() { return "g"; }, set(value) { Object.defineProperty(this, "message", { value, writable: true }); } }); console.log(e.message); e.message = "n"; console.log(e.message);

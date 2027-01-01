@@ -1,0 +1,1 @@
+var J = (w) => { class Y { static #t = []; static z = 2; static n() { Y.#t.push(1); return Y.#t.length; } } w.Y = Y; }; const R = {}, Q = {}; J(R); J(Q); console.log(R.Y.n(), R.Y.n(), Q.Y.n(), Object.keys(R.Y), R.Y, { ...R.Y }, JSON.stringify(Object.entries(R.Y)), Object.getOwnPropertyNames(R.Y).includes("#t"));

@@ -1,0 +1,1 @@
+const m=e=>e,h=e=>{class t extends Error{_tag=e;constructor(a){super(a.message)}*[Symbol.iterator](){return yield*[1]}}return t}; var x=class extends h(`U`){constructor(e){super({message:"q"+e})}}; console.log(new x(1).message,[...new x(2)]);

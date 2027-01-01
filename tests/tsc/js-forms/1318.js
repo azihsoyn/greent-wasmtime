@@ -1,0 +1,1 @@
+const M1 = (f, t) => () => (t || f((t = {})), t); const L = M1((K) => { const n = 2; var Zn = class ri { static #t = false; static create(c) { ri.#t = true; let r = new ri(c); ri.#t = false; return r; } constructor(o) { this.o = o; } get() { return n; } }; K.LRU = Zn; }); console.log(L().LRU.name, new (L().LRU)(1).get());

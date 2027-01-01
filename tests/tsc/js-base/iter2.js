@@ -1,0 +1,1 @@
+class A { [Symbol.iterator]() { let n = 0; return { next() { return { done: n > 1, value: n++ }; } }; } } for (const x of new A()) console.log(x); console.log(Array.from(new A()), new Set(new A()).size);

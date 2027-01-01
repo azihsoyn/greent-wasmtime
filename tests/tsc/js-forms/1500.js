@@ -1,0 +1,1 @@
+class K extends Array { } class L extends K { g() { return this.length; } } const m = { L }; const l = new m.L(1, 2, 3); console.log(l.g(), l, new m.L().g(), l instanceof K); console.log(K.from([1, 2]), K.of(3));

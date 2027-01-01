@@ -336,6 +336,8 @@ impl<'a> Compiler<'a> {
             (Ty::Fn(w), Ty::Fn(g)) => w == g,
             (Ty::Union(u), Ty::Fn(_)) => self.members(u).contains(&got),
             (Ty::Obj(_), Ty::Union(_)) => false,
+            // An object that can be called holds its function.
+            (Ty::Fn(_), Ty::Obj(_)) | (Ty::Obj(_), Ty::Fn(_)) => false,
             _ if self.promise_goes(want, got).is_some() => false,
             _ => true,
         }
@@ -627,7 +629,7 @@ impl<'a> Compiler<'a> {
             return;
         }
         let b = self.box_type(ty);
-        let wasm = format!("$x{}_{name}", func.raw_locals.len());
+        let wasm = format!("$x{}_{name}", func.count_name(name));
         func.raw_locals.push((wasm.clone(), format!("(ref null $B{b})")));
         func.emit(&format!("struct.new $B{b}\nlocal.set {wasm}"));
         func.scopes.last_mut().unwrap().insert(name.to_string(), (wasm, ty, Slot::Boxed(b)));
@@ -1101,7 +1103,7 @@ impl<'a> Compiler<'a> {
                 inner.raw_locals.push(("$envc".to_string(), format!("(ref $C{n})")));
             }
             for (k, (cname, outer, ty, b)) in caps.iter().enumerate() {
-                let cell = format!("$x{}_{cname}", inner.raw_locals.len());
+                let cell = format!("$x{}_{cname}", inner.count_name(cname));
                 inner.raw_locals.push((cell.clone(), held[k].clone()));
                 if alone {
                     let cast = if held[k] == "eqref" { String::new() } else { format!("ref.cast {}\n", held[k]) };
@@ -1131,7 +1133,23 @@ impl<'a> Compiler<'a> {
         let ret = match (ret, &body) {
             (None, Body::Block(b)) => {
                 let (mut probe, _) = build(self, Ty::Void);
-                match self.body_type(&mut probe, &b.stmts)? {
+                // Closures in this one would be compiled twice as often for
+                // each that they are in. In the same place, with the same types
+                // around it, one gives the same.
+                let same = (self.in_javascript && !span.is_dummy()).then(|| {
+                    let inside = (b.stmts.len(), b.stmts.first().map(|s| s.span()), b.stmts.last().map(|s| s.span()));
+                    let has: Vec<_> = caps.iter().map(|(name, _, ty, b)| (name, ty, b, probe.param_strings.get(name))).collect();
+                    format!("{span:?} {inside:?} {params:?} {has:?} {this:?} {:?} {:?}", probe.narrow, func.name)
+                });
+                let known = same.as_ref().and_then(|k| self.closure_gives.get(k)).copied();
+                let gives = match known {
+                    Some(t) => t,
+                    None => self.body_type(&mut probe, &b.stmts)?,
+                };
+                if let Some(k) = same {
+                    self.closure_gives.insert(k, gives);
+                }
+                match gives {
                     Ty::Undef if self.loose_arrays(func) => Some(self.unknown()),
                     Ty::Null => Some(self.unknown()),
                     t => Some(t),

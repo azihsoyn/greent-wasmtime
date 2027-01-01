@@ -28,6 +28,10 @@ use super::records::{arg, ident};
 /// What the names of the classes of these objects end with.
 pub(super) const WHOLE: &str = "%whole";
 
+/// What the names of the fields start with that have the functions of classes
+/// that extend others: `%call` has the parameters of the class above.
+pub(super) const OWN_CALL: &str = "__calls%";
+
 /// The class of the object that class `name` is as a value.
 pub(super) fn class(name: &str) -> String {
     format!("{name}{WHOLE}")
@@ -270,15 +274,20 @@ pub(super) fn made(name: &str, classes: &HashMap<String, ast::Class>, with: &Has
         at = classes.get(&*p.sym);
     }
     let mut body = Vec::new();
-    if above.is_none() {
+    let own_call = format!("{OWN_CALL}{name}");
+    {
         let f = ast::TsFnType { span, params, type_params: None, type_ann: makes };
         let ty = ast::TsType::TsFnOrConstructorType(ast::TsFnOrConstructorType::TsFnType(f));
-        body.push(ast::ClassMember::ClassProp(ast::ClassProp { span, key: key(CALL, span), value: Some(Box::new(ident(maker, span))), type_ann: Some(ann(ty, span)), ..Default::default() }));
-    } else {
+        body.push(ast::ClassMember::ClassProp(ast::ClassProp { span, key: key(if above.is_none() { CALL } else { &own_call }, span), value: Some(Box::new(ident(maker, span))), type_ann: Some(ann(ty, span)), ..Default::default() }));
+    }
+    if above.is_some() {
         let call = ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Super(ast::Super { span }), ..Default::default() });
         let this = ast::MemberExpr { span, obj: Box::new(ast::Expr::This(ast::ThisExpr { span })), prop: ast::MemberProp::Ident(ast::IdentName::new(CALL.into(), span)) };
         let left = ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(this));
-        let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(ident(maker, span)) });
+        // It can take more than the class above.
+        let any = ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword });
+        let right = ast::Expr::TsAs(ast::TsAsExpr { span, expr: Box::new(ident(maker, span)), type_ann: Box::new(any) });
+        let set = ast::Expr::Assign(ast::AssignExpr { span, op: ast::AssignOp::Assign, left, right: Box::new(right) });
         let stmts = [call, set].map(|e| ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) })).to_vec();
         let body_of = ast::FunctionBody { span, stmts, ..Default::default() };
         body.push(ast::ClassMember::Constructor(ast::Constructor { span, key: key("constructor", span), body: Some(body_of), ..Default::default() }));

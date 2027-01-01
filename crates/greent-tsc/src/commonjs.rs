@@ -187,7 +187,7 @@ fn about_exports(e: &ast::Expr) -> bool {
     star || super::is_member(&c.callee, "Object", "defineProperty") && c.args.first().is_some_and(|a| all_exports(&a.expr))
 }
 
-fn quiet_stmt(s: &ast::Stmt) -> bool {
+pub(super) fn quiet_stmt(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::Expr(e) if about_exports(&e.expr) => true,
         ast::Stmt::Decl(ast::Decl::Var(v)) => v.decls.iter().all(|d| d.init.as_deref().is_none_or(quiet)),
@@ -257,10 +257,14 @@ struct File<'p> {
     exports: HashMap<String, String>,
     /// The same for all that the statements of the file set.
     later: HashMap<String, String>,
+    /// The names that are set in one place.
+    once: HashSet<String>,
     /// The names of those that getters give, which come from other files.
     given: HashSet<String>,
     /// The files whose exports variables hold.
     modules: HashMap<String, ast::Str>,
+    /// The names that get another value later: they are variables, not imports.
+    changed: HashSet<String>,
     whole: bool,
     /// The names of modules that are required inside expressions.
     inline: HashMap<String, (String, Span)>,
@@ -277,6 +281,8 @@ struct File<'p> {
     /// The exports that are given after everything else.
     last: Vec<(Span, String, Box<ast::Expr>)>,
     fail: Option<Fail>,
+    /// Whether the exports are an object already (`exports.rs`).
+    last_try: bool,
 }
 
 impl File<'_> {
@@ -299,6 +305,16 @@ impl File<'_> {
         self.out.push(ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(d)));
     }
 
+    /// `require` as a statement of the file. If the file itself runs late, the
+    /// other one runs when this statement does.
+    fn import_first(&mut self, span: Span, src: &ast::Str, specifiers: Vec<ast::ImportSpecifier>) {
+        if self.about.own_lazy {
+            let expr = Box::new(super::lazy::after(span, super::records::ident("undefined", span)));
+            self.out.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt { span, expr })));
+        }
+        self.import(span, src, specifiers);
+    }
+
     fn export(&mut self, span: Span, local: &str, name: &str) {
         let of = |n: &str| ast::ModuleExportName::Ident(ident(n, span));
         let s = ast::ExportNamedSpecifier { span, orig: of(local), exported: Some(of(name)), is_type_only: false };
@@ -309,6 +325,15 @@ impl File<'_> {
 
     fn push(&mut self, mut s: ast::Stmt) {
         s.visit_mut_with(self);
+        // `module.exports.get.x = get.x` after `module.exports.get = get`.
+        if let ast::Stmt::Expr(ast::ExprStmt { expr, .. }) = &s {
+            if let ast::Expr::Assign(ast::AssignExpr { op: ast::AssignOp::Assign, left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(to)), right, .. }) = &**expr {
+                let to = path(&ast::Expr::Member(to.clone())).filter(|p| self.modules.contains_key(&p[0]));
+                if to.is_some() && to == path(right) {
+                    return;
+                }
+            }
+        }
         self.out.push(ast::ModuleItem::Stmt(s));
     }
 
@@ -401,12 +426,13 @@ impl File<'_> {
                 d.init = Some(Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args, ..Default::default() })));
             }
         }
-        match imported(&d) {
+        let changes = |names: &[ast::ImportSpecifier]| names.iter().any(|n| self.changed.contains(&*n.local().sym));
+        match imported(&d).filter(|(_, names)| !changes(names)) {
             Some((src, names)) => {
                 if let [ast::ImportSpecifier::Default(m)] = &names[..] {
                     self.modules.insert(m.local.sym.to_string(), src.clone());
                 }
-                self.import(d.span, &src, names)
+                self.import_first(d.span, &src, names)
             }
             None => self.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: d.span, kind, decls: vec![d], ..Default::default() })))),
         }
@@ -430,7 +456,7 @@ impl File<'_> {
     /// A statement that is an expression.
     fn expr(&mut self, span: Span, mut e: Box<ast::Expr>) {
         if let Some(src) = required(&e) {
-            return self.import(span, &src.clone(), Vec::new());
+            return self.import_first(span, &src.clone(), Vec::new());
         }
         if let ast::Expr::Call(c) = &*e {
             // `__exportStar(require("m"), exports)`
@@ -496,6 +522,18 @@ impl File<'_> {
                 }
                 return self.give_all(span, a.right.clone());
             }
+            // `exports.A = require("m").B`: a class stays one.
+            if let (Some(k), Some((of, name))) = (to.as_ref().and_then(exported), member(&a.right)) {
+                let k = own(&k.sym).to_string();
+                if let (Some(src), false, true) = (required(of), self.exports.contains_key(&k), self.once.contains(&k)) {
+                    let (src, local) = (src.clone(), format!("%{k}"));
+                    let named = ast::ImportNamedSpecifier { span, local: ident(&local, span), imported: Some(ast::ModuleExportName::Ident(ident(own(&name.sym), span))), is_type_only: false };
+                    self.import_first(span, &src, vec![ast::ImportSpecifier::Named(named)]);
+                    self.export(span, &local, &k);
+                    self.exports.insert(k, local);
+                    return;
+                }
+            }
             if let Some(k) = to.as_ref().and_then(exported) {
                 return match &*k.sym {
                     "__esModule" => {}
@@ -504,6 +542,37 @@ impl File<'_> {
             }
         }
         self.push(ast::Stmt::Expr(ast::ExprStmt { span, expr: e }));
+    }
+}
+
+/// The names in `a.b.c`.
+fn path(e: &ast::Expr) -> Option<Vec<String>> {
+    match strip(e) {
+        ast::Expr::Ident(i) => Some(vec![i.sym.to_string()]),
+        e => {
+            let (of, name) = member(e)?;
+            let mut p = path(of)?;
+            p.push(name.sym.to_string());
+            Some(p)
+        }
+    }
+}
+
+/// How often each `exports.k` is set.
+#[derive(Default)]
+struct Set(HashMap<String, usize>);
+
+impl Visit for Set {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let Some(k) = target(a).as_ref().and_then(exported) {
+            *self.0.entry(own(&k.sym).to_string()).or_default() += 1;
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        if let Some(k) = exported(&u.arg) {
+            *self.0.entry(own(&k.sym).to_string()).or_default() += 2;
+        }
     }
 }
 
@@ -540,12 +609,15 @@ impl VisitMut for File<'_> {
     /// that is used nowhere else.
     fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
         let mut names = Vec::new();
+        let imports = |s: &ast::Stmt| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().any(|d| imported(d).is_some()));
+        let changed = if stmts.iter().any(imports) { super::requires::changed(stmts) } else { HashSet::new() };
         for s in stmts.iter_mut() {
             let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
             for d in std::mem::take(&mut v.decls) {
-                let Some((src, mut specifiers)) = imported(&d).filter(|(src, _)| {
+                let Some((src, mut specifiers)) = imported(&d).filter(|(src, names)| {
                     let name = src.value.to_string_lossy();
-                    !(self.about.lazy)(&name) && (!self.in_try && !super::lenient::on() || (self.about.there)(&name))
+                    let changes = names.iter().any(|n| changed.contains(&*n.local().sym));
+                    !changes && !(self.about.lazy)(&name) && (!self.in_try && !super::lenient::on() || (self.about.there)(&name))
                 }) else {
                     v.decls.push(d);
                     continue;
@@ -568,7 +640,7 @@ impl VisitMut for File<'_> {
             }
         }
         for (name, new) in names {
-            stmts.visit_mut_with(&mut super::nested::Global(&name, &new));
+            stmts.visit_mut_with(&mut super::nested::Global::one(&name, &new));
         }
         stmts.visit_mut_children_with(self);
     }
@@ -683,6 +755,16 @@ impl VisitMut for File<'_> {
                 }
             }
         }
+        // `require.resolve(name)`: the same.
+        if let ast::Expr::Call(c) = e {
+            let resolve = matches!(&c.callee, ast::Callee::Expr(f) if member(f).is_some_and(|(of, p)| is_name(of, "require") && &*p.sym == "resolve"));
+            if resolve && !self.declared.contains("require") && matches!(&c.args[..], [a, ..] if a.spread.is_none()) {
+                c.callee = ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("__noModule", span))));
+                c.args.truncate(1);
+                c.args.visit_mut_with(self);
+                return;
+            }
+        }
         // `require(name)`: only files that the compiler knows are there.
         if let ast::Expr::Call(c) = e {
             if matches!(&c.callee, ast::Callee::Expr(f) if is_name(f, "require")) && !self.declared.contains("require") && matches!(&c.args[..], [a] if a.spread.is_none()) {
@@ -710,11 +792,13 @@ impl VisitMut for File<'_> {
             if self.declared.contains(&*i.sym) {
                 return;
             }
-            let whole = std::path::absolute(self.path).unwrap_or(self.path.to_path_buf());
+            // This asks the system, so not for every name.
+            let whole = || std::path::absolute(self.path).unwrap_or(self.path.to_path_buf());
             match &*i.sym {
-                "__filename" => *e = super::records::text(&whole.to_string_lossy(), span),
-                "__dirname" => *e = super::records::text(&whole.parent().unwrap_or(&whole).to_string_lossy(), span),
-                "require" | "module" | "exports" if super::lenient::on() => {}
+                "__filename" => *e = super::records::text(&whole().to_string_lossy(), span),
+                "__dirname" => *e = super::records::text(&whole().parent().unwrap_or(&whole()).to_string_lossy(), span),
+                // `exports.rs` gets a try at the others first.
+                "require" | "module" | "exports" if super::lenient::on() && (self.last_try || &*i.sym == "require") => {}
                 "require" | "module" | "exports" => self.error(span, "this use of `require`, `module` or `exports` is not supported yet"),
                 _ => {}
             }
@@ -1079,6 +1163,8 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
         return Ok(None);
     }
     stmts.visit_mut_with(&mut Dotted);
+    super::env_classes::exports(&mut stmts);
+    super::requires::rewrite(&mut stmts);
     getters(&mut stmts);
     replaced(&mut stmts);
     only_default(&mut stmts);
@@ -1098,10 +1184,14 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     }
     let quiet = stmts.iter().all(quiet_stmt);
     let made = |(body, maybe)| (body, Made { maybe, quiet });
-    let mut plain = stmts.clone();
-    plain.visit_mut_with(&mut super::untyped::TopThis(true));
-    let (body, made) = match convert(plain, declared.clone(), path, entry, about, Vec::new()) {
-        Ok(done) if !about.whole && !about.own_lazy => made(done),
+    let parts = !about.whole && (!about.own_lazy || whole_first(&stmts));
+    let first = parts.then(|| {
+        let mut plain = stmts.clone();
+        plain.visit_mut_with(&mut super::untyped::TopThis(true));
+        convert(plain, declared.clone(), path, entry, about, Vec::new())
+    });
+    let (body, made) = match first {
+        Some(Ok(done)) => made(done),
         _ => {
             stmts.visit_mut_with(&mut ThisExports);
             let (stmts, exports) = super::exports::rewrite(stmts, &declared);
@@ -1115,6 +1205,57 @@ pub(super) fn to_modules(m: &mut ast::Module, path: &Path, entry: bool, about: &
     };
     m.body = body;
     Ok(Some(made))
+}
+
+/// Whether a file starts with `module.exports = F` for a function `F` that it
+/// declares, and does nothing else to its exports. Then nobody can see them
+/// without it, also where the file runs later.
+fn whole_first(stmts: &[ast::Stmt]) -> bool {
+    // What calls nothing cannot lead to another file.
+    let calls_nothing = |s: &ast::Stmt| match s {
+        ast::Stmt::Expr(e) => matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))),
+        ast::Stmt::Decl(ast::Decl::Fn(_)) | ast::Stmt::Empty(_) => true,
+        ast::Stmt::Decl(ast::Decl::Var(_)) => {
+            let mut calls = CallsNow(false);
+            s.visit_with(&mut calls);
+            !calls.0
+        }
+        _ => false,
+    };
+    let mut rest = stmts.iter().skip_while(|s| calls_nothing(s));
+    let Some(ast::Stmt::Expr(e)) = rest.next() else { return false };
+    let ast::Expr::Assign(a) = &*e.expr else { return false };
+    let (Some(to), ast::Expr::Ident(f)) = (target(a), &*a.right) else { return false };
+    let hoisted = stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(d)) if d.ident.sym == f.sym));
+    let mut others = Exported(false);
+    rest.for_each(|s| s.visit_with(&mut others));
+    hoisted && all_exports(&to) && !is_name(&to, "exports") && !others.0 && !super::captures::assigned(&stmts.to_vec()).contains(&*f.sym)
+}
+
+/// Whether something is called, outside of functions.
+struct CallsNow(bool);
+
+impl Visit for CallsNow {
+    fn visit_call_expr(&mut self, _: &ast::CallExpr) {
+        self.0 = true;
+    }
+    fn visit_new_expr(&mut self, _: &ast::NewExpr) {
+        self.0 = true;
+    }
+    fn visit_tagged_tpl(&mut self, _: &ast::TaggedTpl) {
+        self.0 = true;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+}
+
+/// Whether `module` or `exports` is used.
+struct Exported(bool);
+
+impl Visit for Exported {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.0 |= matches!(&*i.sym, "module" | "exports");
+    }
 }
 
 /// `this` outside functions as `exports`.
@@ -1154,9 +1295,12 @@ fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry:
             later.entry(own(&name).to_string()).or_insert(local);
         }
     }
+    let mut set = Set::default();
+    stmts.iter().for_each(|s| s.visit_with(&mut set));
     let mut f = File {
         entry,
         path,
+        once: set.0.into_iter().filter(|(_, n)| *n == 1).map(|(k, _)| k).collect(),
         declared,
         functions: stmts.iter().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Fn(f)) = s { Some(f.ident.sym.to_string()) } else { None }).collect(),
         out: Vec::new(),
@@ -1164,6 +1308,7 @@ fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry:
         later,
         given,
         modules: HashMap::new(),
+        changed: super::requires::changed(&stmts),
         whole: false,
         inline: HashMap::new(),
         maybe: HashSet::new(),
@@ -1174,6 +1319,7 @@ fn convert(stmts: Vec<ast::Stmt>, declared: HashSet<String>, path: &Path, entry:
         in_try: false,
         last: Vec::new(),
         fail: None,
+        last_try: !exports.is_empty(),
     };
     stmts.into_iter().for_each(|s| f.stmt(s));
     for (span, name, value) in std::mem::take(&mut f.last) {

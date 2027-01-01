@@ -1,0 +1,1 @@
+const E = require("events"); const o = { a: 1 }; for (const k in E.prototype) o[k] = E.prototype[k]; E.call(o); o.on("x", function (v) { console.log(this === o, v); }); console.log(o.emit("x", 1), o.a);

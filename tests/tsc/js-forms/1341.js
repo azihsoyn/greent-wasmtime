@@ -1,0 +1,1 @@
+const Q = require("events"); class M extends Q.EventEmitter { removeListener(t, e) { return this.off(t, e); } off(t, e) { return super.off(t, e); } } const m = new M(), f = () => {}; m.once("y", () => console.log("y")); m.emit("y"); m.emit("y"); console.log(m.listenerCount("y")); m.on("z", f); m.removeListener("z", f); console.log(m.listenerCount("z"));

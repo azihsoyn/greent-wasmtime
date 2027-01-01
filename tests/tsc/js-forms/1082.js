@@ -1,0 +1,1 @@
+function isEl(o) { return typeof HTMLElement === "undefined" ? false : o instanceof HTMLElement; } console.log(isEl({}), isEl(1)); try { console.log({} instanceof HTMLElement); } catch (e) { console.log(e.name, e.message); }

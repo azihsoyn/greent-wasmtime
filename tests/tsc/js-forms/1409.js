@@ -1,0 +1,1 @@
+class N extends Error { get name() { return "Q" + this.k; } constructor(k) { super("m"); this.k = k; } } const e = new N(3); console.log(e.toString()); const f = (x) => x.name; console.log(f(e), f(new Error("x")));

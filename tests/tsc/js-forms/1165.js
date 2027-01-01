@@ -1,0 +1,1 @@
+var l = [{ n: "g", p(x) { return this.n + x; }, *it() { yield this.n; }, async a() { return this.n; } }]; l.forEach(function (e) { e.obj = 1; }); console.log(l[0].p(2), [...l[0].it()], l[0].obj, Object.keys(l[0]), l[0]); l[0].a().then(console.log);

@@ -1,0 +1,1 @@
+function A(x) { this.x = x; } A.prototype.hi = function () { return 1; }; function B(x) { A.call(this, x); } function inh(c, p) { Object.setPrototypeOf(c.prototype, p.prototype); } inh(B, A); console.log(new B(1).hi());

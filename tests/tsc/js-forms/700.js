@@ -1,0 +1,1 @@
+console.log(/(?:x*){0,5000}z/.exec("xxxz")?.[0], /(?:(?:a|bb){1,3000}c){2,3000}d/.exec("aabbcbbacd")?.[0], /(?:(?:a|bb){1,3000}c){3,3000}d/.exec("aabbcbbacd"), /(?:a|b){3000,}/.exec("ab".repeat(1700))[0].length, /(?:a|b){3000,}?/.exec("ab".repeat(1700))[0].length, /(?<=(?:a|b){2,5000})c/.exec("abc")?.index);

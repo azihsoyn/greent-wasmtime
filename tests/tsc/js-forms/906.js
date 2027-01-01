@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i.d = d; return i; } const g = () => { for (const k in _.prototype) console.log("k", k); }; Object.defineProperty(_, "g", { value: g }); return _; } const A = mk(); new A(1); A.g(); console.log(A.name, new A(2).d);

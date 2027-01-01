@@ -1,0 +1,1 @@
+class A { get x() { return 5; } set x(v) {} m() {} } const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(new A()), "x"); console.log(typeof d.get, typeof d.set, d.enumerable, d.get.call({}));

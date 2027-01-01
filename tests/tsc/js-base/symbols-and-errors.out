@@ -1,0 +1,5 @@
+[ 'stack', 'message', 'code' ] [ 'stack' ] [ 'stack', 'message', 'cause' ]
+[ 'constructor', 'name', 'message' ]
+[ 'constructor', 'name', 'message', 'toString' ]
+true RangeError true Error RangeError m string
+[ 'stack', 'message', 'z' ] [ 'z' ] true false true

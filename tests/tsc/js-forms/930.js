@@ -1,0 +1,1 @@
+class Z extends Error { constructor() { super("q"); init(this); } } function init(e) { Object.defineProperty(e, "message", { get() { return "m" + this.k; }, enumerable: true, configurable: true }); e.k = 1; } const z = new Z(); console.log(z.message, `${z}`);

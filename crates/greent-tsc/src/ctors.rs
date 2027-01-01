@@ -173,6 +173,8 @@ impl Values<'_> {
     fn value(&mut self, e: &mut ast::Expr) {
         match e {
             ast::Expr::Paren(p) => self.value(&mut p.expr),
+            // After the question whether its module is there (`tdz.rs`).
+            ast::Expr::Seq(s) => s.exprs.last_mut().into_iter().for_each(|e| self.value(e)),
             ast::Expr::TsAs(a) => self.value(&mut a.expr),
             ast::Expr::TsSatisfies(a) => self.value(&mut a.expr),
             ast::Expr::Ident(i) if self.can.contains_key(&*i.sym) => {
@@ -201,6 +203,9 @@ impl VisitMut for Values<'_> {
                 self.value(&mut c.cons);
                 self.value(&mut c.alt);
             }
+            // `!C` and `typeof (C as any)`; the kind of a name is known.
+            ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::TypeOf) && !u.arg.is_ident() => self.value(&mut u.arg),
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Bang => self.value(&mut u.arg),
             // `c === C`, but `x.constructor === C` is known without it.
             ast::Expr::Bin(b) => {
                 let compared = matches!(b.op, ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq | ast::BinaryOp::EqEq | ast::BinaryOp::NotEq);
@@ -209,6 +214,7 @@ impl VisitMut for Values<'_> {
                     self.value(&mut b.left);
                     self.value(&mut b.right);
                 } else if matches!(b.op, ast::BinaryOp::NullishCoalescing | ast::BinaryOp::LogicalOr | ast::BinaryOp::LogicalAnd) {
+                    self.value(&mut b.left);
                     self.value(&mut b.right);
                 }
             }

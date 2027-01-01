@@ -1,0 +1,1 @@
+const M=(function(){class A{constructor(n){this.n=n} hi(x){return this.n+x} yo(){return this.hi(1)}} return {fn:A.prototype,make:n=>new A(n)}})(); const fn=M.fn; const wrap=(old)=>function(){return "w"+old.apply(this,arguments)}; fn.hi=wrap(fn.hi); fn.zz=()=>3; const a=M.make(4); console.log(a.hi(2), a.yo(), a.zz());

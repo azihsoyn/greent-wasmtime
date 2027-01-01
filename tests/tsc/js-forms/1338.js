@@ -1,0 +1,1 @@
+const J = (n) => { class A { constructor() { this.v = this.go(); } go() { return 0; } } class B extends A { f = n + 1; go() { return n + (this.f ?? 100); } } return B; }; const B = J(3); console.log(new B(), new B().go());

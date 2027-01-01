@@ -1,0 +1,1 @@
+const K = "go", N = 3; class A { [K]() { return 1; } static [`${K}-${N}`] = 7; get [K + N]() { return 2; } } console.log(new A().go(), new A().go3, A["go-3"]); function f() { const Z = "z"; return class { [Z]() { return Z; } }; } console.log(new (f())().z());

@@ -1,0 +1,1 @@
+function DEF(c) { c.M = function (n, m) { this.prototype[n] = m; }; return c; } const A = DEF(function () { this.n = 2; }); A.M("fig", function (o, { s = undefined, t = this } = {}) { return t.n + (s || 0); }); console.log(new A().fig(1), new A().fig(1, { s: 4 }));

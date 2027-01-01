@@ -1,0 +1,1 @@
+const f = (m) => { return class { hi() { return "hi" + m; } }; }; const C = f(1); const c = new C(); function put(x) { Object.defineProperty(Object.getPrototypeOf(x), "q", { get() { return 5; } }); } put(c); console.log(c.hi(), c.q);

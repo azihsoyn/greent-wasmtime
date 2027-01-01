@@ -1,0 +1,1 @@
+var has = Object.prototype.hasOwnProperty; function t(s) { return has.call(s, "raw") && has.call(s, "length"); } console.log(t`a`, t([1]), t({}), ((s) => "raw" in s)`x`, ((s) => Object.hasOwn(s, "raw"))`y`);

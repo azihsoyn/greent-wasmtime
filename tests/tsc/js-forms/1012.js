@@ -1,0 +1,1 @@
+class A { } const T = typeof Symbol === "function" && typeof Symbol.toStringTag === "symbol"; if (T) Object.defineProperty(A.prototype, Symbol.toStringTag, { value: "AA" }); console.log(String(new A()), T);

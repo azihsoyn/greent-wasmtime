@@ -1,0 +1,1 @@
+function def(c, b) { const p = b && Object.create(b.prototype); if (p) c.prototype = p; return c; } const B = def(function () { this.a = 1; }, null); const S = def(function S() { this.b = 1; }, B); B.prototype.h = () => 5; console.log(new S().h(), new S() instanceof B);

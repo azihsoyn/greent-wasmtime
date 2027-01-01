@@ -1,0 +1,1 @@
+const o = { s: String, a: Array, o: Object }; const g = (path) => { let v = o[path[0]]; for (const k of path.slice(1)) { if (!(k in v)) return "none"; v = v[k]; } return v; }; console.log(typeof g(["s", "prototype", "slice"]), g(["a", "prototype", "push"]) === [].push, g(["o", "prototype", "toString"]).call([]), g(["s", "prototype", "zz"]));

@@ -1,0 +1,1 @@
+const ONE = BigInt(1); function F(a) { if (this instanceof F) { this["s"] = ONE; } } F.prototype = { "s": ONE }; function D(v) { var x = this; if (v) { x.s = 1; return; } } const T = (y) => { y.s *= 2; }; console.log(new F(1).s, new D(2).s);

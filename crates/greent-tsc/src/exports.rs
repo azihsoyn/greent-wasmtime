@@ -23,6 +23,14 @@ const ALL: &str = "%exports";
 const FIRST: &str = "%own";
 const MODULE: &str = "%module";
 
+/// The `void 0` in `exports.a = exports.b = void 0`.
+fn last(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Assign(a) = super::strip(e) {
+        e = &a.right;
+    }
+    e
+}
+
 fn ident(name: &str, span: Span) -> ast::Ident {
     ast::Ident::new_no_ctxt(name.into(), span)
 }
@@ -253,7 +261,7 @@ pub(super) fn rewrite(stmts: Vec<ast::Stmt>, declared: &HashSet<String>) -> (Vec
         // `exports.a = value`
         if let ast::Expr::Assign(a) = &mut *e.expr {
             if let Some(k) = target(a).as_ref().and_then(exported).map(|k| own(&k.sym).to_string()) {
-                if names && uses.sets.get(&k) == Some(&1) && !is_undefined(&a.right) && k != "__esModule" {
+                if names && uses.sets.get(&k) == Some(&1) && !is_undefined(last(&a.right)) && k != "__esModule" {
                     let local = match &*a.right {
                         ast::Expr::Ident(i) if fixed.contains(&*i.sym) => i.sym.to_string(),
                         _ => {

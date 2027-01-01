@@ -12,7 +12,7 @@
 //! the same order. One that is used as a dictionary (it gets or loses
 //! properties, or is read by a key that is computed) is an object of `any`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
@@ -60,6 +60,11 @@ impl Set {
     /// Whether it is nothing but arrays, or not there.
     fn only_arrays(&self) -> bool {
         self.bits & !(NULL | UNDEF) == ARR && self.class.is_none() && self.fns.is_empty()
+    }
+
+    /// Whether it is nothing but numbers, which are no names of a function's own.
+    fn only_numbers(&self) -> bool {
+        self.bits == NUM && self.class.is_none() && self.fns.is_empty()
     }
 
     fn classes(&self) -> impl Iterator<Item = usize> + '_ {
@@ -124,8 +129,20 @@ struct Class {
     keys: Option<Vec<String>>,
 }
 
+/// The classes that have something with one name, in order. There can be more
+/// in `fields` than still have it.
+#[derive(Clone, Default)]
+struct Named {
+    fields: BTreeSet<usize>,
+    methods: Vec<usize>,
+    getters: Vec<usize>,
+    setters: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Infer {
+    /// What `classes` and `slots` have, by name.
+    named: HashMap<String, Named>,
     /// Whether the name of a method of a class can be computed.
     pub(super) by_name: bool,
     /// Whether the program has BigInts, which are of any type here.
@@ -139,6 +156,22 @@ pub(super) struct Infer {
     pub(super) stored_by_name: HashSet<String>,
     /// Fields that are only stored from outside, with their classes.
     pub(super) onto: Vec<(String, String)>,
+    /// How many loose classes there were when a property of this name, which
+    /// no class has, was last stored in all of them.
+    stored_in: HashMap<String, usize>,
+    /// The names that are read from values of which nothing is known, and
+    /// what is stored in such: `settle` looks at all classes that have them.
+    read_anywhere: BTreeSet<String>,
+    /// Whether any class can be made by who is not known, and any method be
+    /// called.
+    all_made: bool,
+    all_called: bool,
+    stored_anywhere: BTreeMap<String, Set>,
+    /// The loose shapes that are no dictionaries, when there were so many
+    /// loose classes and dictionaries.
+    plain_shapes: ((usize, usize), BTreeSet<usize>),
+    /// The classes that `classes` extend.
+    parents: Vec<Option<usize>>,
     /// Names that no class has and that are stored in what can be anything.
     pub(super) unowned: BTreeSet<String>,
     /// Whether anything stores a property in what can be a function.
@@ -154,6 +187,10 @@ pub(super) struct Infer {
     /// Arrays and classes whose values can be anywhere.
     loose_arrays: BTreeSet<u32>,
     loose_classes: BTreeSet<usize>,
+    /// What is stored in arrays of which nothing is known, so that any of the
+    /// loose ones can have it, and whether anything is stored in any field.
+    put_anywhere: Set,
+    writes_all: bool,
     /// Object literals by where they start, what shape each is one with, and
     /// those that are dictionaries.
     shape_at: HashMap<u32, usize>,
@@ -164,6 +201,15 @@ pub(super) struct Infer {
     /// Those whose literals have methods, or functions that the language
     /// calls: they are objects with only the properties that are written.
     odd: HashSet<usize>,
+    /// Those of them that are odd only because they have functions, with the
+    /// names that are written in them, and those in which something else is
+    /// stored: they are dictionaries after all.
+    with_functions: HashMap<usize, HashSet<String>>,
+    growing: HashSet<usize>,
+    /// Those of them that are elements of lists, or prototypes.
+    listed: HashSet<usize>,
+    /// What `growing` has for what is stored in this walk.
+    grown_with: HashSet<(usize, String)>,
     /// Object literals that are given to functions of the library, whose
     /// parameters say what they are.
     given: HashSet<u32>,
@@ -216,6 +262,7 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
         i.typed.insert(name.into(), i.classes.len());
         i.classes.push(Class { name: name.into(), foreign: true, ..Class::default() });
     }
+    i.index();
     // The library calls these.
     if !super::primitives::defined(files).is_empty() {
         for name in ["valueOf", "toString", super::primitives::TO_PRIMITIVE] {
@@ -255,6 +302,30 @@ pub(super) fn infer(files: &[Vec<ast::Stmt>], outside: Option<&HashSet<String>>,
 }
 
 impl Infer {
+    fn index(&mut self) {
+        self.parents = self.classes.iter().map(|c| self.class_named.get(c.parent.as_ref()?).copied()).collect();
+        let mut named: HashMap<String, Named> = HashMap::new();
+        for (k, c) in self.classes.iter().enumerate() {
+            for x in &c.fields {
+                named.entry(x.clone()).or_default().fields.insert(k);
+            }
+            c.methods.keys().for_each(|x| named.entry(x.clone()).or_default().methods.push(k));
+            c.getters.keys().for_each(|x| named.entry(x.clone()).or_default().getters.push(k));
+            c.setters.keys().for_each(|x| named.entry(x.clone()).or_default().setters.push(k));
+        }
+        for s in self.slots.keys() {
+            if let Slot::Field(k, x) = s {
+                named.entry(x.clone()).or_default().fields.insert(*k);
+            }
+        }
+        self.named = named;
+    }
+
+    /// The methods with this name of all classes.
+    fn methods_named(&self, x: &str) -> Vec<u32> {
+        self.named.get(x).into_iter().flat_map(|n| &n.methods).filter_map(|k| self.classes[*k].methods.get(x)).copied().collect()
+    }
+
     /// What a variable or parameter that starts at `at` holds.
     pub(super) fn var(&self, at: u32) -> Set {
         self.slots.get(&Slot::Var(at)).cloned().unwrap_or_default()
@@ -317,7 +388,13 @@ impl Infer {
 
     /// Whether the object literal at `at` makes a dictionary.
     pub(super) fn makes_dictionary(&self, at: u32) -> bool {
-        !self.given.contains(&at) && self.shape_at.get(&at).is_some_and(|c| self.is_dictionary(*c) && !self.odd.contains(c))
+        !self.given.contains(&at) && self.shape_at.get(&at).is_some_and(|c| self.is_dictionary(*c) && (!self.odd.contains(c) || self.growing.contains(c)))
+    }
+
+    /// Where the object literals with functions start that are dictionaries
+    /// because the program stores something else in them.
+    pub(super) fn growing(&self) -> HashSet<u32> {
+        self.shape_at.iter().filter(|(at, c)| self.growing.contains(c) && self.makes_dictionary(**at)).map(|(at, _)| *at).collect()
     }
 
     /// Whether all literals that are one with `c` make dictionaries.
@@ -330,8 +407,8 @@ impl Infer {
     /// where the program declares no such name.
     fn give(&mut self, name: &str, member: &str, args: &[ast::ExprOrSpread]) {
         // These take values of any type.
-        const ANY_VALUE: [&str; 13] =
-            ["Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array", "Proxy"];
+        const ANY_VALUE: [&str; 14] =
+            ["__giveProto", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array", "Proxy"];
         if ANY_VALUE.contains(&name) && (name, member) != ("Array", "from") {
             return;
         }
@@ -417,7 +494,7 @@ impl Infer {
     }
 
     fn parent(&self, c: usize) -> Option<usize> {
-        self.class_named.get(self.classes[c].parent.as_ref()?).copied()
+        self.parents[c]
     }
 
     /// `c` and the classes it extends.
@@ -477,12 +554,44 @@ impl Infer {
         }
     }
 
+    fn has_field(&mut self, c: usize, x: &str) {
+        match self.named.get_mut(x) {
+            Some(n) => {
+                n.fields.insert(c);
+            }
+            None => {
+                self.named.insert(x.into(), Named { fields: [c].into(), ..Named::default() });
+            }
+        }
+    }
+
+    /// Whether `union` would change neither `now` nor what is known of the
+    /// classes in the two. It may say no where that is so.
+    fn holds(&self, now: &Set, s: &Set) -> bool {
+        if s.bits & !now.bits != 0 || !s.fns.is_subset(&now.fns) || !s.arrays.is_subset(&now.arrays) || !s.lost.is_subset(&now.lost) {
+            return false;
+        }
+        if now.bits & ANY != 0 {
+            let loose = |c: usize| self.loose_classes.contains(&c) && (!self.open || self.dictionaries.contains(&c));
+            return now.class.is_none() && now.more.is_empty() && s.classes().all(|c| if self.is_shape(c) { loose(self.one(c)) } else { now.lost.contains(&c) });
+        }
+        // A dictionary makes one of all of them (`meet`).
+        let apart = now.more.is_empty() || !now.classes().any(|c| self.dictionaries.contains(&c));
+        apart && now.classes().all(|c| self.one(c) == c) && s.classes().all(|c| now.class == Some(c) || now.more.contains(&c))
+    }
+
     fn join(&mut self, slot: Slot, s: &Set) {
+        if self.slots.get(&slot).is_some_and(|now| self.holds(now, s)) {
+            return;
+        }
         let mut now = self.slots.get(&slot).cloned().unwrap_or_default();
         let before = now.clone();
         self.union(&mut now, s);
         if now != before {
             self.changed = true;
+            if let Slot::Field(c, x) = &slot {
+                self.has_field(*c, x);
+            }
             self.slots.insert(slot, now);
         }
     }
@@ -523,13 +632,18 @@ impl Infer {
     /// Stores `v` in the arrays that `of` can be.
     fn put(&mut self, of: &Set, v: &Set) {
         let v = self.kept(v);
-        let mut into = of.arrays.clone();
-        if of.bits & ANY != 0 {
-            into.extend(&self.loose_arrays);
-            self.escape(&v);
-        }
-        for a in into {
+        for a in of.arrays.clone() {
             self.join(Slot::Element(a), &v);
+        }
+        if of.bits & ANY != 0 {
+            self.escape(&v);
+            // `settle` stores it.
+            if !self.holds(&self.put_anywhere, &v) {
+                let mut now = self.put_anywhere.clone();
+                self.union(&mut now, &v);
+                self.changed |= now != self.put_anywhere;
+                self.put_anywhere = now;
+            }
         }
     }
 
@@ -553,6 +667,17 @@ impl Infer {
     /// What holds after a walk: what escaping functions take and give, and
     /// that methods with the same name take and give the same.
     fn settle(&mut self) {
+        self.grown_with.clear();
+        if self.put_anywhere != Set::default() {
+            let v = self.put_anywhere.clone();
+            for a in self.loose_arrays.clone() {
+                self.join(Slot::Element(a), &v);
+            }
+        }
+        if self.writes_all {
+            self.store_in_all();
+        }
+        self.read_and_store_anywhere();
         for f in self.escaped.clone() {
             for p in self.params.get(&f).cloned().unwrap_or_default() {
                 p.var.into_iter().for_each(|v| self.join(Slot::Var(v), &just(ANY)));
@@ -568,15 +693,21 @@ impl Infer {
             let e = self.slots.get(&Slot::Element(a)).cloned().unwrap_or_default();
             self.escape(&e);
         }
+        // The loose classes and those above them, while there are as many.
+        let (mut loose, mut above) = (usize::MAX, BTreeSet::new());
         for (slot, s) in self.slots.clone() {
             if let Slot::Field(c, x) = slot {
+                if loose != self.loose_classes.len() {
+                    loose = self.loose_classes.len();
+                    above = self.loose_classes.iter().flat_map(|l| self.line(*l)).collect();
+                }
                 let one = self.one(c);
                 if one != c {
                     self.same(Slot::Field(c, x.clone()), Slot::Field(one, x));
                 }
                 if self.dictionaries.contains(&one) {
                     self.escape(&s);
-                } else if self.loose_classes.iter().any(|l| self.line(*l).contains(&c) || self.line(c).contains(l)) {
+                } else if above.contains(&c) || self.line(c).iter().any(|c| self.loose_classes.contains(c)) {
                     self.escape(&s);
                 }
             }
@@ -608,6 +739,11 @@ impl Infer {
     }
 
     fn same(&mut self, a: Slot, b: Slot) {
+        if let (Some(x), Some(y)) = (self.slots.get(&a), self.slots.get(&b)) {
+            if self.holds(x, y) && self.holds(y, x) {
+                return;
+            }
+        }
         for (from, to) in [(a.clone(), b.clone()), (b, a)] {
             let s = self.slots.get(&from).cloned().unwrap_or_default();
             self.join(to, &s);
@@ -659,6 +795,7 @@ impl Infer {
     fn declare_vars(&mut self, of: &impl VisitWith<Vars>) {
         let mut vars = Vars::default();
         of.visit_with(&mut vars);
+        vars.finish();
         for (p, may_not_run) in &vars.found {
             self.declare_pattern(p, true);
             let mut names = Names::default();
@@ -939,7 +1076,7 @@ impl Infer {
     /// Everything that a method `name`, called on a `c`, can be.
     fn methods(&self, c: usize, name: &str) -> Vec<u32> {
         let mut found: Vec<u32> = self.line(c).iter().find_map(|k| self.classes[*k].methods.get(name)).copied().into_iter().collect();
-        for k in 0..self.classes.len() {
+        for k in self.named.get(name).into_iter().flat_map(|n| &n.methods).copied() {
             if k != c && self.line(k).contains(&c) {
                 found.extend(self.classes[k].methods.get(name));
             }
@@ -970,7 +1107,7 @@ impl Infer {
                 if let Some(o) = self.owner(c, x) {
                     return self.slots.get(&Slot::Field(o, x.into())).cloned().unwrap_or_default();
                 }
-                let getters: Vec<u32> = (0..self.classes.len())
+                let getters: Vec<u32> = (self.named.get(x).into_iter().flat_map(|n| &n.getters).copied())
                     .filter(|k| self.line(*k).contains(&c) || self.line(c).contains(k))
                     .filter_map(|k| self.classes[k].getters.get(x).copied())
                     .collect();
@@ -994,13 +1131,17 @@ impl Infer {
         if x == "length" && of.class.is_none() && of.fns.is_empty() && of.bits != 0 && of.bits & !(STR | ARR | NULL | UNDEF) == 0 {
             return just(NUM);
         }
-        for c in 0..self.classes.len() {
-            if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned().filter(|_| self.reached(c, of)) {
+        if !self.read_anywhere.contains(x) {
+            self.read_anywhere.insert(x.to_string());
+            self.changed = true;
+            let methods: BTreeSet<u32> = self.methods_named(x).into_iter().collect();
+            self.escape(&Set { fns: methods, ..Set::default() });
+        }
+        for c in of.classes().map(|c| self.one(c)).collect::<Vec<_>>() {
+            if let Some(s) = self.slots.get(&Slot::Field(c, x.into())).cloned() {
                 self.escape(&s);
             }
         }
-        let methods: BTreeSet<u32> = self.classes.iter().filter_map(|c| c.methods.get(x)).copied().collect();
-        self.escape(&Set { fns: methods, ..Set::default() });
         if *of == Set::default() {
             return Set::default();
         }
@@ -1011,7 +1152,16 @@ impl Infer {
 
     fn write(&mut self, of: &Set, x: &str, v: &Set) {
         let v = self.kept(v);
-        self.in_functions |= !of.fns.is_empty() && !super::function_props::OF_ALL.contains(&x);
+        // What any value is can be a function, too.
+        self.in_functions |= (!of.fns.is_empty() || of.bits & ANY != 0) && !super::function_props::OF_ALL.contains(&x);
+        if !self.with_functions.is_empty() {
+            for one in of.classes().filter(|c| self.is_shape(*c)).map(|c| self.one(c)).collect::<Vec<_>>() {
+                if self.grown_with.insert((one, x.to_string())) {
+                    let more: Vec<usize> = self.with_functions.iter().filter(|(c, names)| self.one(**c) == one && !names.contains(x)).map(|c| *c.0).collect();
+                    self.growing.extend(more);
+                }
+            }
+        }
         if self.only_dictionary(of) {
             return self.escape(&v);
         }
@@ -1023,20 +1173,36 @@ impl Infer {
         if *of == Set::default() {
             return;
         }
+        let named = self.named.get(x).cloned().unwrap_or_default();
+        // Of the literals with functions, elements of lists are what programs go
+        // through to mark them.
+        if of.bits & ANY != 0 && !self.listed.is_empty() && self.grown_with.insert((usize::MAX, x.to_string())) {
+            let more: Vec<usize> = self.listed.iter().filter(|c| !self.with_functions[*c].contains(x)).copied().collect();
+            for c in more {
+                self.dictionary(c);
+                self.growing.insert(c);
+            }
+        }
         let mut all: BTreeSet<usize> = of.classes().chain(of.lost.iter().copied()).collect();
-        if of.bits & ANY != 0 && !OF_ALL.contains(&x) && !self.classes.iter().any(|k| k.fields.contains(x) || k.setters.contains_key(x)) {
+        if of.bits & ANY != 0 && !OF_ALL.contains(&x) && !named.fields.iter().any(|k| self.classes[*k].fields.contains(x)) && named.setters.is_empty() {
             // No class has it, so any whose instances can be anywhere gets it.
-            all.extend(&self.loose_classes);
-            self.unowned.insert(x.to_string());
+            if self.stored_in.get(x) != Some(&self.loose_classes.len()) {
+                self.stored_in.insert(x.to_string(), self.loose_classes.len());
+                all.extend(&self.loose_classes);
+                self.unowned.insert(x.to_string());
+            }
         }
         for c in all {
+            if self.is_shape(c) {
+                continue;
+            }
             let line = self.line(c);
             let known = |k: &usize| {
                 let k = &self.classes[*k];
                 k.foreign && !(k.of_error && !super::untyped::OF_ERRORS.contains(&x)) || k.fields.contains(x) || k.methods.contains_key(x) || k.getters.contains_key(x) || k.setters.contains_key(x) || self.tables.contains(&k.name)
             };
-            let below = (0..self.classes.len()).any(|k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
-            if !self.is_shape(c) && !below && !line.iter().any(known) {
+            let below = named.fields.iter().any(|&k| self.classes[k].fields.contains(x) && self.line(k).contains(&c));
+            if !below && !line.iter().any(known) {
                 let new = (self.classes[c].name.clone(), x.to_string());
                 if !self.onto.contains(&new) {
                     self.onto.push(new);
@@ -1044,20 +1210,58 @@ impl Infer {
             }
         }
         self.escape(&v);
-        for c in 0..self.classes.len() {
-            if !self.reached(c, of) {
-                continue;
+        // Those with the name, and the shapes that become dictionaries.
+        if !self.stored_anywhere.get(x).is_some_and(|now| self.holds(now, &v)) {
+            let mut now = self.stored_anywhere.get(x).cloned().unwrap_or_default();
+            self.union(&mut now, &v);
+            if self.stored_anywhere.get(x) != Some(&now) {
+                self.changed = true;
+                self.stored_anywhere.insert(x.to_string(), now);
             }
-            if self.is_shape(c) && !self.classes[c].fields.contains(x) {
-                self.dictionary(c);
+        }
+        let size = (self.loose_classes.len(), self.dictionaries.len());
+        if self.plain_shapes.0 != size {
+            self.plain_shapes = (size, self.loose_classes.difference(&self.dictionaries).copied().filter(|c| self.is_shape(*c)).collect());
+        }
+        let mut all: BTreeSet<usize> = self.plain_shapes.1.iter().copied().filter(|c| !self.classes[*c].fields.contains(x)).collect();
+        all.extend(of.classes().map(|c| self.one(c)));
+        for c in all {
+            self.store(c, of, x, &v);
+        }
+    }
+
+    /// Stores `v` in the `x` of a `c`, if an `of` can be one.
+    fn store(&mut self, c: usize, of: &Set, x: &str, v: &Set) {
+        if !self.reached(c, of) {
+            return;
+        }
+        if self.is_shape(c) && !self.classes[c].fields.contains(x) {
+            self.dictionary(c);
+        }
+        if self.classes[c].fields.contains(x) {
+            if let Some(o) = self.owner(c, x) {
+                self.join(Slot::Field(o, x.into()), v);
             }
-            if self.classes[c].fields.contains(x) {
-                if let Some(o) = self.owner(c, x) {
-                    self.join(Slot::Field(o, x.into()), &v);
+        }
+        if let Some(f) = self.classes[c].setters.get(x).copied() {
+            self.pass(f, &[v.clone()], false);
+        }
+    }
+
+    /// What `read` and `write` do with values of which nothing is known.
+    fn read_and_store_anywhere(&mut self) {
+        for x in self.read_anywhere.clone() {
+            for c in self.named.get(&x).map(|n| n.fields.clone()).unwrap_or_default() {
+                if let Some(s) = self.slots.get(&Slot::Field(c, x.clone())).cloned().filter(|_| self.reached(c, &Set::default())) {
+                    self.escape(&s);
                 }
             }
-            if let Some(f) = self.classes[c].setters.get(x).copied() {
-                self.pass(f, &[v.clone()], false);
+        }
+        for (x, v) in self.stored_anywhere.clone() {
+            let named = self.named.get(&x).cloned().unwrap_or_default();
+            let all: BTreeSet<usize> = named.fields.into_iter().chain(named.setters).collect();
+            for c in all {
+                self.store(c, &Set::default(), &x, &v);
             }
         }
     }
@@ -1100,6 +1304,10 @@ impl Infer {
 
     /// Anything can be stored in any field.
     fn write_all(&mut self) {
+        self.changed |= !std::mem::replace(&mut self.writes_all, true);
+    }
+
+    fn store_in_all(&mut self) {
         for a in self.loose_arrays.clone() {
             self.join(Slot::Element(a), &just(ANY));
         }
@@ -1111,7 +1319,8 @@ impl Infer {
                 continue;
             }
             // `o["#x"]` is not `o.#x`.
-            for x in self.classes[c].fields.iter().filter(|x| !x.starts_with('#')).cloned().collect::<Vec<_>>() {
+            let shape = self.classes[c].name.starts_with(SHAPE);
+            for x in self.classes[c].fields.iter().filter(|x| shape || !x.starts_with('#')).cloned().collect::<Vec<_>>() {
                 self.join(Slot::Field(c, x), &just(ANY));
             }
             for f in self.classes[c].setters.values().copied().collect::<Vec<_>>() {
@@ -1125,6 +1334,14 @@ impl Infer {
         let k = &self.classes[c];
         let fns = k.constructor.iter().chain(k.statics.values()).copied().collect();
         self.escape(&Set { fns, ..Set::default() });
+    }
+
+    /// Any method of any class can be called.
+    fn call_all(&mut self) {
+        if !std::mem::replace(&mut self.all_called, true) {
+            let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
+            self.escape(&Set { fns: all, ..Set::default() });
+        }
     }
 
     fn method_call(&mut self, m: &ast::MemberExpr, c: &[ast::ExprOrSpread]) -> Set {
@@ -1142,8 +1359,7 @@ impl Infer {
                 }
             }
             if of.class.is_some() || of.bits & ANY != 0 {
-                let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
-                self.escape(&Set { fns: all, ..Set::default() });
+                self.call_all();
             }
             let args = self.arguments(c);
             return self.call_set(&just(ANY), args);
@@ -1188,6 +1404,8 @@ impl Infer {
                     return just(BOOL);
                 }
                 if let ("Object", "assign" | "defineProperty" | "defineProperties", Some(to)) = (&*i.sym, name, args.0.first()) {
+                    // A function can be among those of any type.
+                    self.in_functions |= !to.fns.is_empty() || name == "assign" && to.bits & ANY != 0;
                     if name == "assign" {
                         self.named_from_outside(to);
                     }
@@ -1230,7 +1448,8 @@ impl Infer {
         if of.bits & (ARR | ANY) != 0 {
             let from = match name {
                 "push" | "unshift" | "fill" => 0,
-                "splice" => 2,
+                "splice" | "toSpliced" => 2,
+                "with" => 1,
                 _ => args.0.len(),
             };
             if args.1 {
@@ -1262,8 +1481,7 @@ impl Infer {
             return just(ANY);
         }
         if of.class.is_some() || of.bits & ANY != 0 {
-            let all: Vec<u32> = self.classes.iter().filter_map(|c| c.methods.get(name)).copied().collect();
-            for f in all {
+            for f in self.methods_named(name) {
                 self.pass(f, &args.0, args.1);
                 let r = self.result(f);
                 self.escape(&r);
@@ -1402,9 +1620,24 @@ impl Infer {
                 }
                 return self.call_set(&just(ANY), args);
             }
+            ast::Expr::Ident(i) if &*i.sym == "__onLike" => {
+                let of = self.eval(&c[1].expr);
+                if of.only_arrays() {
+                    let ast::Expr::Lit(ast::Lit::Str(method)) = &*c[0].expr else { return just(ANY) };
+                    let on = on_like(&method.value.to_string_lossy(), &ast::CallExpr { args: c.to_vec(), ..Default::default() });
+                    return self.call(&on.callee, &on.args);
+                }
+                let args = self.arguments(c);
+                args.0.iter().for_each(|a| self.escape(a));
+                self.keyed(&of);
+                self.write_all();
+                return just(ANY);
+            }
             ast::Expr::Ident(i) if self.lookup(&i.sym).is_none() => {
                 let args = self.arguments(c);
                 self.give(&i.sym, "", c);
+                // `f.prototype = p` of what a variable holds.
+                self.in_functions |= &*i.sym == "__giveProtoTo";
                 args.0.iter().for_each(|a| self.escape(a));
                 return just(match &*i.sym {
                     "Number" | "parseInt" | "parseFloat" => NUM,
@@ -1491,7 +1724,7 @@ impl Infer {
                     return self.write(&of, &x, v);
                 }
                 let key = self.eval(&k.expr);
-                self.in_functions |= !of.fns.is_empty();
+                self.in_functions |= !of.fns.is_empty() || of.bits & ANY != 0 && !key.only_numbers();
                 if self.keyed(&of) {
                     return self.escape(v);
                 }
@@ -1773,56 +2006,10 @@ impl Infer {
                 args.0.iter().for_each(|a| self.escape(a));
                 self.typed_class(&n.callee).unwrap_or(just(ANY))
             }
-            ast::Expr::Member(m) => {
-                if let (Some(c), ast::MemberProp::Ident(p)) = (self.class_of(&m.obj), &m.prop) {
-                    let f = self.line(c).iter().find_map(|k| self.classes[*k].statics.get(&*p.sym)).copied();
-                    self.escape(&Set { fns: f.into_iter().collect(), ..Set::default() });
-                    return just(ANY);
-                }
-                let of = self.eval(&m.obj);
-                if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") {
-                    (0..self.classes.len()).for_each(|c| self.class_value(c));
-                    return just(ANY);
-                }
-                match &m.prop {
-                    ast::MemberProp::Ident(p) => self.read(&of, &p.sym),
-                    ast::MemberProp::PrivateName(p) => self.read(&of, &format!("#{}", p.name)),
-                    ast::MemberProp::Computed(k) => {
-                        if let Some(x) = shape_key(&k.expr).filter(|_| of.class.is_some_and(|c| self.is_shape(c))) {
-                            return self.read(&of, &x);
-                        }
-                        let key = self.eval(&k.expr);
-                        let number = key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0;
-                        if number && of.class.is_none() && of.fns.is_empty() && of.bits & STR != 0 && of.bits & !(STR | NULL | UNDEF) == 0 {
-                            return just(STR | UNDEF);
-                        }
-                        if self.keyed(&of) {
-                            return just(ANY);
-                        }
-                        if of == Set::default() {
-                            // Not known yet.
-                            return of;
-                        }
-                        if of.only_arrays() && number {
-                            return self.element(&of);
-                        }
-                        if self.is_typed(&of) && number {
-                            let big = of.class.is_some_and(|c| super::big_typed::NAMES.contains(&&*self.classes[c].name));
-                            return just(if big { ANY } else { NUM | UNDEF });
-                        }
-                        self.escape(&of);
-                        self.named(&of, &key, text(&k.expr));
-                        if key.bits & !NUM != 0 && (of.class.is_some() || of.bits & ANY != 0) {
-                            let all = self.classes.iter().flat_map(|c| c.methods.values()).copied().collect();
-                            self.escape(&Set { fns: all, ..Set::default() });
-                        }
-                        just(ANY)
-                    }
-                }
-            }
+            ast::Expr::Member(m) => self.member(m),
             ast::Expr::OptChain(o) => {
                 let mut out = match &*o.base {
-                    ast::OptChainBase::Member(m) => self.eval(&ast::Expr::Member(m.clone())),
+                    ast::OptChainBase::Member(m) => self.member(m),
                     ast::OptChainBase::Call(c) => self.call(&ast::Callee::Expr(c.callee.clone()), &c.args),
                 };
                 out.bits |= UNDEF;
@@ -1837,6 +2024,55 @@ impl Infer {
             }
             e => {
                 e.visit_children_with(self);
+                just(ANY)
+            }
+        }
+    }
+
+    fn member(&mut self, m: &ast::MemberExpr) -> Set {
+        if let (Some(c), ast::MemberProp::Ident(p)) = (self.class_of(&m.obj), &m.prop) {
+            let f = self.line(c).iter().find_map(|k| self.classes[*k].statics.get(&*p.sym)).copied();
+            self.escape(&Set { fns: f.into_iter().collect(), ..Set::default() });
+            return just(ANY);
+        }
+        let of = self.eval(&m.obj);
+        if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "constructor") {
+            if !std::mem::replace(&mut self.all_made, true) {
+                (0..self.classes.len()).for_each(|c| self.class_value(c));
+            }
+            return just(ANY);
+        }
+        match &m.prop {
+            ast::MemberProp::Ident(p) => self.read(&of, &p.sym),
+            ast::MemberProp::PrivateName(p) => self.read(&of, &format!("#{}", p.name)),
+            ast::MemberProp::Computed(k) => {
+                if let Some(x) = shape_key(&k.expr).filter(|_| of.class.is_some_and(|c| self.is_shape(c))) {
+                    return self.read(&of, &x);
+                }
+                let key = self.eval(&k.expr);
+                let number = key.class.is_none() && key.fns.is_empty() && key.bits & !(NUM | UNDEF) == 0;
+                if number && of.class.is_none() && of.fns.is_empty() && of.bits & STR != 0 && of.bits & !(STR | NULL | UNDEF) == 0 {
+                    return just(STR | UNDEF);
+                }
+                if self.keyed(&of) {
+                    return just(ANY);
+                }
+                if of == Set::default() {
+                    // Not known yet.
+                    return of;
+                }
+                if of.only_arrays() && number {
+                    return self.element(&of);
+                }
+                if self.is_typed(&of) && number {
+                    let big = of.class.is_some_and(|c| super::big_typed::NAMES.contains(&&*self.classes[c].name));
+                    return just(if big { ANY } else { NUM | UNDEF });
+                }
+                self.escape(&of);
+                self.named(&of, &key, text(&k.expr));
+                if key.bits & !NUM != 0 && (of.class.is_some() || of.bits & ANY != 0) {
+                    self.call_all();
+                }
                 just(ANY)
             }
         }
@@ -1878,6 +2114,7 @@ impl Infer {
         let keys: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
         if shapes && known && self.undecided.remove(&c) {
             self.changed = true;
+            keys.iter().for_each(|x| self.has_field(c, x));
             self.classes[c].fields = keys.iter().cloned().collect();
             self.classes[c].keys = Some(keys.clone());
         }
@@ -2168,6 +2405,13 @@ impl Infer {
     }
 }
 
+/// `__onLike("push", x, a)` as `x.push(a)`.
+pub(super) fn on_like(method: &str, c: &ast::CallExpr) -> ast::CallExpr {
+    let prop = ast::MemberProp::Ident(ast::IdentName::new(method.into(), c.span));
+    let callee = ast::Expr::Member(ast::MemberExpr { span: c.span, obj: c.args[1].expr.clone(), prop });
+    ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(callee)), args: c.args[2..].to_vec(), ..Default::default() }
+}
+
 fn bare(e: &ast::Expr) -> &ast::Expr {
     match e {
         ast::Expr::Paren(p) => bare(&p.expr),
@@ -2232,6 +2476,22 @@ fn only_values(o: &ast::ObjectLit) -> bool {
             _ => false,
         },
     })
+}
+
+/// The names in an object literal that has functions with a `this`, but no
+/// accessors, no symbols and nothing that the language calls.
+fn with_functions(o: &ast::ObjectLit) -> Option<HashSet<String>> {
+    o.props.iter().map(|p| {
+        let ast::PropOrSpread::Prop(p) = p else { return None };
+        let x = match &**p {
+            ast::Prop::Shorthand(i) => i.sym.to_string(),
+            ast::Prop::KeyValue(kv) => super::objects::prop_name(&kv.key)?,
+            ast::Prop::Method(m) => super::objects::prop_name(&m.key)?,
+            _ => return None,
+        };
+        let called = OF_ALL.contains(&&*x) || matches!(&*x, "toJSON" | "then" | "next" | "return" | "throw");
+        (!called).then_some(x)
+    }).collect()
 }
 
 /// The name of a property whose object can have a type.
@@ -2331,6 +2591,21 @@ pub(super) struct Vars {
     used: Mentions,
     /// The names in functions so far. A call may run them.
     inside: HashSet<String>,
+    /// Which of these a loop declares, `for (var i = 0; ...)`, and the names in
+    /// the functions that are declared outside of loops: these see it, too.
+    heads: Vec<usize>,
+    declared: HashSet<String>,
+    loops: usize,
+}
+
+impl Vars {
+    pub(super) fn finish(&mut self) {
+        for &i in &self.heads {
+            let mut names = Names::default();
+            self.found[i].0.visit_with(&mut names);
+            self.found[i].1 |= names.0.iter().any(|n| self.declared.contains(&*n.sym));
+        }
+    }
 }
 
 /// The names in functions, and whether anything is called outside of them.
@@ -2410,6 +2685,24 @@ impl Visit for Vars {
         s.visit_children_with(self);
         self.depth -= 1;
     }
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        let from = self.found.len();
+        f.init.visit_with(self);
+        self.heads.extend(from..self.found.len());
+        self.loops += 1;
+        f.test.visit_with(self);
+        f.update.visit_with(self);
+        f.body.visit_with(self);
+        self.loops -= 1;
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        let mut inside = Inside::default();
+        inside.within(&*f.function);
+        if self.loops == 0 {
+            self.declared.extend(inside.names.iter().cloned());
+        }
+        self.inside.extend(inside.names);
+    }
     fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
         self.depth += 1;
         f.visit_children_with(self);
@@ -2440,7 +2733,28 @@ impl Visit for Vars {
 /// Finds the classes, with their members.
 struct Collect<'a>(&'a mut Infer);
 
+impl Collect<'_> {
+    fn element(&mut self, e: &ast::Expr) {
+        if let ast::Expr::Object(o) = bare(e) {
+            let id = self.0.shape_at.get(&o.span.lo.0).copied();
+            self.0.listed.extend(id.filter(|id| self.0.with_functions.contains_key(id)));
+        }
+    }
+}
+
 impl Visit for Collect<'_> {
+    fn visit_array_lit(&mut self, a: &ast::ArrayLit) {
+        a.visit_children_with(self);
+        a.elems.iter().flatten().for_each(|e| self.element(&e.expr));
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        c.visit_children_with(self);
+        let push = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "push" | "unshift"))));
+        // So can prototypes that `open_functions.rs` gives.
+        if push || matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__giveProto")) {
+            c.args.iter().for_each(|a| self.element(&a.expr));
+        }
+    }
     fn visit_object_lit(&mut self, o: &ast::ObjectLit) {
         o.visit_children_with(self);
         let (i, at) = (&mut *self.0, o.span.lo.0);
@@ -2454,6 +2768,9 @@ impl Visit for Collect<'_> {
         }
         if !only_values(o) {
             i.odd.insert(id);
+            if let Some(names) = with_functions(o) {
+                i.with_functions.insert(id, names);
+            }
         }
         let keys = keys.unwrap_or_default();
         i.shape_at.insert(at, id);

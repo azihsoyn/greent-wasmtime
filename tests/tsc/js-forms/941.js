@@ -1,0 +1,1 @@
+class T { constructor() { this.v = 1; } } const t = new T(); const p = Object.getPrototypeOf(t); Object.defineProperty(p, "w", { get() { return this.v + 1; }, set(x) { this.v = x; }, configurable: true }); console.log(t.w); t.w = 9; console.log(t.w, t.v, Object.keys(t)); for (const k in t) console.log(k); console.log(t, JSON.stringify(t));

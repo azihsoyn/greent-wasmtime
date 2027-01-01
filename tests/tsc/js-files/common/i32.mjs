@@ -1,0 +1,1 @@
+import { isArray } from "./q1a.mjs"; const t = { isArray, n: 1 }; console.log(t.isArray([1]), [[1], 2].map(isArray)); class DenseMatrix { } DenseMatrix.prototype.isArray = isArray; console.log(new DenseMatrix().isArray(3));

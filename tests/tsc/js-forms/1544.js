@@ -1,0 +1,1 @@
+function A(a, b) { if (!(this instanceof A)) { var o = Object.create(A.prototype); A.apply(o, arguments); return o; } this.a = a; this.n = arguments.length; } A.prototype.get = function () { return this.a; }; console.log(A(1, 2).get(), new A(3), A(4) instanceof A, A(5, 6, 7).n);

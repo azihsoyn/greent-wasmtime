@@ -229,7 +229,7 @@ where
     N: for<'n> VisitMutWith<super::nested::Global<'n>> + for<'n> VisitMutWith<Keyed<'n>>,
 {
     for (name, own, _) in keys {
-        n.visit_mut_with(&mut super::nested::Global(name, own));
+        n.visit_mut_with(&mut super::nested::Global::one(name, own));
     }
     n.visit_mut_with(&mut Keyed(keys));
 }

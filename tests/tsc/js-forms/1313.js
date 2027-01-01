@@ -1,0 +1,1 @@
+class P { static up() { return "up" + this.w; } static w = 5; } const J = (n) => { class A extends P { go() { return n; } static of() { return n + this.up(); } } return A; }; const A = J(3); console.log(new A().go(), A.of(), A.up(), A.w);

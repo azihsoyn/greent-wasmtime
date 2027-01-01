@@ -21,7 +21,7 @@ fn of_prototype(e: &ast::Expr) -> Option<&ast::Ident> {
 
 fn sets(c: &ast::CallExpr) -> Option<(&ast::Expr, &ast::Expr)> {
     match &c.args[..] {
-        [a, b] if a.spread.is_none() && b.spread.is_none() && super::is_member(&c.callee, "Object", "setPrototypeOf") => Some((super::strip(&a.expr), super::strip(&b.expr))),
+        [a, b] if a.spread.is_none() && b.spread.is_none() && (super::is_member(&c.callee, "Object", "setPrototypeOf") || super::is_member(&c.callee, "Reflect", "setPrototypeOf")) => Some((super::strip(&a.expr), super::strip(&b.expr))),
         _ => None,
     }
 }
@@ -150,4 +150,108 @@ pub(super) fn plain(module: &mut ast::Module) {
         }
     }
     module.visit_mut_with(&mut Rewrite(plain));
+}
+
+/// `Object.setPrototypeOf(P.prototype, Promise.prototype)` for a class `P`
+/// that extends nothing: its instances have what `P` has, and `x instanceof
+/// Promise` holds for them, too.
+pub(super) fn counted(files: &mut [Vec<ast::Stmt>]) {
+    const OF: [&str; 10] = ["Promise", "Error", "Array", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "EventTarget"];
+    let mut classes = HashSet::new();
+    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    for s in files.iter().flatten() {
+        match s {
+            ast::Stmt::Decl(ast::Decl::Class(c)) if c.class.super_class.is_none() => _ = classes.insert(c.ident.sym.to_string()),
+            ast::Stmt::Decl(ast::Decl::Class(c)) if OF.contains(&&*c.ident.sym) => return,
+            _ => {}
+        }
+    }
+    for s in files.iter().flatten() {
+        let ast::Stmt::Expr(e) = s else { continue };
+        let ast::Expr::Call(c) = super::strip(&e.expr) else { continue };
+        let Some((Some(p), Some(q))) = sets(c).map(|(a, b)| (of_prototype(a), of_prototype(b))) else { continue };
+        if classes.contains(&*p.sym) && OF.contains(&&*q.sym) {
+            all.entry(q.sym.to_string()).or_default().push(p.sym.to_string());
+        }
+    }
+    struct Asks(HashMap<String, Vec<String>>);
+    impl VisitMut for Asks {
+        fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+            e.visit_mut_children_with(self);
+            let ast::Expr::Bin(b) = &*e else { return };
+            let classes = match (b.op, &*b.right) {
+                (ast::BinaryOp::InstanceOf, ast::Expr::Ident(q)) => self.0.get(&*q.sym),
+                _ => None,
+            };
+            let Some(classes) = classes else { return };
+            // The value is computed once.
+            let span = b.span;
+            let it = ident("%of", span);
+            let any = |all: ast::Expr, right: ast::Expr| {
+                let one = ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::InstanceOf, left: Box::new(it.clone()), right: Box::new(right) });
+                ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::LogicalOr, left: Box::new(all), right: Box::new(one) })
+            };
+            let first = ast::Expr::Bin(ast::BinExpr { left: Box::new(it.clone()), ..b.clone() });
+            let body = classes.iter().fold(first, |all, p| any(all, ident(p, span)));
+            let arrow = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![ast::Pat::Ident(ast::Ident::new_no_ctxt("%of".into(), span).into())], body: Box::new(ast::ArrowFunctionBody::Expr(Box::new(body))), ..Default::default() });
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(arrow) })));
+            *e = ast::Expr::Call(ast::CallExpr { span, callee, args: vec![ast::ExprOrSpread { spread: None, expr: b.left.clone() }], ..Default::default() });
+        }
+    }
+    if !all.is_empty() {
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut Asks(all.clone())));
+    }
+}
+
+/// Drops `Object.setPrototypeOf(make.prototype, Function.prototype)`, where
+/// `make` is no class: functions have what is there anyway.
+pub(super) fn of_functions(files: &mut [Vec<ast::Stmt>]) {
+    let nothing = |s: &ast::Stmt| match s {
+        ast::Stmt::Expr(e) => matches!(super::strip(&e.expr), ast::Expr::Call(c) if sets(c).is_some_and(|(a, b)| matches!(a, ast::Expr::Ident(i) if i.sym.contains("%prototype")) && of_prototype(b).is_some_and(|f| &*f.sym == "Function"))),
+        _ => false,
+    };
+    files.iter_mut().for_each(|f| f.retain(|s| !nothing(s)));
+}
+
+/// Whether `x.constructor.name` can be another name than that of the class of
+/// `x` in the program: prototypes are given, or `Object.defineProperty(C,
+/// "name", ...)` names classes.
+pub(super) fn renamed(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Names(bool);
+    impl Visit for Names {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= super::is_member(&c.callee, "Object", "defineProperty") && matches!(c.args.get(1).map(|a| super::strip(&a.expr)), Some(ast::Expr::Lit(ast::Lit::Str(s))) if &*s.value.to_string_lossy() == "name");
+            c.visit_children_with(self);
+        }
+    }
+    let mut names = Names(false);
+    files.iter().for_each(|f| f.visit_with(&mut names));
+    names.0 || any(files) || super::open_functions::any(files)
+}
+
+/// `x instanceof C` as `__endOfChain(x) instanceof C`, where objects can have an
+/// instance of a class as their prototype: they are also instances of it.
+pub(super) fn instances(files: &mut [Vec<ast::Stmt>]) {
+    struct Classes(HashSet<String>);
+    impl Visit for Classes {
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            self.0.insert(c.ident.sym.to_string());
+            c.class.visit_with(self);
+        }
+    }
+    struct Asks(HashSet<String>);
+    impl VisitMut for Asks {
+        fn visit_mut_bin_expr(&mut self, b: &mut ast::BinExpr) {
+            b.visit_mut_children_with(self);
+            if b.op == ast::BinaryOp::InstanceOf && matches!(&*b.right, ast::Expr::Ident(c) if self.0.contains(&*c.sym)) {
+                b.left = Box::new(super::this::call("__endOfChain", vec![(*b.left).clone()], b.span));
+            }
+        }
+    }
+    if any(files) || super::open_functions::any(files) {
+        let mut classes = Classes(HashSet::new());
+        files.iter().for_each(|f| f.visit_with(&mut classes));
+        let mut asks = Asks(classes.0);
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut asks));
+    }
 }

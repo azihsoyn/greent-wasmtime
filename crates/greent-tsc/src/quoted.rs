@@ -28,13 +28,12 @@ fn signature(key: &mut ast::Expr, computed: bool, span: swc_common::Span) {
     }
 }
 
-/// The names of members of classes are also those of functions in the wasm
-/// text, which has no quotes or spaces in them.
+/// Those of members of classes, unless the compiler makes such names itself.
 fn member(key: &mut ast::PropName, span: swc_common::Span) -> Option<String> {
     if !matches!(key, ast::PropName::Str(_) | ast::PropName::Num(_)) {
         return None;
     }
-    let plain = |n: &String| n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-' | ':' | '/')) && n != "constructor";
+    let plain = |n: &String| !n.contains(['%', '@', '#', '.']) && !["get ", "set "].iter().any(|k| n.starts_with(k)) && n != "constructor";
     let name = super::objects::prop_name(key).filter(plain)?;
     *key = ast::PropName::Ident(ast::IdentName::new(name.as_str().into(), span));
     Some(name)
@@ -133,10 +132,16 @@ impl VisitMut for Hidden {
 
 /// The fields of the classes in a file of JavaScript: `"x-name";`.
 pub(super) fn fields(m: &mut ast::Module) {
-    struct Fields;
+    struct Fields(HashSet<String>);
     impl VisitMut for Fields {
+        fn visit_mut_class_method(&mut self, m: &mut ast::ClassMethod) {
+            self.0.extend(member(&mut m.key, m.span));
+            m.visit_mut_children_with(self);
+        }
         fn visit_mut_class_prop(&mut self, p: &mut ast::ClassProp) {
-            member(&mut p.key, p.span);
+            let name = member(&mut p.key, p.span);
+            // A static one is read from the class, as methods are.
+            self.0.extend(name.filter(|_| p.is_static));
             p.visit_mut_children_with(self);
         }
         // `x["a"]` as `x.a`.
@@ -161,7 +166,11 @@ pub(super) fn fields(m: &mut ast::Module) {
             p.visit_mut_children_with(self);
         }
     }
-    m.visit_mut_with(&mut Fields);
+    let mut fields = Fields(HashSet::new());
+    m.visit_mut_with(&mut fields);
+    if !fields.0.is_empty() {
+        m.visit_mut_with(&mut Uses(fields.0));
+    }
 }
 
 pub(super) fn plain(m: &mut ast::Module) {

@@ -1,5 +1,6 @@
 import { same } from "greent:same";
 
+export { TextEncoder, TextDecoder };
 export function inspect(x: unknown, options?: any): string {
   const to = new __Inspector();
   if (typeof options === "object" && options !== null) {
@@ -18,6 +19,14 @@ export function inspect(x: unknown, options?: any): string {
   return to.value(x, 0);
 }
 export function format(...args: unknown[]): string { return __format(...args); }
+export function formatWithOptions(options: any, ...args: unknown[]): string {
+  if (args.length > 1 && typeof args[0] === "string" && args[0].includes("%")) {
+    // It throws for the options that are not supported.
+    inspect(undefined, options);
+    return __format(...args);
+  }
+  return args.map((x) => (typeof x === "string" ? x : inspect(x, options))).join(" ");
+}
 export function isDeepStrictEqual(a: unknown, b: unknown): boolean { return same(a, b, true); }
 
 // A function whose last argument is called with an error or a value.
@@ -160,3 +169,17 @@ export const types = {
   isGeneratorObject: (x: unknown): boolean => __typeName(x) === "Generator" || __typeName(x) === "AsyncGenerator",
 };
 const TYPED: string[] = ["Buffer", "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];
+// There are no positions in the source while a program runs: this list is as
+// empty as the `stack` of errors.
+export function getCallSites(count?: number): any[] { return []; }
+interface DebugLog { (...args: any[]): void; enabled: boolean }
+// `NODE_DEBUG=name,other` turns the messages of those names on.
+export function debuglog(section: string, done?: (f: any) => void): any {
+  const name = section.toUpperCase();
+  const asked = (process.env.NODE_DEBUG ?? "").toUpperCase().split(",").map((s) => s.trim());
+  const enabled = asked.some((s) => s === name || s === "*" || s.endsWith("*") && name.startsWith(s.slice(0, -1)));
+  const log: DebugLog = Object.assign((...args: any[]): void => { if (enabled) console.error(name + " " + process.pid + ": " + format(...args)); }, { enabled });
+  if (done !== undefined) done(log);
+  return log;
+}
+export const debug: any = debuglog;

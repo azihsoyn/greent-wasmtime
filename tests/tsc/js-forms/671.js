@@ -1,0 +1,1 @@
+class M extends Error { constructor(k) { super("Missing " + k, k); this.name = "M"; this.key = k; } } class N extends Error { constructor(k) { super("N " + k); this.name = "N"; this.f = k; } } const h = (p, T, n) => { throw new T(n); }; for (const [T, n] of [[M, "a"], [N, "b"]]) try { h("", T, n); } catch (e) { console.log(e instanceof M, e.name, e.message, e.key, e.f); }

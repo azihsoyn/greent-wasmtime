@@ -341,7 +341,7 @@ impl Compiler<'_> {
     fn json_fields(&self, c: usize) -> bool {
         let k = &self.classes[c];
         let special = |n: &str| n == "toJSON" || self.method_base(n) == super::objects::CALL || n.starts_with("get.") || n.starts_with("set.") || n.ends_with(super::heirs::STORED);
-        if self.is_tuple(c) || k.methods.contains_key("toJSON") || k.fields.iter().any(|f| special(&f.0)) {
+        if self.is_tuple(c) || k.methods.contains_key("toJSON") || self.decls.contains_key("__lateJson") && k.object.is_none() || k.fields.iter().any(|f| special(&f.0)) {
             return false;
         }
         let mut at = Some(c);
@@ -410,7 +410,7 @@ impl Compiler<'_> {
                 if name == super::grown::MORE {
                     let _ = writeln!(out, "{get}\n(if (i32.eqz (ref.test (ref null $Und))) (then (return (i32.const 2))))");
                 }
-                if name.starts_with('#') || self.hidden(c, name) {
+                if self.private_field(c, name) || self.hidden(c, name) {
                     continue;
                 }
                 let key = lit(self, &format!(",{}:", quoted(name)));
@@ -462,7 +462,8 @@ impl Compiler<'_> {
                 _ => None,
             }
         };
-        let (names, na) = list(c, "__names")?;
+        let (shape, sc) = object(c, "__shape")?;
+        let (names, na) = list(sc, "names").map(|(get, na)| (format!("{shape} {get}"), na))?;
         let (items, ia) = list(c, "__items")?;
         let (map, m) = object(c, "__map")?;
         let (table, t) = object(m, "__table")?;
@@ -479,6 +480,11 @@ impl Compiler<'_> {
             Some((i, Ty::Bool)) => format!("local.get $v {}\n(if (then (return (i32.const 2))))", self.get_field(c, i)),
             Some(_) => return None,
             None => String::new(),
+        };
+        // Its prototype can have a `toJSON`.
+        let special = match self.field(c, "__under") {
+            Some((i, ty)) if self.is_unknown(ty) => format!("{special}\nlocal.get $v {} global.get $undef ref.eq i32.eqz\n(if (then (return (i32.const 2))))", self.get_field(c, i)),
+            _ => special,
         };
         let (value, always) = self.json_value(&format!("(array.get $A{ia} (local.get $items) (local.get $i))"), self.elem(ia));
         // A function called `toJSON` says what to write.

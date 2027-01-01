@@ -1,0 +1,1 @@
+class P { go(x) { return "P" + x; } call() { return this.go(1); } } class Q extends P { constructor() { super(); var self = this; self.go = function (x) { return "own" + x + (this === self); }; } } console.log(new Q().call(), new P().call(), new Q().go(3)); class R { constructor() { const me = this; me.n = 1; me.f = () => me.n; } } console.log(new R().f());

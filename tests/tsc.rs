@@ -12,7 +12,10 @@ fn run_file(name: &str, extension: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc");
     let file = dir.join(format!("{name}.{extension}"));
     let source = std::fs::read_to_string(&file).unwrap();
-    let wasm = greent_tsc::compile(file.to_str().unwrap(), &source).unwrap_or_else(|e| panic!("{e}"));
+    // As the command does it, but no statement may be left out.
+    let load = |path: &Path| std::fs::read_to_string(path).ok();
+    let (wasm, stops) = greent_tsc::compile_leniently(file.to_str().unwrap(), &source, &load).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(stops.is_empty(), "{stops:?}");
     let path = std::env::temp_dir().join(format!("greent-tsc-{}-{}.wasm", name.replace('/', "-"), std::process::id()));
     std::fs::write(&path, wasm).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_greent")).arg("--workers").arg("1").arg(&path).output().unwrap();
@@ -1431,6 +1434,11 @@ fn int_sums_match_node() {
     run_file("int-sums", "ts");
 }
 
+#[test]
+fn keys_that_begin_with_a_hash_match_node() {
+    run_file("hash-keys", "ts");
+}
+
 /// `for...of`, spreads and array methods on values without a type.
 #[test]
 fn js_untyped_iteration_matches_node() {
@@ -1897,6 +1905,191 @@ fn js_forms_15_match_node() {
     run_file("js-forms-15", "js");
 }
 
+/// Methods that an instance of one of Node's classes gets in place of its own,
+/// `super` in branches, functions that name themselves, and what is exported
+/// in other ways.
+#[test]
+fn js_forms_16_match_node() {
+    run_file("js-forms-16", "js");
+}
+
+/// Holes of arrays, typed arrays with other properties, functions that store
+/// in `this` and are no constructors, prototypes that functions are given,
+/// Node's classes as values, and repeats of large groups.
+#[test]
+fn js_forms_17_match_node() {
+    run_file("js-forms-17", "js");
+}
+
+/// Methods that a prototype gets, or that replace others, as the program runs.
+#[test]
+fn js_forms_18_match_node() {
+    run_file("js-forms-18", "js");
+}
+
+/// Prototypes made from descriptors, variables that hold classes of the
+/// language, proxies of instances, and named properties of arrays.
+#[test]
+fn js_forms_19_match_node() {
+    run_file("js-forms-19", "js");
+}
+
+/// Classes whose parent is known only at run time, prototypes given at run
+/// time, and getters defined on instances and errors.
+#[test]
+fn js_forms_20_match_node() {
+    run_file("js-forms-20", "js");
+}
+
+/// More of them.
+#[test]
+fn js_forms_21_match_node() {
+    run_file("js-forms-21", "js");
+}
+
+/// Classes that extend what a function is given. A class is copied for at most
+/// 24 parents, so they are in several programs.
+#[test]
+fn js_forms_22_to_27_match_node() {
+    run_file("js-forms-22", "js");
+    run_file("js-forms-23", "js");
+    run_file("js-forms-24", "js");
+    run_file("js-forms-25", "js");
+    run_file("js-forms-26", "js");
+    run_file("js-forms-27", "js");
+}
+
+#[test]
+fn js_forms_28_and_29_match_node() {
+    run_file("js-forms-28", "js");
+    run_file("js-forms-29", "js");
+}
+
+/// Stores in constants, objects with `__proto__`, own symbols, and methods of
+/// arrays on other objects.
+#[test]
+fn js_forms_30_matches_node() {
+    run_file("js-forms-30", "js");
+}
+
+/// Classes whose parent only the running program knows, prototypes that borrow
+/// the methods of arrays, methods copied onto prototypes, and int32 arithmetic.
+#[test]
+fn js_forms_31_matches_node() {
+    run_file("js-forms-31", "js");
+}
+
+/// Errors and names of the language, and functions of classes as values.
+#[test]
+fn js_forms_32_matches_node() {
+    run_file("js-forms-32", "js");
+}
+
+/// Prototypes of Node's classes as values, and listeners.
+#[test]
+fn js_forms_33_matches_node() {
+    run_file("js-forms-33", "js");
+}
+
+/// Prototypes that are replaced, filled by key, or stored in from functions.
+#[test]
+fn js_forms_34_matches_node() {
+    run_file("js-forms-34", "js");
+}
+
+/// Numbers of any size made by constructors, and `toJSON` of prototypes.
+#[test]
+fn js_forms_35_matches_node() {
+    run_file("js-forms-35", "js");
+}
+
+/// Static properties that functions store.
+#[test]
+fn js_forms_36_matches_node() {
+    run_file("js-forms-36", "js");
+}
+
+/// Names and prototypes of classes that functions make.
+#[test]
+fn js_forms_37_matches_node() {
+    run_file("js-forms-37", "js");
+}
+
+/// Classes whose parent is a parameter, one of the language's errors.
+#[test]
+fn js_forms_38_matches_node() {
+    run_file("js-forms-38", "js");
+}
+
+/// The same with methods of symbols and brackets.
+#[test]
+fn js_forms_39_matches_node() {
+    run_file("js-forms-39", "js");
+}
+
+/// Classes that functions extend with what they are given.
+#[test]
+fn js_forms_40_matches_node() {
+    run_file("js-forms-40", "js");
+}
+
+/// Classes in functions with variables around them.
+#[test]
+fn js_forms_41_matches_node() {
+    run_file("js-forms-41", "js");
+}
+
+/// What timers, promises and emitters do with what is no function.
+#[test]
+fn js_forms_42_matches_node() {
+    run_file("js-forms-42", "js");
+}
+
+/// Programs of several files of CommonJS and of modules.
+#[test]
+fn programs_of_several_files_match_node() {
+    run_file("js-files", "mjs");
+}
+
+/// Files by their descriptors, in JavaScript.
+#[test]
+fn file_descriptors_match_node() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/node/descriptors.js");
+    let dir = std::env::temp_dir().join(format!("greent-node-descriptors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_greent")).current_dir(&dir).args(["--dir", "."]).arg(&file).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(file.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+}
+
+/// Files of CommonJS whose exports are one value, or are joined into one.
+#[test]
+fn whole_exports_match_node() {
+    run_file("js-whole", "js");
+}
+
+/// Files of CommonJS that require each other, also from functions.
+#[test]
+fn cycles_of_files_match_node() {
+    run_file("js-cycles", "js");
+}
+
+/// Classes that functions of other files make, and classes of TypeScript that
+/// JavaScript takes from static fields.
+#[test]
+fn classes_of_other_files_match_node() {
+    run_file("js-class-files", "mjs");
+}
+
+/// `import(...)` of files that run late, once or never, and `import.meta`.
+#[test]
+fn dynamic_imports_match_node() {
+    run_file("js-dynamic", "mjs");
+    run_file("ts-dynamic", "ts");
+}
+
 /// Small programs with `node:` modules, streams and async functions.
 #[test]
 fn js_modules_2_match_node() {
@@ -1906,6 +2099,12 @@ fn js_modules_2_match_node() {
     run_file("js-modules-5", "mjs");
     run_file("js-modules-6", "mjs");
     run_file("js-modules-7", "mjs");
+    run_file("js-modules-8", "mjs");
+    run_file("js-modules-9", "mjs");
+    run_file("js-modules-10", "mjs");
+    run_file("js-modules-11", "mjs");
+    run_file("js-modules-12", "mjs");
+    run_file("js-generator-jobs", "mjs");
 }
 
 /// Threads that use the same objects as keys for the first time at once, and
@@ -2294,6 +2493,12 @@ fn threads_programs_match_one_thread() {
     run_numbered("threads-program", 112);
 }
 
+/// A promise that another thread rejects before the turn that handles it ends.
+#[test]
+fn threads_reject_before_the_handler_is_there() {
+    run("threads-late-handler");
+}
+
 /// Threads that use one pattern, format, date, encoder, map or string at once.
 #[test]
 fn threads_share_objects_of_the_library() {
@@ -2307,7 +2512,7 @@ fn threads_share_objects_of_the_library() {
 /// patterns whose flags only the running program knows.
 #[test]
 fn ts_flow_programs_match_node() {
-    run_numbered("ts-flow", 390);
+    run_numbered("ts-flow", 392);
 }
 
 /// Classes in functions of JavaScript that only store in the functions'
@@ -2315,4 +2520,44 @@ fn ts_flow_programs_match_node() {
 #[test]
 fn js_class_assigns_matches_node() {
     run_file("js-class-assigns", "js");
+}
+
+/// Programs on the common base of JavaScript (docs/20-javascript-base.md), from
+/// `part` of 4 parts. Each has one form only: what a program has turns parts of
+/// the library on, and other forms would hide that one is missing.
+fn on_the_base(part: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tsc/js-base");
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        if path.is_dir() {
+            names.push(format!("js-base/{name}/main"));
+        } else if path.extension().is_some_and(|e| e == "js") {
+            names.push(format!("js-base/{name}"));
+        }
+    }
+    names.sort();
+    assert!(names.len() > 40);
+    names.iter().skip(part).step_by(4).for_each(|n| run_file(n, "js"));
+}
+
+#[test]
+fn js_on_the_base_matches_node() {
+    on_the_base(0);
+}
+
+#[test]
+fn js_on_the_base_2_matches_node() {
+    on_the_base(1);
+}
+
+#[test]
+fn js_on_the_base_3_matches_node() {
+    on_the_base(2);
+}
+
+#[test]
+fn js_on_the_base_4_matches_node() {
+    on_the_base(3);
 }

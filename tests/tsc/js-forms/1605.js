@@ -1,0 +1,1 @@
+class C { a() { return 1; } } class D extends C { a() { return super.a() + 10; } } const mk = () => { C.prototype.a = function () { return 5; }; return C; }; const o = new D(); console.log(o.a()); mk(); console.log(o.a(), new C().a());

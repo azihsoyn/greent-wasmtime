@@ -1,0 +1,1 @@
+const c = 1; let r = 0; try { c = (r = 5); } catch (e) { console.log(e.name, r); } const o = null; try { o ??= 3; } catch (e) { console.log(e.message); } const t = 1; t ||= 4; console.log(t); { let c = 2; c = 3; console.log(c); } (function (c) { c = 9; console.log(c); })(1); console.log(c);

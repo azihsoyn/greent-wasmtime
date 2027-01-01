@@ -18,7 +18,7 @@ use super::this::call;
 /// What the name of the method of the class ends with.
 pub(super) const OWN: &str = "%own";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Class {
     parent: Option<String>,
     methods: HashSet<String>,
@@ -80,6 +80,10 @@ impl Visit for Found {
         };
         let name = c.ident.sym.to_string();
         self.classes.insert(name.clone(), Class { parent, methods: methods.collect() });
+        if super::base::is_bridge(&name) {
+            // It looks for other methods itself.
+            return;
+        }
         let before = self.this.take();
         for m in &c.class.body {
             // Functions get no `this` of a class; those that do set it.
@@ -110,6 +114,10 @@ impl Visit for Found {
                 self.held.entry(i.id.sym.to_string()).or_default().insert(c.sym.to_string());
             }
         }
+        // `var self = this;`
+        if let (ast::Pat::Ident(i), Some(ast::Expr::This(_)), Some(c)) = (&d.name, d.init.as_deref().map(super::strip), &self.this) {
+            self.held.entry(i.id.sym.to_string()).or_default().insert(c.clone());
+        }
         d.visit_children_with(self);
     }
     fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
@@ -125,6 +133,10 @@ impl Visit for Found {
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         let ast::Callee::Expr(f) = &c.callee else { return c.visit_children_with(self) };
+        if super::base::on() && matches!(&**f, ast::Expr::Ident(i) if i.sym.starts_with("__super") || &*i.sym == "__member") {
+            // The names of methods there are none that the program has as texts.
+            return c.args.iter().filter(|a| !a.expr.is_lit()).for_each(|a| a.visit_with(self));
+        }
         let Some((x, name)) = named(f) else { return c.visit_children_with(self) };
         if c.args.iter().any(|a| a.spread.is_some()) {
             self.any.insert(name.to_string());
@@ -155,6 +167,15 @@ impl Visit for Found {
     fn visit_ident(&mut self, i: &ast::Ident) {
         self.arguments |= &*i.sym == "arguments";
     }
+    /// `x.m = function (...a) { ... }` can count them, too.
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        self.arguments |= f.function.params.iter().any(|p| p.pat.is_rest());
+        f.visit_children_with(self);
+    }
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        self.arguments |= a.params.iter().any(|p| p.is_rest());
+        a.visit_children_with(self);
+    }
 }
 
 impl Found {
@@ -179,8 +200,16 @@ struct Change {
     found: Found,
     methods: HashSet<(String, String)>,
     names: HashSet<String>,
+    /// Whether it stores in prototypes while it runs.
+    protos: bool,
+    /// Whether the files have functions of the common base (`base.rs`).
+    open: bool,
+    /// The methods that it stores there again (`patched.rs`).
+    patched: HashSet<String>,
     /// What the program declares.
     declared: HashSet<String>,
+    /// Where methods are stored by name in something that can be an instance.
+    by_name: HashSet<u32>,
     class: Option<String>,
     /// The next place, after all source, for what is made here.
     places: std::cell::Cell<u32>,
@@ -199,9 +228,32 @@ impl Change {
         self.names.contains(name) && self.found.first(class, name).is_some_and(|c| self.methods.contains(&(c, name.to_string())))
     }
 
+    /// What the program stored as `C.prototype.name` while it runs, or in a
+    /// class above whose method is not hidden.
+    fn stored_in(&self, class: &str, name: &str, span: Span, of: Option<ast::Expr>) -> ast::Expr {
+        let mut line = Vec::new();
+        for k in self.found.line(class) {
+            let last = self.found.classes.get(&k).is_some_and(|k| k.methods.contains(name));
+            line.push(k);
+            if last {
+                break;
+            }
+        }
+        let mut args = vec![super::records::text(&line.join(","), span), super::records::text(name, span)];
+        args.extend(of);
+        call("__protoGot", args, span)
+    }
+
+    /// The names of the classes that have method `name`: `,A,B,`.
+    fn declaring(&self, name: &str, span: Span) -> ast::Expr {
+        let mut all: Vec<&str> = self.found.classes.iter().filter(|(_, c)| c.methods.contains(name)).map(|(n, _)| &**n).collect();
+        all.sort_unstable();
+        super::records::text(&format!(",{},", all.join(",")), span)
+    }
+
     /// Method `name` that looks in the table of the instance first.
     ///
-    /// One that overrides a method of `Map` or `Set` (`builtin`) has the same
+    /// One that overrides a method of `Map`, `Set` or `Error` (`builtin`) has the same
     /// parameters.
     fn finds(&self, name: &str, m: &ast::ClassMethod, builtin: bool) -> ast::ClassMember {
         let span = m.span;
@@ -221,7 +273,7 @@ impl Change {
         let this = || ast::Expr::This(ast::ThisExpr { span });
         let calls = |f: ast::Expr, args: Vec<ast::ExprOrSpread>| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
         let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
-        let found = call("__tableGet", vec![member(this(), super::grown::MORE, span), text], span);
+        let found = call("__tableUnder", vec![member(this(), super::grown::MORE, span), text, self.declaring(name, span)], span);
         let d = ast::VarDeclarator { span, name: ast::Pat::Ident(ast::Ident::new_no_ctxt("%f".into(), place(1)).into()), init: Some(Box::new(found)), definite: false };
         let d = ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() };
         let mut given = vec![ast::ExprOrSpread { spread: None, expr: Box::new(this()) }];
@@ -258,21 +310,65 @@ impl VisitMut for Change {
         f.visit_mut_children_with(self);
     }
     fn visit_mut_class_decl(&mut self, c: &mut ast::ClassDecl) {
+        if super::base::is_bridge(&c.ident.sym) {
+            // Its methods look in the table themselves. `m$own` is for Node's.
+            let name = |m: &ast::ClassMember| if let ast::ClassMember::Method(m) = m { super::objects::prop_name(&m.key) } else { None };
+            for m in c.class.body.iter_mut().filter(|m| name(m).is_some_and(|n| n.ends_with("$own"))) {
+                m.visit_mut_with(&mut Supers(&self.names));
+            }
+            return;
+        }
         let before = self.class.replace(c.ident.sym.to_string());
         c.class.visit_mut_children_with(self);
         self.class = before;
         let class = c.ident.sym.to_string();
-        let mut more = Vec::new();
-        for m in &mut c.class.body {
-            let ast::ClassMember::Method(m) = m else { continue };
+        // The one that looks is where the method was, which is the order of
+        // `Object.keys(A.prototype)`.
+        let mut own = Vec::new();
+        for member in &mut c.class.body {
+            let ast::ClassMember::Method(m) = member else { continue };
             let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && self.changed(&class, n)) else { continue };
+            let mut looks = None;
             if self.found.first(&class, &name).as_ref() == Some(&class) {
                 let builtin = matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(p)) if matches!(&*p.sym, "Map" | "Set")) && matches!(&*name, "get" | "set" | "add" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach" | "@iterator");
-                more.push(self.finds(&name, m, builtin));
+                // `Error` has a `toString()` too.
+                let of_error = name == "toString" && self.found.line(&class).last().is_some_and(|c| c.ends_with("Error") && !self.found.classes.contains_key(c));
+                looks = Some(self.finds(&name, m, builtin || of_error));
             }
             m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
+            if let Some(looks) = looks {
+                own.push(std::mem::replace(member, looks));
+            }
         }
-        c.class.body.extend(more);
+        c.class.body.extend(own);
+    }
+    fn visit_mut_call_expr(&mut self, c: &mut ast::CallExpr) {
+        // `super.m(x)` of a method that the program replaces as it runs.
+        let found = match (&c.callee, &self.class) {
+            (ast::Callee::Expr(f), Some(class)) => match &**f {
+                ast::Expr::SuperProp(ast::SuperPropExpr { prop: ast::SuperProp::Ident(p), .. }) if self.patched.contains(&*p.sym) && self.changed(class, &p.sym) => {
+                    let above = self.found.classes.get(class).and_then(|c| c.parent.clone());
+                    above.map(|a| self.stored_in(&a, &p.sym, c.span, None))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        c.visit_mut_children_with(self);
+        if let Some(found) = found {
+            let span = c.span;
+            let args = ast::Expr::Array(ast::ArrayLit { span, elems: c.args.iter().cloned().map(Some).collect() });
+            // The older one, as a function that takes a list.
+            let list = ast::Ident::new_no_ctxt("%l".into(), Span::new(span.lo + BytePos(1), span.lo + BytePos(1)));
+            let given = ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Ident(list.clone())) };
+            let older = ast::Expr::Call(ast::CallExpr { args: vec![given], ..c.clone() });
+            let body = Box::new(ast::ArrowFunctionBody::Expr(Box::new(older)));
+            let older = ast::Expr::Arrow(ast::ArrowExpr { span, params: vec![ast::Pat::Ident(list.into())], body, ..Default::default() });
+            *c = match call("__superNow", vec![found, older, ast::Expr::This(ast::ThisExpr { span }), args], span) {
+                ast::Expr::Call(c) => c,
+                _ => unreachable!("it is a call"),
+            };
+        }
     }
     fn visit_mut_super_prop_expr(&mut self, s: &mut ast::SuperPropExpr) {
         s.visit_mut_children_with(self);
@@ -298,7 +394,8 @@ impl VisitMut for Change {
         let kept = target(a).is_some_and(|t| matches!(t.0, ast::Expr::This(_)) && binds(&a.right, t.1) && !changed(t.1) && self.class.as_ref().is_some_and(|c| self.found.first(c, t.1).is_some()));
         let stores = match target(a) {
             Some((ast::Expr::This(_), name)) if !kept => self.class.as_ref().is_some_and(|c| self.changed(c, name)),
-            Some((ast::Expr::Ident(i), name)) => self.found.held.get(&*i.sym).is_some_and(|all| all.iter().any(|c| self.changed(c, name))),
+            Some((ast::Expr::Ident(i), name)) if self.found.held.get(&*i.sym).is_some_and(|all| all.iter().any(|c| self.changed(c, name))) => true,
+            Some(_) if !kept => matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if self.by_name.contains(&m.span.lo.0)),
             _ => false,
         };
         if stores {
@@ -353,17 +450,27 @@ impl VisitMut for Change {
             return;
         }
         let own = format!("{name}{OWN}");
+        let or = |a: ast::Expr, b: ast::Expr| ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: Box::new(a), right: Box::new(b) });
         if matches!(&x, ast::Expr::Member(p) if matches!(&p.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype")) {
             if matches!(named(&x), Some((ast::Expr::Ident(c), _)) if self.changed(&c.sym, &name)) {
+                // What the program stored there since comes first.
+                let stored = named(&x).and_then(|(c, _)| c.as_ident()).filter(|_| self.protos).map(|c| self.stored_in(&c.sym, &name, span, None));
                 *e = member(x, &own, span);
+                if let Some(stored) = stored {
+                    *e = ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(or(stored, e.clone())) });
+                }
             }
             return;
         }
-        let or = |a: ast::Expr, b: ast::Expr| ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::NullishCoalescing, left: Box::new(a), right: Box::new(b) });
         let now = |x: ast::Expr| {
             let text = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.as_str().into(), raw: None }));
-            let found = call("__methodNow", vec![x.clone(), text], span);
-            or(or(found, member(x.clone(), &own, span)), member(x, &name, span))
+            let found = call("__methodNow", vec![x.clone(), text, self.declaring(&name, span)], span);
+            let plain = or(or(found, member(x.clone(), &own, span)), member(x.clone(), &name, span));
+            if !self.open {
+                return plain;
+            }
+            let over = |f: &str| call(f, vec![x.clone(), super::records::text(&name, span)], span);
+            ast::Expr::Cond(ast::CondExpr { span, test: Box::new(over("__above")), cons: Box::new(over("__overRead")), alt: Box::new(plain) })
         };
         let value = if matches!(x, ast::Expr::Ident(_) | ast::Expr::This(_)) {
             now(x)
@@ -379,9 +486,183 @@ impl VisitMut for Change {
     }
 }
 
-pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
+/// The classes of Node's modules that are emitters, with their methods that
+/// the program replaces in some instance.
+#[derive(Default)]
+pub(super) struct OfNode {
+    classes: HashMap<String, Class>,
+    methods: HashSet<(String, String)>,
+    /// The parameters of those methods.
+    params: HashMap<(String, String), Vec<ast::Param>>,
+    /// What the methods of all of Node's classes take.
+    pub(super) shapes: super::rest_overrides::Shapes,
+}
+
+impl OfNode {
+    /// The name of the class of `node:events`.
+    pub(super) fn emitter(&self) -> Option<&str> {
+        self.shapes.iter().find(|(_, c)| c.0.contains_key("prependOnceListener")).map(|(n, _)| &**n)
+    }
+
+    /// The name of `Stream` of `node:stream`, whose constructor only calls
+    /// that of the emitter.
+    pub(super) fn stream(&self) -> Option<&str> {
+        let emitter = self.emitter()?;
+        self.shapes.iter().find(|(n, c)| c.1.as_deref() == Some(emitter) && c.0.len() == 1 && c.0.contains_key("pipe") && n.starts_with("Stream")).map(|(n, _)| &**n)
+    }
+}
+
+/// The names that are stored in any object, and whether some are computed.
+#[derive(Default)]
+struct Stored {
+    names: HashSet<String>,
+    computed: bool,
+}
+
+impl Visit for Stored {
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        if !super::base::is_bridge(&c.ident.sym) {
+            c.visit_children_with(self);
+        }
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let Some((x, name)) = target(a) {
+            if !matches!(named(x), Some((_, "prototype"))) {
+                self.names.insert(name.to_string());
+            }
+        }
+        self.computed |= matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if m.prop.is_computed());
+        a.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        self.computed |= super::is_member(&c.callee, "Object", "assign") || super::is_member(&c.callee, "Object", "defineProperty");
+        c.visit_children_with(self);
+    }
+}
+
+/// Such a method in TypeScript, which looks in the table of the instance
+/// first.
+fn looks(m: &ast::ClassMethod, name: &str) -> ast::ClassMember {
+    let span = m.span;
+    let mut m = m.clone();
+    let f = &mut *m.function;
+    (f.is_async, f.is_generator) = (false, false);
+    if let Some(body) = &mut f.body {
+        let args: Vec<ast::ExprOrSpread> = f.params.iter().filter_map(|p| {
+            let mut pat = &p.pat;
+            let mut spread = None;
+            if let ast::Pat::Rest(r) = pat {
+                (pat, spread) = (&r.arg, Some(span));
+            }
+            if let ast::Pat::Assign(a) = pat {
+                pat = &a.left;
+            }
+            pat.as_ident().map(|i| ast::ExprOrSpread { spread, expr: Box::new(ident(&i.id.sym, span)) })
+        }).collect();
+        let this = || ast::Expr::This(ast::ThisExpr { span });
+        let calls = |f: ast::Expr, args: Vec<ast::ExprOrSpread>| ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(f)), args, ..Default::default() });
+        let stmt = |e: ast::Expr| ast::Stmt::Expr(ast::ExprStmt { span, expr: Box::new(e) });
+        let gives = f.return_type.as_ref().is_some_and(|t| !matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsVoidKeyword));
+        let ends = |e: ast::Expr| if gives { vec![ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(e)) })] } else { vec![stmt(e), ast::Stmt::Return(ast::ReturnStmt { span, arg: None })] };
+        let text = super::records::text(name, span);
+        let any = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
+        // `e.once = function () { ... }` may give nothing instead of `e`.
+        if let Some(t) = f.return_type.as_mut().filter(|t| t.type_ann.is_ts_this_type()) {
+            t.type_ann = any.clone();
+        }
+        let id = ast::BindingIdent { id: ast::Ident::new_no_ctxt("%f".into(), span), type_ann: Some(Box::new(ast::TsTypeAnn { span, type_ann: any })) };
+        let init = Some(Box::new(call("__tableGet", vec![member(this(), super::grown::MORE, span), text], span)));
+        let d = ast::VarDeclarator { span, name: ast::Pat::Ident(id), init, definite: false };
+        let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: Box::new(ident("%f", span)), right: Box::new(ident("undefined", span)) }));
+        let own = ast::BlockStmt { span, stmts: ends(calls(member(this(), &format!("{name}{OWN}"), span), args.clone())), ..Default::default() };
+        body.stmts = vec![
+            ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))),
+            ast::Stmt::If(ast::IfStmt { span, test, cons: Box::new(ast::Stmt::Block(own)), alt: None }),
+            stmt(call("__giveThis", vec![ident("%f", span), this()], span)),
+        ];
+        // One that is to give a boolean may give nothing: `t.push = (x) => { ... }`.
+        let boolean = f.return_type.as_ref().is_some_and(|t| matches!(&*t.type_ann, ast::TsType::TsKeywordType(k) if k.kind == ast::TsKeywordTypeKind::TsBooleanKeyword));
+        let mut given = calls(ident("%f", span), args);
+        for _ in 0..if boolean { 2 } else { 0 } {
+            given = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Bang, arg: Box::new(given) });
+        }
+        body.stmts.extend(ends(given));
+    }
+    ast::ClassMember::Method(m)
+}
+
+/// `super.m` in a class whose `m` got another name.
+struct Supers<'n>(&'n HashSet<String>);
+
+impl VisitMut for Supers<'_> {
+    fn visit_mut_super_prop_expr(&mut self, s: &mut ast::SuperPropExpr) {
+        s.visit_mut_children_with(self);
+        if let ast::SuperProp::Ident(p) = &mut s.prop {
+            if self.0.contains(&*p.sym) {
+                p.sym = format!("{}{OWN}", p.sym).into();
+            }
+        }
+    }
+}
+
+/// Changes those classes, which are in TypeScript.
+pub(super) fn of_node(body: &mut [ast::ModuleItem], scripts: &[Vec<ast::Stmt>]) -> OfNode {
+    fn class(i: &mut ast::ModuleItem) -> Option<&mut ast::ClassDecl> {
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = i { Some(c) } else { None }
+    }
+    super::rest_overrides::plain(body, scripts);
+    let mut found = Found::default();
+    let mut roots = HashSet::new();
+    for c in body.iter_mut().filter_map(class) {
+        c.visit_with(&mut found);
+        let table = |m: &ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if matches!(&p.key, ast::PropName::Ident(k) if &*k.sym == super::grown::MORE));
+        if c.class.body.iter().any(table) {
+            roots.insert(c.ident.sym.to_string());
+        }
+    }
+    let shapes = super::rest_overrides::shapes(body);
+    if roots.is_empty() {
+        return OfNode { shapes, ..Default::default() };
+    }
+    let all: HashSet<String> = found.classes.keys().filter(|c| found.line(c).iter().any(|c| roots.contains(c))).cloned().collect();
+    let mut stored = Stored::default();
+    let mut said = Found::default();
+    for s in scripts {
+        s.visit_with(&mut stored);
+        s.visit_with(&mut said);
+    }
+    if stored.computed {
+        stored.names.extend(said.texts);
+    }
+    let mut out = OfNode { shapes, ..Default::default() };
+    for c in &all {
+        for name in found.classes[c].methods.intersection(&stored.names) {
+            out.methods.extend(found.first(c, name).map(|c| (c, name.clone())));
+        }
+    }
+    let names: HashSet<String> = out.methods.iter().map(|m| m.1.clone()).collect();
+    for c in body.iter_mut().filter_map(class).filter(|c| all.contains(&*c.ident.sym)) {
+        let mut more = Vec::new();
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = super::objects::prop_name(&m.key).filter(|n| !m.is_static && m.kind == ast::MethodKind::Method && names.contains(n)) else { continue };
+            if out.methods.contains(&(c.ident.sym.to_string(), name.clone())) {
+                more.push(looks(m, &name));
+                out.params.insert((c.ident.sym.to_string(), name.clone()), m.function.params.clone());
+            }
+            m.key = ast::PropName::Ident(ast::IdentName::new(format!("{name}{OWN}").into(), m.span));
+        }
+        c.class.body.extend(more);
+        c.class.visit_mut_with(&mut Supers(&names));
+    }
+    out.classes = found.classes.into_iter().filter(|(c, _)| all.contains(c)).collect();
+    out
+}
+
+pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], of_node: &OfNode) {
     let mut found = Found::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
+    found.classes.extend(of_node.classes.iter().map(|(n, c)| (n.clone(), c.clone())));
     let mut stored: HashSet<(String, String)> = found.in_this.clone();
     for (x, name) in &found.in_variable {
         stored.extend(found.held.get(x).into_iter().flatten().map(|c| (c.clone(), name.clone())));
@@ -392,11 +673,54 @@ pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>]) {
             stored.extend(k.methods.intersection(&found.texts).map(|m| (c.clone(), m.clone())));
         }
     }
-    let methods: HashSet<_> = stored.into_iter().filter_map(|(c, m)| Some((found.first(&c, &m)?, m))).collect();
+    // An instance that gets there some other way: `put(new A(), "m")`.
+    let mut by_name = HashSet::new();
+    if !found.classes.is_empty() {
+        let (puts, listed) = super::reach::puts(files);
+        for (c, name, at) in puts {
+            match name {
+                Some(name) => {
+                    if found.first(&c, &name).is_some() {
+                        by_name.insert(at);
+                        stored.insert((c, name));
+                    }
+                }
+                None => {
+                    for above in found.line(&c) {
+                        let Some(k) = found.classes.get(&above) else { continue };
+                        // `for (const k of Object.getOwnPropertyNames(proto)) o[k] = f;`
+                        let may = |m: &&String| found.texts.contains(*m) || listed.contains(&above);
+                        stored.extend(k.methods.iter().filter(may).map(|m| (c.clone(), m.clone())));
+                    }
+                }
+            }
+        }
+    }
+    // Those that Node's classes declare are changed already.
+    let mut methods: HashSet<_> = stored.into_iter().filter_map(|(c, m)| Some((found.first(&c, &m)?, m))).filter(|(c, _)| !of_node.classes.contains_key(c)).collect();
+    methods.extend(of_node.methods.iter().cloned());
     if methods.is_empty() && !found.binds {
         return;
     }
     let names = methods.iter().map(|m| m.1.clone()).collect();
-    let mut change = Change { found, methods, names, declared: super::undeclared::declared(files), class: None, places: std::cell::Cell::new(u32::MAX - 100) };
+    let mut change = Change { protos: super::grown::protos(files), open: super::base::on() && super::open_functions::marked(files), patched: super::patched::names(files), found, methods, names, by_name, declared: super::undeclared::declared(files), class: None, places: std::cell::Cell::new(u32::MAX - 100) };
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut change));
+    // What overrides one of Node's takes the same types: its calls are in a
+    // method that is not seen here.
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        for m in &mut c.class.body {
+            let ast::ClassMember::Method(m) = m else { continue };
+            let Some(name) = super::objects::prop_name(&m.key).and_then(|n| n.strip_suffix(OWN).map(str::to_string)) else { continue };
+            let Some(first) = change.found.first(&c.ident.sym, &name) else { continue };
+            for (own, of) in m.function.params.iter_mut().zip(of_node.params.get(&(first, name)).into_iter().flatten()) {
+                if let (ast::Pat::Ident(own), ast::Pat::Ident(of)) = (&mut own.pat, &of.pat) {
+                    if own.type_ann.is_none() {
+                        own.type_ann = of.type_ann.clone();
+                        own.id.optional |= of.id.optional;
+                    }
+                }
+            }
+        }
+    }
 }

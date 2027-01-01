@@ -1,0 +1,1 @@
+const S = Symbol.for("a.stop"); const e = new Error("x"); e[S] = true; console.log(e[S], S in e, e.message); class St extends Error { constructor(m) { super(m); this[S] = 1; } } console.log(new St("q")[S]);

@@ -63,10 +63,12 @@ export function match(s: string, r: RegExp, message?: Message): void {
 }
 
 function missing(what: string, want: unknown, message: Message): string {
-  const of = want instanceof __Thrown ? " (" + want.name + ")" : "";
+  const of = want instanceof __Thrown ? " (" + want.name + ")" : typeof want === "function" && __isExpected(want, undefined) ? " (" + __functionName(want) + ")" : "";
   return "Missing expected " + what + of + (typeof message === "string" ? ": " + message : ".");
 }
 function fits(e: unknown, want: unknown): boolean {
+  // A class as a value.
+  if (typeof want === "function" && __isExpected(want, e)) return fits(e, new __Thrown(__functionName(want), (e: unknown) => __isInstance(e, want)));
   if (want instanceof __Thrown) {
     if (want.fits(e)) return true;
     const got = e instanceof Error ? "Received \"" + e.constructor.name + "\"\n\nError message:\n\n" + e.message : "Received \"" + __inspect(e) + "\"";

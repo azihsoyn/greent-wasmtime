@@ -89,6 +89,16 @@ fn known(e: &ast::Expr) -> Option<(String, String)> {
     Some((key, format!("Symbol.{}", p.sym)))
 }
 
+/// The key of such a symbol that is a value, also after `rewrite`.
+pub(super) fn key_of(e: &ast::Expr) -> Option<String> {
+    if let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = strip(e) {
+        if let (true, Some(ast::Expr::Lit(ast::Lit::Str(k)))) = (f.is_ident_ref_to("__symbolAt"), args.first().map(|a| &*a.expr)) {
+            return k.value.as_str().map(str::to_string);
+        }
+    }
+    known(e).map(|k| k.0)
+}
+
 /// Whether this is a call of `Symbol` itself.
 fn makes(e: &ast::Expr) -> bool {
     matches!(strip(e), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "Symbol")))
@@ -333,6 +343,181 @@ pub(super) fn interfaces(m: &mut ast::Module) {
     }
 }
 
+/// What the names of the constants end with meanwhile.
+const OWN: &str = "%symbol";
+
+/// Gives them their names again.
+struct Again;
+
+impl VisitMut for Again {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if let Some(name) = i.sym.strip_suffix(OWN) {
+            i.sym = name.into();
+        }
+    }
+}
+
+/// `var K = Symbol("k")`, as bundlers write it, as a constant if nothing else
+/// is stored in `K`.
+fn constants(m: &mut ast::Module) {
+    let one = |d: &ast::VarDeclarator| d.name.is_ident() && d.init.as_deref().is_some_and(|e| makes(e) || known(e).is_some_and(|k| k.0.starts_with(FOR)));
+    let any = m.body.iter().any(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.kind != ast::VarDeclKind::Const && v.decls.iter().any(one)));
+    if !any {
+        return;
+    }
+    let mut stored = Stored::default();
+    m.visit_with(&mut stored);
+    let mut out = Vec::new();
+    for i in std::mem::take(&mut m.body) {
+        match i {
+            ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) if v.kind != ast::VarDeclKind::Const && v.decls.iter().any(one) => {
+                for d in v.decls {
+                    let fixed = one(&d) && d.name.as_ident().is_some_and(|i| stored.names.get(&*i.id.sym) == Some(&1));
+                    let kind = if fixed { ast::VarDeclKind::Const } else { v.kind };
+                    out.push(ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: v.span, kind, decls: vec![d], ..Default::default() })))));
+                }
+            }
+            i => out.push(i),
+        }
+    }
+    m.body = out;
+}
+
+/// How often each name gets a value. One that a function inside declares is
+/// another.
+#[derive(Default)]
+pub(super) struct Stored {
+    names: HashMap<String, usize>,
+    inside: bool,
+}
+
+impl Stored {
+    pub(super) fn once(&self, name: &str) -> bool {
+        self.names.get(name) == Some(&1)
+    }
+}
+
+impl Visit for Stored {
+    fn visit_binding_ident(&mut self, i: &ast::BindingIdent) {
+        *self.names.entry(i.id.sym.to_string()).or_default() += !self.inside as usize;
+    }
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        *self.names.entry(p.key.id.sym.to_string()).or_default() += if self.inside { 0 } else { 2 };
+    }
+    fn visit_function(&mut self, f: &ast::Function) {
+        let old = std::mem::replace(&mut self.inside, true);
+        f.visit_children_with(self);
+        self.inside = old;
+    }
+    fn visit_arrow_expr(&mut self, f: &ast::ArrowExpr) {
+        let old = std::mem::replace(&mut self.inside, true);
+        f.visit_children_with(self);
+        self.inside = old;
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        let mut left = super::infer::Names::default();
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => left.0.push(i.id.clone()),
+            ast::AssignTarget::Pat(p) => p.visit_with(&mut left),
+            // `this[K] = value`
+            _ => {}
+        }
+        left.0.iter().for_each(|i| *self.names.entry(i.sym.to_string()).or_default() += 2);
+        a.visit_children_with(self);
+    }
+}
+
+/// `var K = Symbol("k")` in a function with a class that has a `[K]`, as a
+/// constant of the file: bundlers put each module in such a function, which
+/// runs once.
+#[derive(Default)]
+struct InFunctions(Vec<ast::Stmt>);
+
+impl InFunctions {
+    fn body(&mut self, params: HashSet<String>, body: &mut ast::FunctionBody) {
+        let one = |d: &ast::VarDeclarator| match (d.name.as_ident(), d.init.as_deref().map(strip)) {
+            (Some(_), Some(e @ ast::Expr::Call(c))) if makes(e) && c.args.iter().all(|a| a.spread.is_none() && a.expr.is_lit()) => true,
+            // `Symbol.for("k")` and `Symbol.iterator`
+            (Some(_), Some(e)) => known(e).is_some(),
+            _ => false,
+        };
+        if !body.stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.iter().any(one))) {
+            return;
+        }
+        #[derive(Default)]
+        struct Keys(HashSet<String>);
+        impl Visit for Keys {
+            fn visit_class_member(&mut self, m: &ast::ClassMember) {
+                let key = match m {
+                    ast::ClassMember::Method(m) => Some(&m.key),
+                    ast::ClassMember::ClassProp(p) => Some(&p.key),
+                    _ => None,
+                };
+                if let Some(ast::PropName::Computed(c)) = key {
+                    self.0.extend(strip(&c.expr).as_ident().map(|i| i.sym.to_string()));
+                }
+                m.visit_children_with(self);
+            }
+        }
+        let (mut keys, mut stored) = (Keys::default(), Stored::default());
+        body.stmts.visit_with(&mut keys);
+        body.stmts.visit_with(&mut stored);
+        let mut names = Vec::new();
+        for s in &mut body.stmts {
+            let ast::Stmt::Decl(ast::Decl::Var(v)) = s else { continue };
+            for d in std::mem::take(&mut v.decls) {
+                let name = d.name.as_ident().map(|i| i.id.sym.to_string()).unwrap_or_default();
+                if !one(&d) || !keys.0.contains(&name) || params.contains(&name) || stored.names.get(&name) != Some(&1) {
+                    v.decls.push(d);
+                    continue;
+                }
+                let new = format!("{name}%of{}", d.span.lo.0);
+                let mut d = d;
+                if let ast::Pat::Ident(i) = &mut d.name {
+                    i.id.sym = new.as_str().into();
+                }
+                self.0.push(ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: v.span, kind: ast::VarDeclKind::Const, decls: vec![d], ..Default::default() }))));
+                names.push((name, new));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        body.stmts.retain(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.decls.is_empty()));
+        let mut rename = super::nested::Global::all(names.iter().map(|(a, b)| (&**a, &**b)));
+        body.stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut rename));
+    }
+}
+
+impl VisitMut for InFunctions {
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        f.visit_mut_children_with(self);
+        let params = super::nested::heads(&f.params);
+        if let Some(b) = &mut f.body {
+            self.body(params, b);
+        }
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ast::ArrowExpr) {
+        f.visit_mut_children_with(self);
+        let params = super::nested::heads(&f.params);
+        if let ast::ArrowFunctionBody::FunctionBody(b) = &mut *f.body {
+            self.body(params, b);
+        }
+    }
+}
+
+/// Takes such symbols out of the functions of a file.
+pub(super) fn of_functions(m: &mut ast::Module) {
+    if declares(m) {
+        return;
+    }
+    let mut inside = InFunctions::default();
+    m.visit_mut_with(&mut inside);
+    // After the imports.
+    let at = m.body.iter().position(|i| !i.is_module_decl()).unwrap_or(m.body.len());
+    m.body.splice(at..at, inside.0.into_iter().map(ast::ModuleItem::Stmt));
+}
+
 /// Replaces the symbols of a file.
 pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span, String)> {
     if declares(m) {
@@ -341,6 +526,9 @@ pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span
     let mut species = Species { javascript, ..Species::default() };
     m.visit_with(&mut species);
     m.visit_mut_with(&mut species);
+    if javascript {
+        constants(m);
+    }
     let mut symbols = Symbols { asks: !javascript, ..Symbols::default() };
     let mut consts = Vec::new();
     for i in &m.body {
@@ -367,14 +555,14 @@ pub(super) fn rewrite(m: &mut ast::Module, javascript: bool) -> Result<(), (Span
         }
     }
     // Locals can hide them, so they have names of their own meanwhile.
-    for (name, key) in &consts {
-        let own = format!("{name}%symbol");
-        m.visit_mut_with(&mut super::nested::Global(name, &own));
-        symbols.keys.insert(own, key.clone());
+    let own: Vec<(String, String)> = consts.iter().map(|(name, _)| (name.clone(), format!("{name}{OWN}"))).collect();
+    if !own.is_empty() {
+        m.visit_mut_with(&mut super::nested::Global::all(own.iter().map(|(a, b)| (&**a, &**b))));
     }
+    symbols.keys.extend(consts.into_iter().map(|(name, key)| (format!("{name}{OWN}"), key)));
     m.visit_mut_with(&mut symbols);
-    for (name, _) in &consts {
-        m.visit_mut_with(&mut super::nested::Rename(&format!("{name}%symbol"), name));
+    if !symbols.keys.is_empty() {
+        m.visit_mut_with(&mut Again);
     }
     symbols.error.map_or(Ok(()), Err)
 }
@@ -453,7 +641,7 @@ pub(super) fn joined(body: &mut Vec<ast::ModuleItem>) {
     }
     let mut m = ast::Module { span: swc_common::DUMMY_SP, body: std::mem::take(body), shebang: None };
     for (name, own) in &hidden {
-        m.visit_mut_with(&mut super::nested::Global(name, own));
+        m.visit_mut_with(&mut super::nested::Global::one(name, own));
     }
     m.visit_mut_with(&mut Keyed(&symbols));
     m.visit_mut_with(&mut names);

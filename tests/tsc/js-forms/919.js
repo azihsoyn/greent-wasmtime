@@ -1,0 +1,1 @@
+const reg = { get(s) { return s._z; } }; function mk() { function _(d) { const i = this; i._z = 5; return i; } return _; } const A = mk(); const t = { get de() { return reg.get(this); } }; Object.defineProperty(A.prototype, "de", { ...Object.getOwnPropertyDescriptor(t, "de"), enumerable: false }); console.log(new A(1).de, "de" in new A(1));

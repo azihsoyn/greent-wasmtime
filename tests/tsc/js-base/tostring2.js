@@ -1,0 +1,1 @@
+class A { toString() { return "A"; } } class B extends A { toString() { return super.toString() + "B"; } } const o = {}; o[new B()] = 1; console.log(o, `${new B()}`, new B() == "AB", "xAB".includes(new B()));

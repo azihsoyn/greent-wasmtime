@@ -1,0 +1,1 @@
+function mk(P) { function L(o) { P.call(this, o); } L.prototype = Object.create(P.prototype); return L; } function Q() { this.q = 1; } Q.prototype.z = 1; [Q].map(mk); class A {} const C = [A].map(function (x) { return x; })[0]; console.log(C instanceof C, typeof C, new C() instanceof C, C instanceof Function);

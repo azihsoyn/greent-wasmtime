@@ -1,0 +1,1 @@
+const assert = require("assert"); let r = []; for (const [f, x] of [[() => { throw new TypeError("q"); }, TypeError], [() => { throw new Error("abc"); }, /b/], [() => { throw new Error("abc"); }, { message: "abc" }], [() => { throw new Error("abc"); }, (e) => e.message === "abc"]]) { try { assert.throws(f, x); r.push("ok"); } catch (e) { r.push(e.name); } } console.log(r);

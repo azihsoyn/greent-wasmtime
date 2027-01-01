@@ -1,0 +1,1 @@
+var W = new WeakMap(); function set(x) { W.set(x, 7); } const p = { get a() { return W.get(this); }, get b() { return this.c + 1; } }; const o = Object.create(p); o.c = 4; set(o); console.log(o.a, o.b);

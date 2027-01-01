@@ -1,0 +1,1 @@
+var o = { v: 3 }; Object.defineProperty(o, "d", { get: function () { return this.v * 2; }, enumerable: true, configurable: true }); Object.defineProperty(o, "d", { set: function (x) { this.v = x; }, enumerable: true, configurable: true }); console.log(o.d); o.d = 5; console.log(o.d, Object.keys(o));

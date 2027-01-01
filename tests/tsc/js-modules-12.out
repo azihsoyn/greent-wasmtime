@@ -1,0 +1,15 @@
+{ d: 5 }
+undefined true true false
+z true
+true true
+true false
+function
+function
+function undefined
+true true false
+true
+2 15 19
+bigint true
+xyz
+ERR_STREAM_CANNOT_PIPE Cannot pipe, not readable
+a

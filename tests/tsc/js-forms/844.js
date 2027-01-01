@@ -1,0 +1,1 @@
+function T() { this._l = 1; } T.prototype = Object.create(Object.prototype, { l: { get: function () { return this._l; }, set: function () {} }, constructor: { value: T } }); const t = new T(); t.l = 5; const k = "l"; t[k] = 6; console.log(t.l, t[k]);

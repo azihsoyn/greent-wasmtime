@@ -1,0 +1,1 @@
+console.log(Array.from({ length: 2 }), Array.from({ length: 2, 0: 1 }, (x, i) => [x, i])); try { Array.from(null); } catch (e) { console.log(e.name); } console.log(Array.from(5), Array.from(new Map([[1, 2]])));

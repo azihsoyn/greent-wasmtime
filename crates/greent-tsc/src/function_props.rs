@@ -308,6 +308,8 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
             if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
                 let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
                 self.1 |= !of_all && self.function(&m.obj);
+                // `f.prototype = C.prototype`
+                self.1 |= matches!((&m.prop, &*m.obj), (ast::MemberProp::Ident(p), ast::Expr::Ident(i)) if &*p.sym == "prototype" && !self.2.contains(&*i.sym));
                 // `f.toString = function () { ... }` of any variable.
                 self.1 |= matches!((&m.prop, &*m.obj), (ast::MemberProp::Ident(p), ast::Expr::Ident(i)) if &*p.sym == "toString" && !self.2.contains(&*i.sym));
                 self.1 |= m.prop.is_computed() && matches!(&*m.obj, ast::Expr::Ident(i) if self.2.contains(&*i.sym));
@@ -331,6 +333,8 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
                     k => matches!(k, ast::Expr::Ident(_)),
                 };
                 self.1 |= matches!(to, Some(ast::Expr::Ident(_))) && c.args.get(1).is_some_and(word);
+                // `Object.defineProperty(C, "name", ...)` of a class.
+                self.1 |= c.args.get(1).is_some_and(|a| matches!(super::strip(&a.expr), ast::Expr::Lit(ast::Lit::Str(s)) if s.value == *"name"));
             }
             c.visit_children_with(self);
         }
@@ -344,7 +348,97 @@ pub(super) fn any(files: &[Vec<ast::Stmt>]) -> bool {
     }
     let mut stores = Stores(&called, false, &classes.0);
     files.iter().for_each(|f| f.visit_with(&mut stores));
-    stores.1
+    if stores.1 {
+        return true;
+    }
+    let mut given = Given { functions: declared.times.keys().chain(&classes.0).cloned().collect(), ..Given::default() };
+    given.functions.retain(|n| called.0.contains(n) || classes.0.contains(n));
+    // The first time finds the functions.
+    (0..2).for_each(|_| files.iter().for_each(|f| f.visit_with(&mut given)));
+    given.stores
+}
+
+/// `inherits(B, A)` with `function inherits(c, p) { c.super_ = p; }`: a store
+/// in a function that is given to another one.
+#[derive(Default)]
+struct Given {
+    /// The names of functions and classes.
+    functions: HashSet<String>,
+    /// The places of the parameters that functions store in.
+    into: HashMap<String, BTreeSet<usize>>,
+    stores: bool,
+}
+
+/// The names that a function stores properties in.
+#[derive(Default)]
+struct Into(HashSet<String>);
+
+impl Visit for Into {
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+            let of_all = matches!(&m.prop, ast::MemberProp::Ident(p) if OF_ALL.contains(&&*p.sym));
+            if let (ast::Expr::Ident(i), false) = (&*m.obj, of_all) {
+                self.0.insert(i.sym.to_string());
+            }
+        }
+        a.visit_children_with(self);
+    }
+}
+
+impl Given {
+    fn function<'p>(&mut self, name: &str, params: impl Iterator<Item = &'p ast::Pat>, body: &impl VisitWith<Into>) {
+        let mut into = Into::default();
+        body.visit_with(&mut into);
+        let places = params.enumerate().filter(|(_, p)| matches!(p, ast::Pat::Ident(i) if into.0.contains(&*i.id.sym))).map(|(at, _)| at);
+        self.into.entry(name.to_string()).or_default().extend(places);
+    }
+    fn value(&mut self, name: &str, e: &ast::Expr) {
+        match super::strip(e) {
+            ast::Expr::Fn(f) => self.function(name, f.function.params.iter().map(|p| &p.pat), &f.function.body),
+            ast::Expr::Arrow(f) => self.function(name, f.params.iter(), &f.body),
+            _ => {}
+        }
+    }
+}
+
+impl Visit for Given {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.function(&f.ident.sym, f.function.params.iter().map(|p| &p.pat), &f.function.body);
+        f.visit_children_with(self);
+    }
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        if let (ast::Pat::Ident(i), Some(e)) = (&d.name, d.init.as_deref()) {
+            self.value(&i.id.sym, e);
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr { prop: ast::MemberProp::Ident(p), .. })) = &a.left {
+            self.value(&p.sym, &a.right);
+        }
+        a.visit_children_with(self);
+    }
+    fn visit_key_value_prop(&mut self, p: &ast::KeyValueProp) {
+        if let Some(name) = super::objects::prop_name(&p.key) {
+            self.value(&name, &p.value);
+        }
+        p.visit_children_with(self);
+    }
+    fn visit_method_prop(&mut self, m: &ast::MethodProp) {
+        if let Some(name) = super::objects::prop_name(&m.key) {
+            self.function(&name, m.function.params.iter().map(|p| &p.pat), &m.function.body);
+        }
+        m.visit_children_with(self);
+    }
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(f) = &c.callee {
+            if let Some(places) = last(f).and_then(|n| self.into.get(n)) {
+                let function = |a: &ast::ExprOrSpread| matches!(super::strip(&a.expr), ast::Expr::Ident(i) if self.functions.contains(&*i.sym));
+                self.stores |= places.iter().filter_map(|&at| c.args.get(at)).any(function);
+            }
+        }
+        c.visit_children_with(self);
+    }
 }
 
 /// The `b` of `a.b`, or of `b`.

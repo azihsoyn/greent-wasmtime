@@ -8,6 +8,11 @@ use swc_ecma_ast as ast;
 
 use super::{Compiler, Func, R, Ty};
 
+/// The classes of Node that are missing here.
+pub(super) const MISSING: [&str; 14] = [
+    "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
+];
+
 /// What `typeof` says of a value of this (non-union) type.
 pub(super) fn type_of(t: Ty) -> &'static str {
     match t {
@@ -139,18 +144,24 @@ impl<'a> Compiler<'a> {
     }
 
     /// `typeof x === "name"` on a union `eqref` on the stack, as an i32.
+    /// Whether what is on the stack is a function or a class.
+    fn test_function(&mut self, func: &mut Func) {
+        self.views = true;
+        let with_fields: Vec<usize> = (0..self.classes.len()).filter(|&c| self.callable(Ty::Obj(c))).collect();
+        if with_fields.is_empty() {
+            return func.emit("call $is_fn");
+        }
+        let v = func.temp(self.unknown());
+        func.emit(&format!("local.tee {v}\ncall $is_fn"));
+        with_fields.iter().for_each(|c| func.emit(&format!("local.get {v}\n{}\ni32.or", self.is_class(*c))));
+    }
+
     fn test_typeof(&mut self, func: &mut Func, u: usize, name: &str) {
         if self.members(u).contains(&Ty::Any) {
             self.views = true;
             let with_fields: Vec<usize> = (0..self.classes.len()).filter(|&c| self.callable(Ty::Obj(c))).collect();
             if name == "function" {
-                if with_fields.is_empty() {
-                    return func.emit("call $is_fn");
-                }
-                let v = func.temp(self.unknown());
-                func.emit(&format!("local.tee {v}\ncall $is_fn"));
-                with_fields.iter().for_each(|c| func.emit(&format!("local.get {v}\n{}\ni32.or", self.is_class(*c))));
-                return;
+                return self.test_function(func);
             }
             let symbol = self.class_ids.get("__Symbol").copied().filter(|_| matches!(name, "symbol" | "object") && self.has_symbols());
             let big = self.bigint_class().filter(|_| matches!(name, "bigint" | "object"));
@@ -236,6 +247,18 @@ impl<'a> Compiler<'a> {
             if ty == Ty::Str && self.spec.null_strings && !func.name.starts_with("__") {
                 let [null, string] = [if self.lost_strings() { "undefined" } else { "object" }, "string"].map(|t| self.lit_index(t.encode_utf16().collect()));
                 func.emit(&format!("ref.is_null\nif (result (ref null $S))\ncall $lit{null}\nelse\ncall $lit{string}\nend"));
+                return Ok(Ty::Str);
+            }
+            // `C || {}` with a class that is a value.
+            let with_fields = (0..self.classes.len()).any(|c| self.callable(Ty::Obj(c)));
+            let empty = matches!(ty, Ty::Obj(c) if self.classes[c].object.is_some() && !self.callable(ty) && self.classes[c].fields.iter().all(|f| f.0.starts_with("__")));
+            if (ty == Ty::Any || empty) && self.in_javascript && !func.name.starts_with("__") && (with_fields || self.has_closures()) {
+                self.test_function(func);
+                func.emit("if (result (ref null $S))");
+                self.string_units(func, "function".encode_utf16().collect());
+                func.emit("else");
+                self.string_units(func, "object".encode_utf16().collect());
+                func.emit("end");
                 return Ok(Ty::Str);
             }
             // `null` has the same type here in a `bigint | null`.
@@ -531,12 +554,16 @@ impl<'a> Compiler<'a> {
             }
             // One of Node's that is missing here: a program that makes none
             // compiles, and nothing is an instance.
-            const MISSING: [&str; 14] = [
-                "Blob", "BroadcastChannel", "CompressionStream", "DecompressionStream", "File", "FormData", "Headers", "MessagePort", "ReadableStream", "Request", "Response", "TransformStream", "WebSocket", "WritableStream",
-            ];
             if MISSING.contains(&&*c.sym) && !self.class_ids.contains_key(&*c.sym) {
                 self.effect(func, &b.left)?;
                 func.emit("i32.const 0");
+                return Ok(Ty::Bool);
+            }
+            // A browser's, for one: using the name is an error.
+            if self.is_absent(func, &c.sym) {
+                self.effect(func, &b.left)?;
+                self.absent(func, c.span, &c.sym)?;
+                func.emit("drop\ni32.const 0");
                 return Ok(Ty::Bool);
             }
             return self.err(c.span, format!("`{}` is not a class", c.sym));

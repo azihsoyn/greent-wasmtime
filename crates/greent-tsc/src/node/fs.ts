@@ -1,4 +1,4 @@
-import { Contents, PATH, Place, SystemError, randomInto, strings, textAt, writeAll, writeText } from "greent:sys";
+import { Contents, PATH, Place, SystemError, put, randomInto, strings, taken, textAt, writeAll, writeText } from "greent:sys";
 
 const BASE = 65536;
 // WASI's rights: fd_read, fd_seek, fd_tell, fd_readdir, fd_filestat_get; and
@@ -10,10 +10,10 @@ import { resolve as absolute } from "path";
 type Encoding = { encoding?: string | null; flag?: string };
 
 // For `greent:files`.
-export function __openToRead(path: string): number { return open(path, 0, READ, false); }
-export function __openToWrite(path: string, flags: string): number { return open(path, flags === "a" ? 1 : flags === "wx" ? 1 + 4 : 1 + 8, WRITE, flags === "a"); }
+export function __openToRead(path: string): number { return opened(path, 0, READ, false); }
+export function __openToWrite(path: string, flags: string): number { return opened(path, flags === "a" ? 1 : flags === "wx" ? 1 + 4 : 1 + 8, WRITE, flags === "a"); }
 
-function open(path: string, flags: number, rights: number, append: boolean): number {
+function opened(path: string, flags: number, rights: number, append: boolean): number {
   const p = new Place(path, "open", PATH);
   const e = __wasi_path_open(p.fd, 1, p.at, p.size, flags, rights, 0, append ? 1 : 0, BASE);
   if (e !== 0) throw new SystemError(e, "open", path);
@@ -27,13 +27,13 @@ function encoding(o: string | Encoding | null | undefined): string | null {
 }
 
 export function readFileSync(path: string | number): Buffer;
-export function readFileSync(path: string | number, options: null): Buffer;
+export function readFileSync(path: string | number, options: null | { encoding?: null; flag?: string }): Buffer;
 export function readFileSync(path: string | number, options: string | { encoding: string; flag?: string }): string;
 export function readFileSync(path: string | number, options?: string | Encoding | null): string | Buffer {
   __enter();
   try {
     const text = encoding(options) !== null;
-    const fd = typeof path === "number" ? path : path === "/dev/stdin" ? 0 : open(path, 0, READ, false);
+    const fd = typeof path === "number" ? path : path === "/dev/stdin" ? 0 : opened(path, 0, READ, false);
     const name = typeof path === "number" ? "" : path;
     __wasi_fd_filestat_get(fd, BASE);
     if (__load8(BASE + 16) === 3) {
@@ -53,10 +53,10 @@ export function readFileSync(path: string | number, options?: string | Encoding 
   }
 }
 
-function write(path: string | number, data: string | Uint8Array, flags: number, append: boolean): void {
+function store(path: string | number, data: string | Uint8Array, flags: number, append: boolean): void {
   __enter();
   try {
-    const fd = typeof path === "number" ? path : open(path, flags, WRITE, append);
+    const fd = typeof path === "number" ? path : opened(path, flags, WRITE, append);
     try {
       if (typeof data === "string") writeText(fd, data);
       else writeAll(fd, __raw(data), data.length, "");
@@ -70,13 +70,13 @@ function write(path: string | number, data: string | Uint8Array, flags: number, 
 export function writeFileSync(path: string | number, data: string | Uint8Array, options?: string | Encoding | null): void {
   encoding(options);
   const flag = options !== null && options !== undefined && typeof options !== "string" ? options.flag ?? "w" : "w";
-  if (flag === "a") write(path, data, 1, true);
-  else if (flag === "wx") write(path, data, 1 + 4, false);
-  else write(path, data, 1 + 8, false);
+  if (flag === "a") store(path, data, 1, true);
+  else if (flag === "wx") store(path, data, 1 + 4, false);
+  else store(path, data, 1 + 8, false);
 }
 export function appendFileSync(path: string | number, data: string | Uint8Array, options?: string | Encoding | null): void {
   encoding(options);
-  write(path, data, 1, true);
+  store(path, data, 1, true);
 }
 
 export class Stats {
@@ -310,18 +310,23 @@ export function renameSync(from: string, to: string): void {
   try {
     const a = new Place(from, "rename", PATH), b = new Place(to, "rename", PATH + a.size);
     const e = __wasi_path_rename(a.fd, a.at, a.size, b.fd, b.at, b.size);
-    if (e !== 0) throw new SystemError(e, "rename", from + "' -> '" + to);
+    if (e !== 0) throw new SystemError(e, "rename", from, to);
   } finally {
     __leave();
   }
 }
 export function copyFileSync(from: string, to: string, mode: number = 0): void {
   const data = readFileSync(from);
-  if ((mode & 1) !== 0 && existsSync(to)) throw new SystemError(20, "copyfile", from + "' -> '" + to);
+  if ((mode & 1) !== 0 && existsSync(to)) throw new SystemError(20, "copyfile", from, to);
   writeFileSync(to, data);
 }
 
-class Constants { F_OK: number = 0; R_OK: number = 4; W_OK: number = 2; X_OK: number = 1; COPYFILE_EXCL: number = 1; COPYFILE_FICLONE: number = 2; COPYFILE_FICLONE_FORCE: number = 4; }
+class Constants { F_OK: number = 0; R_OK: number = 4; W_OK: number = 2; X_OK: number = 1; COPYFILE_EXCL: number = 1; COPYFILE_FICLONE: number = 2; COPYFILE_FICLONE_FORCE: number = 4;
+  // Those of Linux.
+  O_RDONLY: number = 0; O_WRONLY: number = 1; O_RDWR: number = 2; O_CREAT: number = 64; O_EXCL: number = 128; O_NOCTTY: number = 256; O_TRUNC: number = 512; O_APPEND: number = 1024; O_NONBLOCK: number = 2048; O_DSYNC: number = 4096;
+  O_DIRECTORY: number = 65536; O_NOFOLLOW: number = 131072; O_SYNC: number = 1052672;
+  S_IFMT: number = 61440; S_IFREG: number = 32768; S_IFDIR: number = 16384; S_IFCHR: number = 8192; S_IFBLK: number = 24576; S_IFIFO: number = 4096; S_IFLNK: number = 40960; S_IFSOCK: number = 49152;
+  S_IRWXU: number = 448; S_IRUSR: number = 256; S_IWUSR: number = 128; S_IXUSR: number = 64; S_IRWXG: number = 56; S_IRGRP: number = 32; S_IWGRP: number = 16; S_IXGRP: number = 8; S_IRWXO: number = 7; S_IROTH: number = 4; S_IWOTH: number = 2; S_IXOTH: number = 1; }
 export const constants = new Constants();
 // WASI does not tell who may do what: this only asks whether the file exists.
 export function accessSync(path: string, mode?: number): void { look(path, 1, "access"); }
@@ -407,3 +412,226 @@ export function copyFile(from: string, to: string, done: After): void;
 export function copyFile(from: string, to: string, mode: number, done: After): void;
 export function copyFile(from: any, to: any, mode: any, done?: any): void { later(last(mode, done), () => copyFileSync(from, to, given(mode, done))); }
 export function exists(path: string, done: (is: boolean) => void): void { const is = existsSync(path); setImmediate(() => done(is)); }
+
+// --- Files by their descriptors.
+// Also fd_datasync, fd_sync, fd_filestat_set_size and fd_filestat_set_times.
+const CHANGES = 1 + 16 + 64 + 4194304 + 8388608;
+const { O_CREAT, O_EXCL, O_TRUNC, O_APPEND } = constants;
+function flagsOf(flags: any): number {
+  if (typeof flags === "number") return flags;
+  switch (flags ?? "r") {
+    case "r": case "rs": case "sr": return 0;
+    case "r+": case "rs+": case "sr+": return 2;
+    case "w": return 1 | O_CREAT | O_TRUNC;
+    case "wx": case "xw": return 1 | O_CREAT | O_TRUNC | O_EXCL;
+    case "w+": return 2 | O_CREAT | O_TRUNC;
+    case "wx+": case "xw+": return 2 | O_CREAT | O_TRUNC | O_EXCL;
+    case "a": case "as": case "sa": return 1 | O_CREAT | O_APPEND;
+    case "ax": case "xa": return 1 | O_CREAT | O_APPEND | O_EXCL;
+    case "a+": case "as+": case "sa+": return 2 | O_CREAT | O_APPEND;
+    case "ax+": case "xa+": return 2 | O_CREAT | O_APPEND | O_EXCL;
+  }
+  throw new __TypeCode("The argument 'flags' is invalid. Received '" + flags + "'", "ERR_INVALID_ARG_VALUE");
+}
+// WASI does not have modes.
+export function openSync(path: string, flags?: string | number | null, mode?: string | number | null): number {
+  const f = flagsOf(flags), how = f & 3;
+  __enter();
+  try {
+    return opened(path, ((f & O_CREAT) !== 0 ? 1 : 0) + ((f & O_EXCL) !== 0 ? 4 : 0) + ((f & O_TRUNC) !== 0 ? 8 : 0), how === 0 ? READ : how === 1 ? CHANGES + 4 + 32 + 2097152 : READ + CHANGES, (f & O_APPEND) !== 0);
+  } finally {
+    __leave();
+  }
+}
+function check(e: number, syscall: string): void { if (e !== 0) throw new SystemError(e, syscall, ""); }
+export function closeSync(fd: number): void { check(__wasi_fd_close(fd), "close"); }
+type Part = { offset?: number | null; length?: number | null; position?: any };
+// How much of `size` bytes `length` from `offset` on is.
+function partOf(size: number, offset: number, length: number | null | undefined): number {
+  if (offset < 0) throw new __RangeCode("The value of \"offset\" is out of range. It must be >= 0 && <= 9007199254740991. Received " + offset);
+  const n = length ?? size - offset;
+  if (n < 0 || n > size - offset) throw new __RangeCode("The value of \"length\" is out of range. It must be " + (n < 0 ? ">= 0" : "<= " + (size - offset)) + ". Received " + n);
+  return n;
+}
+function placeOf(position: any): number { return position === null || position === undefined ? -1 : Number(position); }
+export function readSync(fd: number, buffer: Uint8Array, options?: Part | null): number;
+export function readSync(fd: number, buffer: Uint8Array, offset: number | null | undefined, length?: number | null, position?: any): number;
+export function readSync(fd: number, buffer: Uint8Array, offset?: any, length?: any, position?: any): number {
+  if (typeof offset === "object" && offset !== null) return readSync(fd, buffer, (offset.offset ?? 0) as number, offset.length, offset.position);
+  const from = (offset ?? 0) as number, n = partOf(buffer.length, from, length), at = placeOf(position);
+  if (n === 0) return 0;
+  __enter();
+  try {
+    __room(16 + n);
+    __store32(BASE, BASE + 16);
+    __store32(BASE + 4, n);
+    check(at < 0 ? __wasi_fd_read(fd, BASE, 1, BASE + 8) : __wasi_fd_pread(fd, BASE, 1, at, BASE + 8), "read");
+    const got = __load32(BASE + 8);
+    if (got > 0) buffer.set(__buffer(taken(BASE + 16, got), got), from);
+    return got;
+  } finally {
+    __leave();
+  }
+}
+export function writeSync(fd: number, data: Uint8Array, options?: Part | null): number;
+export function writeSync(fd: number, data: Uint8Array, offset: number | null | undefined, length?: number | null, position?: any): number;
+export function writeSync(fd: number, text: string, position?: number | null, encoding?: string | null): number;
+export function writeSync(fd: number, data: any, offset?: any, length?: any, position?: any): number {
+  if (typeof data === "string") return sendAt(fd, Buffer.from(data, length ?? "utf8"), placeOf(offset));
+  if (typeof offset === "object" && offset !== null) return writeSync(fd, data as Uint8Array, (offset.offset ?? 0) as number, offset.length, offset.position);
+  const all = data as Uint8Array, from = (offset ?? 0) as number, n = partOf(all.length, from, length);
+  return sendAt(fd, from === 0 && n === all.length ? all : all.subarray(from, from + n), placeOf(position));
+}
+function sendAt(fd: number, data: Uint8Array, at: number): number {
+  const n = data.length;
+  if (at < 0) { writeAll(fd, __raw(data), n, ""); return n; }
+  __enter();
+  try {
+    __room(16 + n);
+    put(__raw(data), n, BASE + 16);
+    let done = 0;
+    while (done < n) {
+      __store32(BASE, BASE + 16 + done);
+      __store32(BASE + 4, n - done);
+      check(__wasi_fd_pwrite(fd, BASE, 1, at + done, BASE + 8), "write");
+      done += __load32(BASE + 8);
+    }
+    return n;
+  } finally {
+    __leave();
+  }
+}
+export function readvSync(fd: number, buffers: Uint8Array[], position?: number | null): number {
+  let n = 0;
+  for (const b of buffers) {
+    const got = readSync(fd, b, 0, b.length, position === null || position === undefined ? null : position + n);
+    n += got;
+    if (got < b.length) break;
+  }
+  return n;
+}
+export function writevSync(fd: number, buffers: Uint8Array[], position?: number | null): number {
+  let n = 0;
+  for (const b of buffers) n += sendAt(fd, b, position === null || position === undefined ? -1 : position + n);
+  return n;
+}
+export function fstatSync(fd: number): Stats {
+  __enter();
+  try {
+    __room(64);
+    check(__wasi_fd_filestat_get(fd, BASE), "fstat");
+    return new Stats();
+  } finally {
+    __leave();
+  }
+}
+export function fsyncSync(fd: number): void { check(__wasi_fd_sync(fd), "fsync"); }
+export function fdatasyncSync(fd: number): void { check(__wasi_fd_datasync(fd), "fdatasync"); }
+export function ftruncateSync(fd: number, length?: number | null): void { check(__wasi_fd_filestat_set_size(fd, Math.max(0, length ?? 0)), "ftruncate"); }
+export function truncateSync(path: string, length?: number | null): void {
+  const fd = openSync(path, "r+");
+  try { ftruncateSync(fd, length); } finally { closeSync(fd); }
+}
+// In nanoseconds.
+function timeOf(t: any): number { return t instanceof Date ? t.getTime() * 1000000 : Math.round(Number(t) * 1000) * 1000000; }
+type Time = number | string | Date;
+export function futimesSync(fd: number, atime: Time, mtime: Time): void { check(__wasi_fd_filestat_set_times(fd, timeOf(atime), timeOf(mtime), 5), "futime"); }
+export function utimesSync(path: string, atime: Time, mtime: Time): void { setTimes(path, atime, mtime, 1, "utime"); }
+export function lutimesSync(path: string, atime: Time, mtime: Time): void { setTimes(path, atime, mtime, 0, "lutime"); }
+function setTimes(path: string, atime: Time, mtime: Time, follow: number, name: string): void {
+  __enter();
+  try {
+    const p = new Place(path, name, PATH);
+    const e = __wasi_path_filestat_set_times(p.fd, follow, p.at, p.size, timeOf(atime), timeOf(mtime), 5);
+    if (e !== 0) throw new SystemError(e, name, path);
+  } finally {
+    __leave();
+  }
+}
+export function symlinkSync(target: string, path: string, type?: string | null): void {
+  __enter();
+  try {
+    const p = new Place(path, "symlink", PATH), n = __size8(target), at = p.at + p.size;
+    __room(at - BASE + n);
+    put(__bytes(target), n, at);
+    const e = __wasi_path_symlink(at, n, p.fd, p.at, p.size);
+    if (e !== 0) throw new SystemError(e, "symlink", target, path);
+  } finally {
+    __leave();
+  }
+}
+export function linkSync(from: string, to: string): void {
+  __enter();
+  try {
+    const a = new Place(from, "link", PATH), b = new Place(to, "link", PATH + a.size);
+    const e = __wasi_path_link(a.fd, 0, a.at, a.size, b.fd, b.at, b.size);
+    if (e !== 0) throw new SystemError(e, "link", from, to);
+  } finally {
+    __leave();
+  }
+}
+
+type Opened = (error: Failure, fd: number) => void;
+export function open(path: string, done: Opened): void;
+export function open(path: string, flags: string | number | null | undefined, done: Opened): void;
+export function open(path: string, flags: string | number | null | undefined, mode: string | number | null | undefined, done: Opened): void;
+export function open(path: any, flags: any, mode?: any, done?: any): void {
+  const f = done ?? mode ?? flags;
+  later(f, () => openSync(path, flags === f ? undefined : flags));
+}
+export function close(fd: number, done?: After): void { later(done ?? ((e: Failure) => { if (e !== null) throw e; }), () => closeSync(fd)); }
+export function fstat(fd: number, done: Looks): void;
+export function fstat(fd: number, options: {}, done: Looks): void;
+export function fstat(fd: any, options: any, done?: any): void { later(last(options, done), () => fstatSync(fd)); }
+export function fsync(fd: number, done: After): void { later(done, () => fsyncSync(fd)); }
+export function fdatasync(fd: number, done: After): void { later(done, () => fdatasyncSync(fd)); }
+export function ftruncate(fd: number, done: After): void;
+export function ftruncate(fd: number, length: number | null | undefined, done: After): void;
+export function ftruncate(fd: any, length: any, done?: any): void { later(last(length, done), () => ftruncateSync(fd, given(length, done))); }
+export function truncate(path: string, done: After): void;
+export function truncate(path: string, length: number | null | undefined, done: After): void;
+export function truncate(path: any, length: any, done?: any): void { later(last(length, done), () => truncateSync(path, given(length, done))); }
+export function futimes(fd: number, atime: Time, mtime: Time, done: After): void { later(done, () => futimesSync(fd, atime, mtime)); }
+export function utimes(path: string, atime: Time, mtime: Time, done: After): void { later(done, () => utimesSync(path, atime, mtime)); }
+export function lutimes(path: string, atime: Time, mtime: Time, done: After): void { later(done, () => lutimesSync(path, atime, mtime)); }
+export function link(from: string, to: string, done: After): void { later(done, () => linkSync(from, to)); }
+export function symlink(target: string, path: string, done: After): void;
+export function symlink(target: string, path: string, type: string | null | undefined, done: After): void;
+export function symlink(target: any, path: any, type: any, done?: any): void { later(last(type, done), () => symlinkSync(target, path)); }
+// With how many bytes there were, and where they are.
+type Moved = (error: Failure, n: number, data: any) => void;
+function moved(done: any, data: any, work: () => number): void {
+  if (typeof done !== "function") throw new __TypeCode("The \"cb\" argument must be of type function. Received " + (done === undefined ? "undefined" : typeof done));
+  let error: any = null, n = 0;
+  try { n = work(); } catch (e) { error = e; }
+  setImmediate(() => done(error, n, data));
+}
+export function read(fd: number, done: Moved): void;
+export function read(fd: number, buffer: Uint8Array, done: Moved): void;
+export function read(fd: number, buffer: Uint8Array, options: Part | null, done: Moved): void;
+export function read(fd: number, options: Part & { buffer?: Uint8Array }, done: Moved): void;
+export function read(fd: number, buffer: Uint8Array, offset: number | null | undefined, length: number | null | undefined, position: any, done: Moved): void;
+export function read(fd: any, buffer: any, offset?: any, length?: any, position?: any, done?: any): void {
+  if (typeof buffer === "function") return read(fd as number, Buffer.alloc(16384), buffer);
+  if (!(buffer instanceof Uint8Array)) return read(fd as number, (buffer?.buffer ?? Buffer.alloc(16384)) as Uint8Array, buffer, offset);
+  const to = buffer as Uint8Array;
+  if (typeof offset === "function") moved(offset, to, () => readSync(fd, to));
+  else if (typeof length === "function") moved(length, to, () => readSync(fd, to, (offset?.offset ?? 0) as number, offset?.length, offset?.position));
+  else moved(done, to, () => readSync(fd, to, offset as number | null, length, position));
+}
+export function write(fd: number, data: string | Uint8Array, done: Moved): void;
+export function write(fd: number, data: string | Uint8Array, a: any, done: Moved): void;
+export function write(fd: number, data: string | Uint8Array, a: any, b: any, done: Moved): void;
+export function write(fd: number, data: string | Uint8Array, a: any, b: any, c: any, done: Moved): void;
+export function write(fd: any, data: any, a?: any, b?: any, c?: any, d?: any): void {
+  const done = d ?? c ?? b ?? a, x = a === done ? undefined : a, y = b === done ? undefined : b, z = c === done ? undefined : c;
+  if (typeof data === "string") moved(done, data, () => writeSync(fd, data, x as number | null, y));
+  else if (typeof x === "object" && x !== null) moved(done, data, () => writeSync(fd, data as Uint8Array, (x.offset ?? 0) as number, x.length, x.position));
+  else moved(done, data, () => writeSync(fd, data as Uint8Array, x as number | null, y, z));
+}
+export function readv(fd: number, buffers: Uint8Array[], done: Moved): void;
+export function readv(fd: number, buffers: Uint8Array[], position: number | null, done: Moved): void;
+export function readv(fd: any, buffers: any, position: any, done?: any): void { moved(last(position, done), buffers, () => readvSync(fd, buffers, given(position, done))); }
+export function writev(fd: number, buffers: Uint8Array[], done: Moved): void;
+export function writev(fd: number, buffers: Uint8Array[], position: number | null, done: Moved): void;
+export function writev(fd: any, buffers: any, position: any, done?: any): void { moved(last(position, done), buffers, () => writevSync(fd, buffers, given(position, done))); }

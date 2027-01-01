@@ -1,0 +1,1 @@
+function mk(p) { const pm = p; const seen = pm && new WeakSet(); function _(d) { const i = this; init(i); return i; } function init(i) { if (seen) { if (!seen.has(i)) seen.add(i); i.k = 1; } } return _; } const A = mk({}); console.log(new A().k);

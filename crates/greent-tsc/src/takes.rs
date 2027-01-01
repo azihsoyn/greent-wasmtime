@@ -227,8 +227,13 @@ impl<'a> Compiler<'a> {
         // A function with fields can also be one that was given them as an
         // `any`.
         let called = self.field(c, super::objects::CALL).is_some() || self.is_generic_fn(Ty::Obj(c));
+        // A text or a number has none of the fields, which is fine if all of
+        // them can be left out: `new Error(message, "x")`.
+        let all_optional = !called && kind == 7.0 && !self.classes[c].fields.is_empty() && self.classes[c].fields.iter().all(|f| f.0 != super::grown::MORE && self.takes_undefined(f.1));
         if called {
             func.emit("drop");
+        } else if all_optional {
+            func.emit("f64.const 2\nf64.lt\nif\nunreachable\nend");
         } else {
             func.emit(&format!("f64.const {kind}\nf64.ne\nif\nunreachable\nend"));
         }

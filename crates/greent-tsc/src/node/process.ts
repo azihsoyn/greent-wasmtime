@@ -20,9 +20,17 @@ function environ(): Record<string, string | undefined> {
   return out;
 }
 
+// For programs that compare it with their own path, which is the one that
+// they had when they were compiled (`import_meta.rs`).
+function ran(args: string[]): string[] {
+  const main: string = "%main%";
+  if (main !== "") args[0] = main;
+  return args;
+}
+
 export class Process {
   // As in Node, the program that runs it comes first.
-  argv: string[] = ["greent", ...strings(false)];
+  argv: string[] = ["greent", ...ran(strings(false))];
   env: Record<string, string | undefined> = environ();
   platform: string = "wasi";
   arch: string = "wasm32";
@@ -30,7 +38,8 @@ export class Process {
   title: string = "greent";
   // The Node that the modules here follow.
   version: string = "v26.0.0";
-  versions: { node: string; unicode: string } = { node: "26.0.0", unicode: "17.0" };
+  // Programs ask for the others to know where they run.
+  versions: { node: string; unicode: string; bun?: string; deno?: string; electron?: string; nw?: string; webcontainer?: string } = { node: "26.0.0", unicode: "17.0" };
   execPath: string = "greent";
   stdout: WriteStream = new WriteStream(1);
   stderr: WriteStream = new WriteStream(2);

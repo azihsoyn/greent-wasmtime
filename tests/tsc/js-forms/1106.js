@@ -1,0 +1,1 @@
+var ex = [{ name: "g", q: true, re: "a+", p: function p(x) { return x + 1; } }, { name: "h", re: "b", p: function p(x) { return x; } }]; ex.forEach(function (e) { return e.obj = new RegExp("^" + e.re); }); for (var i = 0; i < ex.length; i++) { var e = ex[i]; console.log(e.name, "bcd".match(e.obj) != null, e.obj.source, e.p(1)); }

@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast as ast;
 
+use super::names::inside;
 use super::objects::field_name;
 use super::records::Missing;
 use super::{Class, Compiler, Func, Kind, R, Slot, Ty, Var};
@@ -48,7 +49,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn is_opaque(&self, c: usize) -> bool {
         let class = &self.classes[c];
         let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
-        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp")
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp") || super::grown::TYPED.contains(&name)
     }
 
     pub(super) fn wt(&self, ty: Ty) -> String {
@@ -428,6 +429,7 @@ impl<'a> Compiler<'a> {
         }
         self.declare_objects(stmts)?;
         self.declare_instances();
+        let mut new = None;
         for id in 0..self.classes.len() {
             let class = self.classes[id].decl;
             if let Some(sc) = &class.super_class {
@@ -437,8 +439,14 @@ impl<'a> Compiler<'a> {
                 self.type_env.borrow_mut().push(self.classes[id].env.clone());
                 let pid = self.class_named(p, class.super_type_params.as_deref());
                 self.type_env.borrow_mut().pop();
-                self.classes[id].parent = Some(pid?);
+                match pid {
+                    Ok(p) => self.classes[id].parent = Some(p),
+                    Err(e) => Self::is_new(e, &mut new)?,
+                }
             }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         // Parents before children.
         let n = self.classes.len();
@@ -471,8 +479,15 @@ impl<'a> Compiler<'a> {
                     self.type_env.borrow_mut().truncate(depth);
                     self.late_error.get_or_insert(e);
                 }
-                r => r?,
+                Err(e) => {
+                    self.type_env.borrow_mut().truncate(depth);
+                    Self::is_new(e, &mut new)?;
+                }
+                Ok(()) => {}
             }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         for id in 0..self.classes.len() {
             if let Err(e) = self.check_implements(id) {
@@ -1012,35 +1027,46 @@ impl<'a> Compiler<'a> {
                     self.skipped += 1;
                     continue;
                 }
+                let state = self.compiling();
                 self.type_env.borrow_mut().push(env);
-                let sig = self.classes[id].methods[&method].0.clone();
-                let mut func = Func::new(&format!("{name}.{}", method), Kind::Plain, sig.ret);
-                func.this = Some(id);
-                func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, &method)].name, method));
-                let mut params = vec![("$this".to_string(), Ty::Obj(id))];
-                for (i, p) in m.function.params.iter().enumerate() {
-                    let (pname, _) = self.binding(&p.pat)?;
-                    let wasm = format!("$p_{pname}");
-                    func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
-                    self.note_param(&mut func, &p.pat);
-                    params.push((wasm, sig.params[i]));
-                }
-                let stmts = self.keyed_body(&m.function, body);
-                self.begin_body(&mut func, &*stmts);
-                func.scopes.push(Default::default());
-                for s in stmts.iter() {
-                    self.stmt(&mut func, s)?;
-                    if func.dead {
-                        break;
+                match self.method_func(id, &name, &method, m, body) {
+                    Ok(code) => {
+                        out.push_str(&code);
+                        self.type_env.borrow_mut().pop();
                     }
+                    Err(e) => self.leave_out(e, state)?,
                 }
-                self.fall_off(&mut func);
-                out.push_str(&self.render("", &format!("m_{name}_{}", method), &params, &func));
-                self.type_env.borrow_mut().pop();
             }
         }
         self.deepest = false;
         Ok(out)
+    }
+
+    /// Method `method` of class `id`, which is called `name` in the module.
+    fn method_func(&mut self, id: usize, name: &str, method: &str, m: &ast::ClassMethod, body: &ast::FunctionBody) -> R<String> {
+        let sig = self.classes[id].methods[method].0.clone();
+        let mut func = Func::new(&format!("{name}.{method}"), Kind::Plain, sig.ret);
+        func.this = Some(id);
+        func.params_key = Some(format!("{}.{}", self.classes[self.method_root(id, method)].name, method));
+        let mut params = vec![("$this".to_string(), Ty::Obj(id))];
+        for (i, p) in m.function.params.iter().enumerate() {
+            let (pname, _) = self.binding(&p.pat)?;
+            let wasm = format!("$p_{pname}");
+            func.scopes[0].insert(pname, (wasm.clone(), sig.params[i], Slot::Param(i)));
+            self.note_param(&mut func, &p.pat);
+            params.push((wasm, sig.params[i]));
+        }
+        let stmts = self.keyed_body(&m.function, body);
+        self.begin_body(&mut func, &*stmts);
+        func.scopes.push(Default::default());
+        for s in stmts.iter() {
+            self.stmt(&mut func, s)?;
+            if func.dead {
+                break;
+            }
+        }
+        self.fall_off(&mut func);
+        Ok(self.render("", &format!("m_{name}_{}", inside(method)), &params, &func))
     }
 
     /// The initializers of the fields the class declares.
@@ -1147,7 +1173,7 @@ impl<'a> Compiler<'a> {
         self.this(func, s.span)?;
         let key = format!("{}.{}", self.classes[self.method_root(p, &name)].name, name);
         self.args(func, c.span, &c.args, &sig.params, sig.rest, key)?;
-        func.emit(&format!("call $m_{}_{name}", self.classes[d].name));
+        func.emit(&format!("call $m_{}_{}", self.classes[d].name, inside(&name)));
         Ok(sig.ret)
     }
 
@@ -1177,7 +1203,9 @@ impl<'a> Compiler<'a> {
         // Any array spread into these parameters in JavaScript, where the
         // inference took them to be of any type.
         let mut all = None;
-        if self.loose_arrays(func) && !rest && args.iter().any(|a| a.spread.is_some()) {
+        // Those before a rest parameter; what is left goes there.
+        let fixed = params.len() - rest as usize;
+        if self.loose_arrays(func) && args.iter().position(|a| a.spread.is_some()).is_some_and(|at| !rest || at < fixed) {
             let name = format!("%s{}", func.label_ids);
             func.label_ids += 1;
             let unknown = self.unknown();
@@ -1189,7 +1217,14 @@ impl<'a> Compiler<'a> {
                 obj: Box::new(super::records::ident(&name, span)),
                 prop: ast::MemberProp::Computed(ast::ComputedPropName { span, expr: Box::new(super::library::number(i as f64, span)) }),
             });
-            all = Some((0..params.len()).map(|i| super::records::arg(element(i))).collect::<Vec<_>>());
+            let mut each: Vec<ast::ExprOrSpread> = (0..fixed).map(|i| super::records::arg(element(i))).collect();
+            if rest {
+                let slice = ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span));
+                let of = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(super::records::ident(&name, span)), prop: slice });
+                let left = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(of)), args: vec![super::records::arg(super::library::number(fixed as f64, span))], ..Default::default() };
+                each.push(ast::ExprOrSpread { spread: Some(span), expr: Box::new(ast::Expr::Call(left)) });
+            }
+            all = Some(each);
         }
         // An array that TypeScript knows as a tuple: `this.set(...this.get())`.
         if let (None, false, false, Some((last, before))) = (&all, rest, self.in_javascript, args.split_last()) {
@@ -1232,6 +1267,11 @@ impl<'a> Compiler<'a> {
             };
             if super::leaves_int(*want, got) {
                 self.spec.num_params.insert((key.clone(), i));
+            }
+            // What the methods of the language do with what is no function.
+            if self.loose_arrays(func) && super::dynamic::checks(&key) {
+                self.for_language(func, a.span(), &key, *want, got)?;
+                continue;
             }
             if key.starts_with("__") || (rest && i + 1 == params.len()) || !self.wide_copy_for(func, a.span(), (&key, i), (*want, got))? {
                 self.pass(func, a.span(), *want, got)?;
@@ -1781,6 +1821,9 @@ impl<'a> Compiler<'a> {
             };
             let got = self.expr_hint(func, &el.expr, Some(elem).filter(|_| !more))?;
             self.coerce(func, el.span(), elem, got)?;
+            if (got == Ty::Opt || matches!(got, Ty::Union(_))) && !func.name.starts_with("__") && super::strip(&el.expr).is_member() {
+                self.solid(func, elem);
+            }
         }
         if a.elems.is_empty() && !self.grows(k) && !self.loose_arrays(func) && !func.name.starts_with("__") {
             self.spec.empty.insert(self.tn(Ty::Arr(k)));
@@ -2098,6 +2141,13 @@ impl<'a> Compiler<'a> {
             _ => true,
         };
         if held && !self.loose_arrays(func) {
+            // A class of JavaScript is no function that makes its instance.
+            let opens = super::base::on() && self.functions.contains_key(&super::this::AROUND.lo.0) && !func.name.starts_with("__");
+            if opens && self.type_aside(func, &n.callee).is_ok_and(|t| self.is_unknown(t)) {
+                let elems = n.args.clone().unwrap_or_default().into_iter().map(Some).collect();
+                let list = ast::Expr::Array(ast::ArrayLit { span: n.span, elems });
+                return self.expr(func, &super::this::call("__construct", vec![(*n.callee).clone(), list], n.span));
+            }
             let callee = ast::Callee::Expr(n.callee.clone());
             return self.call(func, &ast::CallExpr { span: n.span, callee, args: n.args.clone().unwrap_or_default(), ..Default::default() });
         }
@@ -2122,7 +2172,18 @@ impl<'a> Compiler<'a> {
         let spread;
         let mut n = n;
         if let ("Map" | "Set" | "WeakMap" | "WeakSet", Some([a])) = (&*c.sym, n.args.as_deref()) {
-            if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
+            // `new Map([1])`, which throws
+            let odd = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Array(l) if l.elems.iter().flatten().any(|e| e.spread.is_none() && matches!(super::strip(&e.expr), ast::Expr::Lit(_))));
+            let mut odd = self.in_javascript && c.sym.ends_with("Map") && a.spread.is_none() && odd(&a.expr);
+            if !odd && self.in_javascript && c.sym.ends_with("Map") && a.spread.is_none() && !matches!(super::strip(&a.expr), ast::Expr::Array(_)) {
+                let ty = self.type_aside(func, &a.expr)?;
+                odd = self.is_unknown(ty) || matches!(ty, Ty::Arr(k) if self.is_unknown(self.elem(k)));
+            }
+            if odd {
+                let entries = super::this::call("__entriesFor", vec![(*a.expr).clone()], a.span());
+                spread = ast::NewExpr { args: Some(vec![super::records::arg(entries)]), ..n.clone() };
+                n = &spread;
+            } else if !matches!(super::strip(&a.expr), ast::Expr::Array(_)) && a.spread.is_none() {
                 let mut from = a.expr.clone();
                 let mut all_of = self.or_none(func, &a.expr)?.is_some();
                 if !all_of {
@@ -2348,6 +2409,9 @@ impl<'a> Compiler<'a> {
         }
         if let Some(v) = self.static_value(func, m) {
             return Ok(Self::number(func, v));
+        }
+        if let Some(ty) = self.node_method(func, m)? {
+            return Ok(ty);
         }
         let key = self.member_path(func, m).map(|(k, _)| k);
         // Something is asked of what this reads.
@@ -2683,6 +2747,11 @@ impl<'a> Compiler<'a> {
             (Ty::Union(u), ast::MemberProp::Computed(_)) if !self.in_javascript && Self::dynamic_key(m) && self.members(u).iter().all(|t| matches!(t, Ty::Undef | Ty::Null) || matches!(t, Ty::Obj(c) if !self.is_tuple(*c))) => self.any_member(func, m.span, &m.prop, obj),
             // A method as a value.
             (Ty::Str | Ty::Int | Ty::Num | Ty::Bool, ast::MemberProp::Ident(p)) if self.loose_arrays(func) && super::by_name::has_method(&p.sym) => self.any_member(func, m.span, &m.prop, obj),
+            // One that the program gave it: `f.prototype = C.prototype`.
+            (Ty::Fn(_), ast::MemberProp::Ident(p)) if &*p.sym == "prototype" && self.loose_arrays(func) => {
+                let unknown = self.unknown();
+                self.library_call(func, m.span, "__givenPrototype", obj, Vec::new(), None).map(|_| unknown)
+            }
             // One that the program gave it.
             (Ty::Arr(_), ast::MemberProp::Ident(p)) if self.loose_arrays(func) && (!super::by_name::has_method(&p.sym) || super::modules::is_method(&p.sym)) => self.any_member(func, m.span, &m.prop, obj),
             // It has no such property.
@@ -2790,8 +2859,11 @@ impl<'a> Compiler<'a> {
         let value = super::records::ident(&any, span);
         let state = func.narrow.clone();
         let mut arms = Vec::new();
+        let mut new = None;
         for t in &all {
             let before = std::mem::take(&mut func.code);
+            let depths = (func.labels.len(), func.finally.len(), func.scopes.len(), func.loops.len(), func.bounds.len(), func.each_of.len());
+            let envs = self.type_env.borrow().len();
             func.scopes.push(Default::default());
             func.narrow = state.clone();
             let r = self.expr(func, &value).and_then(|_| {
@@ -2802,8 +2874,24 @@ impl<'a> Compiler<'a> {
                 self.one_of -= 1;
                 r
             });
-            func.scopes.pop();
-            arms.push((*t, std::mem::replace(&mut func.code, before), r?));
+            func.scopes.truncate(depths.2);
+            let code = std::mem::replace(&mut func.code, before);
+            match r {
+                Ok(got) => arms.push((*t, code, got)),
+                Err(e) => {
+                    // It stopped inside of these.
+                    Self::is_new(e, &mut new)?;
+                    func.labels.truncate(depths.0);
+                    func.finally.truncate(depths.1);
+                    func.loops.truncate(depths.3);
+                    func.bounds.truncate(depths.4);
+                    func.each_of.truncate(depths.5);
+                    self.type_env.borrow_mut().truncate(envs);
+                }
+            }
+        }
+        if let Some(e) = new {
+            return Err(e);
         }
         let nothing = arms.iter().all(|a| a.2 == Ty::Void);
         let gives: Vec<Ty> = arms.iter().map(|a| match a.2 {
@@ -3216,6 +3304,15 @@ local.set $x
                 });
             }
         }
+        // `C.hasOwnProperty("x")`
+        if self.in_javascript && super::base::on() && matches!(obj, Ty::Fn(_)) {
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            if let ("hasOwnProperty", [_]) = (&*p.sym, &c.args[..]) {
+                return self.library_call(func, m.span, "__ownHas", unknown, c.args.clone(), None);
+            }
+            return self.any_method(func, c.span, &p.sym, &c.args);
+        }
         let Ty::Obj(cid) = obj else {
             return self.err(m.span, format!("{} has no methods", self.tn(obj)));
         };
@@ -3252,6 +3349,12 @@ local.set $x
             let ty = if self.loose_arrays(func) { self.match_items(func, obj) } else { self.accessor(func, c.span, obj, "__strings", Vec::new())? };
             let Ty::Arr(k) = ty else { unreachable!("as declared") };
             return self.array_method(func, c, k, p);
+        }
+        if self.loose_arrays(func) && self.takes_this() && !self.classes[cid].methods.contains_key(&*p.sym) && self.classes[cid].methods.contains_key(&format!("get.{}", p.sym)) {
+            // What a getter gives has the object as its `this`, too.
+            let unknown = self.unknown();
+            self.coerce(func, m.span, unknown, obj)?;
+            return self.any_method(func, c.span, &p.sym, &c.args);
         }
         if let (None, Some((idx, ty))) = (self.classes[cid].methods.get(&*p.sym), self.field(cid, &p.sym)) {
             // A field that holds a function, perhaps one of a union.
@@ -3340,12 +3443,14 @@ local.set $x
                 }
                 found
             };
-            if let Some(of) = of.filter(|of| self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}"))) {
+            // What the function gives can be of any type there.
+            let flat = of == Some("iter") && name == "flatMap" && self.loose_arrays(func);
+            if let Some(of) = of.filter(|of| !flat && (self.decls.contains_key(&format!("__{of}_{name}")) || self.generics.contains_key(&format!("__{of}_{name}")))) {
                 let p = if of == "iter" && name == "reduce" && c.args.len() == 1 { &one } else { p };
                 return self.library_method(func, c, p, of, obj);
             }
             // `promise.off()`, for what the program gave one.
-            if self.loose_arrays(func) && self.is_opaque(cid) {
+            if flat || self.loose_arrays(func) && self.is_opaque(cid) {
                 func.code.truncate(start);
                 let type_ann = Box::new(ast::TsType::TsKeywordType(ast::TsKeywordType { span: m.span, kind: ast::TsKeywordTypeKind::TsAnyKeyword }));
                 let obj = Box::new(ast::Expr::TsAs(ast::TsAsExpr { span: m.span, expr: m.obj.clone(), type_ann }));
@@ -3364,7 +3469,7 @@ local.set $x
                 if !self.subclass(cid, *d) {
                     func.emit(&format!("ref.cast (ref null ${})", self.cname(*d)));
                 }
-                format!("m_{}_{}", self.classes[*d].name, name)
+                format!("m_{}_{}", self.classes[*d].name, inside(&name))
             }
             _ => {
                 self.dispatch.insert((cid, name.clone()));
@@ -3375,7 +3480,7 @@ local.set $x
                         self.take_number(want);
                     }
                 }
-                format!("d_{}_{}", self.classes[cid].name, name)
+                format!("d_{}_{}", self.classes[cid].name, inside(&name))
             }
         };
         let key = format!("{}.{}", self.classes[self.method_root(cid, &name)].name, name);
@@ -3430,7 +3535,7 @@ local.set $x
     pub(super) fn dispatcher(&mut self, c: usize, name: &str) -> String {
         let sig = self.classes[c].methods[name].0.clone();
         let cn = self.classes[c].name.clone();
-        let mut out = format!("(func $d_{cn}_{name} (param $this {})", self.wt(Ty::Obj(c)));
+        let mut out = format!("(func $d_{cn}_{} (param $this {})", inside(&name), self.wt(Ty::Obj(c)));
         for (i, t) in sig.params.iter().enumerate() {
             let _ = write!(out, " (param $a{i} {})", self.wt(*t));
         }
@@ -3473,7 +3578,7 @@ local.set $x
                     }
                 }
             }
-            let _ = writeln!(s, "call $m_{}_{name}", self.classes[d].name);
+            let _ = writeln!(s, "call $m_{}_{}", self.classes[d].name, inside(&name));
             match (sig.ret, own.ret) {
                 (want, got) if want == got => {}
                 (Ty::Void, _) => s.push_str("drop\n"),

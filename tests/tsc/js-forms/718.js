@@ -1,0 +1,1 @@
+const s=require("stream"); function set(x){ return x.Readable; } const R=set(s); const r=new R({read(){this.push("a");this.push(null)}}); r.on("data",d=>console.log(String(d))); console.log(r instanceof s.Readable, typeof set(s), typeof (x=>x.promises)(s).pipeline);

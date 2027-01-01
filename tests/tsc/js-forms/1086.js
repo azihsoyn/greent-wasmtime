@@ -1,0 +1,1 @@
+var C = ["trace", "table", "time", "group", "assert"].map(function (n) { return typeof console[n]; }); console.log(C.join()); var g = console.group ? function (t) { console.group(t); console.log("in"); console.groupEnd(); } : null; g("title"); var a = console.assert; a(true, "no"); var n = console.count; n("k"); n("k"); console.log("end");

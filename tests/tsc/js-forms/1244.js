@@ -1,0 +1,1 @@
+var J = (w) => { const I = Symbol.iterator, C = Symbol.for("nodejs.util.inspect.custom"); class A { *[I]() { yield 1; } [C]() { return "AA"; } } w.A = A; }; const w = {}; J(w); console.log([...new w.A()], new w.A());

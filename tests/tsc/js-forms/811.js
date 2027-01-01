@@ -1,0 +1,1 @@
+const { Duplex } = require("stream"); const mk = (options) => { const s = new Duplex({ writableObjectMode: true, readableObjectMode: true, ...options, write(c, e, cb) { s.push(c * 2); cb(null); }, final(cb) { s.push(null); cb(null); }, read() {} }); return s; }; const s = mk({ highWaterMark: 3 }); s.on("data", (d) => console.log(d)); s.write(2); s.end(); mk();

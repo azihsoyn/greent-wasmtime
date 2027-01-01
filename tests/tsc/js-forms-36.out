@@ -1,0 +1,27 @@
+4 2 64 3
+100 true Inflate
+9007199254740991 536870888 536870888 50
+{ MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888 }
+x
+5
+x
+5
+3 4
+W
+E1 2 [ [ 'code', 'E1' ], [ 'count', 2 ] ]
+E1
+1
+E1
+E1 1
+E1 x
+x
+E1
+not readable
+no
+no
+no
+own
+x
+false function true
+ok
+[ 100, 100, 50 ]

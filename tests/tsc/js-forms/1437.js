@@ -1,0 +1,1 @@
+class X { w(a) { return a + this.k; } constructor() { this.k = 5; } } class Y extends X { w(a) { return "y" + super.w(a); } } const x = new X(), y = new Y(); function patch(C, n, t) { const old = C.prototype[n]; C.prototype[n] = function (...a) { console.log(t, a); return old.apply(this, a); }; } patch(X, "w", "p"); console.log(x.w(2), y.w(2));

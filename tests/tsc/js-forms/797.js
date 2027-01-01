@@ -1,0 +1,1 @@
+const util = require("util"), stream = require("stream"); function T(h) { this.h = h; stream.Transform.call(this, { objectMode: true }); } util.inherits(T, stream.Transform); T.prototype._transform = function (c, _, cb) { cb(null, this.h(c)); }; const t = new T((x) => x * 2); t.on("data", (d) => console.log(d)); t.write(1); t.end();

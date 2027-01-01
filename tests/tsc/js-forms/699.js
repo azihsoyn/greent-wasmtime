@@ -1,0 +1,1 @@
+class M { constructor(a) { this.a = a; } s() { return 1; } } function cb(cls) { const w = function (...args) { return new cls(...args); }; w.prototype = cls.prototype; return w; } const C = cb(M); console.log(C(1) instanceof C, new M(1) instanceof C, ({}) instanceof C, [] instanceof C, C.prototype === M.prototype);

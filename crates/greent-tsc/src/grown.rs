@@ -18,6 +18,19 @@ fn computed(p: &ast::MemberProp) -> bool {
     matches!(p, ast::MemberProp::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(ast::Lit::Num(_))))
 }
 
+/// Whether `f` is `Array.prototype.push.call` or `[].push.call`.
+fn borrowed(f: &ast::Expr) -> bool {
+    let is = |p: &ast::MemberProp, names: &[&str]| matches!(p, ast::MemberProp::Ident(p) if names.contains(&&*p.sym));
+    let ast::Expr::Member(call) = f else { return false };
+    let ast::Expr::Member(push) = super::strip(&call.obj) else { return false };
+    let array = match super::strip(&push.obj) {
+        ast::Expr::Array(a) => a.elems.is_empty(),
+        ast::Expr::Member(p) => p.obj.is_ident_ref_to("Array") && is(&p.prop, &["prototype"]),
+        _ => false,
+    };
+    array && is(&call.prop, &["call", "apply"]) && is(&push.prop, &["push", "pop", "shift", "unshift"])
+}
+
 /// What `e` stores such names in: the `x` of `x[k] = v` or
 /// `Object.assign(x, y)`.
 fn target(e: &ast::Expr) -> Option<&ast::Expr> {
@@ -34,6 +47,9 @@ fn target(e: &ast::Expr) -> Option<&ast::Expr> {
             [a, k, _] if a.spread.is_none() && k.spread.is_none() && !(k.expr.is_lit() && a.expr.is_this()) => Some(super::strip(&a.expr)),
             _ => None,
         },
+        // `Array.prototype.push.call(x, v)`
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if f.is_ident_ref_to("__onLike") => args.get(1).map(|a| super::strip(&a.expr)),
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if borrowed(f) => args.first().map(|a| super::strip(&a.expr)),
         ast::Expr::Call(c) if super::is_member(&c.callee, "Object", "defineProperties") => c.args.first().map(|a| super::strip(&a.expr)),
         _ => None,
     }
@@ -48,6 +64,10 @@ impl Visit for Grows {
             return;
         }
         self.0 |= matches!(target(e), Some(ast::Expr::This(_)));
+        // `this[0] = x`
+        if let ast::Expr::Assign(ast::AssignExpr { left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)), .. }) = e {
+            self.0 |= m.obj.is_this() && matches!(&m.prop, ast::MemberProp::Computed(k) if matches!(super::strip(&k.expr), ast::Expr::Lit(ast::Lit::Num(_))));
+        }
         e.visit_children_with(self);
     }
     fn visit_function(&mut self, _: &ast::Function) {}
@@ -202,29 +222,185 @@ impl Found {
 
 /// `P.prototype[k] = f`, with a `k` that is only known when the program runs,
 /// as `__protoPut("P", k, f)`.
-pub(super) struct Puts;
+#[derive(Default)]
+pub(super) struct Puts {
+    /// Parameters, and variables with what a function gives, are no classes:
+    /// what they hold is known when the program runs (`open_functions.rs`).
+    unknown: HashSet<String>,
+    /// The class that each `C%bound` makes (`captures.rs`).
+    bound: HashMap<String, String>,
+    /// The classes that functions make, with what their constructors get for
+    /// the function: each that is made has its own methods.
+    makers: HashMap<String, String>,
+    /// Those of these that got a method so.
+    made: HashSet<String>,
+}
+
+impl Puts {
+    fn with(&mut self, params: HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let before = self.unknown.clone();
+        self.unknown.extend(params);
+        visit(self);
+        self.unknown = before;
+    }
+}
 
 const PUT: &str = "__protoPut";
+/// `__protoOpen("P", proto, names)` lets the program store in the object that
+/// stands for `P.prototype`.
+pub(super) const OPEN: &str = "__protoOpen";
+
+/// The parameter of the constructor of `c` that stands for the function around.
+fn maker(c: &ast::Class) -> Option<String> {
+    c.body.iter().find_map(|m| if let ast::ClassMember::Constructor(k) = m { Some(k) } else { None })?.params.iter().find_map(|p| match p {
+        ast::ParamOrTsParamProp::Param(ast::Param { pat: ast::Pat::Ident(i), .. }) if i.id.sym.starts_with("%of") => Some(i.id.sym.to_string()),
+        _ => None,
+    })
+}
+
+/// `P.prototype[k] = f` in all files.
+pub(super) fn puts(files: &mut [Vec<ast::Stmt>]) {
+    let mut puts = Puts::default();
+    let mut times: HashMap<String, usize> = HashMap::new();
+    for s in files.iter().flatten() {
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+            if let Some(of) = maker(&c.class) {
+                *times.entry(of.clone()).or_default() += 1;
+                puts.makers.insert(c.ident.sym.to_string(), of);
+            }
+        }
+    }
+    puts.makers.retain(|_, of| times[of] == 1);
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut puts));
+    if puts.made.is_empty() {
+        return;
+    }
+    for s in files.iter_mut().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        if !puts.made.contains(&*c.ident.sym) {
+            continue;
+        }
+        let of = &puts.makers[&*c.ident.sym];
+        for m in &mut c.class.body {
+            let ast::ClassMember::Constructor(ast::Constructor { body: Some(b), span, .. }) = m else { continue };
+            let args = vec![ast::Expr::This(ast::ThisExpr { span: *span }), super::records::ident(of, *span)];
+            let above = b.stmts.iter().position(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)))));
+            let held = b.stmts.iter().position(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Assign(a) if a.right.is_ident_ref_to(of))));
+            let at = above.max(held).map_or(0, |at| at + 1);
+            b.stmts.insert(at, ast::Stmt::Expr(ast::ExprStmt { span: *span, expr: Box::new(super::this::call("__protoHere", args, *span)) }));
+        }
+    }
+}
 
 impl VisitMut for Puts {
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        stmts.iter().for_each(|s| super::captures::bound_in(s, &mut self.bound));
+        stmts.visit_mut_children_with(self);
+    }
+    fn visit_mut_function(&mut self, f: &mut ast::Function) {
+        self.with(super::nested::heads(&f.params).into_iter().collect(), |v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_arrow_expr(&mut self, a: &mut ast::ArrowExpr) {
+        self.with(super::nested::heads(&a.params).into_iter().collect(), |v| a.visit_mut_children_with(v));
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        if let (ast::Pat::Ident(i), Some(ast::Expr::Call(_))) = (&d.name, d.init.as_deref().map(super::strip)) {
+            self.unknown.insert(i.id.sym.to_string());
+        }
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         e.visit_mut_children_with(self);
         let ast::Expr::Assign(a) = e else { return };
         let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
         let (ast::Expr::Member(p), ast::MemberProp::Computed(k)) = (super::strip(&m.obj), &m.prop) else { return };
         let (ast::Expr::Ident(class), ast::MemberProp::Ident(prototype)) = (&*p.obj, &p.prop) else { return };
-        if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() {
+        if a.op != ast::AssignOp::Assign || &*prototype.sym != "prototype" || super::strip(&k.expr).is_lit() || self.unknown.contains(&*class.sym) {
             return;
         }
+        let class = ast::Ident { sym: self.bound.get(&*class.sym).map_or(class.sym.clone(), |c| c.as_str().into()), ..class.clone() };
         let name = super::records::text(&class.sym, class.span);
-        *e = super::this::call(PUT, vec![name, (*k.expr).clone(), (*a.right).clone()], a.span);
+        let mut args = vec![name, (*k.expr).clone(), (*a.right).clone()];
+        if let Some(of) = self.makers.get(&*class.sym) {
+            self.made.insert(class.sym.to_string());
+            args.push(super::records::ident(of, class.span));
+        }
+        *e = super::this::call(PUT, args, a.span);
+    }
+}
+
+/// `P.prototype.x = v` that no other pass took, for a class of the program
+/// that has no such member: as `__protoPut("P", "x", v)`.
+struct Left<'c> {
+    classes: &'c HashMap<String, (Option<String>, HashSet<String>)>,
+    /// Those with `P.prototype.constructor = P`.
+    constructors: HashSet<String>,
+}
+
+impl Left<'_> {
+    /// Whether `class` is one of these and nothing in its line has `x`.
+    fn lacks(&self, class: &str, x: &str) -> bool {
+        let mut at = Some(class);
+        for _ in 0..1000 {
+            let Some(c) = at else { return true };
+            let Some((parent, names)) = self.classes.get(c) else { return c != class && super::known::kind(c).is_none() && !super::undeclared::of_node(c) };
+            if names.contains(x) {
+                return false;
+            }
+            at = parent.as_deref();
+        }
+        false
+    }
+}
+
+impl VisitMut for Left<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Assign(a) = e else { return };
+        let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left else { return };
+        let (Some(class), ast::MemberProp::Ident(x)) = (super::prototypes::prototype(&m.obj), &m.prop) else { return };
+        // That is so already.
+        if a.op == ast::AssignOp::Assign && &*x.sym == "constructor" && self.classes.contains_key(class) && matches!(super::strip(&a.right), ast::Expr::Ident(i) if *i.sym == *class) {
+            self.constructors.insert(class.to_string());
+            *e = (*a.right).clone();
+            return;
+        }
+        if a.op != ast::AssignOp::Assign || &*x.sym == "constructor" || !self.lacks(class, &x.sym) {
+            return;
+        }
+        let args = vec![super::records::text(class, m.span), super::records::text(&x.sym, x.span), (*a.right).clone()];
+        *e = super::this::call(PUT, args, a.span);
+    }
+}
+
+pub(super) fn left(files: &mut [Vec<ast::Stmt>]) {
+    let mut classes = HashMap::new();
+    for s in files.iter().flatten() {
+        let ast::Stmt::Decl(ast::Decl::Class(c)) = s else { continue };
+        let names = c.class.body.iter().filter_map(|m| match m {
+            ast::ClassMember::Method(m) if !m.is_static => super::objects::prop_name(&m.key),
+            ast::ClassMember::ClassProp(p) if !p.is_static => super::objects::prop_name(&p.key),
+            _ => None,
+        });
+        let parent = c.class.super_class.as_deref().map(|p| p.as_ident().map_or(String::new(), |i| i.sym.to_string()));
+        classes.insert(c.ident.sym.to_string(), (parent, names.collect()));
+    }
+    let mut left = Left { classes: &classes, constructors: HashSet::new() };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut left));
+    let constructors = left.constructors;
+    for s in files.iter_mut().flatten() {
+        if let ast::Stmt::Decl(ast::Decl::Class(c)) = s {
+            if constructors.contains(&*c.ident.sym) {
+                c.class.body.push(super::shown::constructor());
+            }
+        }
     }
 }
 
 /// The class in `__protoPut("P", ...)`.
 fn put_in(e: &ast::Expr) -> Option<String> {
     let ast::Expr::Call(c) = e else { return None };
-    if !matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == PUT)) {
+    if !matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == PUT || &*i.sym == OPEN)) {
         return None;
     }
     match &*c.args.first()?.expr {
@@ -247,6 +423,50 @@ impl Visit for AnyPut {
 /// Whether the program has a `__protoPut`.
 pub(super) fn protos(files: &[Vec<ast::Stmt>]) -> bool {
     let mut found = AnyPut(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
+/// Whether a prototype can get a `toJSON` with a `__protoPut`.
+pub(super) fn late_json(files: &[Vec<ast::Stmt>]) -> bool {
+    #[derive(Default)]
+    struct Found {
+        named: bool,
+        computed: bool,
+        word: bool,
+    }
+    impl Visit for Found {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let (true, [_, k, ..]) = (matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to(PUT) || f.is_ident_ref_to(OPEN)), &c.args[..]) {
+                match super::strip(&k.expr) {
+                    ast::Expr::Lit(ast::Lit::Str(s)) => self.named |= s.value == *"toJSON",
+                    _ => self.computed = true,
+                }
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_ident_name(&mut self, i: &ast::IdentName) {
+            self.word |= &*i.sym == "toJSON";
+        }
+        fn visit_str(&mut self, s: &ast::Str) {
+            self.word |= s.value == *"toJSON";
+        }
+    }
+    let mut found = Found::default();
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.named || found.computed && found.word
+}
+
+/// The classes in whose prototypes the program stores with a `__protoPut`.
+pub(super) fn put(files: &[Vec<ast::Stmt>]) -> HashSet<String> {
+    struct Put(HashSet<String>);
+    impl Visit for Put {
+        fn visit_expr(&mut self, e: &ast::Expr) {
+            self.0.extend(put_in(e));
+            e.visit_children_with(self);
+        }
+    }
+    let mut found = Put(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut found));
     found.0
 }
@@ -356,6 +576,16 @@ pub(super) struct Grown {
     pub(super) own: HashSet<String>,
     /// Those that get methods with computed names.
     pub(super) protos: HashSet<String>,
+    /// The classes that each class extends, the nearest first.
+    pub(super) above: HashMap<String, Vec<String>>,
+}
+
+impl Grown {
+    /// The classes whose late methods the instances of `name` have.
+    pub(super) fn chain<'n>(&'n self, name: &'n str) -> Vec<&'n str> {
+        let above = self.above.get(name).into_iter().flatten();
+        std::iter::once(name).chain(above.map(|n| &**n)).filter(|n| self.protos.contains(*n)).collect()
+    }
 }
 
 /// `given` are more classes with such instances, which the inference found.
@@ -372,6 +602,8 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
     let held: Vec<String> = found.stored.iter().filter_map(|x| found.held.get(x)).flatten().cloned().collect();
     found.grown.extend(held);
     found.grown.extend(given.iter().cloned());
+    found.grown.extend(super::reach::defined(files));
+    found.grown.extend(found.parents.keys().filter(|c| super::base::is_bridge(c)).cloned().collect::<Vec<_>>());
     // Typed arrays have elements only.
     super::typed::names().filter(|n| !found.parents.contains_key(*n)).for_each(|n| _ = found.grown.remove(n));
     // Whether a class that `name` extends is one of them.
@@ -379,7 +611,8 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
         let mut at = name;
         for _ in 0..found.parents.len() {
             let Some(p) = found.parents.get(at) else { return false };
-            if found.grown.contains(p) {
+            // These two have no table of their own.
+            if found.grown.contains(p) && !matches!(&**p, "Map" | "Set") {
                 return true;
             }
             at = p;
@@ -388,7 +621,27 @@ pub(super) fn grown(files: &[Vec<ast::Stmt>], given: &HashSet<String>) -> Grown 
     };
     let own = found.grown.iter().filter(|n| !above(n)).cloned().collect();
     let all = found.parents.keys().filter(|n| above(n)).chain(&found.grown).cloned().collect();
-    Grown { all, own, protos: found.protos }
+    let mut above = HashMap::new();
+    for name in found.parents.keys() {
+        let mut line: Vec<String> = Vec::new();
+        let mut at = name;
+        while let Some(p) = found.parents.get(at).filter(|p| !line.contains(p)) {
+            line.push(p.clone());
+            at = p;
+        }
+        above.insert(name.clone(), line);
+    }
+    // A class whose methods instances can replace (`own_methods.rs`) hides what
+    // the prototypes above it got, so it is in the line of these, too.
+    let replaced = |m: &ast::ClassMember| matches!(m, ast::ClassMember::Method(m) if super::objects::prop_name(&m.key).is_some_and(|n| n.ends_with(super::own_methods::OWN)));
+    let mut protos = found.protos;
+    let hiding = files.iter().flatten().filter_map(|s| match s {
+        ast::Stmt::Decl(ast::Decl::Class(c)) if c.class.body.iter().any(replaced) => Some(c.ident.sym.to_string()),
+        _ => None,
+    });
+    let hiding: Vec<String> = hiding.filter(|c| above.get(c).is_some_and(|l| l.iter().any(|p| protos.contains(p)))).collect();
+    protos.extend(hiding);
+    Grown { all, own, protos, above }
 }
 
 /// The statements of a constructor before the first that stores such a name,
@@ -428,16 +681,35 @@ struct Lists {
     stored: HashSet<String>,
     /// `Object.assign([], ...)`
     assigned: bool,
+    /// The variables that hold symbols, and the names in indices.
+    symbols: HashSet<String>,
+    /// The variables `x` in `x[k] = []`.
+    sorted: HashSet<String>,
+    indices: HashSet<String>,
     /// The variables that hold what a function gives, and whether some
     /// function gives a new `RegExp` or another of those that are no arrays.
     results: HashSet<String>,
     gives: bool,
+    /// The functions that store in properties of a parameter, and those that
+    /// are called with a new array: `list.push([a, b])`.
+    changing: HashSet<String>,
+    called: HashSet<String>,
+    /// The functions with the names of the variables that they are called with.
+    passed: HashSet<(String, String)>,
 }
 
 fn plain(e: &ast::Expr) -> &ast::Expr {
     match e {
         ast::Expr::Paren(p) => plain(&p.expr),
         ast::Expr::TsAs(a) => plain(&a.expr),
+        e => e,
+    }
+}
+
+/// `value` of `x = y = value`
+fn last_value(e: &ast::Expr) -> &ast::Expr {
+    match plain(e) {
+        ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign => last_value(&a.right),
         e => e,
     }
 }
@@ -452,6 +724,10 @@ fn last_name(e: &ast::Expr) -> Option<String> {
 
 impl Lists {
     fn given(&mut self, name: Option<String>, value: &ast::Expr) {
+        let value = last_value(value);
+        if let (Some(name), ast::Expr::Fn(f)) = (&name, value) {
+            self.function(name, &f.function);
+        }
         if closed(value) {
             self.arrays.extend(name);
         } else if plain(value).is_call() {
@@ -460,12 +736,28 @@ impl Lists {
     }
 }
 
+impl Lists {
+    fn function(&mut self, name: &str, f: &ast::Function) {
+        let mut inside = Lists::default();
+        f.body.visit_with(&mut inside);
+        if f.params.iter().any(|p| matches!(&p.pat, ast::Pat::Ident(i) if inside.stored.contains(&*i.id.sym))) {
+            self.changing.insert(name.into());
+        }
+    }
+}
+
+/// The classes whose elements are numbers.
+pub(super) const TYPED: [&str; 12] =
+    ["Buffer", "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];
+
 /// Whether `e` makes an array, or an object of the language that has no place
 /// for more properties.
 fn closed(e: &ast::Expr) -> bool {
     match plain(e) {
         ast::Expr::Array(_) | ast::Expr::Lit(ast::Lit::Regex(_)) => true,
-        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date")),
+        ast::Expr::New(n) => matches!(&*n.callee, ast::Expr::Ident(i) if matches!(&*i.sym, "Array" | "RegExp" | "Map" | "Set" | "Promise" | "Date") || TYPED.contains(&&*i.sym)),
+        ast::Expr::Cond(c) => closed(&c.cons) || closed(&c.alt),
+        ast::Expr::Call(c) if ["from", "alloc", "allocUnsafe", "concat"].iter().any(|n| super::is_member(&c.callee, "Buffer", n)) => true,
         ast::Expr::Call(c) => ["resolve", "reject", "all", "race", "any", "allSettled"].iter().any(|n| super::is_member(&c.callee, "Promise", n)),
         _ => false,
     }
@@ -476,11 +768,28 @@ impl Visit for Lists {
         if let (true, Some(to)) = (super::is_member(&c.callee, "Object", "assign"), c.args.first()) {
             self.assigned |= closed(&to.expr);
         }
+        if let (ast::Callee::Expr(f), true) = (&c.callee, c.args.iter().any(|a| a.spread.is_none() && closed(&a.expr))) {
+            self.called.extend(last_name(f));
+        }
+        if let ast::Callee::Expr(f) = &c.callee {
+            let names = c.args.iter().filter(|a| a.spread.is_none()).filter_map(|a| last_name(&a.expr));
+            self.passed.extend(last_name(f).into_iter().flat_map(|f| names.clone().map(move |n| (f.clone(), n))));
+        }
         // `const { promise } = Promise.withResolvers()`
         if super::is_member(&c.callee, "Promise", "withResolvers") {
             self.arrays.insert("promise".into());
         }
         c.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.function(&f.ident.sym, &f.function);
+        f.visit_children_with(self);
+    }
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        if let Some(name) = super::objects::prop_name(&m.key) {
+            self.function(&name, &m.function);
+        }
+        m.visit_children_with(self);
     }
     fn visit_return_stmt(&mut self, r: &ast::ReturnStmt) {
         self.gives |= r.arg.as_deref().is_some_and(|e| closed(e) && !plain(e).is_array());
@@ -488,6 +797,11 @@ impl Visit for Lists {
     }
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
         if let (ast::Pat::Ident(i), Some(init)) = (&d.name, &d.init) {
+            if let ast::Expr::Call(c) = plain(init) {
+                if matches!(&c.callee, ast::Callee::Expr(f) if matches!(plain(f), ast::Expr::Ident(s) if &*s.sym == "Symbol")) || super::is_member(&c.callee, "Symbol", "for") {
+                    self.symbols.insert(i.id.sym.to_string());
+                }
+            }
             self.given(Some(i.id.sym.to_string()), init);
         }
         if let ast::Pat::Object(o) = &d.name {
@@ -509,6 +823,17 @@ impl Visit for Lists {
                 if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym != "length") {
                     self.stored.extend(last_name(&m.obj));
                 }
+                // `x[symbol] = v`
+                self.assigned |= matches!((&m.prop, plain(&m.obj)), (ast::MemberProp::Ident(p), ast::Expr::Ident(_)) if p.sym.starts_with("@@:"));
+                if let (ast::MemberProp::Computed(k), ast::Expr::Ident(of)) = (&m.prop, plain(&m.obj)) {
+                    // `lists[k] || (lists[k] = [])`, where `k` can be `NaN`.
+                    if plain(&k.expr).is_ident() && plain(&a.right).is_array() {
+                        self.sorted.insert(of.sym.to_string());
+                    }
+                    if &*of.sym != "exports" {
+                        self.indices.extend(plain(&k.expr).as_ident().map(|i| i.sym.to_string()));
+                    }
+                }
             }
             _ => {}
         }
@@ -518,10 +843,14 @@ impl Visit for Lists {
 
 /// Whether arrays may have properties with names: the library keeps them in
 /// the lines that start with `//%r `.
-pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> bool {
+/// Second, whether an index may be `NaN`.
+pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> (bool, bool) {
     let mut found = Lists::default();
     files.iter().for_each(|f| f.visit_with(&mut found));
-    found.assigned || found.stored.iter().any(|n| found.arrays.contains(n) || found.gives && found.results.contains(n))
+    let holds = |n: &String| found.arrays.contains(n) || found.gives && found.results.contains(n);
+    let odd = found.sorted.iter().any(|x| found.arrays.contains(x));
+    let any = odd || found.assigned || found.symbols.iter().any(|s| found.indices.contains(s)) || found.changing.iter().any(|f| found.called.contains(f)) || found.stored.iter().any(holds) || found.passed.iter().any(|(f, n)| found.changing.contains(f) && holds(n));
+    (any, odd)
 }
 
 /// Variables that start below 0, and the names in the indices that something

@@ -1,0 +1,1 @@
+const al = { length: 3, 0: "a", 1: "b", 2: "c" }; console.log(Array.prototype.map.call(al, (x) => x + "!"), Array.prototype.join.call(al, "-"), Array.prototype.slice.call(al, 1), Array.prototype.indexOf.call(al, "c"), Array.from(al).reverse());

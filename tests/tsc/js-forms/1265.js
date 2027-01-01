@@ -1,0 +1,1 @@
+function J(k) { class A { constructor(n) { this.n = n; } go() { return k + this.n; } static make(o) { return new o.K(3); } } return { K: A }; } const o = J(5); console.log(new o.K(1).go(), o.K.make(o).go());

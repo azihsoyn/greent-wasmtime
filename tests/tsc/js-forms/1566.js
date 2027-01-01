@@ -1,0 +1,1 @@
+const o = { g: Object.getOwnPropertyDescriptor, d: Object.defineProperty, p: Object.getPrototypeOf, n: Object.getOwnPropertyNames }; console.log(o.g({ a: 1 }, "a"), o.d({}, "x", { value: 1, enumerable: true }), o.p([]) === Array.prototype, o.n({ q: 1 }));

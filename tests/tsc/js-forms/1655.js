@@ -1,0 +1,1 @@
+const I = {}; I.K = class extends Array { concat(s) { const r = this.slice(); for (const x of s) r.push(x); return r; } }; const o = { k: null }; o.k = o.k ? o.k.filter((c) => c) : new I.K(); o.k.push({ key: "a", s: 1 }); for (const c of o.k) console.log(c.key); console.log(o.k.length, o.k[0].key, o.k.map((c) => c.key));

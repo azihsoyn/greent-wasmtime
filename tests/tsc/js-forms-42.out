@@ -1,0 +1,42 @@
+[ 0, 1, 2 ]
+[ 'a', 'b' ] undefined
+undefined
+function
+A function
+start {"id":1}
+end {"id":1,"result":5}
+5
+start {"id":2}
+error {"id":2,"error":{}}
+end {"id":2,"error":{}}
+no
+start {"id":3}
+end {"id":3}
+[ undefined, undefined, false ] [ undefined, undefined, false ] [ undefined, undefined, false ] [ undefined, undefined, false ] [ undefined, undefined, false ]
+true true true [Object: null prototype] { a: [ 1 ], b: [ 2 ] } [ 1 ] false { q: 1 } {
+  z: { value: 1, writable: true, enumerable: true, configurable: true }
+}
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+a 0
+as {"id":3,"result":8}
+ae {"id":3,"result":8}
+fin
+a 1
+got 8
+start {"id":4}
+as {"id":4,"result":8}
+cb null 8
+ae {"id":4,"result":8}
+end {"id":4,"result":8}
+then 3
+then 3
+then 4
+ok 1
+no 2
+ok 3
+d 4
+c 4
+d 4
+c 4
+c 4

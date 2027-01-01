@@ -1,0 +1,1 @@
+class A { k() { return 1; } } class B extends A {} console.log(Object.prototype.toString.call(B.prototype), String(A.prototype), `${Object.create(B.prototype)}`, Object.create(B.prototype).constructor.name);

@@ -1,0 +1,1 @@
+export class T { constructor(d) { this.d = d; } p() { return this.d; } } export class S extends T { q() { return 1; } static create(x) { return new S(x); } } const s = S.create; export { T as Sc, s as string };

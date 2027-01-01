@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; Object.defineProperty(i, "_z", { value: { parent: "pp" }, enumerable: false }); return i; } return _; } const A = mk(); console.log(new A(1)._z, "_z" in new A(1));

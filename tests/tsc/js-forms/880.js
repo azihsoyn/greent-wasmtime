@@ -1,0 +1,1 @@
+function make(P) { class D extends P {} function _(x) { const i = x ? new D() : this; i.x = 1; return i; } const pr = _.prototype; for (const k of Object.keys(pr)) console.log(k); return _; } const M = make(Error); console.log(new M(1) instanceof Error, new M(1).x);

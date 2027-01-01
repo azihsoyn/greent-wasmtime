@@ -1,0 +1,1 @@
+function L(a) { this.length = a.length; for (var i = 0; i < a.length; i++) this[i] = a[i]; } L.prototype = Object.create(Array.prototype); var l = new L([3, 1, 2]); console.log(l.filter(function (x) { return x > 1; }));

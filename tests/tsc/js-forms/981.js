@@ -1,0 +1,1 @@
+function def(c, ms, base = B) { const own = base && Object.create(base.prototype); if (own) c.prototype = own; for (const i in ms) c.prototype[i] = ms[i]; return c; } const B = def(function (p) { if (p) this.s = 1; }, { hi() { return "hi"; } }, null); const S = def(function S(p) { this.a = 1; }, {}); console.log(new S().hi());

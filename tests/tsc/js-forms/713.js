@@ -1,0 +1,1 @@
+class K{constructor(v){this.v=v}*[Symbol.iterator](){return this.v}} function*V(e){return yield*e} const g=V(new K(4));console.log(g.next()); function*Z(e){const v=yield*V(e);return v*2} console.log(Z(new K(3)).next());

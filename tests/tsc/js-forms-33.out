@@ -1,0 +1,91 @@
+3 3
+3 3
+3 3
+3 3up5 up5 5
+3 4 true true A { k: 4 } false [class A extends P] { n: 3 }
+3 3 false Error: m
+6 true ri
+6 { m: { max: 4 } } ri
+ri 2
+ri 2
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+[ri]
+/b /b
+/y B { r: '/c', s: '/', n: true }
+/y B { r: '/c', s: '/', n: true }
+/b
+/c / object true true
+r { t: 4 }
+Rt { root: 1 } r { t: 1 }
+B { v: 103, f: 4 } 7
+R
+true true false
+true 1 true
+y
+0
+y
+0
+0
+y
+0
+[ 'q', 'w' ]
+2 true
+f
+f
+f
+ERR_INVALID_ARG_TYPE
+first
+f
+f
+[ 'a' ]
+got Symbol(s)
+got Symbol(t)
+got a
+3 [ 'a', Symbol(s), Symbol(t) ]
+[ 'a' ]
+4 function true
+x 3
+2 [object Pino]
+x 3
+5
+x 1
+x 1
+true 1
+true 1
+true 1
+true true true
+true 1
+true false true 1
+x 1
+app
+x 1
+true function
+3 Pino
+3 1
+3 3
+3 true
+3 true
+3 Pino
+4
+4
+bigint true true
+Pino
+Pino Object Array zz
+Pino
+Pino
+[object Pino] [object Pino]
+[object Pino] 1
+2 [object Pino]
+1
+1
+Pino 1 [object Object]
+Pino [object Pino]

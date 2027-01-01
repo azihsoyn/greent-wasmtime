@@ -1,0 +1,1 @@
+function E(c) { this.l = c; } E.prototype.on = function (a) { return a + this.l; }; var prototype = E.prototype; Object.defineProperties(prototype, { _m: { value: 10, writable: true, configurable: true }, _o: { value: null, writable: true, configurable: true } }); const e = new E(2); console.log(e.on(1), e._m, e._o, e);

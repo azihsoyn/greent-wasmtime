@@ -1,0 +1,1 @@
+class V extends Error { name; constructor(m) { super(m); this.name = "Z"; } } function put(x, k) { Object.defineProperty(x, k, { get() { return 1; }, configurable: true }); } const e = new V("a"); put(e, "q"); console.log(e.q, e.name);

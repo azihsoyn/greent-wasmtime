@@ -1,0 +1,1 @@
+const o = { sl: Function.call.bind(Array.prototype.slice) }; console.log(o.sl([1, 2, 3], 1)); const has = Object.hasOwn || Function.call.bind(Object.prototype.hasOwnProperty); console.log(has({ a: 1 }, "a"));

@@ -1,4 +1,20 @@
-import def, { Node, fromA, remember, mk, setAll } from "./js/a.mjs"; import { Node as Items, stats, mutate, state, bump, add, Base, nums, on, fire } from "./js/b.mjs"; import triple from "./js/c.mjs";
-console.log(fromA(5), stats.hits, remember("x", 1), remember(2, "y")); const n = new Node(1); n.push(2).push("three"); console.log(n, n.next.next.v); console.log(mk().total(), new Items([1, 2.5]).total(), mk());
-console.log(def.name, def.run(1), triple(1.5)); console.log(state, bump(), state); mutate(nums); console.log(nums, nums[3] + 1); console.log(add(1), add("a"), add(1, 0.5), add(2 ** 31, 2 ** 31));
-class D extends Base { hello() { return "d " + super.hello(); } } console.log(new D().hello(), new Base().hello(), Base.next); on((a, b) => console.log("h", a, b)); on(console.log); fire(1); fire("x", [2]); const o = new Items([1]); setAll(o); console.log(o.items); let self = { n: 1 }; setAll(self); console.log(self);
+// Files that require each other, and files that a function requires.
+const A = require("./js-cycles/a");
+const a = new A();
+console.log(a.hi(), a.isA(), a.mk().who(), a.mk().isA());
+function later() {
+  const L = require("./js-cycles/l");
+  const l = new L(4);
+  return [l.twice(), l.n, l.more(), l instanceof L];
+}
+console.log(later(), later());
+function cycle() {
+  const Q = require("./js-cycles/q");
+  const q = new Q();
+  return [q.z(), q.q().z()];
+}
+console.log(cycle());
+function global() {
+  return require("./js-cycles/c2").w2;
+}
+console.log(global(), typeof { g: globalThis }.g);

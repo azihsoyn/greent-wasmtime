@@ -1,0 +1,1 @@
+function F() {} const o = Object.create(Object.create({})), f = new F(), g = Object.create(f); console.log(o.constructor === Object, f.constructor === F, g.constructor === F, g instanceof F, [].constructor === Array, "".constructor === String, (5).constructor === Number, (() => 1).constructor === Function, new Map().constructor === Map);

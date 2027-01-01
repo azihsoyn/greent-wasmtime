@@ -1,0 +1,1 @@
+var o = { run: function run(n) { var V = [1, 2, 3], out = []; var _loop = function _loop() { var x = V[s]; out.push(function () { return x * s; }); }; for (var s = n; s < V.length; s++) { _loop(); } return out.map(function (f) { return f(); }); } }; console.log(o.run(1));

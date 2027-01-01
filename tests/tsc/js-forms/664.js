@@ -1,0 +1,1 @@
+const EE = require("events"); const s = new EE(); s.on("x", (v) => console.log(v)); const k = "emit"; const old = s[k].bind(s); old("x", 3); const o2 = s.emit; o2.call(s, "x", 4); s.emit = function (...a) { console.log("e", a[0]); return o2.apply(this, a); }; s.emit("x", 5);

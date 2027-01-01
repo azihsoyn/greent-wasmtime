@@ -1,0 +1,1 @@
+const codes = {}; function mk(code) { class N extends Error { constructor(a) { super("m" + a); } } N.prototype.code = code; codes[code] = N; } mk("A"); mk("B"); console.log(new codes.A(1).code, new codes.B(1).code, new codes.B(1).message);

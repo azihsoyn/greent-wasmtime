@@ -1,0 +1,1 @@
+console.log(typeof URL.canParse, URL.canParse("http://a.b"), URL.canParse("zz")); const f = URL.canParse; console.log(f("/x", "http://a"), ["http://q.r", "::"].map((u) => URL.canParse(u))); if (URL.canParse) console.log("yes"); console.log("canParse" in URL, typeof URL.parse, URL.parse?.("http://x.y/z")?.pathname);

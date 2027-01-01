@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 struct Asked<'n>(&'n HashSet<String>);
 
@@ -34,8 +34,25 @@ impl Asked<'_> {
     }
 }
 
+/// `x.name`
+fn of<'e>(e: &'e ast::Expr, name: &str) -> Option<&'e ast::Expr> {
+    match super::strip(e) {
+        ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) if &*p.sym == name => Some(obj),
+        _ => None,
+    }
+}
+
 impl VisitMut for Asked<'_> {
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        // `process.hrtime.bigint()`
+        if let ast::Expr::Call(c) = e {
+            let time = if let ast::Callee::Expr(f) = &c.callee { of(f, "bigint") } else { None };
+            if let Some(time) = time.filter(|t| of(t, "hrtime").is_some_and(|p| p.is_ident_ref_to("process"))) {
+                let now = ast::Expr::Call(ast::CallExpr { span: c.span, callee: ast::Callee::Expr(Box::new(time.clone())), ..Default::default() });
+                *e = super::this::call("BigInt", vec![super::this::call("__nanoseconds", vec![now], c.span)], c.span);
+                return;
+            }
+        }
         if let ast::Expr::Unary(ast::UnaryExpr { op: ast::UnaryOp::TypeOf, arg, .. }) = e {
             if let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(arg) {
                 let there = match &*p.sym {
@@ -109,4 +126,54 @@ impl VisitMut for Asked<'_> {
 /// Rewrites them in a file that declares `own`.
 pub(super) fn rewrite(m: &mut ast::Module, own: &HashSet<String>) {
     m.visit_mut_with(&mut Asked(own));
+}
+
+/// `Function.call` as `Function.prototype.call`, which it is, and
+/// `Function.prototype.call.apply(f, [x, y])` as `f.call(...[x, y])`.
+struct OfFunction;
+
+fn on_functions(e: &ast::Expr) -> Option<&ast::IdentName> {
+    let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(e) else { return None };
+    (super::prototypes::prototype(obj) == Some("Function") && matches!(&*p.sym, "call" | "apply")).then_some(p)
+}
+
+impl VisitMut for OfFunction {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        match e {
+            ast::Expr::Member(m) if m.obj.is_ident_ref_to("Function") && matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "call" | "apply" | "bind")) => {
+                let prop = ast::MemberProp::Ident(ast::IdentName::new("prototype".into(), m.span));
+                m.obj = Box::new(ast::Expr::Member(ast::MemberExpr { span: m.span, obj: m.obj.clone(), prop }));
+            }
+            ast::Expr::Call(c) => {
+                let ast::Callee::Expr(f) = &c.callee else { return };
+                let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(how), span }) = super::strip(f) else { return };
+                let Some(called) = on_functions(obj) else { return };
+                let args = match (&*how.sym, &c.args[..]) {
+                    ("call", [f, rest @ ..]) if f.spread.is_none() => rest.to_vec(),
+                    ("apply", [f, list]) if f.spread.is_none() && list.spread.is_none() => vec![ast::ExprOrSpread { spread: Some(c.span), expr: list.expr.clone() }],
+                    _ => return,
+                };
+                let on = ast::MemberExpr { span: *span, obj: c.args[0].expr.clone(), prop: ast::MemberProp::Ident(called.clone()) };
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(on)));
+                *e = ast::Expr::Call(ast::CallExpr { callee, args, ..c.clone() });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn of_function(m: &mut ast::Module) {
+    struct Asks(bool);
+    impl Visit for Asks {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            self.0 |= m.obj.is_ident_ref_to("Function");
+            m.visit_children_with(self);
+        }
+    }
+    let mut asks = Asks(false);
+    m.visit_with(&mut asks);
+    if asks.0 && !super::undeclared::declared_in(m).contains("Function") {
+        m.visit_mut_with(&mut OfFunction);
+    }
 }

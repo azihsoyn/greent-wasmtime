@@ -1,0 +1,1 @@
+const f = (_ref) => { var K = _ref.K; class A { constructor(x) { this.x = x; } } class Index extends A { constructor(a, b) { super(a); a = 9; this.d = [K, a, b, arguments.length]; } } return Index; }; const I = f({ K: 5 }); console.log(new I(3), new I(1, 2, 3));

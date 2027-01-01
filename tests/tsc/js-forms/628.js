@@ -1,0 +1,1 @@
+class M extends Error { constructor(k) { super("Missing " + k, k); this.key = k; } } class N extends Error { constructor(k) { super("N " + k); this.f = k; } } const h = (T, n) => { return new T(n); }; for (const T of [M, N]) console.log(h(T, "a").message);

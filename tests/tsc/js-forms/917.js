@@ -1,0 +1,1 @@
+function mk() { function _(d) { const i = this; i._z = 5; return i; } return _; } const A = mk(); Object.defineProperty(A.prototype, "de", { get() { return this._z; }, enumerable: false }); const p = A.prototype; for (const k in p) console.log(k); console.log(new A(1).de, "de" in new A(1));

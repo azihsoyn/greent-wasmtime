@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__names" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__under" | "__level"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__shape" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__above" | "__level" | "__env" | "__self" | "__up" | "__plainAt"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1361,7 +1361,7 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let this = |span| ident(&of, span);
-        if o.props.is_empty() && self.bare_literals.contains(&o.span.lo.0) {
+        if self.bare_literals.contains(&o.span.lo.0) {
             if let Some((at, _)) = self.field(c, "__bare") {
                 self.expr(func, &this(o.span))?;
                 func.emit(&format!("i32.const 1\nstruct.set ${} {at}", self.cname(c)));
@@ -1589,6 +1589,11 @@ impl<'a> Compiler<'a> {
 
     fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let mut ty = self.expr(func, &b.right)?;
+        if matches!(ty, Ty::Obj(c) if self.field(c, super::grown::MORE).is_some()) && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, b.span, unknown, ty)?;
+            ty = unknown;
+        }
         // Only objects have properties to ask for.
         if self.is_unknown(ty) && !func.name.starts_with("__") && matches!(strip(&b.left), ast::Expr::Lit(ast::Lit::Str(_)) | ast::Expr::Ident(_)) {
             ty = self.library_call(func, b.span, "__holder", ty, vec![arg(as_text((*b.left).clone(), b.span))], None)?;
@@ -1642,7 +1647,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 func.emit(&format!("local.get {x}"));
-                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
+                self.library_call(func, b.span, self.has_in(), unknown, vec![arg(text(&name, b.span))], None)?;
                 [&has, &lacks].iter().filter(|ids| !ids.is_empty()).for_each(|_| func.emit("end"));
                 return Ok(Ty::Bool);
             }
@@ -1659,15 +1664,31 @@ impl<'a> Compiler<'a> {
                 func.emit(&format!("local.tee {x}"));
                 self.test_any(func, &ids);
                 func.emit(&format!("if (result i32)\ni32.const 1\nelse\nlocal.get {x}"));
-                self.library_call(func, b.span, if self.has_proxies() { "__hasIn" } else { "__hasKey" }, unknown, vec![arg(text(&name, b.span))], None)?;
+                self.library_call(func, b.span, self.has_in(), unknown, vec![arg(text(&name, b.span))], None)?;
                 func.emit("end");
                 return Ok(Ty::Bool);
             }
         }
         // A method is there too, on the prototype.
         let method = !func.name.starts_with("__") && !matches!(strip(&b.left), ast::Expr::Lit(_)) && !self.is_tuple_or_list(ty);
-        let has = if method { "__inAny" } else if self.has_proxies() { "__hasIn" } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
+        let has = if method { "__inAny" } else if self.has_in() != "__hasKey" { self.has_in() } else if matches!(ty, Ty::Fn(_)) || self.is_unknown(ty) && self.top_vars.contains_key("__class0") { "__within" } else { "__hasKey" };
         self.library_call(func, b.span, has, ty, vec![arg(as_text((*b.left).clone(), b.span))], None)
+    }
+
+    /// Whether prototypes get members as the program runs (`grown.rs`).
+    fn late(&self) -> bool {
+        self.decls.contains_key("__isLate")
+    }
+
+    /// The function of the library that tells whether something has a key.
+    fn has_in(&self) -> &'static str {
+        if self.has_proxies() {
+            "__hasIn"
+        } else if self.late() || self.decls.contains_key("__hasChains") {
+            "__within"
+        } else {
+            "__hasKey"
+        }
     }
 
     fn is_tuple_or_list(&self, ty: Ty) -> bool {
@@ -1686,7 +1707,7 @@ impl<'a> Compiler<'a> {
         if self.record_value(ty).is_some() {
             return self.accessor(func, span, ty, "__has", vec![key]);
         }
-        self.library_call(func, span, "__hasKey", ty, vec![key], None)
+        self.library_call(func, span, "__hasOwnKey", ty, vec![key], None)
     }
 
     /// Whether `prototypes.rs` marked the field as one that is not enumerable.
@@ -1706,7 +1727,7 @@ impl<'a> Compiler<'a> {
     /// in JavaScript, regular expressions, promises, iterators and the like
     /// have no properties of their own.
     pub(super) fn inner(&self, c: usize, name: &str) -> bool {
-        if matches!(name, "__map" | "__set" | "__list" | "__url" | "__target_handlers" | "__signal_reason" | "__signal_onabort" | "__signal_after" | "__event_stopped") {
+        if matches!(name, "__map" | "__set" | "__list" | "__url" | "__target_handlers" | "__signal_reason" | "__signal_onabort" | "__signal_after") || name.starts_with("__event_") {
             return true;
         }
         let mut of = c;
@@ -1733,6 +1754,11 @@ impl<'a> Compiler<'a> {
             at = k.parent;
         }
         false
+    }
+
+    /// Whether the field is `#x` of a class: an object can have a key `"#x"`.
+    pub(super) fn private_field(&self, c: usize, name: &str) -> bool {
+        name.starts_with('#') && self.classes[c].object.is_none() && !self.classes[c].name.starts_with(super::infer::SHAPE)
     }
 
     /// Whether field `name` of class `c` is one that an error has and does not
@@ -1912,7 +1938,7 @@ impl<'a> Compiler<'a> {
             let ast::Expr::Call(c) = super::this::call("__setProto", args, c.span) else { unreachable!() };
             return self.call(func, &c).map(Some);
         }
-        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && (c.args.iter().all(|a| a.spread.is_none()) || self.takes_any_field(func, c)?) {
+        if super::is_member(&c.callee, "Object", "assign") && func.binding("Object").is_none() && (c.args.iter().all(|a| a.spread.is_none()) || self.loose_arrays(func) && c.args[0].spread.is_none() || self.takes_any_field(func, c)?) {
             if let Some(ty) = self.assign_fields(func, c)? {
                 return Ok(Some(ty));
             }
@@ -2024,6 +2050,11 @@ impl<'a> Compiler<'a> {
         if let (Ty::Arr(_), "values" | "entries", false) = (ty, what, self.in_javascript) {
             return self.library_call(func, c.span, &format!("__array_{what}List"), ty, Vec::new(), None).map(Some);
         }
+        if matches!(ty, Ty::Arr(k) if k >= super::typed::STORES.len()) && what != "keys" && self.loose_arrays(func) {
+            let unknown = self.unknown();
+            self.coerce(func, c.span, unknown, ty)?;
+            ty = unknown;
+        }
         // The items of a typed array are not its fields.
         let typed = self.has_elements(ty);
         if what == "keys" && (typed || !self.plain_keys(ty)) {
@@ -2040,7 +2071,7 @@ impl<'a> Compiler<'a> {
         // Without private fields; those of a getter or setter have its name.
         let shown = |f: &(String, Ty)| match (f.0.strip_prefix("get."), f.1) {
             (Some(name), Ty::Fn(g)) => Some((name.to_string(), self.sig_of(g).ret)),
-            _ => (!f.0.starts_with('#') && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
+            _ => (!self.private_field(id, &f.0) && !f.0.starts_with("set.") && !self.hidden(id, &f.0)).then(|| (self.version(id, &f.0).map_or(f.0.as_str(), |v| v.0).to_string(), f.1)),
         };
         let fields: Vec<(String, Ty)> = self.named(id).filter_map(shown).collect();
         let sets = self.classes[id].fields.iter().any(|f| self.only_sets(id, &f.0));
@@ -2159,8 +2190,10 @@ impl<'a> Compiler<'a> {
             return self.expr(func, &ast::Expr::Object(ast::ObjectLit { span: c.span, props })).map(Some);
         }
         if javascript {
-            let mut known = matches!(ty, Ty::Obj(_));
-            for f in from {
+            // `...xs` gives objects of any type.
+            let mut known = matches!(ty, Ty::Obj(_)) && from.iter().all(|f| f.spread.is_none());
+            let all = if known { from } else { &[] };
+            for f in all {
                 let f = self.aside(func, &f.expr)?.0;
                 known &= matches!(f, Ty::Obj(_)) && self.record_value(f).is_some() == self.record_value(ty).is_some();
             }
@@ -2234,7 +2267,7 @@ impl<'a> Compiler<'a> {
                         let mut env = self.type_env.borrow().last().cloned().unwrap_or_default();
                         let mut own = Vec::new();
                         for (i, (name, t)) in self.classes[id].fields.clone().into_iter().enumerate() {
-                            if name.starts_with('#') || (name == super::grown::MORE && !self.in_javascript) {
+                            if self.private_field(id, &name) || (name == super::grown::MORE && !self.in_javascript) {
                                 continue;
                             }
                             let of = format!("%field{i}");
@@ -2362,7 +2395,7 @@ impl<'a> Compiler<'a> {
             .collect();
         if taken.len() + 1 != c.args.len() {
             // One rest for each field that the key can name.
-            let fields: Vec<String> = self.named(id).map(|f| f.0.clone()).filter(|n| !n.starts_with('#') && !taken.contains(n)).collect();
+            let fields: Vec<String> = self.named(id).map(|f| f.0.clone()).filter(|n| !self.private_field(id, n) && !taken.contains(n)).collect();
             let at = c.args.iter().skip(1).position(|a| !a.expr.is_lit()).map(|i| i + 1);
             if let (Some(at), true) = (at.filter(|at| c.args[*at].expr.is_ident()), !self.in_javascript && fields.len() <= 16) {
                 return self.with_value(func, c.span, ty, |this, func, x| {
@@ -2389,7 +2422,7 @@ impl<'a> Compiler<'a> {
         func.label_ids += 1;
         self.bind_local(func, &of, ty);
         let rest = |me: &Self, id: usize, from: ast::Expr| {
-            let there = |n: &str| !taken.iter().any(|t| t == n) && !(n.starts_with('#') && !me.in_javascript);
+            let there = |n: &str| !taken.iter().any(|t| t == n) && !(me.private_field(id, n) && !me.in_javascript);
             // What a getter gives is the value of a field of the rest.
             let names = me.named(id).filter_map(|(n, _)| match (n.strip_prefix("get."), n.strip_prefix("set."), me.in_javascript) {
                 (Some(of), _, false) => Some(of),
@@ -2510,7 +2543,7 @@ impl<'a> Compiler<'a> {
             return self.object_members(c, span);
         }
         let field = |(name, ty): (String, Ty)| Member { name, ty: if ty == Ty::Int { Ty::Num } else { ty }, literals: Vec::new(), strings: Vec::new(), given: false };
-        Ok(self.class_fields(c)?.into_iter().filter(|f| !f.0.starts_with('#')).map(field).collect())
+        Ok(self.class_fields(c)?.into_iter().filter(|f| !self.private_field(c, &f.0)).map(field).collect())
     }
 
     /// The classes of union `u`, if it has only objects with fields, and maybe

@@ -1,0 +1,1 @@
+function A(n){this.n=n} A.prototype.toString=function(){return "A"+this.n}; const t=A.prototype.toString; A.prototype.toString=function(){return "<"+t.call(this)+">"}; class B extends A{} console.log(String(new A(1)), `${new B(2)}`);

@@ -1,0 +1,1 @@
+var P = { s: 1 }; function clone() { function D(v) { this.s = v; } D.prototype = P; D.clone = clone; return D; } var D = clone(); var B = D.clone(); B.from = function (v) { return new B(v); }; B.prototype.q = function () { return 7; }; console.log(B.from(3).s, new B().q());

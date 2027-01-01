@@ -1,0 +1,7 @@
+x number true true
+m function true false
+constructor function true false
+toString function true false
+hasOwnProperty function true false
+nope undefined false false
+__proto__ object true false

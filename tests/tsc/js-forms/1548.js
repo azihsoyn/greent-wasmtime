@@ -1,0 +1,1 @@
+const f = (_ref) => { var K = _ref.K; function Index() { this.d = [K]; this.go(...arguments); } Index.prototype.go = function (...a) { this.n = a.length; }; return Index; }; const I = f({ K: 5 }); console.log(new I(3), new I());

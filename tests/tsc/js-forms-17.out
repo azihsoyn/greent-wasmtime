@@ -1,0 +1,136 @@
+[ <2 empty items>, 1 ] 3 false true false false [ '2' ] undefined
+[ 1, <1 empty item>, 3 ] false true undefined
+2 [ 2, <1 empty item>, 6 ] [ 1, 3 ]
+[ <3 empty items> ] 3 false 0
+[ <1 empty item>, 5, <1 empty item> ] -1 true
+[ 1, <1 empty item>, 3 ] false 3
+0
+2
+1
+undefined
+3
+[ undefined, 'x' ] [ <1 empty item>, 'x' ] [ <1 empty item>, 'x', 1 ] [null,"x"] -x
+[ 1, 3, <1 empty item> ] false true 4
+[ 1, 3, <3 empty items> ] undefined 2
+[ <2 empty items> ] [ [ '1', 1 ] ] [ 1 ] [ 1 ] [ 2, <1 empty item>, 1 ]
+[ <2 empty items> ] [ 1, <1 empty item> ] [ undefined, <1 empty item>, null ]
+[ 1, 3, 5, undefined, <1 empty item> ] [ 1, 3, 5, undefined, undefined ] [ 1, 10, 3, undefined ] [ 'a', 'b', undefined ]
+6 -1 -1 0 [ 4, undefined, 2, undefined ] [ 9, 2, undefined, 4 ] [ undefined, 2, undefined, 4 ] [ 2, 2, 4, 4 ]
+[ <3 empty items>, 1, <146 empty items>, 2, <49 empty items> ]
+2 995
+Reduce of empty array with no initial value
+[ 0, 0, 0, 0, 0 ] 5
+[ <3 empty items> ] [ undefined, undefined, undefined ] [ <3 empty items> ] [ undefined, undefined ]
+[ 0, 1, 2 ]
+[ <3 empty items>, 'x' ] [ 1, 2 ] [ 1, 2, <2 empty items>, null ]
+[ <5 empty items>, undefined ] 6 true false
+[ 2, 2, undefined ] [ 1, <1 empty item> ] [ 2, 2, undefined ]
+3 undefined
+undefined 7
+{ value: [ 0, 2 ], done: false } [ 0, 1 ] [ [ 0, undefined ], [ 1, 1 ] ]
+[ 1, 2, 3 ] 3 undefined [ 1, <1 empty item>, 2 ]
+{ a: [ <2 empty items>, { b: 1 } ] } {"a":[null,null,{"b":1}]}
+[ <1 empty item>, 1 ] { '1': 1 } { '1': 1 } [ <1 empty item>, 1, <1 empty item>, 2 ]
+[ 'x', 4 ] 2
+[ 'x', 4 ]
+{ level: 'i', Symbol(l): 'i', Symbol(a): [ 'x', { m: 1 } ] } [ 'x', { m: 1 } ]
+{ level: 'i', n: 2, Symbol(l): 'i' } undefined
+{ b: 1, c: 3, Symbol(a): 1 } 1
+1 { b: 1, c: 3 }
+{ c: 3, Symbol(a): 1 } 1
+{ x: 1, Symbol(a): 5 } 5
+{ Symbol(a): 1 } { z: 1 }
+3 10 null E { l: 2 }
+object 3 5 [ 'constructor', '~v', 'd' ]
+1:2 3:undefined 5 true true M
+function function
+function
+function
+function function function
+true true false false true
+xxxz aabbcbbacd null 3400 3000 2
+q1 1
+q1 z
+4
+a b c a false true
+function
+q1 [ 1 ]
+q1 U true V
+[ 1 ] [ 2 ] function function
+[ 1 ] [ 7 ] function function
+[ 1 ] function function
+[ 1 ] function
+[ true, true, true, true, true ] [ true, false, false, false, false ] 3
+5 x,f,n,v,key
+m 1 2 E true
+{ value: 4, done: true }
+{ value: 6, done: true }
+function
+function
+function
+function
+true function function
+function
+true
+function
+function function EventEmitter true
+function
+7
+7 true
+7
+7
+function true true true
+function
+function
+function function true false
+2 3
+2 3
+2 2
+2 2
+4 1
+undefined 1
+5
+Uint8Array(3) [ 0, 0, 0, name: 'q' ] [ '0', '1', '2', 'l', 'name' ] true true undefined
+<Buffer 61 62 63, k: { z: 1 }> 1
+7 3 Uint8Array(4) [ 0, 0, 7, 0, l: 3, rs: [Function: RS] ]
+1 3
+object false
+2
+2 2
+2
+3 3
+2 2
+2
+2
+4 { '0': 'a', l: 4, rs: [Function: RS], w: [Function: W] }
+[ 0, 1, l: 2, ws: [Function: WS] ]
+121 Thu, 06 May 2021 00:00:00 GMT
+1998-05-06T00:00:00.000Z
+2005-05-06T00:00:00.000Z
+70 own
+70 own
+1970-01-01T00:00:00.000Z
+Thu, 01 Jan 1970 00:00:00 GMT
+0
+Thu Jan 01 1970
+1970-01-01T00:00:00.000Z
+true true false
+true false true
+object true false
+true object true
+true true true
+true true
+true true true
+true false true
+object true true true
+object true false false
+true true
+true
+true
+true true true true 1
+a
+a
+a
+a
+in
+in

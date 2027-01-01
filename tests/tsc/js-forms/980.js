@@ -1,0 +1,1 @@
+function def(c, ms) { for (const i in ms) c.prototype[i] = ms[i]; return c; } const B = def(function (p) { if (p) this.s = 1; }, { hi() { return "hi" + this.T; } }); B.prototype.T = 3; console.log(new B().hi());

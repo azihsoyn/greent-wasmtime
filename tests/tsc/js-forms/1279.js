@@ -1,0 +1,1 @@
+var J = (w) => { class Y { static #t = false; static create() { Y.#t = true; const y = new Y(1); Y.#t = false; return y; } constructor(a) { if (!Y.#t) throw new TypeError("no"); this.a = a; } } w.L = () => Y.create(); w.Y = Y; }; const R = {}; J(R); console.log(R.L()); try { new R.Y(2); } catch (e) { console.log(e.message); }

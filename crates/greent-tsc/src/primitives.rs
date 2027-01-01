@@ -15,6 +15,19 @@ pub(super) const TAG: &str = "@@:Symbol.toStringTag";
 /// The function of the library that says that the program has one of these.
 pub(super) const PRIMITIVE: &str = "__primitive";
 
+/// The key that `Object.defineProperty(x, key, ...)` defines, or `__member`,
+/// which defines the methods of classes on the common base (`base.rs`).
+pub(super) fn defined_key(c: &ast::CallExpr) -> Option<String> {
+    if !super::is_member(&c.callee, "Object", "defineProperty") && !matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__member")) {
+        return None;
+    }
+    let key = super::strip(&c.args.get(1)?.expr);
+    super::symbols::key_of(key).or_else(|| match key {
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    })
+}
+
 #[derive(Default)]
 struct Defined(BTreeSet<String>);
 
@@ -30,6 +43,7 @@ impl Visit for Defined {
         if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__wrapped")) {
             self.0.insert("valueOf".into());
         }
+        self.0.extend(defined_key(c).filter(|n| ["valueOf", "toString", TO_PRIMITIVE].contains(&n.as_str())));
         c.visit_children_with(self);
     }
     /// `o.valueOf = ...`
@@ -91,12 +105,32 @@ pub(super) fn typed(mut text: String, body: &[ast::ModuleItem]) -> String {
     text
 }
 
+/// Whether a class of the program extends `Date`.
+pub(super) fn extends_date(body: &[ast::ModuleItem]) -> bool {
+    struct Extends(bool);
+    impl Visit for Extends {
+        fn visit_class(&mut self, c: &ast::Class) {
+            self.0 |= c.super_class.as_deref().is_some_and(|p| super::strip(p).is_ident_ref_to("Date"));
+            c.visit_children_with(self);
+        }
+    }
+    let mut found = Extends(false);
+    body.iter().for_each(|i| i.visit_with(&mut found));
+    found.0
+}
+
 /// The key of `util.inspect.custom`.
 pub(super) const CUSTOM: &str = "@@:for:nodejs.util.inspect.custom";
 
 struct Tags(&'static str, bool);
 
 impl Visit for Tags {
+    /// `Object.defineProperty(P.prototype, Symbol.toStringTag, { ... })`
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        // On the common base, a class can have it from a variable.
+        self.1 |= defined_key(c).is_some_and(|k| k == self.0) || super::base::on() && super::symbols::key_of(&ast::Expr::Call(c.clone())).is_some_and(|k| k == self.0);
+        c.visit_children_with(self);
+    }
     fn visit_prop_name(&mut self, p: &ast::PropName) {
         // `desugar.rs` has renamed the getters.
         self.1 |= prop_name(p).is_some_and(|n| n.strip_prefix("get.").unwrap_or(&n) == self.0);
@@ -149,7 +183,8 @@ pub(super) fn library(text: &str, defined: &BTreeSet<String>, named: &str) -> St
     }
     let given = |f: &str, how: &str| format!(" {{ const f: any = of.{f}; if (typeof f === \"function\") {{ const p: any = __callThis(f, x, [{how}]); if (__kind(p) < 5 || __typeName(p) === \"__BigInt\") return p; }} }}");
     let first = if defined.contains(TO_PRIMITIVE) { given(named, "how") } else { String::new() };
-    let (value, text) = (given("valueOf", ""), given("toString", ""));
+    let of_errors = if text.contains("\nfunction __errorsText(") { " { const e: unknown = __errorsText(x); if (e !== undefined) return e; }" } else { "" };
+    let (value, text) = (given("valueOf", ""), format!("{of_errors}{}", given("toString", "")));
     out.push_str(&format!(
         "function {PRIMITIVE}(x: unknown, how: string): unknown {{\n\
          if (__kind(x) !== 7) return x;\n\

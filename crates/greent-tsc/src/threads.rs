@@ -374,6 +374,10 @@ pub(super) fn share(types: &str, body: &str, all: bool, detect: bool) -> (String
             lines.push_str("(global $undef (shared (ref $Und)) (struct.new $Und))\n");
             continue;
         }
+        if l == super::gaps::GLOBAL {
+            lines.push_str("(global $hole (shared (ref $Und)) (struct.new $Und))\n");
+            continue;
+        }
         if l == super::begun::GIVEN {
             lines.push_str("(global $given (shared (ref $Und)) (struct.new $Und))\n");
             continue;

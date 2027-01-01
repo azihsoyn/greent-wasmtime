@@ -1,0 +1,27 @@
+false false
+[object Arguments] [object Array]
+[Arguments] { '0': 1, '1': 'a' } 2
+[Arguments] {} 0
+false object{"0":1,"1":2}0,1
+true
+false false
+false object
+true cycle a a true
+hiStr 3 5 true true [ 'value', 'start', 'end' ] d Str 1
+false false true true
+abc 12 q
+1 [ 3 ]
+S S 1
+2 3
+function true
+1
+1
+1
+hi3
+hi
+1 2 1
+1 1
+1 1
+5
+5 true
+1

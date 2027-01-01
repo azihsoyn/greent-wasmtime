@@ -1,0 +1,1 @@
+const f = (c) => c.prototype; const q = f(String); const k = "slice"; console.log(typeof q[k], f(Number).toFixed.call(1.5, 2)); const n = (c) => c.name; console.log(n(String), n(Boolean), [1].map(String), ((c) => c === String)(String));

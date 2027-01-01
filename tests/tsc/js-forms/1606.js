@@ -1,0 +1,1 @@
+class C { a() { return 1; } } const mk = (f) => { const old = C.prototype.a; C.prototype.a = function () { return f(old.call(this)); }; }; mk((x) => x * 2); mk((x) => x + 1); console.log(new C().a());

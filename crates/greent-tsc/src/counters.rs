@@ -64,7 +64,7 @@ impl<'a> Compiler<'a> {
         if func.kind == Kind::Int || !matches!(&f.init, Some(ast::VarDeclOrExpr::VarDecl(v)) if v.kind == ast::VarDeclKind::Let && v.decls.iter().any(|d| matches!(&d.name, ast::Pat::Ident(i) if *i.id.sym == *name))) {
             return Ok(None);
         }
-        let Some((var, Ty::Int, Slot::Local(_))) = func.local(name) else { return Ok(None) };
+        let Some((var, Ty::Int, Slot::Local)) = func.local(name) else { return Ok(None) };
         let small = match strip(limit) {
             e if int_literal(e).is_some_and(|c| i32::try_from(c).is_ok()) => true,
             e @ (ast::Expr::Ident(_) | ast::Expr::Member(_)) => self.aside(func, e)?.0 == Ty::Int,
@@ -86,7 +86,7 @@ impl<'a> Compiler<'a> {
         }
         let Some((code, _)) = self.int64(func, init, false)? else { return Ok(None) };
         let (wide, fits) = (Self::wide(func), func.temp(Ty::Int));
-        if self.guess_ty(func, Ty::Int) != Ty::Int {
+        if self.guess_ty(func, name, Ty::Int) != Ty::Int {
             return Ok(None);
         }
         // Below int32 it would pass the test; no index is there.
@@ -238,7 +238,7 @@ impl<'a> Compiler<'a> {
             }
             ast::Expr::Call(c) if super::is_member(&c.callee, "Math", "imul") && c.args.len() == 2 => Some(32),
             e if code_of(e).is_some() => (self.type_aside(func, code_of(e).expect("just checked")) == Ok(Ty::Str)).then_some(21),
-            e => self.int_sum(func, e).then_some(32),
+            e => self.int_value(func, e).then_some(32),
         };
         Ok(bits.filter(|b| *b <= 53))
     }

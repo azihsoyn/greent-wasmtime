@@ -1,0 +1,1 @@
+class B { constructor() { this.k = 1; } ext(n) { return "ext " + this.k + n; } } const b = new B(); b.ext = b.ext; const p = {}; const base = Object.getPrototypeOf(b); for (const k of Object.getOwnPropertyNames(base)) Object.defineProperty(p, k, Object.getOwnPropertyDescriptor(base, k)); const o = Object.create(p); o.k = 5; console.log(o.ext(2), b.ext(3));

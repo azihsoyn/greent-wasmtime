@@ -1,0 +1,1 @@
+var root = globalThis; function getNative(o, k) { return o[k]; } function req() { var Map = getNative(root, "Map"); return Map; } var M = req(); var m = new M(); m.set(1, 2); console.log(m.get(1), M === Map, typeof M);

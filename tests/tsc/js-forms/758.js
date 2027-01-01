@@ -1,0 +1,1 @@
+class M{constructor(a){this.a=a}} const g=x=>x; const w=g(function(...a){return new M(...a)}); w.prototype=M.prototype; console.log(w.prototype===M.prototype, new M(1) instanceof w, w(1) instanceof w);

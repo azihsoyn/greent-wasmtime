@@ -1,0 +1,7 @@
+[ 'a', 'b', 'c' ] 2
+[ '*', 'A', 'B', 'C', '*' ] true *
+[ '-', 'zz', '-' ] true false
+2 2 none First: [1,2] First: [1,2] [1,2] true [ 'issues', 'message' ]
+true true false
+given 1
+[1,2] [ 1, 2 ]

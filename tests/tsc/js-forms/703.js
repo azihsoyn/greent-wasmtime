@@ -1,0 +1,1 @@
+const p=1,m=e=>e+1,h=e=>{class t extends Error{_tag=e;constructor(a){super(a.message)}match(e){return g(this,e)}static is(e){return e instanceof this}}return t};const g=(a,b)=>m(b); var x=class extends h(`U`){constructor(e){super({message:"q"+e})}}; console.log(new x(1).match(3));

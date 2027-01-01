@@ -1,0 +1,1 @@
+function L() { this.length = 0; } L.prototype = Object.create(Array.prototype, { constructor: { value: L } }); var l = new L(); l[0] = 5; console.log(l.length); l.push(6); console.log(l.length, l[0], l.pop(), l.length);

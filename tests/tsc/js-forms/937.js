@@ -1,0 +1,1 @@
+class D extends Error {} const e = new D("x"); const p = Object.getPrototypeOf(e); Object.defineProperty(p, "isEmpty", { configurable: true, get() { return this.message === ""; } }); console.log(e.isEmpty, new D("").isEmpty);

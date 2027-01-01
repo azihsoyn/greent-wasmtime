@@ -1,0 +1,1 @@
+var J = (w, G) => { var In = (r) => 5, ot = class { #l = 1; parse(n) { return [new G.M(), In()]; } go() { return this.#l; } }; w.M = ot; }; var R = {}; J(R, { M: Map }); console.log(new R.M().go(), new R.M().parse());

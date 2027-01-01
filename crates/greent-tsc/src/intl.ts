@@ -7,6 +7,8 @@
 function __localeOf(of: unknown, keep: number = 0): string {
   const first = __kind(of) === 6 ? (__size(of) > 0 ? __valueAt(of, 0) : undefined) : of;
   if (first === undefined) return "en-US";
+  // Node takes `en-US` for a language that no one speaks, such as `generic`.
+  if (/^[a-z]{5,8}$/i.test(__text(first))) return "en-US";
   const all = __text(first), at = all.indexOf("-u-"), name = at < 0 ? all : all.slice(0, at), more = at < 0 ? "" : all.slice(at);
   if ((name !== "en-US" && name !== "en" && name !== "ja-JP" && name !== "ja") || (more !== "" && more !== "-u-ca-gregory" && more !== "-u-nu-latn" && more !== "-u-ca-gregory-nu-latn")) throw new RangeError("the locale " + all + " is not supported");
   return name + (keep === 2 ? more : keep === 1 && more.endsWith("nu-latn") ? "-u-nu-latn" : "");

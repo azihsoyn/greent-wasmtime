@@ -1,0 +1,1 @@
+const { Transform, PassThrough } = require("stream"); class T extends Transform { pipe(dest, opts) { console.log("pipe"); return super.pipe(dest, opts); } _transform(c, e, cb) { cb(null, String(c).toUpperCase()); } } const t = new T(), p = new PassThrough(); p.on("data", (d) => console.log(String(d))); console.log(t.pipe(p) === p); t.end("abc");

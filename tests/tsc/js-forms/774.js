@@ -1,0 +1,1 @@
+class A{constructor(){this.n=1}} function later(){A.prototype.m=function(){return this.n}} const a=new A(); console.log(typeof a.m); later(); console.log(typeof a.m, a.m(), "m" in a, a.hasOwnProperty("m"));

@@ -1,0 +1,1 @@
+function mk(p) { const Parent = p?.Parent ?? Object; const seen = p && new Set(); function init(i) { if (seen) { seen.add(i); } return i; } class D extends Parent {} function _() { return init(p?.Parent ? new D() : {}); } return _; } console.log(mk({})(), mk({ Parent: Error })().message);

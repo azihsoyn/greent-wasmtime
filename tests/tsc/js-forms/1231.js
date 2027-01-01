@@ -1,0 +1,1 @@
+const mm = (p) => p; class M { constructor(p, o) { this.p = p; this.o = o; } ok() { return this.p + this.o; } } mm.M = M; const defaults = (d) => { const orig = mm; return { M: class extends orig.M { constructor(p) { super(p, d); } }, k: 1 }; }; console.log(new (defaults(3).M)("x").ok());

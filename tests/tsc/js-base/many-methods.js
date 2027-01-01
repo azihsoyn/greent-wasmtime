@@ -1,0 +1,2 @@
+const p = {}; for (let i = 0; i < 40; i++) { p["m" + i] = () => i; if (i > 5) p["x" + i] = i; } console.log(Object.keys(p).length, p.m39(), p.m8(), p.x20, "m40" in p); delete p.m3; console.log(Object.keys(p).slice(0, 5), p.m3);
+function F() {} for (let i = 0; i < 35; i++) F.prototype["m" + i] = function () { return i + this.a; }; const f = new F(); f.a = 1; console.log(f.m0(), f.m7(), f.m8(), f.m29(), f.m30(), f.m34(), f.m35);

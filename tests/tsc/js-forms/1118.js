@@ -1,0 +1,1 @@
+function Q(el) { this[0] = el; this.length = 1; } Q.prototype.get = function (i) { return this[i]; }; Q.prototype.first = function () { return this[0]; }; var q = new Q("a"); console.log(q.get(0), q.first(), q[0], q.length, q);

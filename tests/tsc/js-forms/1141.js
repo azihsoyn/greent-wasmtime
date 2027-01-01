@@ -1,0 +1,1 @@
+var Base = function Base(o) { this.o = o; }; var BRp = Base.prototype; BRp.init = function () { return this.o; }; var m1 = { a: function () { return this.o + 1; } }; var ext = Object.assign != null ? Object.assign.bind(Object) : function (t) { return t; }; [m1].forEach(function (p) { ext(BRp, p); }); console.log(new Base(4).init(), new Base(4).a());

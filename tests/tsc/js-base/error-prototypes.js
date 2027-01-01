@@ -1,0 +1,2 @@
+// Errors whose prototype was made with `new`.
+function K() { } K.prototype = Error.prototype; function SE(m) { var self = Error.call(this, m); Object.setPrototypeOf(self, SE.prototype); return self; } SE.prototype = new K(); SE.prototype.format = function () { return "E: " + this.message; }; const e = new SE("q"); console.log(Object.getPrototypeOf(e) === SE.prototype); console.log(typeof e.format, typeof e["format"]); const g = e.format; console.log(g.call(e)); console.log(e.format());

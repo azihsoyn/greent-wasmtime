@@ -1,0 +1,1 @@
+class M extends Error { constructor(k) { super("M " + k, k); this.key = k; } } class N extends Error { constructor(k) { super("N " + k); this.f = k; } } const h = (T, n) => { throw new T(n); }; for (const [T, n] of [[M, "a"], [N, "b"]]) try { h(T, n); } catch (e) { console.log(e.key, e.f); }

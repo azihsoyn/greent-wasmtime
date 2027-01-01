@@ -1,0 +1,1 @@
+function A() { this.x = 1; } Object.defineProperty(A.prototype, "hi", { value: function () { return this.x; } }); Object.defineProperty(A.prototype, "sh", { value: function () { return 2; }, enumerable: true }); A.prototype.yo = function () {}; const a = new A(); for (const k in a) console.log(k); console.log(a.hi(), a, Object.keys(A.prototype));

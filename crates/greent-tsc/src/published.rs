@@ -1410,7 +1410,7 @@ fn shown_as(m: &mut ast::Module, names: Vec<(String, String)>) -> Vec<(String, S
         }
         let shows = m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e)) if is_const(&e.decl)));
         m.body.retain_mut(|i| !declaration(i).is_some_and(|d| is_const(d) || matches!(d, ast::Decl::TsTypeAlias(a) if *a.id.sym == *new)));
-        m.visit_mut_with(&mut super::nested::Global(&old, &new));
+        m.visit_mut_with(&mut super::nested::Global::one(&old, &new));
         for i in &mut m.body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(d @ ast::Decl::Class(_))) = i {
                 if shows && d.as_class().is_some_and(|c| *c.ident.sym == *new) {

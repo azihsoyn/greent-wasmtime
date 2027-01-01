@@ -41,6 +41,22 @@ const CLASSES: [(&str, &[&str]); 8] = [
     ("Segmenter", &["resolvedOptions", "segment"]),
 ];
 
+/// `globalThis.Intl` and `Intl?.x` as `Intl` and `Intl.x`: it is always there.
+fn plain(e: &mut ast::Expr) {
+    let global = |e: &ast::Expr| matches!(e, ast::Expr::Member(m) if matches!((&*m.obj, &m.prop), (ast::Expr::Ident(g), ast::MemberProp::Ident(p)) if matches!(&*g.sym, "globalThis" | "global") && &*p.sym == "Intl"));
+    if global(e) {
+        *e = ident("Intl", e.span());
+    }
+    if let ast::Expr::OptChain(o) = e {
+        if let ast::OptChainBase::Member(m) = &mut *o.base {
+            if global(&m.obj) || matches!(&*m.obj, ast::Expr::Ident(i) if &*i.sym == "Intl") {
+                m.obj = Box::new(ident("Intl", m.obj.span()));
+                *e = ast::Expr::Member(m.clone());
+            }
+        }
+    }
+}
+
 impl Rewrite {
     /// `x` of `Intl.x`.
     fn member<'a>(&self, e: &'a ast::Expr) -> Option<&'a str> {
@@ -48,8 +64,18 @@ impl Rewrite {
         (matches!(&**obj, ast::Expr::Ident(o) if &*o.sym == "Intl") && !self.0.contains("Intl")).then_some(&*p.sym)
     }
 
+    fn plain(&self, e: &mut ast::Expr) {
+        if !self.0.contains("Intl") && !self.0.contains("globalThis") {
+            plain(e);
+        }
+    }
+
     /// Answers `Intl.x` where a program only asks whether it is there.
     fn asked(&self, e: &mut ast::Expr) {
+        self.plain(e);
+        if matches!(e, ast::Expr::Ident(i) if &*i.sym == "Intl" && !self.0.contains("Intl")) {
+            *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: e.span(), value: true }));
+        }
         let Some(name) = self.member(e) else { return };
         let there = CLASSES.iter().any(|c| c.0 == name);
         *e = ast::Expr::Lit(ast::Lit::Bool(ast::Bool { span: e.span(), value: there }));
@@ -93,6 +119,10 @@ impl VisitMut for Rewrite {
     }
 
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        self.plain(e);
+        if let ast::Expr::Unary(u) = e {
+            self.plain(&mut u.arg);
+        }
         if let Some(l) = self.answer(e) {
             *e = ast::Expr::Lit(l);
             return;

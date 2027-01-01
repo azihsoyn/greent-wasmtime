@@ -177,8 +177,13 @@ impl VisitMut for Rename<'_> {
     }
 }
 
-/// Gives a name of the top level another, and leaves the locals that hide it.
-pub(super) struct Global<'n>(pub(super) &'n str, pub(super) &'n str);
+/// Gives names of the top level others, and leaves the locals that hide them.
+pub(super) struct Global<'n> {
+    /// Usually only one.
+    one: Option<(&'n str, &'n str)>,
+    names: HashMap<&'n str, &'n str>,
+    hidden: HashSet<&'n str>,
+}
 
 /// The names that parameters, a `catch` or the head of a loop declare, and
 /// type parameters.
@@ -211,6 +216,12 @@ impl Visit for Vars {
     fn visit_class(&mut self, _: &ast::Class) {}
 }
 
+/// The names that a block with these statements has for itself: a `var` is one
+/// of the function around, or of the file.
+fn of_block<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String> {
+    direct(stmts.into_iter().filter(|s| !matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind == ast::VarDeclKind::Var)))
+}
+
 /// The names that these statements themselves declare.
 pub(super) fn direct<'s>(stmts: impl IntoIterator<Item = &'s ast::Stmt>) -> HashSet<String> {
     let mut names = Heads::default();
@@ -235,21 +246,49 @@ pub(super) fn heads(n: &impl VisitWith<Heads>) -> HashSet<String> {
     names.0
 }
 
-impl Global<'_> {
-    fn within(&mut self, names: HashSet<String>, n: &mut impl VisitMutWith<Self>) {
-        if !names.contains(self.0) {
-            n.visit_mut_children_with(self);
+impl<'n> Global<'n> {
+    pub(super) fn one(name: &'n str, new: &'n str) -> Self {
+        Self { one: Some((name, new)), names: HashMap::new(), hidden: HashSet::new() }
+    }
+
+    /// All at once: no new name may be one of the old ones.
+    pub(super) fn all(names: impl IntoIterator<Item = (&'n str, &'n str)>) -> Self {
+        Self { one: None, names: names.into_iter().collect(), hidden: HashSet::new() }
+    }
+
+    /// The old and the new name, if `name` is one and not hidden here.
+    fn at(&self, name: &str) -> Option<(&'n str, &'n str)> {
+        match self.one {
+            Some((old, new)) => (old == name).then_some((old, new)),
+            None => self.names.get_key_value(name).map(|(old, new)| (*old, *new)),
         }
+        .filter(|(old, _)| self.hidden.is_empty() || !self.hidden.contains(old))
+    }
+
+    /// `visit` with these names hidden.
+    fn hiding(&mut self, names: HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let more: Vec<&str> = names.iter().filter_map(|n| Some(self.at(n)?.0)).collect();
+        // Nothing is left to do.
+        if self.one.is_some() && !more.is_empty() {
+            return;
+        }
+        self.hidden.extend(&more);
+        visit(self);
+        more.iter().for_each(|n| _ = self.hidden.remove(n));
+    }
+
+    fn within(&mut self, names: HashSet<String>, n: &mut impl VisitMutWith<Self>) {
+        self.hiding(names, |v| n.visit_mut_children_with(v));
     }
 
     /// A loop whose head may declare names. What it goes through is outside.
     fn each(&mut self, head: &mut ast::ForHead, of: &mut ast::Expr, body: &mut ast::Stmt) {
         of.visit_mut_with(self);
-        let own = matches!(head, ast::ForHead::VarDecl(_)) && heads(head).contains(self.0);
-        if !own {
-            head.visit_mut_with(self);
-            body.visit_mut_with(self);
-        }
+        let own = if matches!(head, ast::ForHead::VarDecl(v) if v.kind != ast::VarDeclKind::Var) { heads(head) } else { HashSet::new() };
+        self.hiding(own, |v| {
+            head.visit_mut_with(v);
+            body.visit_mut_with(v);
+        });
     }
 }
 
@@ -258,8 +297,8 @@ impl VisitMut for Global<'_> {
         match p {
             ast::ObjectPatProp::Assign(a) => {
                 a.value.visit_mut_with(self);
-                if &*a.key.id.sym == self.0 {
-                    Rename(self.0, self.1).visit_mut_object_pat_prop(p);
+                if let Some((old, new)) = self.at(&a.key.id.sym) {
+                    Rename(old, new).visit_mut_object_pat_prop(p);
                 }
             }
             p => p.visit_mut_children_with(self),
@@ -286,17 +325,15 @@ impl VisitMut for Global<'_> {
         self.within(names, b);
     }
     fn visit_mut_block_stmt(&mut self, b: &mut ast::BlockStmt) {
-        self.within(direct(&b.stmts), b);
+        self.within(of_block(&b.stmts), b);
     }
     fn visit_mut_switch_stmt(&mut self, s: &mut ast::SwitchStmt) {
         s.discriminant.visit_mut_with(self);
-        if !direct(s.cases.iter().flat_map(|c| &c.cons)).contains(self.0) {
-            s.cases.visit_mut_with(self);
-        }
+        self.hiding(of_block(s.cases.iter().flat_map(|c| &c.cons)), |v| s.cases.visit_mut_with(v));
     }
     fn visit_mut_for_stmt(&mut self, s: &mut ast::ForStmt) {
         let names = match &s.init {
-            Some(ast::VarDeclOrExpr::VarDecl(v)) => v.decls.iter().flat_map(|d| heads(&d.name)).collect(),
+            Some(ast::VarDeclOrExpr::VarDecl(v)) if v.kind != ast::VarDeclKind::Var => v.decls.iter().flat_map(|d| heads(&d.name)).collect(),
             _ => HashSet::new(),
         };
         self.within(names, s);
@@ -345,19 +382,24 @@ impl VisitMut for Global<'_> {
         if m.computed {
             m.key.visit_mut_with(self);
         }
-        if heads(&m.type_params).contains(self.0) {
-            return;
-        }
-        m.type_params.visit_mut_with(self);
-        m.params.visit_mut_with(self);
-        m.type_ann.visit_mut_with(self);
+        self.hiding(heads(&m.type_params), |v| {
+            m.type_params.visit_mut_with(v);
+            m.params.visit_mut_with(v);
+            m.type_ann.visit_mut_with(v);
+        });
     }
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
-        Rename(self.0, self.1).visit_mut_ident(i);
+        if let Some((old, new)) = self.at(&i.sym) {
+            Rename(old, new).visit_mut_ident(i);
+        }
     }
     fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
         match p {
-            ast::Prop::Shorthand(_) => Rename(self.0, self.1).visit_mut_prop(p),
+            ast::Prop::Shorthand(i) => {
+                if let Some((old, new)) = self.at(&i.sym) {
+                    Rename(old, new).visit_mut_prop(p);
+                }
+            }
             p => p.visit_mut_children_with(self),
         }
     }
@@ -392,10 +434,19 @@ impl Visit for Stored {
     }
 }
 
+/// Whether the parent is a name, or a member of one: `events.EventEmitter`.
+fn known_parent(c: &ast::Class) -> bool {
+    match c.super_class.as_deref() {
+        None | Some(ast::Expr::Ident(_)) => true,
+        Some(ast::Expr::Member(m)) => m.obj.is_ident() && m.prop.is_ident(),
+        _ => false,
+    }
+}
+
 /// Whether making the class once is the same as making it each time.
 fn once(c: &ast::Class, stored: &HashSet<String>) -> bool {
     let constant = |value: Option<&ast::Expr>, name: Option<String>| matches!(value, Some(ast::Expr::Lit(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_))) && name.is_some_and(|n| !stored.contains(&n));
-    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+    known_parent(c)
         && c.body.iter().all(|m| match m {
             ast::ClassMember::ClassProp(p) if p.is_static => constant(p.value.as_deref(), super::objects::prop_name(&p.key)),
             ast::ClassMember::PrivateProp(p) if p.is_static => constant(p.value.as_deref(), Some(p.key.name.to_string())),
@@ -448,7 +499,7 @@ fn once_here(c: &ast::Class, name: &str) -> bool {
         value.into_iter().for_each(|v| v.visit_with(&mut does));
         of_own || !does.0
     };
-    matches!(c.super_class.as_deref(), None | Some(ast::Expr::Ident(_)))
+    known_parent(c)
         && c.body.iter().all(|m| match m {
             ast::ClassMember::ClassProp(p) if p.is_static => quiet(p.value.as_deref()),
             ast::ClassMember::PrivateProp(p) if p.is_static => quiet(p.value.as_deref()),
@@ -604,7 +655,7 @@ impl VisitMut for Expressions {
         let own = c.ident.as_ref().map(|i| i.sym.to_string());
         let new = format!("{}%{at}", own.as_deref().unwrap_or("class"));
         if let Some(own) = &own {
-            c.class.visit_mut_with(&mut Global(own, &new));
+            c.class.visit_mut_with(&mut Global::one(own, &new));
         }
         self.names.push((new.clone(), own.unwrap_or_else(|| self.name.clone())));
         let ident = ast::Ident::new_no_ctxt(new.into(), c.class.span);
@@ -613,12 +664,26 @@ impl VisitMut for Expressions {
     }
     fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
         let name = if let ast::Pat::Ident(i) = &d.name { i.id.sym.to_string() } else { String::new() };
+        // `const C%c1%v = { v: class { ... } }`, where other classes use `C`
+        if let (Some(c), Some(ast::Expr::Object(o))) = (super::captures::in_object(&name), d.init.as_deref_mut()) {
+            for p in &mut o.props {
+                match p {
+                    ast::PropOrSpread::Prop(p) if p.is_key_value() => self.stored(c.into(), &mut p.as_mut_key_value().expect("just checked").value),
+                    p => p.visit_mut_with(self),
+                }
+            }
+            return;
+        }
         if let Some(e) = &mut d.init {
             self.stored(name, e);
         }
     }
     fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
-        let name = if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left { i.id.sym.to_string() } else { String::new() };
+        let name = match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) => i.id.sym.to_string(),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => m.obj.as_ident().and_then(|o| super::captures::in_object(&o.sym)).unwrap_or_default().into(),
+            _ => String::new(),
+        };
         self.stored(name, &mut a.right);
     }
     fn visit_mut_new_expr(&mut self, n: &mut ast::NewExpr) {
@@ -1040,18 +1105,27 @@ fn extended(stmts: &[ast::Stmt], p: &str) -> bool {
     })
 }
 
+/// Whether it is `function f() { ... f ... }`, which can run again with other
+/// arguments.
+pub(super) fn names_itself(f: &ast::FnExpr) -> bool {
+    let mut names = Used::default();
+    f.function.body.visit_with(&mut names);
+    f.ident.as_ref().is_some_and(|i| names.0.contains(&*i.sym))
+}
+
 /// `(function (a) { ... })(b)` with `b` in the place of `a`, so that a class in
 /// it can extend `b`.
 fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
     let Some((ast::Expr::Call(c), _)) = on_the_spot(s) else { return };
     let ast::Callee::Expr(f) = &mut c.callee else { return };
     let ast::Expr::Fn(f) = open(f) else { return };
+    let itself = names_itself(f);
     let Some(body) = &mut f.function.body else { return };
     let mut names = Used::default();
     body.visit_with(&mut names);
     let mut own = Arguments::default();
     body.visit_with(&mut own);
-    if own.0 || c.args.iter().any(|a| a.spread.is_some()) {
+    if own.0 || c.args.iter().any(|a| a.spread.is_some()) || itself {
         return;
     }
     let mut at = 0;
@@ -1059,7 +1133,7 @@ fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
         if let (ast::Pat::Ident(p), ast::Expr::Ident(v)) = (&f.function.params[at].pat, &*c.args[at].expr) {
             let (p, v) = (p.id.sym.to_string(), v.sym.to_string());
             if (p == v || !names.0.contains(&v)) && !assigned.contains(&p) && !assigned.contains(&v) {
-                body.visit_mut_with(&mut Global(&p, &v));
+                body.visit_mut_with(&mut Global::one(&p, &v));
                 f.function.params.remove(at);
                 c.args.remove(at);
                 continue;
@@ -1069,7 +1143,7 @@ fn another_name(s: &mut ast::Stmt, assigned: &HashSet<String>) {
         if let (ast::Pat::Ident(p), Some(v)) = (&f.function.params[at].pat, member_name(&c.args[at].expr)) {
             let p = p.id.sym.to_string();
             if extended(&body.stmts, &p) && !assigned.contains(&p) {
-                body.visit_mut_with(&mut Global(&p, &v));
+                body.visit_mut_with(&mut Global::one(&p, &v));
                 f.function.params.remove(at);
                 c.args.remove(at);
                 continue;
@@ -1197,7 +1271,7 @@ impl VisitMut for Inside {
             let to = to.filter(|n| !changes(stmts, n));
             match (to, class) {
                 // The variable is another name of the class.
-                (Some(to), Some(class)) => stmts.visit_mut_with(&mut Global(&to, &class)),
+                (Some(to), Some(class)) => stmts.visit_mut_with(&mut Global::one(&to, &class)),
                 _ => {
                     if let (Some(value), Some((e, true))) = (once.value, on_the_spot(&mut s)) {
                         *e = value;
@@ -1223,7 +1297,7 @@ pub(super) fn changes(stmts: &Vec<ast::Stmt>, name: &str) -> bool {
     }
     let mut stmts = stmts.clone();
     let own = format!("{name}%here");
-    stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &own)));
+    stmts.iter_mut().for_each(|s| s.visit_mut_with(&mut Global::one(name, &own)));
     super::captures::assigned(&stmts).contains(&own)
 }
 
@@ -1399,6 +1473,9 @@ pub(super) fn lift(m: &mut ast::Module, javascript: bool) -> Vec<(String, String
 }
 
 fn lift_all(m: &mut ast::Module, javascript: bool) -> Vec<(String, String)> {
+    if javascript {
+        m.visit_mut_with(&mut super::private::OfCalls(false));
+    }
     m.visit_mut_with(&mut super::private::Outer(Vec::new(), javascript));
     let mut bare = super::prototypes::Bare::default();
     let mut inside = Inside::default();

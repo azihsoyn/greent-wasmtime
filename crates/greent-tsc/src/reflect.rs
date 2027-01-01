@@ -33,6 +33,28 @@ fn call(f: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
     ast::Expr::Call(ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(f, span))), args: args.into_iter().map(arg).collect(), ..Default::default() })
 }
 
+/// `C.isPrototypeOf(x)` of a class as `__isAbove(C, x)`.
+struct Above {
+    classes: std::collections::HashSet<String>,
+    declared: std::collections::HashSet<String>,
+    any: bool,
+}
+
+impl VisitMut for Above {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        e.visit_mut_children_with(self);
+        let ast::Expr::Call(c) = e else { return };
+        let (ast::Callee::Expr(f), [x]) = (&c.callee, &c.args[..]) else { return };
+        let ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(p), .. }) = super::strip(f) else { return };
+        let ast::Expr::Ident(of) = super::strip(obj) else { return };
+        let class = self.classes.contains(&*of.sym) || super::globals::CLASSES.contains(&&*of.sym) && !self.declared.contains(&*of.sym);
+        if &*p.sym == "isPrototypeOf" && x.spread.is_none() && class {
+            self.any = true;
+            *e = call("__isAbove", vec![ast::Expr::Ident(of.clone()), (*x.expr).clone()], c.span);
+        }
+    }
+}
+
 struct Uses {
     any: bool,
     creates: bool,
@@ -175,6 +197,26 @@ struct Accessors {
     stored: super::this::Stored,
     /// The variable that gets the next expression.
     name: Option<String>,
+    /// Whether the program asks for descriptors.
+    described: bool,
+    /// Whether objects can become the prototypes of others, whose `this` their
+    /// accessors then get.
+    inherited: bool,
+    /// The variables whose objects get a prototype.
+    given: std::collections::HashSet<String>,
+}
+
+/// `x` in `Object.setPrototypeOf(x, p)`.
+#[derive(Default)]
+struct Given(std::collections::HashSet<String>);
+
+impl Visit for Given {
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if on_object(c).or(static_of(c, "Reflect")) == Some("setPrototypeOf") {
+            self.0.extend(c.args.first().and_then(|a| super::strip(&a.expr).as_ident()).map(|i| i.sym.to_string()));
+        }
+        c.visit_children_with(self);
+    }
 }
 
 impl VisitMut for Accessors {
@@ -197,9 +239,11 @@ impl VisitMut for Accessors {
             }
         }
         let ast::Expr::Object(o) = e else { return };
-        let mut open = super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
+        let mut open = name.as_ref().is_some_and(|n| self.given.contains(n));
+        open |= super::this::grows(o, name.and_then(|n| self.stored.get(&n)));
         let mut has = false;
         for p in &o.props {
+            let accessor = matches!(p, ast::PropOrSpread::Prop(p) if matches!(**p, ast::Prop::Getter(_) | ast::Prop::Setter(_)));
             let key = match p {
                 ast::PropOrSpread::Spread(_) => {
                     open = true;
@@ -220,6 +264,16 @@ impl VisitMut for Accessors {
                 },
             };
             open |= matches!(key, ast::PropName::Ident(k) if self.deleted.contains(&*k.sym));
+            // `get "a b"() {}` cannot be the name of an accessor of a class.
+            open |= accessor && super::objects::prop_name(key).is_some_and(|n| !n.starts_with('@') && ast::Ident::verify_symbol(&n).is_err());
+            // Its functions can become those of another object.
+            open |= self.described && accessor;
+            open |= self.inherited && matches!(p, ast::PropOrSpread::Prop(p) if match &**p {
+                ast::Prop::Getter(g) => super::this::takes(&g.function),
+                // A store to an object below it has to find it.
+                ast::Prop::Setter(_) => true,
+                _ => false,
+            });
             open |= matches!(key, ast::PropName::Computed(c) if !matches!(super::strip(&c.expr), ast::Expr::Lit(_)));
         }
         if open && has {
@@ -228,13 +282,13 @@ impl VisitMut for Accessors {
     }
 }
 
-/// An object literal whose methods use `this` has a type of its own. Where
+/// An object literal with methods can have a type of its own. Where
 /// properties are defined later, `Object.assign({}, literal)` makes a table.
 fn in_table(e: &mut ast::Expr) {
     let ast::Expr::Object(o) = e else { return };
     let takes = |p: &ast::PropOrSpread| match p {
         ast::PropOrSpread::Prop(p) => match &**p {
-            ast::Prop::Method(m) => super::this::takes(&m.function),
+            ast::Prop::Method(_) => true,
             ast::Prop::KeyValue(kv) => matches!(super::strip(&kv.value), ast::Expr::Fn(f) if super::this::takes(&f.function)),
             _ => false,
         },
@@ -320,7 +374,58 @@ fn in_steps(o: &ast::ObjectLit) -> ast::Expr {
         made = made.map(|m| on("defineProperty", vec![m, key, literal(about, span)], o.span));
     }
     close(&mut made, &mut plain);
-    made.expect("it was closed")
+    let made = made.expect("it was closed");
+    if steps(&made) > 5 { in_turn(made, o.span) } else { made }
+}
+
+/// How many calls `f(g({ .. }, a), b)` are in each other.
+fn steps(e: &ast::Expr) -> usize {
+    match e {
+        ast::Expr::Call(c) if c.span == e.span() && c.args.len() > 1 => 1 + steps(&c.args[0].expr),
+        _ => 0,
+    }
+}
+
+/// The calls of `in_steps` as `((o) => { g(o, a); f(o, b); return o; })({ .. })`:
+/// the type of each call is looked for before it is compiled, so with many in
+/// each other that takes too long.
+fn in_turn(e: ast::Expr, span: Span) -> ast::Expr {
+    struct Waits(bool);
+    impl Visit for Waits {
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = true;
+        }
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    }
+    let mut waits = Waits(false);
+    e.visit_with(&mut waits);
+    if waits.0 {
+        return e;
+    }
+    let own = Span::new(span.lo, span.lo + swc_common::BytePos(1));
+    let made = ast::Ident::new("made%".into(), own, Default::default());
+    let mut calls = Vec::new();
+    let mut at = e;
+    while steps(&at) > 0 {
+        let ast::Expr::Call(mut c) = at else { unreachable!("it is a step") };
+        // The first one makes the object.
+        if matches!(&*c.args[0].expr, ast::Expr::Object(o) if o.props.is_empty()) {
+            at = ast::Expr::Call(c);
+            break;
+        }
+        at = std::mem::replace(&mut *c.args[0].expr, ast::Expr::Ident(made.clone()));
+        calls.push(ast::Stmt::Expr(ast::ExprStmt { span: c.span, expr: Box::new(ast::Expr::Call(c)) }));
+    }
+    calls.reverse();
+    calls.push(ast::Stmt::Return(ast::ReturnStmt { span, arg: Some(Box::new(ast::Expr::Ident(made.clone()))) }));
+    let body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span, stmts: calls, ..Default::default() });
+    let f = ast::ArrowExpr { span, params: vec![ast::Pat::Ident(made.into())], body: Box::new(body), ..Default::default() };
+    let callee = ast::Callee::Expr(Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(ast::Expr::Arrow(f)) })));
+    ast::Expr::Call(ast::CallExpr { span, callee, args: vec![arg(at)], ..Default::default() })
 }
 
 fn same_key(a: &ast::PropName, b: &ast::PropName) -> bool {
@@ -383,13 +488,35 @@ fn in_prototypes(files: &mut [Vec<ast::Stmt>]) {
     files.iter_mut().for_each(|f| f.visit_mut_with(&mut rewrite));
 }
 
+/// Whether the program asks for descriptors, which have the getters.
+fn describes(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Asks(bool);
+    impl Visit for Asks {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= matches!(on_object(c), Some("getOwnPropertyDescriptor" | "getOwnPropertyDescriptors"));
+            c.visit_children_with(self);
+        }
+    }
+    let mut asks = Asks(false);
+    files.iter().for_each(|f| f.visit_with(&mut asks));
+    asks.0
+}
+
 /// Whether the program needs the code of `reflect.ts`. Its prototypes become
 /// calls.
 pub(super) fn rewrite(files: &mut [Vec<ast::Stmt>], sets: bool) -> bool {
     in_prototypes(files);
-    let mut accessors = Accessors { deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None };
-    files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
+    let mut above = Above { classes: Default::default(), declared: super::undeclared::declared(files), any: false };
+    above.classes.extend(files.iter().flatten().filter_map(|s| if let ast::Stmt::Decl(ast::Decl::Class(c)) = s { Some(c.ident.sym.to_string()) } else { None }));
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut above));
     let mut uses = Uses { any: sets, creates: sets };
+    files.iter().for_each(|f| f.visit_with(&mut uses));
+    let inherited = uses.creates;
+    let mut given = Given::default();
+    files.iter().for_each(|f| f.visit_with(&mut given));
+    let mut accessors = Accessors { given: given.0, inherited, deleted: super::untyped::deleted(files), stored: super::this::stored(files), name: None, described: describes(files) };
+    files.iter_mut().for_each(|f| f.visit_mut_with(&mut accessors));
+    let mut uses = Uses { any: sets || above.any, creates: sets };
     files.iter().for_each(|f| f.visit_with(&mut uses));
     if !uses.any && !uses.creates {
         files.iter_mut().for_each(|f| f.visit_mut_with(&mut Never));
@@ -468,14 +595,17 @@ impl Compiler<'_> {
             (Some("getOwnPropertyDescriptors"), 1) => "__describeAll",
             _ => return Ok(None),
         };
+        // `{ constructor: C }`, which the types leave as it is.
+        let bare = name.starts_with("__define") && matches!(super::strip(&c.args[0].expr), ast::Expr::Object(_));
+        let first = if bare { super::untyped::as_dictionary((*c.args[0].expr).clone(), c.span) } else { (*c.args[0].expr).clone() };
         if name.starts_with("__define") {
-            let ty = self.aside(func, &c.args[0].expr)?.0;
+            let ty = self.aside(func, &first)?.0;
             let ty = self.non_nullish(ty);
             if matches!(ty, Ty::Obj(c) if self.field(c, super::grown::MORE).is_none()) && self.record_value(ty).is_none() && !self.is_unknown(ty) {
                 return self.err(c.span, "properties can only be defined on object literals yet");
             }
         }
-        let mut args: Vec<ast::Expr> = c.args.iter().map(|a| (*a.expr).clone()).collect();
+        let mut args: Vec<ast::Expr> = std::iter::once(first).chain(c.args[1..].iter().map(|a| (*a.expr).clone())).collect();
         if name == "__setOf" {
             // Without the object that a setter has as `this`.
             args.truncate(3);
@@ -503,6 +633,26 @@ impl Compiler<'_> {
         func.emit("if");
         self.expr(func, &ident("__proxyResult", span))?;
         func.emit("return\nend\nend");
+        Ok(())
+    }
+
+    /// The same for an instance of one of the library's classes that has a
+    /// prototype of the program with `name`.
+    pub(super) fn given_proto(&mut self, func: &mut Func, name: &str) -> R<()> {
+        let span = Span::default();
+        let run = |s: &mut Self, func: &mut Func, f: &str, args: Vec<ast::Expr>| match call(f, args, span) {
+            ast::Expr::Call(c) => s.call(func, &c),
+            _ => unreachable!(),
+        };
+        let key = super::records::text(name.strip_prefix("get.").unwrap_or(name), span);
+        run(self, func, "__overHere", vec![ident("%x", span), key.clone()])?;
+        func.emit("if");
+        if name.starts_with("get.") {
+            run(self, func, "__overRead", vec![ident("%x", span), key])?;
+        } else {
+            run(self, func, "__overCall", vec![ident("%x", span), key, ident("%a", span)])?;
+        }
+        func.emit("return\nend");
         Ok(())
     }
 

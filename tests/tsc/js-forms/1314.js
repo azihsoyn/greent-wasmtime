@@ -1,0 +1,1 @@
+class P { } const J = (n) => { class A extends P { static n = n; constructor() { super(); this.k = n; } } return A; }; const A = J(3), C = J(4); console.log(A.n, C.n, new A() instanceof A, new C() instanceof P, new C(), A === C, A);

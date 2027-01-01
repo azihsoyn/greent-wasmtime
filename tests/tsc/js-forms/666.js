@@ -1,0 +1,1 @@
+const { PassThrough } = require("stream"); const s = new PassThrough(); const w = s.write; let n = 0; s.write = function (c, e, cb) { n += c.length; return w.call(s, c, e, cb); }; s.on("data", (d) => console.log(String(d))); s.write("abc"); s.end("de"); s.on("end", () => console.log(n));

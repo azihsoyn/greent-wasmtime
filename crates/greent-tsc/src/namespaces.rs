@@ -100,7 +100,7 @@ impl Spaces {
             own.entry(n.clone()).or_insert_with(|| new.clone());
         }
         for (n, new) in own {
-            out.visit_mut_with(&mut Global(&n, &new));
+            out.visit_mut_with(&mut Global::one(&n, &new));
             self.names.push((new, n));
         }
         Ok(out)

@@ -1,0 +1,1 @@
+import C from "./c.js"; const mk = () => { C.prototype.type = "Q"; C.prototype.toJSON = function () { return { q: this.re }; }; C.fromJSON = function (j) { return new C(j.q); }; C.prototype.valueOf = C.prototype.toString; return C; }; const K = mk(); console.log(new K(2).type, JSON.stringify(new K(3)), K.fromJSON({ q: 4 }).abs(), `${+new K(1)}`);

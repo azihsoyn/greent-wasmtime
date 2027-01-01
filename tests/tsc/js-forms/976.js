@@ -1,0 +1,1 @@
+function DEF(ctor, methods) { ctor.DEFM = function (n, m) { this.prototype[n] = m; }; for (const k in methods) ctor.DEFM(k, methods[k]); return ctor; } const S = DEF(function () { this.a = 1; }, { x() { return this.a + 1; } }); S.DEFM("y", function () { return this.x() + 1; }); const s = new S(); console.log(s.x(), s.y());

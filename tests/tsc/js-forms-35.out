@@ -1,0 +1,155 @@
+2 5 { s: 7 }
+2
+2
+2
+2
+2
+true false
+true false
+[ 2, 3 ] [object Array] [object Null]
+[ 2, 3 ]
+true
+2
+a
+2
+2 5
+true D1 DE true DE: D1 true true
+{ value: 1, writable: true, enumerable: true, configurable: true }
+{ value: 1, writable: true, enumerable: true, configurable: true } { x: 1 } true [ 'q' ]
+[ false, false, true, { a: 1 }, { a: 1 } ] groupBy 1 [ true, false ]
+true true
+true null
+true 1 true
+Error
+Map
+undefined
+undefined
+number
+Map
+Map true
+object
+B -4 1 undefined
+B -4 1 undefined undefined
+B B
+B undefined
+3 true
+B
+3
+3 7
+function 3 true eval
+true
+true function true
+function true [object Array] none
+[Function: slice] [Function: indexOf]
+{}
+[Function: slice]
+function
+function
+function 1.50
+String Boolean [ '1' ] true
+true true true true
+4
+"x"
+function "x" ["x"] {"o":"x"}
+Complex Complex {"re":1} 5 Complex { re: 2 }
+Complex Complex { re: 2 }
+Complex Complex { re: 2 }
+Z
+C { re: 3 } true
+C { re: 3 } true
+C {} true
+9
+s3 s3 s1
+1 2
+5 6 6
+11
+15 5
+3
+zz 5 5
+5
+5
+a b
+-3n F { s: 1n, n: 2n } [ 's', 'n' ] {"n":"1"}
+-3n
+-3n
+F { n: -3n }
+1
+3n
+1 s
+s
+5
+5
+5 1
+5
+5
+5
+1 2
+1 2
+1n 1
+1 1
+2q 2q 2q 1
+1 2 1 1
+1 2 1
+1 1
+1 1
+1 [ 1, 1 ]
+5
+7 3
+7 3
+x
+1 1
+1
+1
+1
+5 true C { q: 5 }
+[ 7, 8 ] true
+true BigInt object
+true Symbol
+true true BigInt 5n
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type number (1)
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received null
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received undefined
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type string ('x')
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Object
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type number (1)
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Object
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received null
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type string ('s')
+ok
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received an instance of Object
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received undefined
+ok
+1
+4n true { bigint: [Function: BigInt], symbol: [Function: Symbol] }
+TypeError ERR_INVALID_ARG_TYPE The "listener" argument must be of type function. Received type number (5)
+TypeError The comparison function must be either a function or undefined: 5
+[ 1, 2, 3 ]
+TypeError The comparison function must be either a function or undefined: null
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('abcdefghijklmnopqrstuvwxy...')
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('abcdefghijklmnopqrstuvwxy...')
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('abcdefghijklmnopqrstuvwxy...')
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received an instance of Array
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received an instance of Array
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received an instance of Array
+The "callback" argument must be of type function. Received undefined
+The "callback" argument must be of type function. Received an instance of Object
+a
+1 a [ 'a' ]
+0 []
+1 [ 4 ]
+3 Map { a: 4 } 2 Map [Function: Map]
+true
+function
+[] [ 1, 2 ]  [ '' ] [class (anonymous) extends Array]
+Map(0) {} Map(1) { 1 => 2 }
+Map { a: 4 } 2
+Map { a: 4 }
+Mop { a: 4 } Mop { a: 3 }
+Mop { a: 4 }
+4
+4 Mop { a: 3 }
+4 Mop { a: 3 } true
+4 5 Mop { a: 3 } Mop

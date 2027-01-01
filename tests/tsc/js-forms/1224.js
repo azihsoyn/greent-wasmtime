@@ -1,0 +1,1 @@
+const { Writable, Transform } = require("stream"); class W extends Writable { write(...args) { console.log("w", args.length, String(args[0])); return super.write(...args); } end(...args) { console.log("e", args.length); return super.end(...args); } _write(c, e, cb) { console.log("got", String(c)); cb(); } } const w = new W(); w.write("a"); w.write("b", "utf8"); w.end("c");

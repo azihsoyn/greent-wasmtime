@@ -59,14 +59,15 @@ fn ident(name: &str) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), DUMMY_SP))
 }
 
-/// The number of `name` in `__near` of the library. Two names can share one.
-fn near(name: &str) -> ast::ExprOrSpread {
-    let n = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
-    arg(ast::Expr::Lit(ast::Lit::Num(f64::from((n ^ n >> 10) & 1023).into())))
-}
 
 fn arg(e: ast::Expr) -> ast::ExprOrSpread {
     ast::ExprOrSpread { spread: None, expr: Box::new(e) }
+}
+
+/// Argument `i` of a list of arguments, or `or` if it is not there.
+fn number_at(i: usize, or: f64) -> ast::CallExpr {
+    let n = |x: f64| arg(super::library::number(x, DUMMY_SP));
+    call(ident("__numberAt"), vec![arg(ident("%a")), n(i as f64), n(or)])
 }
 
 fn call(f: ast::Expr, args: Vec<ast::ExprOrSpread>) -> ast::CallExpr {
@@ -160,7 +161,7 @@ impl<'a> Compiler<'a> {
         self.dynamic.members.insert((name.to_string(), n));
         self.views = true;
         self.site(func, span);
-        func.emit(&format!("call $dm_{name}_{n}"));
+        func.emit(&format!("call $dm_{}_{n}", super::names::inside(&name)));
         Ok(self.unknown())
     }
 
@@ -221,7 +222,7 @@ impl<'a> Compiler<'a> {
                 self.coerce(func, span, unknown, obj)?;
                 self.impure(func);
                 self.views = true;
-                func.emit(&format!("call $dm_{get}_0"));
+                func.emit(&format!("call $dm_{}_0", super::names::inside(&get)));
                 self.dynamic.members.insert((get, 0));
                 return Ok(unknown);
             }
@@ -467,6 +468,8 @@ impl<'a> Compiler<'a> {
         let rest = self.non_nullish(obj);
         let absent = absent || matches!((rest, &m.prop), (Ty::Arr(_), ast::MemberProp::Ident(p)) if &*p.sym != "length");
         let absent = absent || matches!(rest, Ty::Fn(_)) || rest != obj && (self.record_value(rest).is_some() || self.is_typed(rest)) || matches!(rest, Ty::Union(_));
+        // `s._write = f`: the function goes to the table of `s`.
+        let absent = absent || matches!((rest, field(&m.prop)), (Ty::Obj(c), Some(n)) if self.field(c, super::grown::MORE).is_some() && self.field(c, &n).is_none() && self.classes[c].methods.contains_key(&n));
         if !(self.is_unknown(obj) || ((element || absent) && self.loose_arrays(func))) {
             return Ok(None);
         }
@@ -596,6 +599,8 @@ impl<'a> Compiler<'a> {
         let how = match want {
             _ if got == Ty::Void || self.assignable(want, got) && !self.is_unknown(got) && null => None,
             Ty::Fn(_) if callee.contains("ort") => Some("__asOrder"),
+            Ty::Fn(_) if callee.starts_with("EventEmitter.") => Some("__asListener"),
+            Ty::Fn(_) if matches!(callee, "__setTimeoutOf" | "__setIntervalOf" | "__setImmediateOf" | "__setTimeout" | "__setInterval" | "__setImmediate" | "__queueMicrotask") => Some("__asJob"),
             Ty::Fn(_) => Some("__asCallback"),
             Ty::Str => Some("__asText"),
             Ty::Num | Ty::Int => Some("__valueToNumber"),
@@ -603,6 +608,7 @@ impl<'a> Compiler<'a> {
             _ if either(self) => Some("__asReplacement"),
             _ if some && callee.contains("ort") => Some("__asOrder"),
             _ if some && callee.contains("JSON") => Some("__asReviver"),
+            _ if callee.starts_with("Promise__") => Some("__asReviver"),
             _ => None,
         };
         let Some(how) = how else { return self.pass(func, span, want, got) };
@@ -768,6 +774,15 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The number of `name` in `__near` and `__found` of the library, or 0 if
+    /// there are too many.
+    fn near(&self, name: &str) -> ast::ExprOrSpread {
+        let mut names = self.near_names.borrow_mut();
+        let next = names.len() + 1;
+        let n = *names.entry(name.to_string()).or_insert(if next < 4096 { next } else { 0 });
+        arg(ast::Expr::Lit(ast::Lit::Num((n as f64).into())))
+    }
+
     /// Pushes argument `i` as a `ty`, and binds it: gives its name.
     fn piece_arg(&mut self, func: &mut Func, i: usize, ty: Ty) -> R<String> {
         self.piece_value(func, i)?;
@@ -840,7 +855,7 @@ impl<'a> Compiler<'a> {
                     self.bind_local(&mut func, "%f", Ty::Fn(f));
                     // Such a call says nothing of `this`.
                     let this = sig.this.then(|| sig.params.remove(0));
-                    let mut args = self.piece_args(&mut func, &sig, sig.params.len())?;
+                    let mut args = self.piece_args(&mut func, &sig, sig.params.len(), "")?;
                     if this.is_some() {
                         args.insert(0, arg(ast::Expr::Lit(ast::Lit::Null(ast::Null { span: DUMMY_SP }))));
                     }
@@ -870,13 +885,21 @@ impl<'a> Compiler<'a> {
         Ok(false)
     }
 
-    fn piece_args(&mut self, func: &mut Func, sig: &Sig, n: usize) -> R<Vec<ast::ExprOrSpread>> {
+    fn piece_args(&mut self, func: &mut Func, sig: &Sig, n: usize, key: &str) -> R<Vec<ast::ExprOrSpread>> {
         let mut args = Vec::new();
+        let func_of = |me: &Self, t: Ty| matches!(t, Ty::Fn(_)) || matches!(t, Ty::Union(u) if me.members(u).iter().any(|m| matches!(m, Ty::Fn(_))));
         for (i, ty) in sig.params.iter().enumerate().take(n) {
             if sig.rest && i + 1 == sig.params.len() {
                 args.push(self.piece_rest(func, i, *ty)?);
-            } else {
+            } else if !func_of(self, *ty) || !checks(key) {
                 args.push(arg(ident(&self.piece_arg(func, i, *ty)?)));
+            } else {
+                // What no function is stays what it is until here.
+                let (unknown, name) = (self.unknown(), format!("%a{i}"));
+                self.piece_value(func, i)?;
+                self.for_language(func, DUMMY_SP, key, *ty, unknown)?;
+                self.bind_local(func, &name, *ty);
+                args.push(arg(ident(&name)));
             }
         }
         Ok(args)
@@ -884,16 +907,39 @@ impl<'a> Compiler<'a> {
 
     /// `$dm_<name>_<n>`.
     fn any_member_func(&mut self, name: &str, n: usize) -> R<String> {
-        let shown = format!("dm_{name}_{n}");
+        let shown = format!("dm_{}_{n}", super::names::inside(&name));
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
+        // A getter that gives what is called has calls of its own.
+        let names_site = super::base::on() && !name.contains('.') && !name.starts_with("__");
+        if names_site {
+            func.raw_locals.push(("$at".into(), "i32".into()));
+            func.emit("global.get $site\nlocal.set $at");
+        }
+        self.record_first(&mut func, name, n)?;
         if self.has_proxies() && !name.contains('.') && !name.starts_with("__") {
             self.piece_list(&mut func, 0)?;
             self.proxy_method(&mut func, name)?;
         }
         if let (Some(p), true) = (name.strip_prefix("get."), self.has_proxies() && n == 0) {
             self.proxy_read(&mut func, p)?;
+        }
+        if self.decls.contains_key("__overHere") && !name.starts_with("__") && !name.starts_with("set.") {
+            if !self.has_proxies() || name.contains('.') {
+                self.piece_list(&mut func, 0)?;
+            }
+            self.given_proto(&mut func, name)?;
+        }
+        if let (Some(p), true, 1) = (name.strip_prefix("set."), self.decls.contains_key("__overSet"), n) {
+            // A setter of a class that extends one of the language.
+            let (unknown, scopes) = (self.unknown(), func.scopes.len());
+            func.scopes.push(Default::default());
+            let v = self.piece_arg(&mut func, 0, unknown)?;
+            func.emit("local.get $p_x");
+            self.library_call(&mut func, DUMMY_SP, "__overSet", unknown, vec![super::records::arg(super::records::text(p, DUMMY_SP)), arg(ident(&v))], None)?;
+            func.emit("if\nglobal.get $undef\nreturn\nend");
+            func.scopes.truncate(scopes);
         }
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
@@ -917,6 +963,8 @@ impl<'a> Compiler<'a> {
         let (mut without, mut values) = (Vec::new(), Vec::new());
         // The classes with a table for the names that they do not have.
         let mut tables = Vec::new();
+        // Those with a getter for what is called.
+        let mut getters = Vec::new();
         let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
@@ -941,6 +989,7 @@ impl<'a> Compiler<'a> {
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
+                (None, None) if self.classes[c].methods.contains_key(&format!("get.{name}")) => getters.push(c),
                 // A function in a property of an object literal.
                 (None, None) if matches!(self.field(c, name), Some((_, t)) if matches!(t, Ty::Fn(_)) || !self.in_javascript && self.is_generic_fn(t)) => has.push((c, name.into())),
                 // One of any type can hold a function. The library has a
@@ -988,28 +1037,37 @@ impl<'a> Compiler<'a> {
             func.emit("local.get $p_x");
             let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: p.into(), raw: None })));
             if n == 0 {
-                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, near(p)], None)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownNear", unknown, vec![key, self.near(p)], None)?;
                 func.emit("local.tee $own\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get $own\nreturn\nend");
                 func.raw_locals.push(("$own".into(), "eqref".into()));
             } else {
                 let v = self.piece_arg(&mut func, 0, unknown)?;
-                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, near(p), arg(ident(&v))], None)?;
+                self.library_call(&mut func, DUMMY_SP, "__ownPutNear", unknown, vec![key, self.near(p), arg(ident(&v))], None)?;
                 func.emit("if\nglobal.get $undef\nreturn\nend");
             }
             func.scopes.truncate(scopes);
             func.emit("end");
         }
-        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() {
+        if !has.is_empty() || !fields.is_empty() || !without.is_empty() || !values.is_empty() || !accessors.is_empty() || !tables.is_empty() || !held.is_empty() || !getters.is_empty() {
             // The classes that have it come first: `$o_id` has to go through
             // all, or ask the runtime.
             const MOST: usize = 8;
             let with = has.iter().map(|h| h.0).chain(fields.iter().map(|f| f.0)).chain(accessors.iter().map(|a| a.0));
-            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied());
+            let with = with.chain(values.iter().map(|v| v.0)).chain(tables.iter().map(|t| t.0)).chain(without.iter().copied()).chain(held.iter().copied()).chain(getters.iter().copied());
             let mut with: Vec<usize> = with.filter(|&c| self.leaf(c)).collect();
             self.likely_first(&mut with);
             func.emit("block $known (result i32)");
             for c in with.into_iter().take(MOST) {
                 func.emit(&format!("i32.const {c}\nlocal.get $p_x\nref.test (ref ${})\nbr_if $known\ndrop", self.cname(c)));
+            }
+            if in_table && name == "toString" && self.decls.contains_key("__errorsText") {
+                func.emit("local.get $p_x");
+                let unknown = self.unknown();
+                let got = self.library_call(&mut func, DUMMY_SP, "__errorsText", unknown, Vec::new(), None)?;
+                self.coerce(&mut func, DUMMY_SP, unknown, got)?;
+                self.bind_local(&mut func, "%e", unknown);
+                let e = func.local("%e").expect("just bound").0;
+                func.emit(&format!("local.get {e}\nref.test (ref $Und)\ni32.eqz\nif\nlocal.get {e}\nreturn\nend"));
             }
             if in_table {
                 self.table_method(&mut func, name, n)?;
@@ -1065,7 +1123,10 @@ impl<'a> Compiler<'a> {
                     let on = self.piece_arg(&mut func, 0, unknown)?;
                     vec![arg(ast::Expr::Call(call(ident("__text"), vec![arg(ident(&on))])))]
                 } else {
-                    self.piece_args(&mut func, &sig, n)?
+                    {
+                        let key = format!("{}.{name}", self.classes[c].name);
+                        self.piece_args(&mut func, &sig, n, &key)?
+                    }
                 };
                 let m = ast::MemberExpr { span: DUMMY_SP, obj: Box::new(ident("%o")), prop: ast::MemberProp::Ident(ast::IdentName::new(method.into(), DUMMY_SP)) };
                 match self.call(&mut func, &call(ast::Expr::Member(m), args)) {
@@ -1107,11 +1168,33 @@ impl<'a> Compiler<'a> {
                 func.emit("end");
             }
             for c in held {
-                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq"));
+                if self.decls.contains_key("__isLate") && super::infer::OF_ALL.contains(&name) {
+                    // What all objects have, unless the prototype got another.
+                    func.emit("local.get $p_x");
+                    let (unknown, key) = (self.unknown(), ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None })));
+                    self.library_call(&mut func, DUMMY_SP, "__isLate", unknown, vec![arg(key)], None)?;
+                    func.emit("i32.and");
+                }
+                func.emit("if");
                 func.scopes.push(Default::default());
                 self.piece_list(&mut func, 0)?;
                 let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
                 let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), arg(key), arg(ident("%a"))]))?;
+                self.piece_return(&mut func, ty)?;
+                func.scopes.pop();
+                func.emit("end");
+            }
+            for c in getters {
+                let get = format!("get.{name}");
+                self.dynamic.members.insert((get.clone(), 0));
+                func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
+                func.scopes.push(Default::default());
+                self.piece_list(&mut func, 0)?;
+                func.emit(&format!("local.get $p_x\ncall $dm_{}_0", super::names::inside(&get)));
+                let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None }));
+                let unknown = self.unknown();
+                let ty = self.library_call(&mut func, DUMMY_SP, "__gotMethod", unknown, vec![arg(ident("%x")), arg(key), arg(ident("%a"))], None)?;
                 self.piece_return(&mut func, ty)?;
                 func.scopes.pop();
                 func.emit("end");
@@ -1155,7 +1238,7 @@ impl<'a> Compiler<'a> {
         let text = |s: &str| arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: s.into(), raw: None })));
         let library = format!("__any_{name}");
         self.piece_list(&mut func, 0)?;
-        if self.decls.contains_key(&library) && !name.starts_with("__") && !matches!(name, "call" | "apply" | "bind" | "toString" | "valueOf") && self.top_vars.contains_key("__class0") {
+        if self.decls.contains_key(&library) && !name.starts_with("__") && !matches!(name, "call" | "apply" | "bind" | "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf") && self.top_vars.contains_key("__class0") {
             // A static method of a class that is a value.
             func.emit("local.get $p_x\ncall $is_fn\nif");
             let ty = self.call(&mut func, &call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))]))?;
@@ -1187,6 +1270,9 @@ impl<'a> Compiler<'a> {
         } else {
             call(ident("__otherMethod"), vec![arg(ident("%x")), text(name), arg(ident("%a"))])
         };
+        if names_site {
+            func.emit("local.get $at\nglobal.set $site");
+        }
         let ty = self.call(&mut func, &last)?;
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
@@ -1208,6 +1294,46 @@ impl<'a> Compiler<'a> {
             func.emit(&format!("local.get {at}\nlocal.get $p_x\nref.cast (ref ${class})\n{}\nlocal.tee {list}\nstruct.get $V{a} 1\ni32.lt_u\nif", self.get_field(c, i)));
             func.emit(&format!("local.get {list}\nstruct.get $V{a} 0\nlocal.get {at}\nlocal.get $p_a1\narray.set $A{a}\nglobal.get $undef\nreturn\nend\nend\nend\nend"));
         }
+    }
+
+    /// Whether the program is on the common base.
+    pub(super) fn in_javascript_program(&self) -> bool {
+        self.decls.contains_key("__overHere")
+    }
+
+    /// On the common base most objects are records, which are asked before all
+    /// else.
+    fn record_first(&mut self, func: &mut Func, name: &str, n: usize) -> R<()> {
+        let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
+        let p = place.unwrap_or(name);
+        if !self.decls.contains_key("__overHere") || n == LIST || name.starts_with("__") || p.starts_with('@') || p.contains('.') || super::infer::OF_ALL.contains(&p) {
+            return Ok(());
+        }
+        let unknown = self.unknown();
+        let Some(c) = (0..self.classes.len()).find(|&c| self.record_value(Ty::Obj(c)).is_some_and(|v| self.is_unknown(v))) else { return Ok(()) };
+        let class = self.cname(c);
+        func.emit(&format!("local.get $p_x\nref.test (ref ${class})\nif\nlocal.get $p_x\nref.cast (ref ${class})"));
+        func.scopes.push(Default::default());
+        if place.is_some() {
+            self.any_field(func, c, p, None, name.starts_with("get."))?;
+        } else {
+            let key = arg(ast::Expr::Lit(ast::Lit::Str(ast::Str { span: DUMMY_SP, value: name.into(), raw: None })));
+            let number = self.near(name);
+            let got = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, number])?;
+            self.coerce(func, DUMMY_SP, unknown, got)?;
+            self.bind_local(func, "%m", unknown);
+            let f = func.local("%m").expect("just bound").0;
+            self.views = true;
+            func.emit(&format!("local.get {f}\ncall $is_fn\nif\nlocal.get {f}"));
+            func.this_given = self.takes_this().then(|| ("$p_x".into(), unknown));
+            let args: Vec<_> = (0..n).map(|i| arg(ident(&format!("%g{i}")))).collect();
+            let ty = self.any_call(func, DUMMY_SP, &args)?;
+            self.piece_return(func, ty)?;
+            func.emit("end");
+        }
+        func.scopes.pop();
+        func.emit("end");
+        Ok(())
     }
 
     /// Calls the function that `x`, if it is a table, has as `name`.
@@ -1244,7 +1370,7 @@ impl<'a> Compiler<'a> {
         func.emit(&self.get_field(c, i));
         let key = ast::Expr::Lit(ast::Lit::Str(ast::Str { span, value: name.into(), raw: None }));
         self.impure(func);
-        self.library_call(func, span, "__tableNear", table, vec![arg(key), near(name)], None)
+        self.library_call(func, span, "__tableNear", table, vec![arg(key), self.near(name)], None)
     }
 
     /// Whether an object of class `c` has a table, and `name` can only be
@@ -1273,12 +1399,12 @@ impl<'a> Compiler<'a> {
             self.bind_local(func, "%o", Ty::Obj(c));
             if get {
                 self.expr(func, &ident("%o"))?;
-                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, near(p)])?;
+                let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__getNear", vec![key, self.near(p)])?;
                 self.piece_return(func, ty)?;
             } else {
                 let v = self.piece_arg(func, 0, value)?;
                 self.expr(func, &ident("%o"))?;
-                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), near(p), arg(ident(&v))])?;
+                self.accessor(func, DUMMY_SP, Ty::Obj(c), "__putNear", vec![key.clone(), self.near(p), arg(ident(&v))])?;
                 func.emit("if\nglobal.get $undef\nreturn\nend");
                 self.expr(func, &ident("%o"))?;
                 let ty = self.accessor(func, DUMMY_SP, Ty::Obj(c), "__put", vec![key, arg(ident(&v))])?;
@@ -1312,13 +1438,36 @@ impl<'a> Compiler<'a> {
             "push" if n != LIST => (vec![e; n], false),
             "push" | "unshift" => (Vec::new(), true),
             "splice" => (vec![Ty::Num, Ty::Num], n > 2),
-            "fill" => (vec![e, Ty::Num, Ty::Num], false),
+            // `array_method` knows what no number means.
+            "fill" => (vec![e, self.unknown(), self.unknown()], false),
             "sort" => (vec![self.unknown()], false),
             _ => (Vec::new(), false),
         };
         let mut args = Vec::new();
         for (i, t) in known.iter().enumerate().take(n) {
+            // How many are given is only known here, as `xs.splice(1)` takes
+            // all that follow out.
+            let given = match (name, i) {
+                _ if n != LIST => None,
+                ("splice", 1) => Some(call(ident("__countAt"), vec![arg(ident("%a"))])),
+                ("splice", 0) | ("fill", 1) => Some(number_at(i, 0.0)),
+                ("fill", 2) => Some(number_at(i, f64::INFINITY)),
+                _ => None,
+            };
+            if let Some(c) = given {
+                let (got, name) = (self.call(&mut func, &c)?, format!("%a{i}"));
+                self.bind_local(&mut func, &name, got);
+                args.push(arg(ident(&name)));
+                continue;
+            }
             args.push(arg(ident(&self.piece_arg(&mut func, i, *t)?)));
+        }
+        // `x.fill()` stores `undefined`.
+        if name == "fill" && n == 0 {
+            func.emit("global.get $undef");
+            self.give(&mut func, e)?;
+            self.bind_local(&mut func, "%a0", if e == Ty::Int { Ty::Num } else { e });
+            args.push(arg(ident("%a0")));
         }
         if rest {
             args.push(self.piece_rest(&mut func, known.len(), ty)?);
@@ -1390,10 +1539,15 @@ impl<'a> Compiler<'a> {
                 Self::by_number(&mut out, types, of, &mut |f| format!("local.get $x{pass} call $v_call_{n}_{f} return"));
                 out.push_str("))\n");
             }
-            // An object type that can be called.
-            for c in 0..self.classes.len() {
+            // An object type that can be called; those that extend others are
+            // first.
+            let depth = |c: usize| std::iter::successors(self.classes[c].parent, |p| self.classes[*p].parent).take(1000).count();
+            let mut all: Vec<usize> = (0..self.classes.len()).collect();
+            all.sort_by_key(|c| std::cmp::Reverse(depth(*c)));
+            for c in all {
                 // Of the versions of a generic function, the one that takes most.
-                let call = self.field(c, super::objects::CALL).or_else(|| {
+                let own = self.classes[c].fields.iter().rev().find(|f| f.0.starts_with(super::static_values::OWN_CALL));
+                let call = own.and_then(|f| self.field(c, &f.0)).or_else(|| self.field(c, super::objects::CALL)).or_else(|| {
                     let all: Vec<&(String, Ty)> = self.classes[c].fields.iter().filter(|f| self.method_base(&f.0) == super::objects::CALL).collect();
                     // It has the most parameters of any type. `max_by_key` gives
                     // the last of several, so the order is turned around.
@@ -1456,5 +1610,15 @@ fn passed(n: usize) -> String {
     match n {
         LIST => "\nlocal.get $p_a".into(),
         n => (0..n).map(|i| format!("\nlocal.get $p_a{i}")).collect(),
+    }
+}
+
+/// Whether a method looks at the functions that it is given before it keeps
+/// them: `promise.then(f)` and `emitter.on("x", f)`.
+pub(super) fn checks(key: &str) -> bool {
+    match key.split_once('.') {
+        Some((class, name)) if class.starts_with("Promise__") => matches!(name.split("__g").next(), Some("then" | "catch" | "finally")),
+        Some(("EventEmitter", "on" | "once" | "addListener" | "prependListener" | "prependOnceListener")) => true,
+        _ => false,
     }
 }

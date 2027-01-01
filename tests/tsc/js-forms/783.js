@@ -1,0 +1,1 @@
+class G { constructor() { this.p = { a: "b", b: "c" }; } parent(o) { return this.p[o]; } f(n) { let t = Object.create(null), r = o => { let i = this.parent(o); return i == null || n.has(i) ? (t[o] = i, i) : i in t ? t[i] : r(i) }; return [r("a"), t]; } } console.log(new G().f(new Set(["c"])), new G().f(new Set()));

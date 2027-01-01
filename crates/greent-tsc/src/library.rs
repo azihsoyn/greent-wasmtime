@@ -278,6 +278,12 @@ impl<'a> Compiler<'a> {
         let args = &c.args;
         let spread = args.iter().any(|a| a.spread.is_some());
         let method = &*name.sym;
+        // `x[Symbol.asyncIterator]()` after a test that a list does not pass.
+        if method == "@asyncIterator" && self.in_javascript && !func.name.starts_with("__") {
+            func.emit("drop");
+            let text = super::records::text("object[Symbol.asyncIterator]", name.span);
+            return self.expr(func, &super::this::call("__notThere", vec![text], name.span));
+        }
         if let ("includes" | "indexOf" | "lastIndexOf", [a], false) = (method, &args[..], spread) {
             if self.may_be_past_end(func, &a.expr, false) && !self.takes_undefined(elem) && !(elem == Ty::Str && self.lost_strings()) {
                 return self.search_missing(func, ty, name, &a.expr);
@@ -297,6 +303,25 @@ impl<'a> Compiler<'a> {
         if let Some(c) = self.with_numbers(func, c, absent)? {
             func.non_null = non_null;
             return self.array_method(func, &c, k, name);
+        }
+        // `xs.splice(...a)`: how many are given is only known as it runs.
+        if let (true, "splice" | "fill", true) = (args.iter().take(2).any(|a| a.spread.is_some()), method, self.in_javascript) {
+            let span = c.span;
+            self.bind_local(func, SELF, ty);
+            let all = self.array(self.unknown());
+            let got = self.expr_hint(func, &array_lit(args, span), Some(all))?;
+            self.coerce(func, span, all, got)?;
+            self.bind_local(func, ITEMS, all);
+            let of = |name: &str, more: &[f64]| {
+                let args = std::iter::once(ident(ITEMS, span)).chain(more.iter().map(|n| number(*n, span))).collect();
+                arg(super::this::call(name, args, span))
+            };
+            let args = match method {
+                "splice" => vec![of("__numberAt", &[0.0, 0.0]), of("__countAt", &[]), ast::ExprOrSpread { spread: Some(span), ..of("__arguments", &[2.0]) }],
+                _ => vec![of("__argument", &[0.0]), of("__numberAt", &[1.0, 0.0]), of("__numberAt", &[2.0, f64::INFINITY])],
+            };
+            let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ident(SELF, span)), prop: ast::MemberProp::Ident(name.clone()) })));
+            return self.call(func, &ast::CallExpr { callee, args, ..c.clone() });
         }
         // `xs.map(f, x)`: `f` with `x` as its `this`.
         let calls = matches!(method, "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flatMap");
@@ -554,6 +579,8 @@ impl<'a> Compiler<'a> {
         if self.grow(func, k) {
             let got = self.expr_hint(func, e, Some(elem))?;
             self.coerce(func, e.span(), elem, got)?;
+            // `...a` has `undefined` for the holes of `a`.
+            self.solid(func, elem);
             func.emit(&format!("call $push_A{k}"));
         }
         if func.kind == Kind::Int {
@@ -786,7 +813,23 @@ impl<'a> Compiler<'a> {
         if matches!(self.elem(k), Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_)) && !self.in_javascript && !func.name.starts_with("__") {
             self.spec.blanks = true;
         }
-        self.index(func, &args[0].expr)?;
+        // `new Array(x)`, which is `[x]` unless `x` is a number
+        if self.in_javascript && self.is_unknown(self.elem(k)) && !func.name.starts_with("__") {
+            match self.type_aside(func, &args[0].expr)? {
+                Ty::Int | Ty::Num => {}
+                t if self.is_unknown(t) || matches!(t, Ty::Union(_) | Ty::Opt) => return self.expr_hint(func, &super::this::call("__arrayOfOne", vec![(*args[0].expr).clone()], n.span), Some(ty)),
+                _ => return self.expr_hint(func, &array_lit(args, n.span), Some(ty)),
+            }
+        }
+        let given = !func.name.starts_with("__") && !(self.at)(n.span).starts_with("library.ts:");
+        let fine = matches!(super::strip(&args[0].expr), ast::Expr::Lit(ast::Lit::Num(n)) if n.value >= 0.0 && n.value == f64::from(n.value as u32))
+            || matches!(super::strip(&args[0].expr), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "length" | "size")));
+        if given && !fine && matches!(self.type_aside(func, &args[0].expr)?, Ty::Int | Ty::Num) {
+            let checked = super::this::call("__arrayLength", vec![(*args[0].expr).clone()], n.span);
+            self.index(func, &checked)?;
+        } else {
+            self.index(func, &args[0].expr)?;
+        }
         let len = func.temp(Ty::Int);
         // Strings are never null.
         let zero = if self.elem(k) == Ty::Str {
@@ -795,7 +838,11 @@ impl<'a> Compiler<'a> {
             let at = func.code.rfind('\n').map_or(0, |i| i + 1);
             func.code.split_off(at)
         } else {
-            self.zero(self.elem(k)).to_string()
+            // The library stores in all of them.
+            let own = !func.name.starts_with("__") && !(self.at)(n.span).starts_with("library.ts:");
+            let hole = self.hole(self.elem(k)).filter(|_| own && !matches!(super::strip(&args[0].expr), ast::Expr::Lit(ast::Lit::Num(n)) if n.value == 0.0));
+            self.spec.gaps |= hole.is_some();
+            hole.unwrap_or_else(|| self.zero(self.elem(k))).to_string()
         };
         func.emit(&format!("local.set {len}\n{zero}\nlocal.get {len}\narray.new $A{k}"));
         if self.grows(k) {
@@ -852,7 +899,8 @@ impl<'a> Compiler<'a> {
             _ => return self.err(c.span, "`Array.from` takes 1 or 2 arguments"),
         };
         // `Array.from({ length: n }, f)`.
-        if let (ast::Expr::Object(o), Some(f)) = (strip(from), f) {
+        let only_length = |o: &ast::ObjectLit| matches!(&o.props[..], [ast::PropOrSpread::Prop(p)] if matches!(&**p, ast::Prop::KeyValue(kv) if super::objects::prop_name(&kv.key).as_deref() == Some("length")) || matches!(&**p, ast::Prop::Shorthand(i) if &*i.sym == "length"));
+        if let (ast::Expr::Object(o), Some(f)) = (strip(from), f.filter(|_| !self.in_javascript || matches!(strip(from), ast::Expr::Object(o) if only_length(o)))) {
             let [ast::PropOrSpread::Prop(p)] = o.props.as_slice() else {
                 return self.err(o.span, "only `{ length: n }` is supported here yet");
             };
@@ -869,7 +917,10 @@ impl<'a> Compiler<'a> {
             };
             return self.call(func, &call).map(Some);
         }
-        let all = ast::ExprOrSpread { spread: Some(c.span), expr: Box::new(from.clone()) };
+        let like = if self.in_javascript { self.type_aside(func, from)? } else { Ty::Void };
+        let like = self.is_unknown(like) || like == Ty::Any || matches!(like, Ty::Null | Ty::Undef | Ty::Num | Ty::Int | Ty::Bool) || self.record_value(like).is_some() || matches!(like, Ty::Obj(_)) && self.iterated(like).is_none() && self.typed_item(like).is_none() && self.list_of(like).is_none();
+        let from = if like { super::this::call("__fromLike", vec![from.clone()], c.span) } else { from.clone() };
+        let all = ast::ExprOrSpread { spread: Some(c.span), expr: Box::new(from) };
         let ty = self.expr(func, &array_lit(&[all], c.span))?;
         match f {
             None => Ok(Some(ty)),
@@ -882,7 +933,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn non_null(&self, func: &mut Func, ty: Ty) -> Ty {
         if ty == Ty::Opt {
             let x = func.temp(Ty::Num);
-            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\n{}\ni64.reinterpret_f64\ni64.eq\nif\nunreachable\nend\nlocal.get {x}", super::opt::UNDEFINED));
+            func.emit(&format!("local.tee {x}\ni64.reinterpret_f64\ni64.const 0x7ff8000000000001\ni64.sub\ni64.const 2\ni64.lt_u\nif\nunreachable\nend\nlocal.get {x}"));
             return Ty::Num;
         }
         let rest = self.non_nullish(ty);

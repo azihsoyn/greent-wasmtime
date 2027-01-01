@@ -1,0 +1,1 @@
+const c = 1; try { [c] = [2]; } catch (e) { console.log(e.message); } try { ({ c } = { c: 3 }); } catch (e) { console.log(e.message); } try { for (c of [1]); } catch (e) { console.log(e.message); } console.log(c);

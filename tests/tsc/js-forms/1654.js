@@ -1,0 +1,1 @@
+const f = (v) => { for (const g of [setInterval, setImmediate, queueMicrotask]) { try { g(v, 1); } catch (e) { console.log(e.name, e.code, e.message); } } }; f(5); f("abcdefghijklmnopqrstuvwxyzabcdefgh"); f([1]); try { setImmediate(undefined); } catch (e) { console.log(e.message); } try { queueMicrotask({}); } catch (e) { console.log(e.message); }

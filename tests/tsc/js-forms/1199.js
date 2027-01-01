@@ -1,0 +1,1 @@
+function A() { var self = this; self.on = function (x) { return "own " + x + self.k; }; self.k = 2; } A.prototype.on = function (x) { return "proto " + x; }; A.prototype.run = function () { return this.on("r"); }; function B() {} B.prototype = Object.create(A.prototype); console.log(new A().run(), new B().run(), new A().on(1)); for (const k in new A()) console.log(k);

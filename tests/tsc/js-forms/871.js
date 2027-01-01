@@ -1,0 +1,1 @@
+function mk(proto) { function _(d) { const i = this; i._z = { parent: "pp" }; for (const k in proto) { const d = Object.getOwnPropertyDescriptor(proto, k); Object.defineProperty(Object.getPrototypeOf(i), k, d); } return i; } return _; } const A = mk({ get de() { return this._z.parent; } }); console.log(new A(1).de);

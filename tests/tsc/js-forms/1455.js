@@ -1,0 +1,1 @@
+function make(P) { class D extends P {} return () => new D(); } const M = make(Error); const a = M(); const p = Object.getPrototypeOf(a); console.log(p === Error.prototype, p.constructor.name); Object.defineProperty(p, "e", { get() { return 5; } }); console.log(p.e, a.e);

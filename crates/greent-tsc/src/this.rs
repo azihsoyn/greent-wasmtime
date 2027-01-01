@@ -136,7 +136,7 @@ impl Visit for Uses {
             // Another object is the `this` of the methods of these.
             self.others |= !super::is_member(&c.callee, "Object", "assign") && c.args.iter().any(|a| matches!(super::strip(&a.expr), ast::Expr::Object(_)));
         }
-        self.keys |= ["keys", "entries", "getOwnPropertyNames"].iter().any(|n| super::is_member(&c.callee, "Object", n));
+        self.keys |= ["keys", "entries", "getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"].iter().any(|n| super::is_member(&c.callee, "Object", n));
         c.visit_children_with(self);
     }
     fn visit_for_in_stmt(&mut self, s: &ast::ForInStmt) {
@@ -307,7 +307,9 @@ impl Taken {
             },
             _ => false,
         };
-        let loose = copied
+        // On the base any object can be the prototype of another one.
+        let loose = super::base::on()
+            || copied
             || given
             || own && o.props.iter().any(replaced)
             || grows(o, name.and_then(|n| self.uses.stored.get(n)))
@@ -336,6 +338,35 @@ impl Taken {
             }
             p.visit_mut_children_with(self);
         }
+    }
+
+    /// Makes the methods of the object literals that start at these places
+    /// take their `this`. Gives whether there were any.
+    pub(super) fn literals(&mut self, files: &mut [Vec<ast::Stmt>], at: &HashSet<u32>) -> bool {
+        struct Of<'t>(&'t mut Taken, &'t HashSet<u32>);
+        impl VisitMut for Of<'_> {
+            fn visit_mut_object_lit(&mut self, o: &mut ast::ObjectLit) {
+                o.visit_mut_children_with(self);
+                for p in o.props.iter_mut().filter(|_| self.1.contains(&o.span.lo.0)) {
+                    match p {
+                        ast::PropOrSpread::Prop(p) => match &mut **p {
+                            ast::Prop::Method(m) => self.0.function(&mut m.function),
+                            ast::Prop::KeyValue(kv) => match &mut *kv.value {
+                                ast::Expr::Fn(f) => self.0.function(&mut f.function),
+                                _ => {}
+                            },
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let before = self.at.len();
+        if !at.is_empty() {
+            files.iter_mut().for_each(|f| f.visit_mut_with(&mut Of(self, at)));
+        }
+        self.at.len() != before
     }
 
     /// Whether some function of the program takes a `this`.
@@ -508,6 +539,24 @@ fn methods(files: &[Vec<ast::Stmt>]) -> bool {
             }
             m.visit_children_with(self);
         }
+    }
+    /// `Writable.prototype.pipe` of a class of a module of Node.
+    struct Prototypes(bool);
+    impl Visit for Prototypes {
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if let (ast::Expr::Member(of), true) = (super::strip(&m.obj), m.prop.is_ident()) {
+                let prototype = matches!(&of.prop, ast::MemberProp::Ident(p) if &*p.sym == "prototype");
+                self.0 |= prototype && matches!(&*of.obj, ast::Expr::Ident(i) if !super::undeclared::of_node(&i.sym));
+            }
+            m.visit_children_with(self);
+        }
+        // What is stored there is found elsewhere.
+        fn visit_simple_assign_target(&mut self, _: &ast::SimpleAssignTarget) {}
+    }
+    let mut prototypes = Prototypes(false);
+    files.iter().for_each(|f| f.visit_with(&mut prototypes));
+    if prototypes.0 {
+        return true;
     }
     let mut all = Methods(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut all));

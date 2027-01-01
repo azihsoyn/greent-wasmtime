@@ -1,0 +1,1 @@
+const stream = require("stream"); class T extends stream.Transform { constructor(h) { super({ objectMode: true }); this.h = h; } _transform(c, e, cb) { this.push(this.h(c)); if (cb) cb(); } } const out = []; const t = new T((x) => x * 2); t.push = function (x) { out.push(x); }; t._transform(1, null, function () {}); console.log(out);

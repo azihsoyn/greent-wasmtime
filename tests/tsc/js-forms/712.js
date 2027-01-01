@@ -1,0 +1,1 @@
+class E extends Error{constructor(a){if(super(a.message),a&&Object.assign(this,a),Object.setPrototypeOf(this,new.target.prototype),this.name="E",a.k){let q=1;this.z=q}}} class F extends E{} const e=new F({message:"m",k:2}); console.log(e.message,e.z,e.k,e.name,e instanceof F);

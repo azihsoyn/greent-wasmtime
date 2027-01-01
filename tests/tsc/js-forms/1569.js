@@ -1,0 +1,1 @@
+function B() { this.b = 1; } B.prototype.constructor = Error; B.prototype.z = 1; const b = new B(); console.log(b.constructor === Error, b.b, b instanceof B); const f = (x) => x.constructor.name; console.log(f(b));

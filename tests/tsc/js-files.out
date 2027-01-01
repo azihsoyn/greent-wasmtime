@@ -1,0 +1,33 @@
+write1 true
+write1 true
+write1 true
+write1 true
+write1 true
+w a true
+done
+true [ true, false ]
+false
+[ '++', '--' ] [ 'typeof', '++', '--' ] 2
+[ '++', '--' ] [ 'typeof', 'a=' ] 3
+[ '++', '--' ] { a: [ 'x' ] } 3
+[ '++', '--' ] { a: [ 'x' ] } 2
+[ '++', '--' ] [ 1 ] 2
+[ '++' ] 2
+write1 true
+[ '++' ] 2
+readtrue write1 2
+write1 true
+Z 2
+true Z { re: 3 }
+Q {"q":3} 4 NaN
+5
+c2
+nope is not defined
+5 undefined
+zz 5 5
+true BigInt object
+true Symbol
+1n 1
+-3n F { s: 1n, n: 2n } [ 's', 'n' ] {"n":"1"}
+-3n
+-3n

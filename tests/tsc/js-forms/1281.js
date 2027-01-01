@@ -1,0 +1,1 @@
+var J = (k) => { class Y { static #all = new Map(); #v; constructor(v) { this.#v = v; Y.#all.set(v, this); } static get(v) { return this.#all.get(v + k); } get v() { return this.#v; } } return Y; }; const A = J(1), B = J(2); new A(3); new B(3); console.log(A.get(2).v, B.get(2), B.get(1).v);

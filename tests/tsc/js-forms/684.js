@@ -1,0 +1,1 @@
+const a = new Array(5).fill(0); console.log(a, a.length); const b = Array(3); console.log(b, [...b], b.map(() => 1), Array.from({ length: 2 })); const c = Array.apply(null, Array(3)).map((_, i) => i); console.log(c);

@@ -1,0 +1,1 @@
+class M extends Array { add(x) { [].unshift.call(this, x); return this; } } const m = new M(1, 2); m.add(5); console.log(m.length, m[0]); function q(o) { return [].shift.call(o) } console.log(q({ length: 2, 0: "a", 1: "b" }), q([4, 5]), q(m)); try { q(null); } catch (e) { console.log(e.name); }

@@ -1,0 +1,1 @@
+function inh(c, p) { Object.setPrototypeOf(c.prototype, p.prototype); c.super_ = p; } function A(x) { this.x = x; } A.prototype.hi = function () { return 1; }; function B(x) { A.call(this, x); } inh(B, A); console.log(new B(1).hi(), B.super_ === A);

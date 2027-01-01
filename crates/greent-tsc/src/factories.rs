@@ -10,7 +10,7 @@
 //! that runs again is another class. What the function does goes to where it
 //! is called, and calling it again throws.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use swc_common::Span;
 use swc_ecma_ast as ast;
@@ -36,6 +36,19 @@ fn count(n: &impl for<'n> VisitWith<Count<'n>>, name: &str) -> usize {
     c.1
 }
 
+/// The same for all names at once.
+#[derive(Default)]
+struct Counts(HashMap<String, usize>);
+
+impl Visit for Counts {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        match self.0.get_mut(&*i.sym) {
+            Some(n) => *n += 1,
+            None => drop(self.0.insert(i.sym.to_string(), 1)),
+        }
+    }
+}
+
 fn ident(name: &str, span: Span) -> ast::Expr {
     ast::Expr::Ident(ast::Ident::new_no_ctxt(name.into(), span))
 }
@@ -44,10 +57,24 @@ fn is_name(e: &ast::Expr, name: &str) -> bool {
     matches!(super::strip(e), ast::Expr::Ident(i) if *i.sym == *name)
 }
 
+/// Whether `e` is a call `name(...)`.
+fn is_call(e: &ast::Expr, name: &str) -> bool {
+    matches!(super::strip(e), ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if args.iter().all(|a| a.spread.is_none()) && is_name(f, name))
+}
+
+/// Whether `called` finds something.
+fn calls(s: &ast::Stmt, name: &str) -> bool {
+    match s {
+        ast::Stmt::Expr(e) => matches!(&*e.expr, ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign && is_call(&a.right, name)),
+        ast::Stmt::Decl(ast::Decl::Var(v)) => matches!(&v.decls[..], [ast::VarDeclarator { init: Some(e), .. }] if is_call(e, name)),
+        _ => false,
+    }
+}
+
 /// The place in statement `s` of a call `name(...)`, whose value it stores in a
 /// variable.
 fn called<'s>(s: &'s mut ast::Stmt, name: &str) -> Option<&'s mut Box<ast::Expr>> {
-    let is = |e: &ast::Expr| matches!(super::strip(e), ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if args.iter().all(|a| a.spread.is_none()) && is_name(f, name));
+    let is = |e: &ast::Expr| is_call(e, name);
     match s {
         ast::Stmt::Expr(e) => match &mut *e.expr {
             ast::Expr::Assign(a) if a.op == ast::AssignOp::Assign && is(&a.right) => Some(&mut a.right),
@@ -119,7 +146,7 @@ fn makes(f: &ast::FnDecl, strict: bool) -> Option<(&[ast::Stmt], &str)> {
     let has = body.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if f.ident.sym == back.sym));
     let mut own = Own(false, strict);
     body.iter().for_each(|s| s.visit_with(&mut own));
-    (has && !own.0 && count(&body.to_vec(), &f.ident.sym) > 0).then_some((body, &*back.sym))
+    (has && !own.0 && body.iter().any(|s| count(s, &f.ident.sym) > 0)).then_some((body, &*back.sym))
 }
 
 /// `P` in `F.prototype = P;`
@@ -205,18 +232,25 @@ struct Factories {
 
 impl Factories {
     fn open(&mut self, stmts: &mut Vec<ast::Stmt>) -> Option<()> {
-        let declared = direct(stmts.iter());
+        // Made only for a function that may be one.
+        let mut counts: Option<Counts> = None;
         let (at, to) = stmts.iter().enumerate().find_map(|(at, s)| {
             let ast::Stmt::Decl(ast::Decl::Fn(f)) = s else { return None };
-            makes(f, self.strict)?;
-            let all = count(stmts, &f.ident.sym);
-            let own = count(s, &f.ident.sym);
-            if all != own + 1 {
+            let (body, _) = makes(f, self.strict)?;
+            // `new` makes plain objects with these, as often as they are made.
+            if body.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(f)) if super::open_functions::is_open(&f.function))) {
                 return None;
             }
-            let to = stmts.clone().iter_mut().position(|s| called(s, &f.ident.sym).is_some())?;
-            Some((at, to))
+            let to = stmts.iter().position(|s| calls(s, &f.ident.sym))?;
+            let counts = counts.get_or_insert_with(|| {
+                let mut c = Counts::default();
+                stmts.visit_with(&mut c);
+                c
+            });
+            let all = counts.0.get(&*f.ident.sym).copied().unwrap_or(0);
+            (all == count(s, &f.ident.sym) + 1).then_some((at, to))
         })?;
+        let declared = direct(stmts.iter());
         let ast::Stmt::Decl(ast::Decl::Fn(f)) = &stmts[at] else { return None };
         let f = f.clone();
         let (body, back) = makes(&f, self.strict)?;
@@ -241,14 +275,13 @@ impl Factories {
                 given.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl { span: i.id.span, kind: ast::VarDeclKind::Var, decls: vec![d], ..Default::default() }))));
             }
         }
-        for name in &own {
-            let new = format!("{name}{OUT}");
-            if declared.contains(&new) {
-                return None;
-            }
-            body.iter_mut().for_each(|s| s.visit_mut_with(&mut Global(name, &new)));
-            self.names.push((new, name.clone()));
+        let own_names: Vec<(String, String)> = own.iter().map(|name| (format!("{name}{OUT}"), name.clone())).collect();
+        if own_names.iter().any(|(new, _)| declared.contains(new)) {
+            return None;
         }
+        let mut renames = Global::all(own_names.iter().map(|(new, name)| (&**name, &**new)));
+        body.iter_mut().for_each(|s| s.visit_mut_with(&mut renames));
+        self.names.extend(own_names);
         body.splice(0..0, given);
         let class = format!("{back}{OUT}");
         let mut all = std::mem::take(stmts);
@@ -347,7 +380,11 @@ impl VisitMut for Unknown {
         if !matches!(&*m.obj, ast::Expr::Ident(i) if self.locals.iter().any(|l| l.contains(&*i.sym))) {
             return;
         }
-        let name = c.ident.as_ref().map_or("this function".to_string(), |i| i.sym.to_string());
+        let of = match (&*m.obj, &m.prop) {
+            (ast::Expr::Ident(o), ast::MemberProp::Ident(p)) => format!("a class that extends `{}.{}`", o.sym, p.sym),
+            _ => "this function".to_string(),
+        };
+        let name = c.ident.as_ref().map_or(of, |i| i.sym.to_string());
         *e = super::this::call("__noOtherClass", vec![super::records::text(&name, c.class.span)], c.class.span);
     }
 }

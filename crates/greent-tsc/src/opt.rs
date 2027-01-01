@@ -22,11 +22,11 @@ pub(super) const UNDEFINED: &str = "f64.const nan:0x8000000000001";
 const FUNCS: &str = r#"
 (func $opt_box (param $x f64) (result eqref)
   (if (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.const 0x7ff8000000000001)) (then (return (global.get $undef))))
-  (struct.new $Num (local.get $x)))
+HOLE_BOX  (struct.new $Num (local.get $x)))
 (func $opt_of (param $x f64) (result f64)
   (select (local.get $x) (f64.const nan) (f64.eq (local.get $x) (local.get $x))))
 (func $opt_take (param $v eqref) (result f64)
-  (if (ref.test (ref $Und) (local.get $v)) (then (return (f64.const nan:0x8000000000001))))
+HOLE_TAKE  (if (ref.test (ref $Und) (local.get $v)) (then (return (f64.const nan:0x8000000000001))))
   (call $opt_of (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))
 ;; For a parameter that was only given int32s: others, and -0, trap.
 (func $opt_int (param $v eqref) (result i32)
@@ -39,14 +39,19 @@ const FUNCS: &str = r#"
   (i32.or (ref.test (ref $Num) (local.get $v)) (ref.test (ref $Und) (local.get $v))))
 (func $opt_same (param $a f64) (param $b f64) (result i32)
   (i32.or (f64.eq (local.get $a) (local.get $b))
-    (i32.and (i64.eq (i64.reinterpret_f64 (local.get $a)) (i64.const 0x7ff8000000000001))
-             (i64.eq (i64.reinterpret_f64 (local.get $b)) (i64.const 0x7ff8000000000001)))))
+    (i32.and (i64.lt_u (i64.sub (i64.reinterpret_f64 (local.get $a)) (i64.const 0x7ff8000000000001)) (i64.const 2))
+             (i64.lt_u (i64.sub (i64.reinterpret_f64 (local.get $b)) (i64.const 0x7ff8000000000001)) (i64.const 2)))))
 "#;
 
 /// Adds the functions, if they are used.
 pub(super) fn add(out: &mut String) {
     if out.contains("call $opt_") {
-        out.push_str(FUNCS);
+        let holes = out.contains("global.get $hole") || out.contains("nan:0x8000000000002");
+        let line = |s: &'static str| if holes { s } else { "" };
+        let funcs = FUNCS
+            .replace("HOLE_BOX", line("  (if (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.const 0x7ff8000000000002)) (then (return (global.get $hole))))\n"))
+            .replace("HOLE_TAKE", line("  (if (ref.eq (global.get $hole) (local.get $v)) (then (return (f64.const nan:0x8000000000002))))\n"));
+        out.push_str(&funcs);
     }
 }
 
@@ -206,7 +211,11 @@ impl Compiler<'_> {
             let r = func.temp(ty);
             func.emit(&format!("local.set {r}"));
             func.code.push_str(&key);
-            func.emit(&format!("f64.const 0\nf64.lt\nif (result {})", self.wt(ty)));
+            func.emit("f64.const 0\nf64.ge");
+            func.code.push_str(&key);
+            func.emit("f64.trunc");
+            func.code.push_str(&key);
+            func.emit(&format!("f64.eq\ni32.and\ni32.eqz\nif (result {})", self.wt(ty)));
             func.scopes.push(Default::default());
             func.code.push_str(&key);
             let at = format!("%below{}", func.label_ids);
@@ -256,14 +265,16 @@ impl Compiler<'_> {
         let a = func.temp(array);
         func.emit(&format!("local.tee {a}"));
         self.bind_local(func, &o, array);
-        let (at, key) = if any {
+        // The compile before this one can have said that the key is a number.
+        let index = if any { None } else { self.element_index(func, &c.expr)? };
+        let (at, key) = if let Some(index) = index {
+            index
+        } else {
             let got = self.expr(func, &c.expr)?;
             self.to_number(func, c.expr.span(), got)?;
             let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
             func.emit(&format!("local.tee {x}\ni32.trunc_sat_f64_u\nlocal.tee {i}\nf64.convert_i32_u\nlocal.get {x}\nf64.ne\nif\nunreachable\nend"));
-            (i, String::new())
-        } else {
-            self.element_index(func, &c.expr)?.expect("it is a number")
+            (i, "f64.const 0\n".into())
         };
         let value = match op {
             None => right.clone(),
@@ -277,6 +288,9 @@ impl Compiler<'_> {
         };
         let got = self.init(func, &value, Some(elem), super::records::Missing::Trap)?;
         self.coerce(func, right.span(), elem, got)?;
+        if !func.name.starts_with("__") && !(self.at)(span).starts_with("library.ts:") {
+            self.solid(func, elem);
+        }
         let x = func.temp(elem);
         func.emit(&format!("local.tee {x}"));
         self.bind_local(func, &v, elem);

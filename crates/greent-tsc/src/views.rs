@@ -19,7 +19,7 @@ const ANY: &str = "(func $is_any (param $v eqref) (result i32) (i32.ge_u (call $
 const OBJECT: &str = "(if (i32.ge_s (local.get $id) (i32.const 0)) (then\n";
 
 /// The function that an `any` on the stack is, without its adapters.
-const OWN_FUNCTION: &str = "ref.cast (ref $CL)\ncall $fn_own\nref.cast (ref $CL)";
+const OWN_FUNCTION: &str = "call $v_closure\ncall $fn_own\nref.cast (ref $CL)";
 
 impl<'a> Compiler<'a> {
     pub(super) fn unknown(&self) -> Ty {
@@ -47,7 +47,22 @@ impl<'a> Compiler<'a> {
             let ty = self.expr(func, of)?;
             return self.library_call(func, c.span, "__arrayLikeOf", ty, Vec::new(), None).map(Some);
         }
+        if name == "__onLike" {
+            // `__onLike("push", x, ...items)`: `x.push(...items)` of an array.
+            let ast::Expr::Lit(ast::Lit::Str(method)) = super::strip(&c.args[0].expr) else { return self.err(c.span, "this needs the name of a method") };
+            let method = method.value.to_string_lossy().into_owned();
+            let ty = self.type_aside(func, &c.args[1].expr)?;
+            if matches!(self.non_nullish(ty), Ty::Arr(_)) {
+                return self.call(func, &super::infer::on_like(&method, c)).map(Some);
+            }
+            let unknown = self.unknown();
+            let ty = self.expr_hint(func, &c.args[1].expr, Some(unknown))?;
+            let elems = c.args[2..].iter().cloned().map(Some).collect();
+            let rest = ast::Expr::Array(ast::ArrayLit { span: c.span, elems });
+            return self.library_call(func, c.span, "__changeLike", ty, vec![super::records::arg(super::records::text(&method, c.span)), super::records::arg(rest)], None).map(Some);
+        }
         if name == "__setFnTable" {
+            self.views = true;
             let unknown = self.unknown();
             for (i, a) in c.args.iter().enumerate() {
                 let ty = self.expr_hint(func, &a.expr, Some(unknown))?;
@@ -64,7 +79,21 @@ impl<'a> Compiler<'a> {
             func.emit("call $v_site");
             return Ok(Some(Ty::Str));
         }
+        // The number of the call that runs, and that number again.
+        if name == "__siteNow" {
+            self.views = true;
+            func.emit("global.get $site\nf64.convert_i32_s");
+            return Ok(Some(Ty::Num));
+        }
+        if name == "__siteAgain" {
+            self.views = true;
+            let ty = self.expr_hint(func, &c.args[0].expr, Some(Ty::Num))?;
+            self.coerce(func, c.span, Ty::Num, ty)?;
+            func.emit("i32.trunc_sat_f64_s\nglobal.set $site");
+            return Ok(Some(Ty::Void));
+        }
         if name == "__fnTable" {
+            self.views = true;
             let unknown = self.unknown();
             let ty = self.expr_hint(func, &c.args[0].expr, Some(unknown))?;
             self.coerce(func, c.span, unknown, ty)?;
@@ -232,6 +261,10 @@ impl<'a> Compiler<'a> {
         if self.has_closures() {
             out.push_str("(if (ref.test (ref $CL) (local.get $v)) (then (return (i32.const 5))))\n");
         }
+        // Most objects of JavaScript are records.
+        if let Some(c) = (0..count).find(|&c| self.in_javascript_program() && self.record_value(Ty::Obj(c)).is_some_and(|t| self.is_unknown(t))) {
+            let _ = writeln!(out, "(if (ref.test (ref ${}) (local.get $v)) (then (return (i32.const 7))))", self.cname(c));
+        }
         out.push_str(id);
         out.push_str(OBJECT);
         for c in (0..count).filter(|&c| self.is_tuple(c)) {
@@ -246,6 +279,20 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(out, "(if (ref.test (ref {}) (local.get $v)) (then (return (i32.const 6))))", of(a, grows));
         }
         out.push_str("(i32.const 6))\n");
+
+        if self.has_closures() {
+            // The function that a class with static members is called by has
+            // its other properties.
+            out.push_str("(func $v_closure (param $v eqref) (result (ref $CL))\n(local $id i32)\n(if (ref.test (ref $CL) (local.get $v)) (then (return (ref.cast (ref $CL) (local.get $v)))))\n");
+            out.push_str(id);
+            for c in (0..count).filter(|&c| self.classes[c].name.ends_with(super::static_values::WHOLE)) {
+                if let Some((i, _)) = self.field(c, super::objects::CALL) {
+                    let name = self.cname(c);
+                    let _ = writeln!(out, "(if (i32.eq (local.get $id) (i32.const {c})) (then (return (ref.cast (ref $CL) (struct.get ${name} {i} (ref.cast (ref ${name}) (local.get $v)))))))");
+                }
+            }
+            out.push_str("unreachable)\n");
+        }
 
         let test = if self.has_closures() { "(ref.test (ref $CL) (local.get $v))" } else { "(i32.const 0)" };
         let _ = writeln!(out, "(func $is_fn (param $v eqref) (result i32) {test})");
@@ -297,6 +344,41 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|c| if c.object.is_some() { String::new() } else { c.generic.as_ref().map_or(c.shown.clone(), |g| if g.0 == super::records::PROXIED { "__Record".into() } else { g.0.clone() }) })
             .map(|n| self.own.get(&n).cloned().unwrap_or(n))
+            .zip(&self.classes)
+            .map(|(n, c)| {
+                // `P.prototype.constructor = Q`
+                let given = c.decl.body.iter().find_map(|m| match m {
+                    ast::ClassMember::Method(m) if super::objects::prop_name(&m.key).as_deref() == Some(super::prototypes::CONSTRUCTOR) => match m.function.body.as_ref()?.stmts.first()? {
+                        ast::Stmt::Return(ast::ReturnStmt { arg: Some(q), .. }) => q.as_ident().map(|q| q.sym.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let n = given.map_or(n, |q| {
+                    // Node only takes one that the object is an instance of.
+                    let mut above = c.parent;
+                    while let Some(p) = above.filter(|p| self.classes[*p].shown != q) {
+                        above = self.classes[p].parent;
+                    }
+                    above.map_or(String::new(), |_| self.own.get(&q).cloned().unwrap_or(q))
+                });
+                // `exports.Q = function () { ... }` has the name of its parent.
+                let (mut n, mut at, unnamed) = (n.clone(), c, n.is_empty());
+                while let (true, true, Some(p)) = (n.is_empty(), at.object.is_none(), at.parent) {
+                    at = &self.classes[p];
+                    if at.shown.starts_with(super::lists::LIST) {
+                        // An array is shown without its name.
+                        break;
+                    }
+                    // `Map` and not `Map<unknown, unknown>`.
+                    let shown = at.generic.as_ref().map_or(&at.shown, |g| &g.0);
+                    n = self.own.get(shown).cloned().unwrap_or(shown.clone());
+                }
+                let known = !unnamed && super::class_values::KNOWN.contains(&&*n) && !n.ends_with("Error");
+                // `__objectName` takes the mark away.
+                let own = known && !["library.ts:", "node:"].iter().any(|f| (self.at)(c.decl.span).starts_with(f));
+                if own { n + "%" } else { n }
+            })
             .collect();
         let mut lits: Vec<usize> = names.iter().map(|n| self.lit_index(n.encode_utf16().collect())).collect();
         Self::by_number(&mut out, count, "(local.get $id)", &mut |c| format!("(return (call $lit{}))", lits[c]));
@@ -348,7 +430,7 @@ impl<'a> Compiler<'a> {
             let mut inner = String::new();
             for (i, (name, ty)) in fields.iter().enumerate() {
                 let _ = write!(inner, "(if (i32.eq (local.get $i) (i32.const {i})) (then ");
-                if name.starts_with('#') || name.starts_with("set.") && !self.only_sets(c, name) {
+                if self.private_field(c, name) || name.starts_with("set.") && !self.only_sets(c, name) {
                     let _ = writeln!(inner, "(return (call $lit{empty}))))");
                     continue;
                 }
@@ -502,7 +584,7 @@ impl<'a> Compiler<'a> {
                 Self::by_number(&mut out, count, "(local.get $id)", &mut |c| match of(c) {
                     Some((sig, d)) => {
                         let to = unions::to_union_code(sig.ret).replace('\n', " ");
-                        format!("(return (call $m_{}_{method} (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, self.cname(*d))
+                        format!("(return (call $m_{}_{} (ref.cast (ref ${}) (local.get $v))) {to})", self.classes[*d].name, super::names::inside(method), self.cname(*d))
                     }
                     None => String::new(),
                 });
@@ -534,7 +616,7 @@ impl<'a> Compiler<'a> {
             let n = this.cname(c);
             let (code, sig) = if let Some((sig, d)) = this.made_method(c, name) {
                 let given = if sig.params.is_empty() { "" } else { arg };
-                (format!("(call $m_{}_{name} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, this.cname(*d)), sig.clone())
+                (format!("(call $m_{}_{} (ref.cast (ref ${}) (local.get $v)) {given})", this.classes[*d].name, super::names::inside(&name), this.cname(*d)), sig.clone())
             } else {
                 let Some((i, Ty::Fn(f))) = this.field(c, name) else { return None };
                 let sig = this.sig_of(f);

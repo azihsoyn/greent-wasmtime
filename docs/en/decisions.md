@@ -2,6 +2,12 @@
 
 Decisions about greent's direction, newest first, with their reasons and where the details are.
 
+## 2027-01-01 Untyped JavaScript moves to a common base
+
+- **Decision**: stop adding passes for each way of writing. Every way becomes one form that follows the specification, and only classes that are certain stay on today's fast path
+- **Reason**: the passes depend on each other's order, and the number of new packages that work does not rise. In a trial with no fix for any program, 92% of a sample of the tests and 11 of 20 packages worked
+- **Details**: `20-javascript-base.md`
+
 ## 2026-12-30 When greent-tsc is complete
 
 - **Decision**: greent-tsc is complete when all five of these hold:

@@ -1,0 +1,1 @@
+function f(e) { Object.defineProperty(e, "message", { get() { return "m" + this.k; }, set(v) { this.k = v; }, enumerable: true, configurable: true }); return e; } const e = f(new Error("a")); e.k = 5; console.log(e.message, String(e), e instanceof Error); e.message = "z"; console.log(e.message); try { throw e; } catch (x) { console.log(x.message); }

@@ -1,0 +1,1 @@
+const f = { __proto__: null, a: (x) => x + 1, b: { __proto__: null, c: 2 } }; console.log(f.a(1), f.b.c, Object.keys(f)); const lookup = { __proto__: null, js: "javascript", ts: "typescript" }; function get(k) { return lookup[k]; } console.log(get("js"), get("constructor"), get("zz"));

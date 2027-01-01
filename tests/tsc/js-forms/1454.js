@@ -1,0 +1,1 @@
+try { new Array(-1); } catch (e) { console.log(e.name, e.message); } try { const n = 1.5; Array(n); } catch (e) { console.log(e.name, e.message); } try { const a = [1]; a.length = -1; } catch (e) { console.log(e.name, e.message); }

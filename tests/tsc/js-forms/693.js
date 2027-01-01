@@ -1,0 +1,1 @@
+class T { constructor(a) { this.a = a; } "~v"(x) { return x + this.a; } get d() { return 1; } } const p = T.prototype; console.log(typeof p, p["~v"].call({ a: 1 }, 2), new T(1)["~v"](4), Object.getOwnPropertyNames(p));

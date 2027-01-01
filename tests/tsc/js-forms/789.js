@@ -1,0 +1,1 @@
+const ev = { Event: typeof globalThis !== "undefined" && globalThis.Event ? globalThis.Event : null, CE: globalThis.CustomEvent ? globalThis.CustomEvent : null }; console.log(new ev.CE("x", { detail: 4 }).detail, new ev.Event("y").type);
