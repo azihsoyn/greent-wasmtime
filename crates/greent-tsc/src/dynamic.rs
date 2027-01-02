@@ -1054,7 +1054,7 @@ impl<'a> Compiler<'a> {
         }
         if name == "get.length" || name == "get.name" {
             let get = if name == "get.name" { "call $v_fname" } else { "call $v_flength\nf64.convert_i32_s\nstruct.new $Num" };
-            if self.decls.contains_key("__ownOf") || self.decls.contains_key("__nativeClass") {
+            if self.decls.contains_key("__ownOf") || self.decls.contains_key("__nativeClass") || self.decls.contains_key("__askBound") {
                 // The program can have given it another one.
                 let (unknown, scopes) = (self.unknown(), func.scopes.len());
                 func.emit("local.get $p_x\ncall $is_fn\nif");

@@ -88,6 +88,8 @@ mod exceptions;
 mod field_types;
 mod frozen_classes;
 mod filled;
+mod file_arguments;
+mod file_returns;
 mod flow;
 mod fresh_lists;
 mod function_props;
@@ -3323,7 +3325,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn effect_in(&mut self, func: &mut Func, e: &ast::Expr) -> R<()> {
-        if Self::suspend(func, e) {
+        if self.suspend(func, e)? {
             return Ok(());
         }
         let e = desugar::never(e).unwrap_or(e);

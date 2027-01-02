@@ -1,0 +1,10 @@
+1 function true
+1 function
+1 [ false, 1 ]
+true 2 [ 'a' ]
+2
+[ '__proto__' ] undefined
+undefined null
+1 true
+[ 1 ]
+TypeError

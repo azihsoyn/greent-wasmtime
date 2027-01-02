@@ -1589,7 +1589,7 @@ impl<'a> Compiler<'a> {
 
     fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let mut ty = self.expr(func, &b.right)?;
-        let kept = |me: &Self, c: usize| me.field(c, super::grown::MORE).is_some() || me.is_opaque(c) && me.decls.contains_key("__putOnList");
+        let kept = |me: &Self, c: usize| me.field(c, super::grown::MORE).is_some() || me.is_opaque(c) && me.decls.contains_key("__putOnList") || me.classes[c].methods.contains_key("__lacks");
         if matches!(ty, Ty::Obj(c) if kept(self, c)) && self.loose_arrays(func) {
             let unknown = self.unknown();
             self.coerce(func, b.span, unknown, ty)?;

@@ -1,0 +1,2 @@
+const p = require("path"); class B { constructor(a) { this.a = a; } } class W extends B { constructor(a) { super(a, p.win32); } root(t) { return /x/.exec(t)?.[0] ?? p.win32.parse(t).root; } up(t) { return p.win32.parse(t).root.toUpperCase(); } } class L extends B { root() { return "/"; } } const C = process.platform === "win32" ? W : L; console.log(new C(1).root()); console.log(p.posix.join("a", "b"), p.posix === p, typeof p.posix);
+console.log(JSON.stringify(p.win32.sep), p.win32.delimiter, p.posix.sep); const q = p.posix; console.log(q.join("x", "..", "y"));

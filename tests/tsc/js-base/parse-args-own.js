@@ -1,0 +1,2 @@
+const K = require("util"); class C { #e; constructor() { this.#e = { a: 1 }; } parse(a) { this.load(); const p = this.raw(a); p.values.q = 2; return p; } load() {} raw(a) { const s = K.parseArgs({ args: a, options: { v: { type: "boolean" } }, tokens: true, strict: false, allowPositionals: true }); const p = { values: {}, positionals: [] }; for (const t of s.tokens) if (t.kind === "positional") p.positionals.push(t.value); else p.values[t.name] = t.value ?? true; return p; } }
+console.log(new C().parse(["a", "--v", "--w=1", "-x"]));

@@ -1,0 +1,2 @@
+const f = Function.prototype.call.bind(RegExp.prototype.exec); console.log(f(/a/, "ba") !== null); const g = Function.prototype.call.bind(Object.prototype.toString); console.log(g(/a/));
+const o = Object.getOwnPropertyDescriptor(/a/, "lastIndex"); console.log(o && Object.hasOwn(o, "value")); let m = {}; const thr = () => { throw m; }; const bad = { toString: thr, valueOf: thr }; if (typeof Symbol.toPrimitive === "symbol") bad[Symbol.toPrimitive] = thr; try { f(/a/, bad); } catch (e) { console.log(e === m); }

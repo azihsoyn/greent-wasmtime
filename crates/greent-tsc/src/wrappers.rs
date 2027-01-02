@@ -145,6 +145,10 @@ impl Visit for Any {
         self.0 |= calls(e, "__wrapped").is_some() || calls(e, "__objectOf").is_some();
         e.visit_children_with(self);
     }
+    fn visit_class(&mut self, c: &ast::Class) {
+        self.0 |= matches!(c.super_class.as_deref(), Some(ast::Expr::Ident(i)) if i.sym.starts_with("__Wrapped"));
+        c.visit_children_with(self);
+    }
 }
 
 struct Never;

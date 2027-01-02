@@ -43,7 +43,7 @@ pub(super) fn is_native(name: &str) -> bool {
 }
 
 /// Those whose instances can have a prototype of the program.
-const EXTENDED: [&str; 12] = ["DOMException", "Map", "Set", "Promise", "EventTarget", "Event", "WeakMap", "Date", "RegExp", "Array", "Error", "AggregateError"];
+const EXTENDED: [&str; 15] = ["String", "Number", "Boolean", "DOMException", "Map", "Set", "Promise", "EventTarget", "Event", "WeakMap", "Date", "RegExp", "Array", "Error", "AggregateError"];
 /// The methods of Node's classes that a program can replace in its own.
 const OF_EMITTERS: [&str; 8] = ["on", "once", "off", "emit", "addListener", "removeListener", "removeAllListeners", "listenerCount"];
 const OF_STREAMS: [&str; 15] = ["push", "write", "end", "destroy", "pipe", "unpipe", "read", "pause", "resume", "_read", "_write", "_writev", "_transform", "_flush", "_final"];
@@ -663,14 +663,24 @@ impl Base<'_> {
             }
         }
         let global = text.trim_start_matches("globalThis.");
-        let above = if global == "Promise" { "Promise<any>" } else { &text };
+        if global == "Promise" {
+            methods += " then<U = any, V = U>(f?: ((value: any) => U | Promise<U>) | null, g?: ((reason: any) => V | Promise<V>) | null): Promise<U | V> { const made: any = __thenAs(this, f, g, (a: any, b: any): any => super.then<any, any>(a, b)); return made; } catch<V>(g?: ((reason: any) => V | Promise<V>) | null): Promise<any> { const made: any = __callThen(this, undefined, g); return made; } finally(f?: (() => unknown) | null): Promise<any> { const made: any = __finallyAs(this, f); return made; }";
+        }
+        // `new String(x)` and the like are objects of `library.ts` (`wrappers.rs`).
+        let wrapped = match global {
+            "String" => Some(("__WrappedText", "a.length === 0 ? \"\" : String(a[0])")),
+            "Number" => Some(("__WrappedNumber", "a.length === 0 ? 0 : Number(a[0])")),
+            "Boolean" => Some(("__Wrapped", "Boolean(a[0])")),
+            _ => None,
+        };
+        let above = if global == "Promise" { "Promise<any>" } else if let Some(w) = wrapped { w.0 } else { &text };
         // What a collection is filled with can be of any type.
         let filled = match global {
             "Map" | "WeakMap" => "if (a[0] !== undefined && a[0] !== null) for (const e of a[0]) super.set(e[0], e[1]); ",
             "Set" => "if (a[0] !== undefined && a[0] !== null) for (const e of a[0]) super.add(e); ",
             _ => "",
         };
-        let given = if global == "Promise" { "a[0]" } else if filled.is_empty() { "...a" } else { "" };
+        let given = if let Some(w) = wrapped { w.1 } else if global == "Promise" { "a[0]" } else if filled.is_empty() { "...a" } else { "" };
         // Objects that are no instances of the class can have its prototype, too.
         let plain = if of.kind == "EventEmitter" && ["prototype", "setPrototypeOf"].iter().any(|n| self.source.contains(n)) { format!(", {text}.prototype") } else { String::new() };
         // The store makes the class one whose instances have a table.
@@ -830,6 +840,13 @@ impl Base<'_> {
 }
 
 impl Pieces<'_, '_> {
+    /// A function without a name that the file exports as its default, which
+    /// `new` can use.
+    fn default_function(&mut self, span: Span, f: &ast::Function) {
+        let own = ast::Ident::new_no_ctxt(format!("default${}", self.base.number()).into(), span);
+        let Some(text) = self.base.function(f, Some(&own), None) else { return };
+        self.put(span, format!("{text}\n__titled({0}, \"default\");\nexport {{ {0} as default }};\n", own.sym));
+    }
     fn put(&mut self, span: Span, text: String) {
         self.found.push((span.lo, span.hi, text));
     }
@@ -934,6 +951,11 @@ impl Pieces<'_, '_> {
                         e => base.expr(e, &Around { tables: true, ..around.clone() }),
                     };
                     format!("__giveProtoTo({}, {proto})", of(&m.obj))
+                }
+                // It is a setter of `Object.prototype`, which takes objects only.
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__proto__") => {
+                    let set = "if (__endsBare(o$)) o$[\"__proto__\"] = p$; else if (p$ === null || typeof p$ === \"object\" || typeof p$ === \"function\") Object.setPrototypeOf(o$, p$);";
+                    format!("((o$, p$) => {{ {set} return p$; }})({}, {})", of(&m.obj), of(&a.right))
                 }
                 // It stores in `this`.
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => {
@@ -1170,12 +1192,18 @@ impl Visit for Pieces<'_, '_> {
                 ast::DefaultDecl::Fn(f) => match self.base.function(&f.function, f.ident.as_ref(), None) {
                     Some(text) => match &f.ident {
                         Some(i) => self.put(e.span, format!("{text}\nexport {{ {} as default }};\n", i.sym)),
-                        None => self.put(e.span, format!("export default {text}")),
+                        None => self.default_function(e.span, &f.function),
                     },
                     None => f.function.visit_with(self),
                 },
                 _ => {}
             },
+            // `export default (function () {});`
+            ast::ModuleDecl::ExportDefaultExpr(e) if matches!(super::strip(&e.expr), ast::Expr::Fn(f) if f.ident.is_none() && self.base.function(&f.function, None, None).is_some()) => {
+                if let ast::Expr::Fn(f) = super::strip(&e.expr) {
+                    self.default_function(e.span, &f.function);
+                }
+            }
             d => d.visit_children_with(self),
         }
     }

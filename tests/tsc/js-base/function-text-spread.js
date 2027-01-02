@@ -1,0 +1,1 @@
+const names = ["a", "b"]; const f = Function(...names, "return a + b"); console.log(f(1, 2)); const g = new Function(...names, "c", "return a * b * c"); console.log(g(2, 3, 4)); const args = { scope: 5 }; console.log(Function(...Object.keys(args), "return scope")(...Object.values(args)));

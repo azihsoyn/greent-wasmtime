@@ -1,13 +1,14 @@
 import { EventEmitter } from "node:events";
-import { ReadStream } from "greent:streams";
 
 type Output = { write(data: string): unknown };
-type Options = { input: ReadStream; output?: Output; prompt?: string; crlfDelay?: number; terminal?: boolean; historySize?: number };
+// What lines are read from: `process.stdin` or a file.
+interface Parts { part(): Buffer | null }
+type Options = { input: Parts; output?: Output; prompt?: string; crlfDelay?: number; terminal?: boolean; historySize?: number };
 
 export class Lines extends EventEmitter {
   line: string = "";
   closed: boolean = false;
-  #input: ReadStream;
+  #input: Parts;
   #output: Output | undefined;
   #prompt: string;
   // What was read and is not part of a line yet, from `#at` on.

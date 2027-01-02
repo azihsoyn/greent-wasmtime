@@ -1,0 +1,9 @@
+2 bound _e zed [ 1, 1, 2 ]
+2 bound _e
+3 bound plain
+2 bound plain 1
+2 bound arr
+1 bound bound arr
+2 bound m true
+[ 2, 'bound _e' ] [ 2, 'bound plain' ] [ 2, 'bound m' ] [ 2, 'bound m' ]
+[ 0, '' ]

@@ -338,6 +338,7 @@ function __describe(x: unknown, k: unknown): any {
   //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
   if (x instanceof Error && key === "stack") { const of: any = { get: () => x.stack, set: (v: any) => { const o: any = x; o.stack = v; }, enumerable: false, configurable: true }; return of; }
   if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
+  if (x instanceof RegExp && key === "lastIndex") { const of: any = { value: x.lastIndex, writable: true, enumerable: false, configurable: false }; return of; }
   const view = x instanceof __Prototype ? __ofViews(x, key) : undefined;
   if (view !== undefined) return view;
   if (!__hasKey(x, key)) return undefined;
@@ -464,7 +465,7 @@ function __protoAbove(c: unknown): unknown {
   const name = typeof c === "string" ? c.slice(3) : __functionName(c);
   if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
   if (name === "Buffer") return __protoNamed("Uint8Array");
-  if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
+  if (name.endsWith("Array") && name.length > 5 && name !== "TypedArray" && (typeof c === "string" || __isNative(c))) return __protoNamed("TypedArray");
   if (name.endsWith("Error") && name.length > 5 && (typeof c === "string" || __isNative(c))) return __protoNamed("Error");
   return __protoNamed("Object");
 }

@@ -1,0 +1,12 @@
+11 false undefined
+Url {
+  protocol: 'http:',
+  slashes: true,
+  auth: null,
+  port: null,
+  hash: null,
+  query: 'd',
+  pathname: '/c',
+  path: '/c?d',
+  href: 'http://a.b/c?d'
+}

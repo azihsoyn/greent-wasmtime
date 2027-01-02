@@ -146,7 +146,7 @@ class WriteView {
 type Common = { highWaterMark?: number; objectMode?: boolean; emitClose?: boolean; autoDestroy?: boolean };
 
 export type ReadableOptions = Common & {
-  encoding?: string;
+  encoding?: string | null;
   read?(this: Readable, size: number): void;
   destroy?(this: Readable, error: Error | null, callback: (error?: Error | null) => void): void;
 };
@@ -216,11 +216,11 @@ export class Readable extends Stream {
     this._closes = emitClose ?? true;
     this._auto = autoDestroy ?? true;
   }
-  _readSide(objects: boolean | undefined, most: number | undefined, encoding: string | undefined): void {
+  _readSide(objects: boolean | undefined, most: number | undefined, encoding: string | null | undefined): void {
     const r = this._r!;
     r.objects = objects ?? false;
     r.most = most ?? (r.objects ? 16 : 65536);
-    if (encoding !== undefined) this.setEncoding(encoding);
+    if (encoding !== undefined && encoding !== null) this.setEncoding(encoding);
   }
   _reads(f: (size: number) => void): void { this.#read = f; }
   _destroys(f: (error: Error | null, callback: Callback) => void): void { this.#destroy = f; }

@@ -1,0 +1,34 @@
+sync
+first tick
+a1
+one 0
+g 0
+a2
+one 1
+g 1
+ag 1
+a3
+one 2
+g 2
+plain
+a4
+one 3
+g 3
+a5
+g done
+ag 2
+before tick
+before tick 2
+x
+caught 5
+fin
+45
+tick
+timer
+late
+h 0
+mixed
+h 1
+h 2
+h 3
+end

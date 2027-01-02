@@ -1,0 +1,326 @@
+http://user:pw@Host.com:80/p/a t?q=1#h
+{"protocol":"http:","slashes":true,"auth":"user:pw","host":"host.com:80","port":"80","hostname":"host.com","hash":"#h","search":"?q=1","query":"q=1","pathname":"/p/a%20t","path":"/p/a%20t?q=1","href":"http://user:pw@host.com:80/p/a%20t?q=1#h"}
+{"protocol":"http:","slashes":true,"auth":"user:pw","host":"host.com:80","port":"80","hostname":"host.com","hash":"#h","search":"?q=1","query":{"q":"1"},"pathname":"/p/a%20t","path":"/p/a%20t?q=1","href":"http://user:pw@host.com:80/p/a%20t?q=1#h"}
+http://user:pw@host.com:80/p/a%20t?q=1#h
+//a/b
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":null,"pathname":"//a/b","path":"//a/b","href":"//a/b"}
+{"protocol":null,"slashes":true,"auth":null,"host":"a","port":null,"hostname":"a","hash":null,"search":null,"query":{},"pathname":"/b","path":"/b","href":"//a/b"}
+//a/b
+/p?x
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?x","query":"x","pathname":"/p","path":"/p?x","href":"/p?x"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?x","query":{"x":""},"pathname":"/p","path":"/p?x","href":"/p?x"}
+/p?x
+mailto:a@b.c
+{"protocol":"mailto:","slashes":null,"auth":"a","host":"b.c","port":null,"hostname":"b.c","hash":null,"search":null,"query":null,"pathname":null,"path":null,"href":"mailto:a@b.c"}
+{"protocol":"mailto:","slashes":null,"auth":"a","host":"b.c","port":null,"hostname":"b.c","hash":null,"search":null,"query":{},"pathname":null,"path":null,"href":"mailto:a@b.c"}
+mailto:a@b.c
+javascript:alert(1)
+{"protocol":"javascript:","slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":null,"pathname":"alert(1)","path":"alert(1)","href":"javascript:alert(1)"}
+{"protocol":"javascript:","slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":{},"pathname":"alert(1)","path":"alert(1)","href":"javascript:alert(1)"}
+javascript:alert(1)
+a/b
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":null,"pathname":"a/b","path":"a/b","href":"a/b"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":{},"pathname":"a/b","path":"a/b","href":"a/b"}
+a/b
+http://a.com
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":null,"query":null,"pathname":"/","path":"/","href":"http://a.com/"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":null,"query":{},"pathname":"/","path":"/","href":"http://a.com/"}
+http://a.com/
+http://a.com?x
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":"?x","query":"x","pathname":"/","path":"/?x","href":"http://a.com/?x"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":"?x","query":{"x":""},"pathname":"/","path":"/?x","href":"http://a.com/?x"}
+http://a.com/?x
+#f
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":"#f","search":null,"query":null,"pathname":null,"path":null,"href":"#f"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":"#f","search":null,"query":{},"pathname":null,"path":null,"href":"#f"}
+#f
+
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":null,"pathname":null,"path":null,"href":""}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":{},"pathname":null,"path":null,"href":""}
+
+HTTP://x.y/%zz\b
+{"protocol":"http:","slashes":true,"auth":null,"host":"x.y","port":null,"hostname":"x.y","hash":null,"search":null,"query":null,"pathname":"/%zz/b","path":"/%zz/b","href":"http://x.y/%zz/b"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"x.y","port":null,"hostname":"x.y","hash":null,"search":null,"query":{},"pathname":"/%zz/b","path":"/%zz/b","href":"http://x.y/%zz/b"}
+http://x.y/%zz/b
+file:///a/b
+{"protocol":"file:","slashes":true,"auth":null,"host":"","port":null,"hostname":"","hash":null,"search":null,"query":null,"pathname":"/a/b","path":"/a/b","href":"file:///a/b"}
+{"protocol":"file:","slashes":true,"auth":null,"host":"","port":null,"hostname":"","hash":null,"search":null,"query":{},"pathname":"/a/b","path":"/a/b","href":"file:///a/b"}
+file:///a/b
+http://[::1]:3/
+{"protocol":"http:","slashes":true,"auth":null,"host":"[::1]:3","port":"3","hostname":"::1","hash":null,"search":null,"query":null,"pathname":"/","path":"/","href":"http://[::1]:3/"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"[::1]:3","port":"3","hostname":"::1","hash":null,"search":null,"query":{},"pathname":"/","path":"/","href":"http://[::1]:3/"}
+http://[::1]:3/
+x:y
+{"protocol":"x:","slashes":null,"auth":null,"host":"y","port":null,"hostname":"y","hash":null,"search":null,"query":null,"pathname":null,"path":null,"href":"x:y"}
+{"protocol":"x:","slashes":null,"auth":null,"host":"y","port":null,"hostname":"y","hash":null,"search":null,"query":{},"pathname":null,"path":null,"href":"x:y"}
+x:y
+http://a.b:8x/
+TypeError ERR_INVALID_ARG_VALUE
+TypeError ERR_INVALID_ARG_VALUE
+TypeError ERR_INVALID_ARG_VALUE
+http://a_b.c/
+{"protocol":"http:","slashes":true,"auth":null,"host":"a_b.c","port":null,"hostname":"a_b.c","hash":null,"search":null,"query":null,"pathname":"/","path":"/","href":"http://a_b.c/"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a_b.c","port":null,"hostname":"a_b.c","hash":null,"search":null,"query":{},"pathname":"/","path":"/","href":"http://a_b.c/"}
+http://a_b.c/
+http://a b/c
+{"protocol":"http:","slashes":true,"auth":null,"host":"a","port":null,"hostname":"a","hash":null,"search":null,"query":null,"pathname":"%20b/c","path":"%20b/c","href":"http://a/%20b/c"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a","port":null,"hostname":"a","hash":null,"search":null,"query":{},"pathname":"%20b/c","path":"%20b/c","href":"http://a/%20b/c"}
+http://a/%20b/c
+http://a.com:/x
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":null,"query":null,"pathname":"/x","path":"/x","href":"http://a.com/x"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.com","port":null,"hostname":"a.com","hash":null,"search":null,"query":{},"pathname":"/x","path":"/x","href":"http://a.com/x"}
+http://a.com/x
+  http://q.r/ 
+{"protocol":"http:","slashes":true,"auth":null,"host":"q.r","port":null,"hostname":"q.r","hash":null,"search":null,"query":null,"pathname":"/","path":"/","href":"http://q.r/"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"q.r","port":null,"hostname":"q.r","hash":null,"search":null,"query":{},"pathname":"/","path":"/","href":"http://q.r/"}
+http://q.r/
+http://x.y/a'b"c
+{"protocol":"http:","slashes":true,"auth":null,"host":"x.y","port":null,"hostname":"x.y","hash":null,"search":null,"query":null,"pathname":"/a%27b%22c","path":"/a%27b%22c","href":"http://x.y/a%27b%22c"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"x.y","port":null,"hostname":"x.y","hash":null,"search":null,"query":{},"pathname":"/a%27b%22c","path":"/a%27b%22c","href":"http://x.y/a%27b%22c"}
+http://x.y/a%27b%22c
+//u@h/p
+{"protocol":null,"slashes":true,"auth":"u","host":"h","port":null,"hostname":"h","hash":null,"search":null,"query":null,"pathname":"/p","path":"/p","href":"//u@h/p"}
+{"protocol":null,"slashes":true,"auth":"u","host":"h","port":null,"hostname":"h","hash":null,"search":null,"query":{},"pathname":"/p","path":"/p","href":"//u@h/p"}
+//u@h/p
+?a=1
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?a=1","query":"a=1","pathname":null,"path":"?a=1","href":"?a=1"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?a=1","query":{"a":"1"},"pathname":null,"path":"?a=1","href":"?a=1"}
+?a=1
+/p#h?x
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":"#h?x","search":null,"query":null,"pathname":"/p","path":"/p","href":"/p#h?x"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":"#h?x","search":null,"query":{},"pathname":"/p","path":"/p","href":"/p#h?x"}
+/p#h?x
+http://a@b@c/
+{"protocol":"http:","slashes":true,"auth":"a@b","host":"c","port":null,"hostname":"c","hash":null,"search":null,"query":null,"pathname":"/","path":"/","href":"http://a%40b@c/"}
+{"protocol":"http:","slashes":true,"auth":"a@b","host":"c","port":null,"hostname":"c","hash":null,"search":null,"query":{},"pathname":"/","path":"/","href":"http://a%40b@c/"}
+http://a%40b@c/
+data:text/plain,a b
+{"protocol":"data:","slashes":null,"auth":null,"host":"text","port":null,"hostname":"text","hash":null,"search":null,"query":null,"pathname":"/plain,a%20b","path":"/plain,a%20b","href":"data:text/plain,a%20b"}
+{"protocol":"data:","slashes":null,"auth":null,"host":"text","port":null,"hostname":"text","hash":null,"search":null,"query":{},"pathname":"/plain,a%20b","path":"/plain,a%20b","href":"data:text/plain,a%20b"}
+data:text/plain,a%20b
+http://a.b/c;d=1,2
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.b","port":null,"hostname":"a.b","hash":null,"search":null,"query":null,"pathname":"/c;d=1,2","path":"/c;d=1,2","href":"http://a.b/c;d=1,2"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"a.b","port":null,"hostname":"a.b","hash":null,"search":null,"query":{},"pathname":"/c;d=1,2","path":"/c;d=1,2","href":"http://a.b/c;d=1,2"}
+http://a.b/c;d=1,2
+http:a
+{"protocol":"http:","slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":null,"pathname":"a","path":"a","href":"http:a"}
+{"protocol":"http:","slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":null,"query":{},"pathname":"a","path":"a","href":"http:a"}
+http:a
+git+ssh://git@github.com:a/b.git
+TypeError ERR_INVALID_ARG_VALUE
+TypeError ERR_INVALID_ARG_VALUE
+TypeError ERR_INVALID_ARG_VALUE
+http://あ.jp/い
+{"protocol":"http:","slashes":true,"auth":null,"host":"xn--l8j.jp","port":null,"hostname":"xn--l8j.jp","hash":null,"search":null,"query":null,"pathname":"/い","path":"/い","href":"http://xn--l8j.jp/い"}
+{"protocol":"http:","slashes":true,"auth":null,"host":"xn--l8j.jp","port":null,"hostname":"xn--l8j.jp","hash":null,"search":null,"query":{},"pathname":"/い","path":"/い","href":"http://xn--l8j.jp/い"}
+http://xn--l8j.jp/い
+/a b?c d
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?c%20d","query":"c%20d","pathname":"/a%20b","path":"/a%20b?c%20d","href":"/a%20b?c%20d"}
+{"protocol":null,"slashes":null,"auth":null,"host":null,"port":null,"hostname":null,"hash":null,"search":"?c%20d","query":{"c d":""},"pathname":"/a%20b","path":"/a%20b?c%20d","href":"/a%20b?c%20d"}
+/a%20b?c%20d
+http://a/b/c/d;p?q + g = http://a/b/c/g
+http://a/b/c/d;p?q + ./g = http://a/b/c/g
+http://a/b/c/d;p?q + g/ = http://a/b/c/g/
+http://a/b/c/d;p?q + /g = http://a/g
+http://a/b/c/d;p?q + //g = http://g/
+http://a/b/c/d;p?q + ?y = http://a/b/c/d;p?y
+http://a/b/c/d;p?q + g?y = http://a/b/c/g?y
+http://a/b/c/d;p?q + #s = http://a/b/c/d;p?q#s
+http://a/b/c/d;p?q + g#s = http://a/b/c/g#s
+http://a/b/c/d;p?q + ;x = http://a/b/c/;x
+http://a/b/c/d;p?q +  = http://a/b/c/d;p?q
+http://a/b/c/d;p?q + . = http://a/b/c/
+http://a/b/c/d;p?q + ./ = http://a/b/c/
+http://a/b/c/d;p?q + .. = http://a/b/
+http://a/b/c/d;p?q + ../ = http://a/b/
+http://a/b/c/d;p?q + ../g = http://a/b/g
+http://a/b/c/d;p?q + ../.. = http://a/
+http://a/b/c/d;p?q + ../../g = http://a/g
+http://a/b/c/d;p?q + ../../../g = http://a/g
+http://a/b/c/d;p?q + /./g = http://a/g
+http://a/b/c/d;p?q + /../g = http://a/g
+http://a/b/c/d;p?q + g. = http://a/b/c/g.
+http://a/b/c/d;p?q + ..g = http://a/b/c/..g
+http://a/b/c/d;p?q + ./../g = http://a/b/g
+http://a/b/c/d;p?q + ./g/. = http://a/b/c/g/
+http://a/b/c/d;p?q + g/../h = http://a/b/c/h
+http://a/b/c/d;p?q + http:g = http://a/b/c/g
+http://a/b/c/d;p?q + https://n.o/p = https://n.o/p
+http://a/b/c/d;p?q + mailto:q@r.s = mailto:q@r.s
+http://a/b/c/d;p?q + http://u:p@h/i = http://u:p@h/i
+/one/two/three + g = /one/two/g
+/one/two/three + ./g = /one/two/g
+/one/two/three + g/ = /one/two/g/
+/one/two/three + /g = /g
+/one/two/three + //g = //g
+/one/two/three + ?y = /one/two/three?y
+/one/two/three + g?y = /one/two/g?y
+/one/two/three + #s = /one/two/three#s
+/one/two/three + g#s = /one/two/g#s
+/one/two/three + ;x = /one/two/;x
+/one/two/three +  = /one/two/three
+/one/two/three + . = /one/two/
+/one/two/three + ./ = /one/two/
+/one/two/three + .. = /one/
+/one/two/three + ../ = /one/
+/one/two/three + ../g = /one/g
+/one/two/three + ../.. = /
+/one/two/three + ../../g = /g
+/one/two/three + ../../../g = /g
+/one/two/three + /./g = /g
+/one/two/three + /../g = /g
+/one/two/three + g. = /one/two/g.
+/one/two/three + ..g = /one/two/..g
+/one/two/three + ./../g = /one/g
+/one/two/three + ./g/. = /one/two/g/
+/one/two/three + g/../h = /one/two/h
+/one/two/three + http:g = http://g/
+/one/two/three + https://n.o/p = https://n.o/p
+/one/two/three + mailto:q@r.s = mailto:q@r.s
+/one/two/three + http://u:p@h/i = http://u:p@h/i
+http://a.com/b + g = http://a.com/g
+http://a.com/b + ./g = http://a.com/g
+http://a.com/b + g/ = http://a.com/g/
+http://a.com/b + /g = http://a.com/g
+http://a.com/b + //g = http://g/
+http://a.com/b + ?y = http://a.com/b?y
+http://a.com/b + g?y = http://a.com/g?y
+http://a.com/b + #s = http://a.com/b#s
+http://a.com/b + g#s = http://a.com/g#s
+http://a.com/b + ;x = http://a.com/;x
+http://a.com/b +  = http://a.com/b
+http://a.com/b + . = http://a.com/
+http://a.com/b + ./ = http://a.com/
+http://a.com/b + .. = http://a.com/
+http://a.com/b + ../ = http://a.com/
+http://a.com/b + ../g = http://a.com/g
+http://a.com/b + ../.. = http://a.com/
+http://a.com/b + ../../g = http://a.com/g
+http://a.com/b + ../../../g = http://a.com/g
+http://a.com/b + /./g = http://a.com/g
+http://a.com/b + /../g = http://a.com/g
+http://a.com/b + g. = http://a.com/g.
+http://a.com/b + ..g = http://a.com/..g
+http://a.com/b + ./../g = http://a.com/g
+http://a.com/b + ./g/. = http://a.com/g/
+http://a.com/b + g/../h = http://a.com/h
+http://a.com/b + http:g = http://a.com/g
+http://a.com/b + https://n.o/p = https://n.o/p
+http://a.com/b + mailto:q@r.s = mailto:q@r.s
+http://a.com/b + http://u:p@h/i = http://u:p@h/i
+mailto:x@y.z + g = mailto:x@g
+mailto:x@y.z + ./g = mailto:x@g
+mailto:x@y.z + g/ = mailto:x@g/
+mailto:x@y.z + /g = mailto:/g
+mailto:x@y.z + //g = mailto://g
+mailto:x@y.z + ?y = mailto:x@y.z?y
+mailto:x@y.z + g?y = mailto:x@g?y
+mailto:x@y.z + #s = mailto:x@y.z#s
+mailto:x@y.z + g#s = mailto:x@g#s
+mailto:x@y.z + ;x = mailto:x@;x
+mailto:x@y.z +  = mailto:x@y.z
+mailto:x@y.z + . = mailto:
+mailto:x@y.z + ./ = mailto:/
+mailto:x@y.z + .. = mailto:
+mailto:x@y.z + ../ = mailto:/
+mailto:x@y.z + ../g = mailto:x@g
+mailto:x@y.z + ../.. = mailto:
+mailto:x@y.z + ../../g = mailto:x@g
+mailto:x@y.z + ../../../g = mailto:x@g
+mailto:x@y.z + /./g = mailto:/g
+mailto:x@y.z + /../g = mailto:/g
+mailto:x@y.z + g. = mailto:x@g.
+mailto:x@y.z + ..g = mailto:x@..g
+mailto:x@y.z + ./../g = mailto:x@g
+mailto:x@y.z + ./g/. = mailto:x@g/
+mailto:x@y.z + g/../h = mailto:x@h
+mailto:x@y.z + http:g = http://g/
+mailto:x@y.z + https://n.o/p = https://n.o/p
+mailto:x@y.z + mailto:q@r.s = mailto:q@r.s
+mailto:x@y.z + http://u:p@h/i = http://u:p@h/i
+file:///a/b + g = file:///a/g
+file:///a/b + ./g = file:///a/g
+file:///a/b + g/ = file:///a/g/
+file:///a/b + /g = file:///g
+file:///a/b + //g = file://g/
+file:///a/b + ?y = file:///a/b?y
+file:///a/b + g?y = file:///a/g?y
+file:///a/b + #s = file:///a/b#s
+file:///a/b + g#s = file:///a/g#s
+file:///a/b + ;x = file:///a/;x
+file:///a/b +  = file:///a/b
+file:///a/b + . = file:///a/
+file:///a/b + ./ = file:///a/
+file:///a/b + .. = file:///
+file:///a/b + ../ = file:///
+file:///a/b + ../g = file:///g
+file:///a/b + ../.. = file:///
+file:///a/b + ../../g = file:///g
+file:///a/b + ../../../g = file:///g
+file:///a/b + /./g = file:///g
+file:///a/b + /../g = file:///g
+file:///a/b + g. = file:///a/g.
+file:///a/b + ..g = file:///a/..g
+file:///a/b + ./../g = file:///g
+file:///a/b + ./g/. = file:///a/g/
+file:///a/b + g/../h = file:///a/h
+file:///a/b + http:g = http://g/
+file:///a/b + https://n.o/p = https://n.o/p
+file:///a/b + mailto:q@r.s = mailto:q@r.s
+file:///a/b + http://u:p@h/i = http://u:p@h/i
+a/b + g = a/g
+a/b + ./g = a/g
+a/b + g/ = a/g/
+a/b + /g = /g
+a/b + //g = //g
+a/b + ?y = a/b?y
+a/b + g?y = a/g?y
+a/b + #s = a/b#s
+a/b + g#s = a/g#s
+a/b + ;x = a/;x
+a/b +  = a/b
+a/b + . = a/
+a/b + ./ = a/
+a/b + .. = 
+a/b + ../ = /
+a/b + ../g = g
+a/b + ../.. = ../
+a/b + ../../g = ../g
+a/b + ../../../g = ../../g
+a/b + /./g = /g
+a/b + /../g = /g
+a/b + g. = a/g.
+a/b + ..g = a/..g
+a/b + ./../g = g
+a/b + ./g/. = a/g/
+a/b + g/../h = a/h
+a/b + http:g = http://g/
+a/b + https://n.o/p = https://n.o/p
+a/b + mailto:q@r.s = mailto:q@r.s
+a/b + http://u:p@h/i = http://u:p@h/i
+http://a.b/x?a=1&b=2&b=3
+https://[::1]:80
+a%3Fb%23c?x%23y#z
+file:///q
+//a:b@h
+
+TypeError ERR_INVALID_ARG_TYPE
+TypeError ERR_INVALID_ARG_TYPE
+http://c.d/e
+{"protocol":"http:","hostname":"c.d","hash":"#g","search":"?f","pathname":"/e","path":"/e?f","href":"http://a:b@c.d:81/e?f#g","port":81,"auth":"a:b"}
+Url {
+  protocol: 'http:',
+  slashes: true,
+  auth: null,
+  host: 'a',
+  port: null,
+  hostname: 'a',
+  hash: null,
+  search: '?x=1&y',
+  query: [Object: null prototype] { x: '1', y: '' },
+  pathname: '/',
+  path: '/?x=1&y',
+  href: 'http://a/?x=1&y'
+} true
+TypeError ERR_INVALID_ARG_TYPE
+true true true false false true

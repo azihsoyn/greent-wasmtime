@@ -1,0 +1,25 @@
+[{"kind":"positional","index":0,"value":"a"},{"kind":"option","name":"v","rawName":"--v","index":1},{"kind":"option","name":"w","rawName":"--w","index":2,"value":"1","inlineValue":true},{"kind":"option","name":"s","rawName":"--s","index":3,"value":"q","inlineValue":false},{"kind":"option","name":"x","rawName":"-x","index":5},{"kind":"option","name":"y","rawName":"-y","index":5},{"kind":"option","name":"z","rawName":"-z","index":6,"value":"foo","inlineValue":true},{"kind":"option","name":"z","rawName":"-z","index":7,"value":"bar","inlineValue":false},{"kind":"option-terminator","index":9},{"kind":"positional","index":10,"value":"k"},{"kind":"positional","index":11,"value":"--l"}]
+{
+  values: [Object: null prototype] { c: false },
+  positionals: [],
+  tokens: [
+    {
+      kind: 'option',
+      name: 'c',
+      rawName: '--no-c',
+      index: 0,
+      value: undefined,
+      inlineValue: undefined
+    }
+  ]
+}
+{ values: [Object: null prototype] {}, positionals: [] } [
+  {
+    kind: 'option',
+    name: 'z',
+    rawName: '-z',
+    index: 0,
+    value: undefined,
+    inlineValue: undefined
+  }
+]

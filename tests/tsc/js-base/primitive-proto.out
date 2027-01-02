@@ -1,0 +1,2 @@
+a 5
+Object.setPrototypeOf called on null or undefined

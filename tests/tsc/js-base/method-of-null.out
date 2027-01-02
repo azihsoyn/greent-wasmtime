@@ -1,0 +1,8 @@
+[ 'a' ]
+Cannot read properties of null (reading 'forEach')
+Cannot read properties of undefined (reading 'forEach')
+Cannot read properties of null (reading 'forEach')
+[ 'q' ]
+pathArray.forEach is not a function
+Cannot read properties of null (reading 'map')
+Cannot read properties of null (reading 'x')

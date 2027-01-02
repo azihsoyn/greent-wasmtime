@@ -1,0 +1,6 @@
+y [ '0', '1', '2' ] [ 'x', 'y', 'z' ] qyz [ 'x', 'y', 'z' ]
+0
+1
+2
+xyz true yz [ '0', '1', '2', 'length' ]
+[String: 'xyz'] { x: 1 } 1

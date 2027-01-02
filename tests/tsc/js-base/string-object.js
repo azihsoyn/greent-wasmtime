@@ -1,0 +1,1 @@
+const s = new String("xyz"); console.log(s[1], Object.keys(s), [...s], s.replace("x", "q"), s.split("")); for (const k in s) console.log(k); console.log(s + "", s == "xyz", s.slice(1), Object.getOwnPropertyNames(s)); s.x = 1; console.log(s, s.x);

@@ -1,0 +1,19 @@
+4 Uint8Array,TypedArray,Object,null
+3 Map,Object,null
+3 Array,Object,null
+3 Date,Object,null
+3 RegExp,Object,null
+3 Error,Object,null
+4 TypeError,Error,Object,null
+3 Function,Object,null
+5 Buffer,Uint8Array,TypedArray,Object,null
+3 DataView,Object,null
+3 ArrayBuffer,Object,null
+3 Promise,Object,null
+3 Set,Object,null
+3 WeakMap,Object,null
+3 A,Object,null
+2 Object,null
+3 Function,Object,null
+3 Number,Object,null
+false false false

@@ -56,21 +56,28 @@ export function stripVTControlCharacters(s: string): string {
   return s.replace(/[\u001B\u009B][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/\#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/\#&.:=?%@~_]*)*)?(?:\u0007|\u001B\u005C|\u009C))|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "");
 }
 
-type Option = { type: "string" | "boolean"; short?: string; multiple?: boolean; default?: string | boolean | string[] | boolean[] };
-type Config = { args?: string[]; options?: unknown; strict?: boolean; allowPositionals?: boolean; allowNegative?: boolean };
+type Option = { type: any; short?: any; multiple?: any; default?: any };
+type Config = { args?: string[]; options?: unknown; strict?: boolean; allowPositionals?: boolean; allowNegative?: boolean; tokens?: boolean };
 type Value = string | boolean | (string | boolean)[] | undefined;
 class ParseError extends TypeError {
   code: string;
   constructor(message: string, code: string) { super(message); this.code = code; }
 }
 
-export function parseArgs(config: Config = {}): { values: Record<string, any>; positionals: string[] } {
+export function parseArgs(config: Config = {}): { values: Record<string, any>; positionals: string[]; tokens?: any[] } {
   const options = (config.options ?? {}) as Record<string, Option>, strict = config.strict ?? true, free = config.allowPositionals ?? !strict;
   const args = config.args ?? process.argv.slice(2);
   const values: Record<string, any> = Object.create(null), positionals: string[] = [];
   const shorts = new Map<string, string>();
   for (const [name, o] of Object.entries(options)) if (o.short !== undefined) shorts.set(o.short, name);
-  const store = (name: string, shown: string, v: string | undefined): void => {
+  // `at` is where the option being read is.
+  const tokens: any[] = [];
+  let at = 0;
+  const store = (name: string, shown: string, v: string | undefined, inline?: boolean): void => {
+    if (config.tokens === true) {
+      const to = v === undefined && config.allowNegative === true && name.startsWith("no-") && options[name.slice(3)]?.type === "boolean" && options[name] === undefined ? name.slice(3) : name;
+      tokens.push({ kind: "option", name: to, rawName: shown, index: at, value: v, inlineValue: inline });
+    }
     let known = options[name], to = name, value: string | boolean = v ?? true;
     if (known === undefined && config.allowNegative === true && v === undefined && name.startsWith("no-")) {
       const other = options[name.slice(3)];
@@ -94,31 +101,35 @@ export function parseArgs(config: Config = {}): { values: Record<string, any>; p
   const text = (name: string): boolean => options[name]?.type === "string";
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    at = i;
     if (a === "--") {
-      for (const rest of args.slice(i + 1)) positionals.push(rest);
+      tokens.push({ kind: "option-terminator", index: i });
+      for (let k = i + 1; k < args.length; k++) { positionals.push(args[k]); tokens.push({ kind: "positional", index: k, value: args[k] }); }
       break;
     }
     if (a.startsWith("--")) {
-      const at = a.indexOf("=");
-      if (at > 2) store(a.slice(2, at), a.slice(0, at), a.slice(at + 1));
-      else if (text(a.slice(2)) && i + 1 < args.length) store(a.slice(2), a, strict ? following(args[++i], a, a.slice(2)) : args[++i]);
+      const end = a.indexOf("=");
+      if (end > 2) store(a.slice(2, end), a.slice(0, end), a.slice(end + 1), true);
+      else if (text(a.slice(2)) && i + 1 < args.length) store(a.slice(2), a, strict ? following(args[++i], a, a.slice(2)) : args[++i], false);
       else store(a.slice(2), a, undefined);
     } else if (a.length > 1 && a.startsWith("-")) {
       for (let k = 1; k < a.length; k++) {
         const name = shorts.get(a[k]) ?? a[k];
         if (!text(name)) { store(name, "-" + a[k], undefined); continue; }
-        if (k + 1 < a.length) store(name, "-" + a[k], a.slice(k + 1));
-        else store(name, "-" + a[k], i + 1 >= args.length ? undefined : strict ? following(args[++i], "-" + a[k], name) : args[++i]);
+        if (k + 1 < a.length) store(name, "-" + a[k], a.slice(k + 1), true);
+        else if (i + 1 >= args.length) store(name, "-" + a[k], undefined);
+        else store(name, "-" + a[k], strict ? following(args[++i], "-" + a[k], name) : args[++i], false);
         break;
       }
     } else {
       if (!free) throw new ParseError("Unexpected argument '" + a + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
       positionals.push(a);
+      tokens.push({ kind: "positional", index: i, value: a });
     }
   }
   if (strict && !free && positionals.length > 0) throw new ParseError("Unexpected argument '" + positionals[0] + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
   for (const [name, o] of Object.entries(options)) if (o.default !== undefined && values[name] === undefined) values[name] = o.default as Value;
-  return { values, positionals };
+  return config.tokens === true ? { values, positionals, tokens } : { values, positionals };
 }
 function following(value: string, shown: string, name: string): string {
   if (value.length > 1 && value.startsWith("-")) {
