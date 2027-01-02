@@ -244,7 +244,7 @@ impl Compiler<'_> {
     pub(super) fn hash_bigint(&self) -> String {
         let Some(c) = self.bigint_class() else { return String::new() };
         let class = self.cname(c);
-        format!("(if (ref.test (ref ${class}) (local.get $v)) (then (return (i32.trunc_sat_f64_s (call $f___bigHash (ref.cast (ref ${class}) (local.get $v)))))))\n")
+        format!("(if (ref.test (ref ${class}) (local.get $v)) (then (return (call $hash_num (call $f___bigHash (ref.cast (ref ${class}) (local.get $v)))))))\n")
     }
 
     /// Whether `e` has only numbers in it, as far as its form and the types of

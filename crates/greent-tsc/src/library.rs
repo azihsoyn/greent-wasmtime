@@ -718,7 +718,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => func.emit("call $hash_str"),
             Ty::Obj(_) if self.is_bigint(ty) => {
                 self.library_call(func, c.span, "__bigHash", ty, Vec::new(), None)?;
-                func.emit("i32.trunc_sat_f64_s");
+                func.emit("call $hash_num");
             }
             Ty::Obj(_) => func.emit("call $hash_obj"),
             Ty::Union(_) => func.emit("call $hash_any"),
@@ -995,13 +995,16 @@ impl<'a> Compiler<'a> {
 
 const HASHES: &str = r#"
 (func $hash_num (param $x f64) (result i32)
-  (local $b i64)
+  (local $b i64) (local $i i32)
+  ;; Times 2^32 divided by the golden ratio: the first bits of the products of
+  ;; integers that follow each other are spread evenly (`__Table` in library.ts).
+  (local.set $i (i32.trunc_sat_f64_s (local.get $x)))
+  (if (f64.eq (f64.convert_i32_s (local.get $i)) (local.get $x)) (then (return (i32.shr_u (i32.mul (local.get $i) (i32.const 0x9E3779B1)) (i32.const 2)))))
   (if (f64.ne (local.get $x) (local.get $x)) (then (return (i32.const 2))))
   ;; -0 is the same key as 0.
   (local.set $b (i64.reinterpret_f64 (f64.add (local.get $x) (f64.const 0))))
   (local.set $b (i64.mul (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 32))) (i64.const 0x9E3779B97F4A7C15)))
-  ;; The low bits, which the index takes, need the high ones of the product.
-  (i32.and (i32.wrap_i64 (i64.xor (local.get $b) (i64.shr_u (local.get $b) (i64.const 29)))) (i32.const 0x3FFFFFFF)))
+  (i32.wrap_i64 (i64.shr_u (local.get $b) (i64.const 34))))
 (func $hash_str (param $s (ref null $S)) (result i32)
   (local $k eqref)
   (local.set $k (struct.get $S 2 (local.get $s)))
@@ -1064,7 +1067,7 @@ const HASH_OBJ: &str = r#"
         (local.set $h (i32.shr_u (global.get $identities) (i32.const BITS)))
         (br_if 0 (i32.eqz (local.get $h)))))
       KEEP_OBJ))
-  (i32.shr_u (local.get $h) (i32.const 1)))
+  (i32.shr_u (i32.shl (local.get $h) (i32.const BITS)) (i32.const 2)))
 "#;
 
 const HASH_ARRAY: &str = r#"
@@ -1077,14 +1080,14 @@ const HASH_ARRAY: &str = r#"
       (global.set $identities (i32.add (global.get $identities) (i32.const 0x9E3779B1)))
       (local.set $h (i32.or (global.get $identities) (i32.const 1)))
       KEEP_ARRAY))
-  (i32.shr_u (local.get $h) (i32.const 1)))
+  (i32.shr_u (local.get $h) (i32.const 2)))
 "#;
 
 const HASH_ANY: &str = r#"
 (func $hash_any (param $v eqref) (result i32)
   (if (ref.test (ref $Num) (local.get $v)) (then (return (call $hash_num (struct.get $Num 0 (ref.cast (ref $Num) (local.get $v)))))))
   (if (ref.test (ref $S) (local.get $v)) (then (return (call $hash_str (ref.cast (ref $S) (local.get $v))))))
-  (if (ref.test (ref i31) (local.get $v)) (then (return (i31.get_s (ref.cast (ref i31) (local.get $v))))))
+  (if (ref.test (ref i31) (local.get $v)) (then (return (i32.shr_u (i32.mul (i31.get_s (ref.cast (ref i31) (local.get $v))) (i32.const 0x9E3779B1)) (i32.const 2)))))
   OBJECT
   ARRAYS
   (i32.const 1))

@@ -827,10 +827,18 @@ class __Table<K> {
   mask: number;
   next: __Table<K> | null = null;
   cleared: boolean = false;
+  // The first bits of a hash, which has 30, are the place in `index`. This
+  // leaves as many as that needs.
+  shift: number;
+  // The hashes of integers are spread evenly if the integers follow each
+  // other, but some distances between them put many in few places. Once a
+  // key is far from its place, the hashes are mixed.
+  mixes: boolean = false;
   // `room`: a power of two, for that many keys.
   constructor(room: number) {
     this.hashes = __I32(room);
     this.mask = (room * 2 - 1) | 0;
+    this.shift = (Math.clz32(room * 2 - 1) - 2) | 0;
     if (room > 8) this.index = __I32(room * 2);
   }
   find(key: K, hash: number): number {
@@ -846,7 +854,8 @@ class __Table<K> {
       return -1;
     }
     const mask = this.mask;
-    let i = h & mask;
+    let i = (h >>> this.shift) | 0;
+    if (this.mixes) i = ((Math.imul(h ^ (h >>> 15), -1640531535) >>> 2) >>> this.shift) | 0;
     while (true) {
       const e = (index[i] - 1) | 0;
       if (e < 0) return -1;
@@ -864,10 +873,27 @@ class __Table<K> {
     this.used = (at + 1) | 0;
     this.size++;
     if (index === null) return;
-    const mask = this.mask;
-    let i = hash & mask;
+    const mask = this.mask, h = hash | 0;
+    let place = (h >>> this.shift) | 0;
+    if (this.mixes) place = ((Math.imul(h ^ (h >>> 15), -1640531535) >>> 2) >>> this.shift) | 0;
+    let i = place;
     while (index[i] !== 0) i = (i + 1) & mask;
     index[i] = at + 1;
+    if (((i - place) & mask) > 64 && !this.mixes) this.mix();
+  }
+  // Makes the index again, with mixed hashes.
+  mix(): void {
+    const mask = this.mask, hashes = this.hashes, n = this.used, index = __I32(mask + 1);
+    for (let e = 0; e < n; e++) {
+      const h = hashes[e] | 0;
+      // Not for a deleted key, which nobody looks for.
+      if (h < 0) continue;
+      let i = ((Math.imul(h ^ (h >>> 15), -1640531535) >>> 2) >>> this.shift) | 0;
+      while (index[i] !== 0) i = (i + 1) & mask;
+      index[i] = e + 1;
+    }
+    this.mixes = true;
+    this.index = index;
   }
   full(): boolean { return this.used === this.hashes.length; }
   // A table with room for more, without the holes.
@@ -984,6 +1010,29 @@ class Map<K, V> extends __Iterable<[K, V]> {
   values(): __Iterator<V> { return new __Values<K, V>(this); }
   entries(): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
   [Symbol.iterator](): __Iterator<[K, V]> { return new __Entries<K, V>(this); }
+}
+
+// `m.get(key)`, without a box for the number.
+function __numberIn(m: Map<number, number>, key: number): __Opt {
+  const t = m.__table, index = t.index, x = key | 0;
+  // `__Table.find` for an integer, with `$hash_num` in library.rs.
+  if (x === key && index !== null) {
+    const keys = t.keys, mask = t.mask, h = (Math.imul(x, -1640531535) >>> 2) | 0;
+    let i = (h >>> t.shift) | 0;
+    if (t.mixes) i = ((Math.imul(h ^ (h >>> 15), -1640531535) >>> 2) >>> t.shift) | 0;
+    while (true) {
+      const e = (index[i] - 1) | 0;
+      if (e < 0) return undefined;
+      if (keys[e] === key && t.hashes[e] >= 0) return m.__items[e];
+      i = (i + 1) & mask;
+    }
+  }
+  const e = t.find(key, __hash(key));
+  return e < 0 ? undefined : m.__items[e];
+}
+function __textNumberIn(m: Map<string, number>, key: string): __Opt {
+  const e = m.__table.find(key, __hash(key));
+  return e < 0 ? undefined : m.__items[e];
 }
 
 class Set<T> extends __Iterable<T> {
