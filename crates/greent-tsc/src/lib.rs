@@ -123,6 +123,7 @@ mod held;
 mod hoist;
 mod library;
 mod lists;
+mod made_lists;
 mod merged;
 mod method_objects;
 mod method_slots;
@@ -171,6 +172,7 @@ mod patched;
 mod private;
 mod declared_classes;
 mod published;
+mod quick;
 mod queries;
 mod patterns;
 mod pow10;
@@ -549,6 +551,7 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             hashes: false,
             views: false,
             near_names: RefCell::new(HashMap::from([("prototype".to_string(), 1)])),
+            kinds: RefCell::new(HashMap::new()),
             copies: false,
             quick_json: false,
             primitives: false,
@@ -949,6 +952,10 @@ struct Spec {
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The same for functions.
+    fn_ids: bool,
+    /// Whether there are more functions than one array can be made with.
+    many_functions: bool,
     /// The types of the objects that are frozen (`fixed_stores.rs`).
     fixed: BTreeSet<String>,
     /// The numbers of the instances of generic functions.
@@ -1228,6 +1235,8 @@ struct Compiler<'a> {
     views: bool,
     /// The numbers of names (`near`).
     near_names: RefCell<HashMap<String, usize>>,
+    /// The names of the literals of JavaScript, which have numbers too.
+    kinds: RefCell<HashMap<String, usize>>,
     /// Whether `structuredClone` is used.
     copies: bool,
     /// Whether `$j_start` is called (`json.rs`).
@@ -5807,6 +5816,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn call(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
+        if let Some(c) = self.quick_new(func, c) {
+            return self.call(func, &c);
+        }
         if let ast::Callee::Expr(e) = &c.callee {
             if let ast::Expr::Ident(i) = &**e {
                 if let (Some(all), None) = (self.overloads.get(&*i.sym).cloned(), func.binding(&i.sym)) {
@@ -6202,7 +6214,7 @@ impl<'a> Compiler<'a> {
                 self.pass(func, a.span(), want, got)?;
             }
         }
-        if callee == "__construct" {
+        if callee == "__construct" || callee.len() == 6 && callee.starts_with("__new") {
             self.site(func, c.span);
         }
         if int {

@@ -103,6 +103,14 @@ impl<'a> Compiler<'a> {
         let (f, ret) = match name {
             // 0 null, 1 undefined, 2 a boolean, 3 a number, 4 a string,
             // 5 a function, 6 an array or tuple, 7 any other object.
+            // Nothing is stored in between.
+            "__takeThis" if self.top_vars.contains_key("__this") && !func.name.starts_with("__") && !self.starts_threads() => {
+                // `takes_this` asks whether any function does.
+                self.spec.library.insert("__takeThis".into());
+                self.impure(func);
+                func.emit("global.get $g___this\nglobal.get $undef\nglobal.set $g___this");
+                return Ok(Some(self.unknown()));
+            }
             "__kind" => ("$v_kind", Ty::Int),
             // Whether it can be a key of some `Map`: false for an object that
             // no hash was asked of.
@@ -183,6 +191,24 @@ impl<'a> Compiler<'a> {
     }
 
     /// `body(i)` for the class with number `i` that `$id` holds.
+    /// Whether what `$v_fkind` gives is in an array, which has a limit.
+    pub(super) fn fkinds(&self) -> bool {
+        !self.spec.many_functions
+    }
+
+    /// Code for whether the value in local `f` may be a function that takes
+    /// its `this`, in programs with `takes_this`.
+    pub(super) fn asks_this(&mut self, f: &str) -> String {
+        self.views = true;
+        if !self.fkinds() {
+            return "i32.const 1\n".into();
+        }
+        let proxies = self.decls.contains_key("__isFnProxy") && self.spec.library.contains("__isFnProxy");
+        let proxies = if proxies { "global.get $g___ofFunctions\nref.is_null\ni32.eqz\ni32.or\n" } else { "" };
+        // The sign says that it is around another function.
+        format!("local.get {f}\nref.test (ref $CL)\nif (result i32)\nglobal.get $fkinds\nlocal.get {f}\nref.cast (ref $CL)\nstruct.get $CL 0\narray.get $A2\ni32.const {}\ni32.and\nelse\ni32.const 0\nend\n{proxies}", i32::MIN | 262144)
+    }
+
     pub(super) fn by_number(out: &mut String, n: usize, id: &str, body: &mut dyn FnMut(usize) -> String) {
         out.push_str("(block $none\n");
         for i in (0..n).rev() {
@@ -332,8 +358,21 @@ impl<'a> Compiler<'a> {
         let _ = writeln!(out, "(call $lit{empty}))");
         out.push_str("(func $v_flength (param $v eqref) (result i32) (i32.and (call $v_fkind (local.get $v)) (i32.const 65535)))\n");
         out.push_str("(func $v_fkind (param $v eqref) (result i32)\n");
-        Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (i32.const {}))", own[f].1));
-        out.push_str("(i32.const 0))\n");
+        if self.fkinds() {
+            out.push_str("(local $n i32)\n(if (ref.test (ref $CL) (local.get $v)) (then (local.set $n (array.get $A2 (global.get $fkinds) (struct.get $CL 0 (ref.cast (ref $CL) (local.get $v))))) (if (i32.ge_s (local.get $n) (i32.const 0)) (then (return (local.get $n))))))\n");
+            let _ = writeln!(out, "(local.set $n (call $v_fn (local.get $v)))\n(if (i32.ge_u (local.get $n) (i32.const {})) (then (return (i32.const 0))))\n(i32.and (array.get $A2 (global.get $fkinds) (local.get $n)) (i32.const 0x7fffffff)))", own.len());
+            let first = self.first_adapter().unwrap_or(usize::MAX);
+            let _ = write!(out, "(global $fkinds (ref $A2) (array.new_fixed $A2 {}", own.len());
+            for (f, (_, kind)) in own.iter().enumerate() {
+                // One that is around another says nothing of itself.
+                let around = f >= first || self.is_given(f);
+                let _ = write!(out, " (i32.const {})", if around { i32::MIN } else { *kind as i32 });
+            }
+            out.push_str("))\n");
+        } else {
+            Self::by_number(&mut out, own.len(), "(call $v_fn (local.get $v))", &mut |f| format!("(return (i32.const {}))", own[f].1));
+            out.push_str("(i32.const 0))\n");
+        }
 
         // The name of its class; "" for an object type.
         out.push_str("(func $v_name (param $v eqref) (result (ref null $S))\n(local $id i32)\n");
@@ -532,7 +571,13 @@ impl<'a> Compiler<'a> {
         // Element `i` of an array, and 1; 0 if it is no array.
         out.push_str("(func $v_at (param $v eqref) (param $i f64) (result eqref i32)\n(local $at i32)\n(local.set $at (i32.trunc_sat_f64_s (local.get $i)))\n");
         out.push_str("(if (f64.ne (f64.convert_i32_s (local.get $at)) (local.get $i)) (then (local.set $at (i32.const -1))))\n");
-        for &(a, grows) in &arrays {
+        for (k, &(a, grows)) in arrays.iter().enumerate() {
+            if k == 1 {
+                // After the lists of any values, and before the others.
+                if let Some(&c) = self.class_ids.get("__Typed") {
+                    let _ = writeln!(out, "local.get $v\nref.test (ref ${})\nif\n{}ref.null none\ni32.const 0\nreturn\nend", self.cname(c), self.typed_read_any("$v", "$at"));
+                }
+            }
             let t = of(a, grows);
             let v = format!("(ref.cast (ref {t}) (local.get $v))");
             let (len, items) = if grows { (format!("(struct.get {t} 1 {v})"), format!("(struct.get {t} 0 {v})")) } else { (format!("(array.len {v})"), v) };

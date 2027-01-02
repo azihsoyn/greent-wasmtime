@@ -274,6 +274,7 @@ fn map_set_match_node() {
     run("map-numbers");
     run("map-strides");
     run("int-uses");
+    run("object-keys");
 }
 
 /// Return types that are not written, rest parameters and `**`.

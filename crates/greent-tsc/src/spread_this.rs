@@ -60,7 +60,7 @@ impl Compiler<'_> {
     /// `$this_<from>_<to>`: a function that comes from a `from`, for a `to`.
     pub(super) fn spread_this_funcs(&mut self) -> R<String> {
         let mut out = String::new();
-        let table = if self.own_properties() { "ref.null none\n" } else { "" };
+        let table = self.closure_rest();
         for ((c, id), (span, names)) in &self.respread {
             let (from, to) = (Ty::Obj(*c), Ty::Obj(*id));
             let mut arms = String::new();

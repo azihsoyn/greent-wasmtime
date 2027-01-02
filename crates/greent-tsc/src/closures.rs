@@ -419,8 +419,8 @@ impl<'a> Compiler<'a> {
             self.note_adapted(w, g);
             let (mut want, mut got) = (self.sig_of(w), self.sig_of(g));
             let number = self.fn_number(format!("$ad_{w}_{g}"));
-            let table = if self.own_properties() { "\nref.null none" } else { "" };
-            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f{table}\nstruct.new $CL)");
+            let table = self.closure_rest();
+            let _ = writeln!(out, "(func $adapt_{w}_{g} (param $f (ref null $CL)) (result (ref null $CL))\nlocal.get $f\nref.is_null\nif\nref.null none\nreturn\nend\ni32.const {number}\ni32.const {w}\nlocal.get $f\n{table}struct.new $CL)");
             let _ = write!(out, "(func $ad_{w}_{g} (type $FT{w}) (param $env (ref null $CL))");
             for (i, t) in want.params.iter().enumerate() {
                 let _ = write!(out, " (param $a{i} {})", self.wt(*t));
@@ -499,6 +499,12 @@ impl<'a> Compiler<'a> {
         self.decls.contains_key("__ownOf")
     }
 
+    /// What a new closure has after its captured values.
+    pub(super) fn closure_rest(&self) -> String {
+        let (own, id) = (self.own_properties(), self.spec.fn_ids);
+        format!("{}{}", if own { "ref.null none\n" } else { "" }, if id { "i32.const 0\n" } else { "" })
+    }
+
     /// `$fn_own`: the function that adapters are around, or itself.
     pub(super) fn own_function(&self) -> String {
         let mut out = String::from("(func $fn_own (param $f eqref) (result eqref)\n(loop $next\n");
@@ -527,6 +533,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether functions made of an `any` are around others (`give`).
+    /// Whether function `n` makes an `any` one of a type.
+    pub(super) fn is_given(&self, n: usize) -> bool {
+        self.given.contains(&n)
+    }
+
     pub(super) fn wraps_given(&self) -> bool {
         !self.given.is_empty()
     }
@@ -1252,10 +1263,8 @@ impl<'a> Compiler<'a> {
         } else if !alone {
             func.emit(&format!("struct.new $C{n}"));
         }
-        if self.own_properties() {
-            func.emit("ref.null none");
-        }
-        func.emit("struct.new $CL");
+        let rest = self.closure_rest();
+        func.emit(&format!("{rest}struct.new $CL"));
         if !self.in_javascript && !func.name.starts_with("__") {
             match e {
                 ast::Expr::Arrow(a) => self.note_value(&super::read_only::function(a), f),
@@ -1339,7 +1348,7 @@ impl<'a> Compiler<'a> {
             }
             // One object, so that `f === f`.
             let number = self.fn_number(wrapper);
-            let table = if self.own_properties() { " (ref.null none)" } else { "" };
+            let table = self.closure_rest().lines().map(|l| format!(" ({l})")).collect::<String>();
             let _ = writeln!(out, "(global $fo_{name} (ref $CL) (struct.new $CL (i32.const {number}) (i32.const {f}) (ref.null none){table}))");
             self.lifted.push(out);
         }
@@ -1352,6 +1361,7 @@ impl<'a> Compiler<'a> {
     fn fn_number(&mut self, wasm_name: String) -> usize {
         self.fn_table.iter().position(|f| *f == wasm_name).unwrap_or_else(|| {
             self.fn_table.push(wasm_name);
+            self.spec.many_functions |= self.fn_table.len() > 10_000;
             self.fn_table.len() - 1
         })
     }
@@ -1463,7 +1473,9 @@ impl<'a> Compiler<'a> {
             if i == 0 {
                 out.push_str("(type $CL (sub final (struct (field i32) (field i32) (field eqref)");
                 // The table with its properties.
-                out.push_str(if self.own_properties() { " (field (mut eqref)))))\n" } else { ")))\n" });
+                out.push_str(if self.own_properties() { " (field (mut eqref))" } else { "" });
+                // A number that tells it from others, once it has one.
+                out.push_str(if self.spec.fn_ids { " (field (mut i32)))))\n" } else { ")))\n" });
             }
             let _ = write!(out, "(type $FT{i} (func (param (ref null $CL))");
             for p in &sig.params {

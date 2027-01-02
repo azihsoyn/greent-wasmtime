@@ -1,0 +1,59 @@
+true [ 5, 'x1', 'x2', 'z' ] 4
+[ 'a!', { q: 1 }, 'c!', 1 ] [ 'a!', { q: 1 }, 'c!', 1 ]
+[ 2, { q: 1 }, 6, 1 ] [ 2, { q: 1 }, 6, 1 ]
+[ 1, { q: 1 }, 1 ] [ 1, { q: 1 }, 1 ]
+true true 0
+[ undefined, { q: 1 }, 1 ] [ undefined, { q: 1 }, 1 ]
+[ 1, { q: 1 } ] [ 1, { q: 1 } ]
+[ [ 3 ], { q: 1 }, 1 ] [ [ 3 ], { q: 1 }, 1 ]
+[ 0, 's' ]
+split 3 5 z
+match 3 5 z
+keys 3 5 z
+values 3 5 z
+entries 3 5 z
+entry 3 5 z
+names 2 5 z
+map 3 5 z
+filter 3 5 z
+slice 3 5 z
+concat 4 5 z
+splitmap 3 5 z
+spread 4 5 z
+spreadset 2 5 z
+spreadmap 2 5 z
+from1 4 5 z
+from2 3 5 z
+from3 3 5 z
+from4 2 5 z
+from5 3 5 z
+from6 3 5 z
+of 3 5 z
+newarr 4 5 z
+newarr2 3 5 z
+fill 4 5 z
+arr 4 5 z
+arrmap 4 5 z
+arrkeys 4 5 z
+sort 3 5 z
+rev 3 5 z
+flat 3 5 z
+flatMap 5 5 z
+splice 3 5 z
+json 3 5 z
+matchAll 3 5 z
+rest 3 5 z
+with 3 5 z
+spliced 2 5 z
+group 3 5 z
+numsplit 3 5 z
+reduce 3 5 z
+sorted 3 5 z
+symbols 2 5 z
+own 2 5 z
+bytes 3 5 z
+bytes2 3 5 z
+tarr 3 5 z
+call 4 5 z
+callmap 4 5 z
+apply 4 5 z

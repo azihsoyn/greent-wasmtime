@@ -1,0 +1,9 @@
+String [ '' ] [ 'undefined' ]
+Number [ 0 ] [ NaN ]
+Boolean [ false ] [ false ]
+Array [ [] ] [ [ undefined ] ]
+Object [ {} ] [ {} ]
+BigInt Cannot convert undefined to a BigInt
+Symbol [ Symbol() ] [ Symbol() ]
+[ '' ] [ 0 ] [ 'undefined' ] [ NaN ]
+[ '' ] [ 0 ] [ [ 'a', '1' ] ]

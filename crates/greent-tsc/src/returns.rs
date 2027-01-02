@@ -646,12 +646,25 @@ impl<'a> Compiler<'a> {
             t if self.is_unknown(t) => {
                 func.scopes.push(Default::default());
                 self.bind_local(func, "%n", t);
+                // Most are numbers.
+                let quick = !func.name.starts_with("__");
+                if quick {
+                    let x = func.local("%n").expect("just bound").0;
+                    func.emit(&format!("local.get {x}\nref.test (ref $Num)\nif (result f64)\nlocal.get {x}\nref.cast (ref $Num)\nstruct.get $Num 0\nelse"));
+                }
                 let x = ast::Expr::Ident(ast::Ident::new_no_ctxt("%n".into(), span));
                 let callee = ast::Expr::Ident(ast::Ident::new_no_ctxt("__valueToNumber".into(), span));
                 let call = ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(callee)), args: vec![arg(x)], ..Default::default() };
                 let r = self.call(func, &call);
                 func.scopes.pop();
-                r?;
+                if quick {
+                    if r? == Ty::Int {
+                        func.emit("f64.convert_i32_s");
+                    }
+                    func.emit("end");
+                } else {
+                    r?;
+                }
             }
             // `Number(q.n)` of a `string | string[] | undefined`
             Ty::Union(_) if !func.name.starts_with("__") => {
