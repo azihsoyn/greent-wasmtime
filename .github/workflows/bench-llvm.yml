@@ -45,16 +45,31 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           cd "$GITHUB_WORKSPACE/greent"
           git submodule update --init --depth 1 vendor/wasmtime-src
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/full/barrier.patch"
           cargo build --release --locked --bin greent
-          echo "GREENT=$PWD/target/release/greent" >> "$GITHUB_ENV"
+          cargo build --release --locked -p greent-tsc
+          mkdir -p "$RUNNER_TEMP/w"
+          cp target/release/greent "$RUNNER_TEMP/greent"
+          cp target/release/greent-tsc "$RUNNER_TEMP/new-tsc"
+          # before the faster await and maps
+          git fetch -q --depth 1 origin 8bd08f7739404ab48d71b78d6f9dbc24a4bc3bf7
+          git checkout -q FETCH_HEAD
+          cargo build --release --locked -p greent-tsc
+          cp target/release/greent-tsc "$RUNNER_TEMP/old-tsc"
 
       - name: Measure
         shell: bash
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/prof"
-          python3 exp/full/barrier.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
+          go version
+          (cd exp/map && go build -o "$RUNNER_TEMP/map-go" map.go)
+          (cd exp/map && go build -o "$RUNNER_TEMP/map-go-small" map-small.go)
+          (cd exp/scale && go build -o "$RUNNER_TEMP/pipe-go" pipe.go)
+          for p in exp/map/mapi exp/map/mapi-small exp/map/mapo exp/map/mapo-small exp/scale/pipe2; do
+            for v in old new; do "$RUNNER_TEMP/$v-tsc" $p.ts -o "$RUNNER_TEMP/w/$v-$(basename $p).wasm"; done
+          done
+          export GREENT="$RUNNER_TEMP/greent" WASM="$RUNNER_TEMP/w" MAPGO="$RUNNER_TEMP/map-go" PIPEGO="$RUNNER_TEMP/pipe-go"
+          python3 exp/map/again.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
