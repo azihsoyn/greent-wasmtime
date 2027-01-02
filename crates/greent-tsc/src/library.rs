@@ -697,18 +697,25 @@ impl<'a> Compiler<'a> {
     }
 
     /// `__hash(x)`: a number from 0 up that is the same for equal keys.
-    /// Functions all have the same.
     pub(super) fn hash(&mut self, func: &mut Func, c: &ast::CallExpr) -> R<Ty> {
         let ty = self.expr(func, &c.args[0].expr)?;
         let object = match ty {
-            Ty::Obj(_) => true,
+            Ty::Obj(_) | Ty::Any => true,
             Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Obj(_) | Ty::Any)),
             _ => false,
         };
         self.spec.identity |= object;
         self.spec.array_ids |= match ty {
-            Ty::Arr(_) => true,
-            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Arr(_))),
+            // `object` is for any of them.
+            Ty::Arr(_) | Ty::Any => true,
+            // Of an `any` with JavaScript, where the library keeps what arrays
+            // have besides their elements in a map.
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Arr(_)) || *m == Ty::Any && !self.javascript.is_empty()),
+            _ => false,
+        };
+        self.spec.fn_ids |= match ty {
+            Ty::Fn(_) | Ty::Any => true,
+            Ty::Union(u) => self.members(u).iter().any(|m| matches!(m, Ty::Fn(_)) || *m == Ty::Any && !self.javascript.is_empty()),
             _ => false,
         };
         match ty {
@@ -721,8 +728,9 @@ impl<'a> Compiler<'a> {
                 func.emit("call $hash_num");
             }
             Ty::Obj(_) => func.emit("call $hash_obj"),
-            Ty::Union(_) => func.emit("call $hash_any"),
+            Ty::Union(_) | Ty::Any => func.emit("call $hash_any"),
             Ty::Arr(k) if self.spec.array_ids && self.grows(k) => func.emit(&format!("call $hash_V{k}")),
+            Ty::Fn(_) if self.spec.fn_ids => func.emit("call $hash_fn"),
             _ => func.emit("drop\ni32.const 1"),
         }
         self.hashes = true;
@@ -746,11 +754,17 @@ impl<'a> Compiler<'a> {
             let bits = self.class_bits();
             out.push_str(&hash_obj.replace("BITS", &bits.to_string()).replace("CLASS", &((1u32 << bits) - 1).to_string()));
         }
-        let mut arrays = String::new();
+        let mut arrays = if self.spec.fn_ids { "(if (ref.test (ref $CL) (local.get $v)) (then (return (call $hash_fn (local.get $v)))))\n".to_string() } else { String::new() };
+        if (self.spec.array_ids || self.spec.fn_ids) && !self.spec.identity {
+            out.push_str("(global $identities (mut i32) (i32.const 0))\n");
+        }
+        if self.spec.fn_ids {
+            let id = format!("$CL {}", 3 + self.own_properties() as usize);
+            out.push_str(&hash_array.replace("$V 2", &id).replace("$V", "$CL").replace("func $hash ", "func $hash_closure "));
+            // An adapter has the number of the function that it is around.
+            out.push_str("(func $hash_fn (param $f eqref) (result i32)\n(local.set $f (call $fn_own (local.get $f)))\n(if (ref.test (ref $CL) (local.get $f)) (then (return (call $hash_closure (ref.cast (ref $CL) (local.get $f))))))\n(i32.const 1))\n");
+        }
         if self.spec.array_ids {
-            if !self.spec.identity {
-                out.push_str("(global $identities (mut i32) (i32.const 0))\n");
-            }
             for k in super::typed::STORES.len()..self.arrays.borrow().len() {
                 out.push_str(&hash_array.replace("$V", &format!("$V{k}")).replace("$hash", &format!("$hash_V{k}")));
                 arrays += &format!("(if (ref.test (ref $V{k}) (local.get $v)) (then (return (call $hash_V{k} (ref.cast (ref $V{k}) (local.get $v))))))\n");

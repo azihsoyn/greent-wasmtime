@@ -10684,6 +10684,16 @@ function __asObject(x: any): any { return x === null || x === undefined ? {} as 
 // `Object(x) === x`
 function __isObject(x: any): boolean { return x !== null && (typeof x === "object" || typeof x === "function"); }
 
+// An array that the language has just made, and its pairs, as `any[]`s.
+function __looseItem(x: unknown): unknown { return __kind(x) === 6 && __plainList(x) === null ? __looseList(x) : x; }
+function __looseList(x: unknown): any[] {
+  const plain = __plainList(x);
+  if (plain !== null) return plain;
+  const out: unknown[] = [], n = __size(x);
+  for (let i = 0; i < n; i++) out.push(__looseItem(__valueAt(x, i)));
+  return out;
+}
+
 // An array of strings in which the program stores other values, too.
 function __looseTexts(x: any): any {
   if (__kind(x) !== 6) return x;

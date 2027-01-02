@@ -428,6 +428,11 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
         f.visit_mut_with(&mut Parents(&line));
     }
     super::grown_literals::rewrite(files);
+    if super::base::on() {
+        let declared = super::undeclared::declared(files);
+        let mut made = super::made_lists::Made { array: !declared.contains("Array"), object: !declared.contains("Object") };
+        files.iter_mut().for_each(|f| f.visit_mut_with(&mut made));
+    }
     if let Some(f) = files.first_mut() {
         f.extend(shapes);
     }

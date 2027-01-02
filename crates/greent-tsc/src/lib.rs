@@ -123,6 +123,7 @@ mod held;
 mod hoist;
 mod library;
 mod lists;
+mod made_lists;
 mod merged;
 mod method_objects;
 mod method_slots;
@@ -949,6 +950,8 @@ struct Spec {
     /// Whether arrays have a number of their own too: they are keys of a
     /// `Map` or in a `Set`, or `structuredClone` is used.
     array_ids: bool,
+    /// The same for functions.
+    fn_ids: bool,
     /// The types of the objects that are frozen (`fixed_stores.rs`).
     fixed: BTreeSet<String>,
     /// The numbers of the instances of generic functions.
