@@ -877,7 +877,7 @@ pub(super) fn on_others(files: &[Vec<ast::Stmt>]) -> bool {
             a.visit_children_with(self);
         }
         fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-            self.0 |= super::is_member(&c.callee, "Object", "assign");
+            self.0 |= super::is_member(&c.callee, "Object", "assign") || matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__matchList"));
             c.visit_children_with(self);
         }
     }

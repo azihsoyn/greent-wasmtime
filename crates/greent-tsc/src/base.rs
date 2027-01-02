@@ -952,6 +952,11 @@ impl Pieces<'_, '_> {
                     };
                     format!("__giveProtoTo({}, {proto})", of(&m.obj))
                 }
+                // It is a setter of `Object.prototype`, which takes objects only.
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if a.op == ast::AssignOp::Assign && matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "__proto__") => {
+                    let set = "if (__endsBare(o$)) o$[\"__proto__\"] = p$; else if (p$ === null || typeof p$ === \"object\" || typeof p$ === \"function\") Object.setPrototypeOf(o$, p$);";
+                    format!("((o$, p$) => {{ {set} return p$; }})({}, {})", of(&m.obj), of(&a.right))
+                }
                 // It stores in `this`.
                 ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(s)) if around.home.is_some() => {
                     let (home, this, key) = (around.home.as_ref()?, self.this(), self.super_key(&s.prop));

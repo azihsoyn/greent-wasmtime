@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use swc_common::{sync::Lrc, FileName, SourceMap, Span, Spanned};
 use swc_ecma_ast as ast;
-use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
+use swc_ecma_parser::{error::SyntaxError, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::{desugar, resume, R};
@@ -212,13 +212,43 @@ fn streams(m: &mut ast::Module, script: bool) {
     }
     let mut parts = Parts { process: !declared_at_top(m).contains("process"), fs: HashSet::new(), path: HashSet::new(), found: HashSet::new() };
     let mut own = Vec::new();
-    // `const path = require("path")`
-    for d in m.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i { Some(v) } else { None }).flat_map(|v| &v.decls) {
-        let (ast::Pat::Ident(i), Some(ast::Expr::Call(c))) = (&d.name, d.init.as_deref()) else { continue };
-        let of_path = matches!(&c.args[..], [a] if matches!(&*a.expr, ast::Expr::Lit(ast::Lit::Str(s)) if s.value.as_str().is_some_and(|s| s.strip_prefix("node:").unwrap_or(s) == "path")));
-        if of_path && matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("require")) {
-            parts.path.insert(i.id.sym.to_string());
+    // `const path = require("path")`, and `const { createReadStream } =
+    // require("fs")`, whose streams become declarations of their own.
+    for v in m.body.iter_mut().filter_map(|i| if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Var(v))) = i { Some(v) } else { None }) {
+        let mut more = Vec::new();
+        for d in &mut v.decls {
+            let Some(ast::Expr::Call(c)) = d.init.as_deref() else { continue };
+            let [ast::ExprOrSpread { spread: None, expr }] = &c.args[..] else { continue };
+            let ast::Expr::Lit(ast::Lit::Str(of)) = &**expr else { continue };
+            if !matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("require")) {
+                continue;
+            }
+            let of = of.value.to_string_lossy();
+            match (&mut d.name, of.strip_prefix("node:").unwrap_or(&of)) {
+                (ast::Pat::Ident(i), "path") => _ = parts.path.insert(i.id.sym.to_string()),
+                (ast::Pat::Ident(i), "fs") => _ = parts.fs.insert(i.id.sym.to_string()),
+                (ast::Pat::Object(o), "fs") => o.props.retain(|p| {
+                    let (key, name) = match p {
+                        ast::ObjectPatProp::KeyValue(kv) => match (&kv.key, &*kv.value) {
+                            (ast::PropName::Ident(k), ast::Pat::Ident(n)) => (k.sym.to_string(), n.id.clone()),
+                            _ => return true,
+                        },
+                        ast::ObjectPatProp::Assign(a) if a.value.is_none() => (a.key.id.sym.to_string(), a.key.id.clone()),
+                        _ => return true,
+                    };
+                    if !FILES.contains(&&*key) {
+                        return true;
+                    }
+                    let (span, files) = (name.span, ast::Ident::new_no_ctxt(OF_FS.into(), name.span));
+                    let init = ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(files)), prop: ast::MemberProp::Ident(ast::IdentName::new(key.into(), span)) });
+                    more.push(ast::VarDeclarator { span, name: ast::Pat::Ident(name.into()), init: Some(Box::new(init)), definite: false });
+                    parts.found.insert(OF_FS);
+                    false
+                }),
+                _ => {}
+            }
         }
+        v.decls.extend(more);
     }
     for i in &mut m.body {
         let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(i)) = i else { continue };
@@ -556,6 +586,42 @@ impl File {
     }
 }
 
+/// The names that are read as values: not only called, extended, or asked for
+/// a member.
+#[derive(Default)]
+struct Values(HashSet<String>);
+
+impl Visit for Values {
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        let skip = |e: &ast::Expr| super::strip(e).is_ident();
+        match e {
+            ast::Expr::Ident(i) => _ = self.0.insert(i.sym.to_string()),
+            ast::Expr::Member(m) if skip(&m.obj) && !m.prop.is_computed() => {}
+            // What the common base makes of `new f()` and `x instanceof f`.
+            ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(c), args, .. }) if skip(c) => {
+                let class = if c.is_ident_ref_to("__construct") { 0 } else if c.is_ident_ref_to("__isInstance") { 1 } else { usize::MAX };
+                args.iter().enumerate().filter(|(i, a)| *i != class || !skip(&a.expr)).for_each(|(_, a)| a.visit_with(self));
+            }
+            ast::Expr::New(n) if skip(&n.callee) => n.args.visit_with(self),
+            ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::TypeOf | ast::UnaryOp::Bang) && skip(&u.arg) => {}
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::InstanceOf && skip(&b.right) => b.left.visit_with(self),
+            _ => e.visit_children_with(self),
+        }
+    }
+    fn visit_class(&mut self, c: &ast::Class) {
+        match c.super_class.as_deref() {
+            Some(e) if e.is_ident() => c.body.visit_with(self),
+            _ => c.visit_children_with(self),
+        }
+    }
+    fn visit_prop(&mut self, p: &ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            self.0.insert(i.sym.to_string());
+        }
+        p.visit_children_with(self);
+    }
+}
+
 /// Names of the language that the library uses. A program that declares one
 /// gets another name for its own.
 const LANGUAGE: [&str; 44] = [
@@ -621,6 +687,7 @@ fn node_module(spec: &str) -> Option<&'static str> {
         "perf_hooks" => include_str!("node/perf_hooks.ts"),
         "util" => include_str!("node/util.ts"),
         "url" => include_str!("node/url.ts"),
+        "module" => include_str!("node/module.ts"),
         "buffer" => include_str!("node/buffer.ts"),
         "greent:same" => include_str!("node/same.ts"),
         "fs/promises" => include_str!("node/fs_promises.ts"),
@@ -690,6 +757,9 @@ struct Joiner<'a> {
     /// The files of CommonJS whose exports are used as one value, and those
     /// that turn out to be so.
     whole: HashSet<PathBuf>,
+    /// Those whose function is used as a value, so that its properties have to
+    /// be there, too.
+    valued: &'a std::cell::RefCell<HashSet<PathBuf>>,
     more: std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>,
     /// The files of CommonJS that run when a function first requires them.
     lazy: HashSet<PathBuf>,
@@ -790,10 +860,11 @@ fn join_all(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> 
     let symbols = Default::default();
     let copies = Copies::default();
     let bases = Default::default();
+    let valued = std::cell::RefCell::new(HashSet::new());
     loop {
         let known = (whole.len(), lazy.len(), copies.borrow().len());
         let (more, later): (std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf>>>) = Default::default();
-        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small), &symbols, (&copies, &bases));
+        let done = join_files(cm, filename, source.clone(), load, (whole.clone(), more.clone()), (lazy.clone(), later.clone()), (&streams, &small), &symbols, (&copies, &bases, &valued));
         if streams.get() && small.replace(false) {
             continue;
         }
@@ -803,6 +874,12 @@ fn join_all(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load) -> 
         whole.extend(more.take());
         lazy.extend(later.take());
         if bases.borrow_mut().grown() {
+            continue;
+        }
+        // A function of CommonJS with properties that is used as a value.
+        let before = whole.len();
+        whole.extend(valued.take());
+        if whole.len() > before {
             continue;
         }
         if done.is_ok() || (whole.len(), lazy.len(), copies.borrow().len()) == known {
@@ -822,8 +899,8 @@ type Special = (HashSet<PathBuf>, std::rc::Rc<std::cell::RefCell<HashSet<PathBuf
 /// `join`, with the files of CommonJS whose exports are used as one value, and
 /// those that run when a function requires them. If that fails, there can be
 /// more of them.
-fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), symbols: &(std::cell::Cell<bool>, std::cell::Cell<bool>), (copies, bases): (&Copies, &std::cell::RefCell<super::bases::Bases>)) -> R<Joined> {
-    let mut j = Joiner { undeclared: Default::default(), copies, bases, copied: Default::default(), streams, small, symbols, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), of_program: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), titles: Default::default(), named: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new(), failed: None };
+fn join_files(cm: &Lrc<SourceMap>, filename: &str, source: String, load: Load, (whole, more): Special, (lazy, later): Special, (streams, small): (&std::cell::Cell<bool>, &std::cell::Cell<bool>), symbols: &(std::cell::Cell<bool>, std::cell::Cell<bool>), (copies, bases, valued): (&Copies, &std::cell::RefCell<super::bases::Bases>, &std::cell::RefCell<HashSet<PathBuf>>)) -> R<Joined> {
+    let mut j = Joiner { undeclared: Default::default(), copies, bases, valued, copied: Default::default(), streams, small, symbols, whole, more, lazy, later, cm, load, files: Vec::new(), ids: HashMap::new(), of: 0, formats_json: Default::default(), asks_path: Default::default(), of_program: Default::default(), proxies: Default::default(), asks: Default::default(), contexts: Default::default(), bigints: Default::default(), javascript: Default::default(), lifted: Default::default(), titles: Default::default(), named: Default::default(), spaces: Default::default(), functions: Default::default(), sources: Default::default(), strict: Default::default(), on_errors: Default::default(), workers: Vec::new(), failed: None };
     let main = normal(Path::new(filename));
     let mut roots = vec![j.add(&main, filename, source.clone())?];
     while let Some(path) = j.workers.get(j.of).cloned() {
@@ -937,8 +1014,21 @@ impl Joiner<'_> {
         let copied = self.copied.take();
         let mut fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), source);
         let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
-        let module = parser.parse_module();
-        if let Some(e) = parser.take_errors().first() {
+        let mut module = parser.parse_module();
+        let mut errors = parser.take_errors();
+        let returns = errors.iter().any(|e| matches!(e.kind(), SyntaxError::ReturnNotAllowed));
+        for again in [super::file_returns::rewrite, super::file_returns::exports_again] {
+            if !javascript || name.ends_with(".mjs") || !returns && !fm.src.contains("var exports") {
+                break;
+            }
+            if let Some(text) = module.as_ref().ok().and_then(|m| again(m, &fm.src, fm.start_pos)) {
+                fm = self.cm.new_source_file(Lrc::new(FileName::Custom(name.into())), text);
+                let mut parser = Parser::new(Syntax::Typescript(TsSyntax::default()), StringInput::from(&*fm), None);
+                module = parser.parse_module();
+                errors = parser.take_errors();
+            }
+        }
+        if let Some(e) = errors.first() {
             return self.err(e.span(), e.kind().msg());
         }
         let mut module = module.or_else(|e| self.err(e.span(), e.kind().msg()))?;
@@ -1227,7 +1317,8 @@ impl Joiner<'_> {
         // A file that runs late, and has `import` and `export`.
         let late = !commonjs && self.lazy.contains(path);
         let mut dynamic = HashSet::new();
-        let first = module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_)));
+        // Whether Node takes it for a module: also with an `await` outside functions.
+        let first = module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) || name.ends_with(".mjs") || name.ends_with(".mts") || super::resume::yields(&module);
         let mut silent = made.as_ref().is_some_and(|m| m.quiet);
         if name != "library.ts" && !name.starts_with("node:") {
             if !commonjs {
@@ -1599,6 +1690,21 @@ impl Joiner<'_> {
     fn needs_whole(&self, id: usize) {
         if self.files[id].commonjs && self.failed.is_none() {
             self.more.borrow_mut().extend(self.path_of(id).filter(|p| !self.whole.contains(p)));
+        }
+    }
+
+    /// Notes which functions of CommonJS files, `module.exports = f`, that have
+    /// properties, `module.exports.g = g`, these statements use as values.
+    fn note_values(&self, stmts: &[ast::Stmt], names: &HashMap<String, Entity>) {
+        let mut used = Values::default();
+        stmts.iter().for_each(|s| s.visit_with(&mut used));
+        for e in used.0.iter().filter_map(|n| names.get(n)) {
+            let (Entity::Namespace(f) | Entity::Decl(f, _)) = e;
+            let file = &self.files[*f];
+            let more = file.exports.keys().any(|k| !matches!(&**k, DEFAULT | "__esModule" | super::commonjs::OWN_DEFAULT));
+            if file.commonjs && !file.built_in && more && file.exports.contains_key(DEFAULT) && !matches!(e, Entity::Decl(_, n) if file.exports.contains_key(n) && n != DEFAULT) {
+                self.valued.borrow_mut().extend(self.path_of(*f).filter(|p| !self.whole.contains(p)));
+            }
         }
     }
 
@@ -2342,6 +2448,9 @@ impl Joiner<'_> {
             let mut locals = Locals::default();
             for s in &stmts {
                 locals.top(s);
+            }
+            if self.files[id].javascript && !self.files[id].built_in {
+                self.note_values(&stmts, &meanings[id]);
             }
             let mut r = Rename { joiner: &self, names: &meanings[id], locals: &locals.0, javascript: self.files[id].javascript, imports: &self.files[id].imports, new_names: &new_names, error: None, id, spaces: &spaces, used: BTreeMap::new() };
             let whole = |id: usize| self.path_of(id).map(|p| std::path::absolute(&p).unwrap_or(p));
@@ -3810,6 +3919,8 @@ impl Rename<'_> {
             Ok(None) if self.joiner.files[*f].mixed() && self.joiner.files[*f].exports.contains_key(DEFAULT) => {}
             // All that an ES module exports is known.
             Ok(None) if self.javascript && self.joiner.only_exports(*f) => return Some(ast::Ident::new_no_ctxt("undefined".into(), name.span)),
+            // And all that a module of Node has.
+            Ok(None) if self.javascript && self.joiner.files[*f].built_in && self.joiner.not_there(*f, &name.sym) == "undefined" => return Some(ast::Ident::new_no_ctxt("undefined".into(), name.span)),
             Ok(None) => {
                 self.joiner.needs_whole(*f);
                 let shown = match ns {
@@ -3825,16 +3936,31 @@ impl Rename<'_> {
     }
 
     /// `fs.f`, in JavaScript, of a module of Node that has no `f` here yet: a
-    /// function that says so when it is called.
-    fn lacks(&self, ns: &ast::Expr, name: &ast::IdentName) -> Option<ast::Expr> {
+    /// function that says so when it is called. Or `undefined` if Node has
+    /// none either.
+    fn lacks(&self, ns: &ast::Expr, name: &ast::IdentName, inside: bool) -> Option<ast::Expr> {
         let f = self.namespace(ns)?;
         let file = &self.joiner.files[f];
         if !self.javascript || !file.built_in || file.exports.contains_key(DEFAULT) || !file.stars.is_empty() || file.exports.contains_key(&*name.sym) || &*name.sym == "default" {
             return None;
         }
         let (_, path) = self.joiner.ids.iter().find(|(_, i)| **i == f)?.0;
+        // All paths are those of POSIX here.
+        if path.as_os_str() == "node:path" && &*name.sym == "posix" {
+            return Some(ns.clone());
+        }
+        // What Node has there, if it has anything. What is no function stops
+        // the program where something of it is read (`inside`).
+        let mut helper = "__lacks";
+        if let Some(names) = node_names(path.display().to_string().trim_start_matches("node:")) {
+            match names.split(' ').find(|n| n.trim_end_matches("()") == &*name.sym) {
+                None => return Some(super::records::ident("undefined", name.span)),
+                Some(n) if !n.ends_with("()") && (inside || n == "constants") => helper = "__lacksNow",
+                _ => {}
+            }
+        }
         let text = super::records::text(&format!("{}.{}", path.display(), name.sym), name.span);
-        let callee = ast::Callee::Expr(Box::new(super::records::ident("__lacks", name.span)));
+        let callee = ast::Callee::Expr(Box::new(super::records::ident(helper, name.span)));
         Some(ast::Expr::Call(ast::CallExpr { span: name.span, callee, args: vec![super::records::arg(text)], ..Default::default() }))
     }
 
@@ -3960,6 +4086,22 @@ impl VisitMut for Rename<'_> {
             self.either_default(&mut m.obj);
         }
         self.either_default(e);
+        if let ast::Expr::Member(m) = e {
+            if let (ast::Expr::Member(ast::MemberExpr { obj, prop: ast::MemberProp::Ident(name), .. }), None) = (&*m.obj, self.namespace(&m.obj)) {
+                let of_path = self.namespace(obj).and_then(|f| self.joiner.path_of(f)).is_some_and(|p| p.as_os_str() == "node:path");
+                let known = match &m.prop {
+                    ast::MemberProp::Ident(p) if of_path && &*name.sym == "win32" => ["sep", "delimiter"].iter().position(|n| **n == *p.sym),
+                    _ => None,
+                };
+                if let Some(which) = known {
+                    *e = super::records::text(["\\", ";"][which], m.span);
+                    return;
+                }
+                if let Some(new) = self.lacks(obj, name, true) {
+                    m.obj = Box::new(new);
+                }
+            }
+        }
         // Node shows that it is a module.
         if let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = e {
             if let (ast::Expr::Member(m), Some(a)) = (&**f, args.iter().find(|a| is(&a.expr))) {
@@ -3972,8 +4114,11 @@ impl VisitMut for Rename<'_> {
             if let ast::MemberProp::Ident(name) = &m.prop {
                 // `a.b` is one of its own in `a.b.c`.
                 let inner = matches!(&*m.obj, ast::Expr::Member(_)) && self.namespace(&m.obj).is_none();
-                if let Some(new) = (!inner).then(|| self.lacks(&m.obj, name)).flatten() {
+                if let Some(new) = (!inner).then(|| self.lacks(&m.obj, name, false)).flatten() {
                     *e = new;
+                    if e.is_ident() || e.is_member() {
+                        e.visit_mut_with(self);
+                    }
                     return;
                 }
                 if let Some(i) = (!inner).then(|| self.member(&m.obj, name)).flatten() {

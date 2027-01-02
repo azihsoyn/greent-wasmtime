@@ -116,6 +116,10 @@ impl Compiler<'_> {
 
     /// Whether some object of type `c` lacks field `name`, of type `ty`.
     pub(super) fn can_lack(&self, c: usize, name: &str, ty: Ty) -> bool {
+        // `delete` works on the optional fields of a class of `node/` that says so.
+        if self.classes[c].methods.contains_key("__lacks") && self.takes_undefined(ty) {
+            return true;
+        }
         self.classes[c].object.is_some() && (self.takes_undefined(ty) && !self.always_there(c, name) || self.begun(c, name))
     }
 

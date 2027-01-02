@@ -64,9 +64,13 @@ Further sets of 20 that were new. For each, the choice and the programs were wri
 | --- | --- | --- |
 | The eleventh set | 14 | 20 |
 | The twelfth set | 10 | 20 |
-| The thirteenth set | 12 | not fixed yet |
+| The thirteenth set | 12 | 19 |
+| The fourteenth set | 15 | 20 |
+| The fifteenth set | 16 | 19 |
 
 - The thirteenth set first counted 11. The program for `short-unique-id` printed a random order, which differs between two runs of Node, so that part was changed and counted again
+- The fourteenth set is 16 if the program for `until-async` is corrected: it printed the stack of an error, whose lines are those of V8
+- Not fixed: `jsdom` (needs `node:http2`, `net`, `tls` and more) and `mockdate` (replaces the global `Date`). Both are errors, not wrong results
 - Functions made from text (`new Function("a", "return a")`) are run by a small evaluator in the program (`node/evaluator.js`). Only programs that use it are larger, by about 2 MB
 
 - **Classes that stay on the fast path** (`certain.rs`): those at the top of a file whose name is only used in `new`, `instanceof`, `extends` and for static members of their own, if all classes that inheritance connects are like that. If any file looks at prototypes or `constructor`, or stores over a method, they go to the base

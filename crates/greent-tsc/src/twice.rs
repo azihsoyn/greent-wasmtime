@@ -4,11 +4,112 @@
 //!   There is one variable, which has the function until then: `f = g;`.
 //! - `(a.b) = c`, which is `a.b = c`.
 //! - `const f = (() => {});` without the parentheses.
+//! - `const { replace } = "";`, which is `const replace = "".replace;`.
+//! - `var m = r.exec(s); m[1] = 5;`, where the match has to be a list that
+//!   takes anything: `__matchList(r.exec(s))`.
 
 use std::collections::HashSet;
 
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{noop_visit_mut_type, VisitMut, VisitMutWith};
+use swc_ecma_visit::{noop_visit_mut_type, Visit, VisitMut, VisitMutWith, VisitWith};
+
+/// The variables that get a match, and those that get something at an index.
+#[derive(Default)]
+struct Matches {
+    given: HashSet<String>,
+    stored: HashSet<String>,
+}
+
+fn matches_of(e: &ast::Expr) -> bool {
+    let ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) = super::strip(e) else { return false };
+    args.len() == 1 && matches!(super::strip(f), ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "exec" | "match")))
+}
+
+impl Matches {
+    fn store(&mut self, m: &ast::MemberExpr) {
+        if let (ast::Expr::Ident(i), ast::MemberProp::Computed(_)) = (super::strip(&m.obj), &m.prop) {
+            self.stored.insert(i.sym.to_string());
+        }
+    }
+}
+
+impl Visit for Matches {
+    fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
+        d.visit_children_with(self);
+        if let (ast::Pat::Ident(i), Some(e)) = (&d.name, &d.init) {
+            if matches_of(e) {
+                self.given.insert(i.id.sym.to_string());
+            }
+        }
+    }
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        a.visit_children_with(self);
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) if matches_of(&a.right) => {
+                self.given.insert(i.id.sym.to_string());
+            }
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => self.store(m),
+            _ => {}
+        }
+    }
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        u.visit_children_with(self);
+        if let ast::Expr::Member(m) = super::strip(&u.arg) {
+            self.store(m);
+        }
+    }
+}
+
+/// Makes lists of the matches that these variables get.
+struct Lists(HashSet<String>);
+
+impl Lists {
+    fn change(&self, name: &str, e: &mut Box<ast::Expr>) {
+        if self.0.contains(name) && matches_of(e) {
+            let span = swc_common::Spanned::span(&**e);
+            **e = super::this::call("__matchList", vec![(**e).clone()], span);
+        }
+    }
+}
+
+impl VisitMut for Lists {
+    noop_visit_mut_type!();
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        if let (ast::Pat::Ident(i), Some(e)) = (&d.name, &mut d.init) {
+            self.change(&i.id.sym, e);
+        }
+    }
+    fn visit_mut_assign_expr(&mut self, a: &mut ast::AssignExpr) {
+        a.visit_mut_children_with(self);
+        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(i)) = &a.left {
+            let name = i.id.sym.to_string();
+            self.change(&name, &mut a.right);
+        }
+    }
+}
+
+/// The names in `const { a, b } = ""`, if that is what it is.
+fn of_literal(d: &ast::VarDeclarator) -> Option<Vec<ast::VarDeclarator>> {
+    let (ast::Pat::Object(o), Some(from)) = (&d.name, &d.init) else { return None };
+    let simple = match super::strip(from) {
+        ast::Expr::Lit(ast::Lit::Str(_) | ast::Lit::Num(_)) => true,
+        ast::Expr::Array(a) => a.elems.is_empty(),
+        _ => false,
+    };
+    if !simple {
+        return None;
+    }
+    o.props.iter().map(|p| {
+        let (key, name) = match p {
+            ast::ObjectPatProp::Assign(a) if a.value.is_none() => (a.key.id.sym.clone(), ast::Pat::Ident(a.key.clone())),
+            ast::ObjectPatProp::KeyValue(k) => (k.key.as_ident()?.sym.clone(), (k.value.as_ident()?.clone()).into()),
+            _ => return None,
+        };
+        let get = ast::MemberExpr { span: d.span, obj: from.clone(), prop: ast::MemberProp::Ident(ast::IdentName::new(key, d.span)) };
+        Some(ast::VarDeclarator { span: d.span, name, init: Some(Box::new(ast::Expr::Member(get))), definite: false })
+    }).collect()
+}
 
 struct Targets;
 
@@ -23,6 +124,12 @@ impl VisitMut for Targets {
             _ => return,
         };
         *t = to;
+    }
+    fn visit_mut_var_decl(&mut self, v: &mut ast::VarDecl) {
+        v.visit_mut_children_with(self);
+        if v.decls.iter().any(|d| of_literal(d).is_some()) {
+            v.decls = std::mem::take(&mut v.decls).into_iter().flat_map(|d| of_literal(&d).unwrap_or_else(|| vec![d])).collect();
+        }
     }
     fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
         d.visit_mut_children_with(self);
@@ -106,4 +213,10 @@ pub(super) fn rewrite(module: &mut ast::Module) {
         module.body = stmts.into_iter().map(ast::ModuleItem::Stmt).collect();
     }
     module.visit_mut_with(&mut Targets);
+    let mut matches = Matches::default();
+    module.visit_with(&mut matches);
+    let lists: HashSet<String> = matches.given.intersection(&matches.stored).cloned().collect();
+    if !lists.is_empty() {
+        module.visit_mut_with(&mut Lists(lists));
+    }
 }

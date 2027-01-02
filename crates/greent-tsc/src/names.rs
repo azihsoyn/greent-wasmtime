@@ -76,6 +76,15 @@ fn count<'p>(params: impl Iterator<Item = &'p ast::Pat>) -> usize {
 pub(super) struct OfLibrary<'f>(pub(super) &'f mut Functions);
 
 impl Visit for OfLibrary<'_> {
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        if let ("__bindThis", Some([ast::Stmt::Return(ast::ReturnStmt { arg: Some(e), .. })])) = (&*f.ident.sym, f.function.body.as_ref().map(|b| &b.stmts[..])) {
+            let asks = |a: &ast::ArrowExpr| matches!(&*a.body, ast::ArrowFunctionBody::FunctionBody(b) if b.stmts.first().is_some_and(|s| s.is_if_stmt()));
+            if let Some(a) = e.as_arrow().filter(|a| asks(a)) {
+                self.0.0.insert(a.span.lo.0, ("%bound".into(), 0));
+            }
+        }
+        f.visit_children_with(self);
+    }
     fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
         if takes_this(a) {
             self.0.0.insert(a.span.lo.0, (String::new(), count(a.params.iter()) | super::this::TAKES));

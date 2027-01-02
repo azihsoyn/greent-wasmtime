@@ -3,7 +3,8 @@
 //!
 //! - `new Function("a", "b", text)`, where the text is only known as the
 //!   program runs, is a call of `make` in `evaluator.js`.
-//! - `Headers` and `WritableStream`, which are global in Node, are in `web.js`.
+//! - `Headers` and `WritableStream`, which are global in Node, are in `web.js`;
+//!   `Blob` and `File` are in `blob.js`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,9 +15,10 @@ use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::{by_name::{all_globals, made_function}, records::ident};
 
 /// Each file, its text, and the names in programs of what it exports.
-const FILES: [(&str, &str, &[(&str, &str)]); 2] = [
+const FILES: [(&str, &str, &[(&str, &str)]); 3] = [
     ("greent:evaluator.js", include_str!("node/evaluator.js"), &[(MAKE, "make")]),
     ("greent:web.js", include_str!("node/web.js"), &[("Headers", "Headers"), ("WritableStream", "WritableStream")]),
+    ("greent:blob.js", include_str!("node/blob.js"), &[("Blob", "Blob"), ("File", "File")]),
 ];
 const MAKE: &str = "$$from_text";
 

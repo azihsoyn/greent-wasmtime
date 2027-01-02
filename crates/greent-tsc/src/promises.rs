@@ -323,6 +323,9 @@ impl<'a> Compiler<'a> {
                         }).map(Some);
                     }
                 }
+                if matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("__each")) {
+                    return self.accessor(func, span, ty, "__each", Vec::new()).map(Some);
+                }
                 let own = matches!(ty, Ty::Obj(k) if self.classes[k].methods.contains_key("@asyncIterator") || self.field(k, "@asyncIterator").is_some());
                 if own {
                     return self.accessor(func, span, ty, "@asyncIterator", Vec::new()).map(Some);

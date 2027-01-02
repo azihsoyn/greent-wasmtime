@@ -875,6 +875,12 @@ fn captured(of: Box<ast::Expr>, span: Span) -> ast::Expr {
 }
 
 impl VisitMut for Captured {
+    fn visit_mut_expr_stmt(&mut self, s: &mut ast::ExprStmt) {
+        // See `without_effect`.
+        if !matches!(open(&s.expr), ast::Expr::Call(c) if super::is_member(&c.callee, "Error", "captureStackTrace") && c.args.iter().all(|a| !a.expr.is_ident())) {
+            s.visit_mut_children_with(self);
+        }
+    }
     fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
         if !super::is_member(c, "Error", "captureStackTrace") {
             c.visit_mut_children_with(self);
@@ -908,11 +914,14 @@ impl VisitMut for Captured {
             return;
         }
         let Some(ast::ExprOrSpread { spread: None, expr: of }) = c.args.first() else { return };
-        // A constructor's own call changes nothing: see `without_effect`.
-        if !matches!(&**of, ast::Expr::Ident(i) if &*i.sym != "_this") {
+        // A constructor's own call changes nothing: see `without_effect`. Here
+        // it is a part of another expression.
+        let this = of.is_this() && super::base::on();
+        if !this && !matches!(&**of, ast::Expr::Ident(i) if &*i.sym != "_this") {
             return;
         }
-        *e = captured(of.clone(), c.span);
+        let span = c.span;
+        *e = ast::Expr::Unary(ast::UnaryExpr { span, op: ast::UnaryOp::Void, arg: Box::new(ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(captured(of.clone(), span)) })) });
     }
 }
 

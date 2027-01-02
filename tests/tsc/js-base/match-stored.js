@@ -1,0 +1,1 @@
+const { replace } = ""; console.log(replace.call("abc", /b/, (m) => m + m)); const { slice, push } = []; console.log(slice.call([1, 2, 3], 1)); const r = /(a)(b)?/.exec("ab"); r[1] = 5; r[2]--; r[7] = "q"; console.log(r[1], r[2], r[7], r.length); const { toFixed } = 5; console.log(toFixed.call(3, 2)); console.log(typeof "".replace, "".replace.call("a", "a", "b"));

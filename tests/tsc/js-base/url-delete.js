@@ -1,0 +1,1 @@
+const u = require("url").parse("http://a.b/c?d"); delete u.host; console.log(Object.keys(u).length, "host" in u, u.host); function f(o) { delete o.search; delete o.hostname; return o; } console.log(f(u));

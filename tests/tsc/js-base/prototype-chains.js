@@ -1,0 +1,3 @@
+const s = Symbol("s"); class A { [s]() {} }
+for (const x of [new Uint8Array(2), new Map(), [1], new Date(0), /x/, new Error("e"), new TypeError("t"), () => 1, Buffer.from("a"), new DataView(new ArrayBuffer(1)), new ArrayBuffer(1), Promise.resolve(), new Set(), new WeakMap(), new A(), {}, Symbol, new Number(5)]) { let n = 0, up = x; const names = []; while (up !== null && n < 8) { up = Object.getPrototypeOf(up); n++; names.push(up === null ? "null" : Object.prototype.hasOwnProperty.call(up, "constructor") ? up.constructor.name : "?"); } console.log(n, names.join()); }
+console.log(new Uint8Array(1) instanceof A, Buffer.from("a") instanceof A, new Float64Array(1) instanceof A);

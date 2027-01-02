@@ -15,8 +15,9 @@
 //! `$rs`, and 0 once the place is reached.
 //!
 //! An async function makes a promise in the same way, and
-//! `await x` is `%p.__wait(x)` and a `__suspend()`: the closure is called again
-//! by a job when `x` is settled.
+//! `await x` is `__suspend(%p.__wait(x))`: the closure is called again by a job
+//! when `x` is settled. `__wait` gives false if that job would be the next
+//! thing to run, and then the closure just goes on.
 
 use swc_common::{Span, Spanned, DUMMY_SP};
 use swc_ecma_ast as ast;
@@ -69,7 +70,7 @@ impl Visit for Finds {
     }
 }
 
-fn yields<N: VisitWith<Finds>>(n: &N) -> bool {
+pub(super) fn yields<N: VisitWith<Finds>>(n: &N) -> bool {
     let mut f = Finds::default();
     n.visit_with(&mut f);
     f.yields
@@ -634,8 +635,8 @@ impl Body<'_> {
     fn wait(&mut self, e: ast::Expr, span: Span, out: &mut Vec<ast::Stmt>) -> ast::Expr {
         let w = self.pass.name("%w", span);
         out.push(declare(ast::VarDeclKind::Const, &w, None, Some(call(ident("__promise", span), vec![e], span)), span));
-        out.push(effect(method(&self.me, "__wait", vec![ident(&w, span)], span)));
-        out.push(self.suspend(span));
+        let must = method(&self.me, "__wait", vec![ident(&w, span)], span);
+        out.push(effect(call(ident(SUSPEND, span), vec![must], span)));
         method(&w, "__taken", Vec::new(), span)
     }
 
@@ -1140,14 +1141,24 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// `__suspend()`; false if `e` is something else.
-    pub(super) fn suspend(func: &mut Func, e: &ast::Expr) -> bool {
-        let is = matches!(e, ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == SUSPEND)));
-        let (true, Some(r)) = (is, &mut func.resume) else { return false };
+    /// `__suspend()`, or `__suspend(must)`, which goes on if `must` is false.
+    /// False if `e` is something else.
+    pub(super) fn suspend(&mut self, func: &mut Func, e: &ast::Expr) -> R<bool> {
+        let ast::Expr::Call(c) = e else { return Ok(false) };
+        let is = matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == SUSPEND));
+        let (true, Some(r)) = (is, &mut func.resume) else { return Ok(false) };
         let n = r.next;
         r.next += 1;
+        if let [must] = &c.args[..] {
+            func.emit("local.get $rs\nif\ni32.const 0\nlocal.set $rs\nelse");
+            func.labels.push(Label::Other);
+            self.cond(func, &must.expr)?;
+            func.labels.pop();
+            func.emit(&format!("if\ni32.const {n}\nlocal.set $rs\nbr $suspend\nend\nend"));
+            return Ok(true);
+        }
         func.emit(&format!("local.get $rs\nif\ni32.const 0\nlocal.set $rs\nelse\ni32.const {n}\nlocal.set $rs\nbr $suspend\nend"));
-        true
+        Ok(true)
     }
 
     /// Puts what gets the locals back and what keeps them around the code of

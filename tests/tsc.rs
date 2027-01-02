@@ -809,19 +809,20 @@ fn exits_match_node() {
 /// Streams of files, `node:readline` and `process.stdin`.
 #[test]
 fn input_matches_node() {
-    run_with_input("input");
+    run_with_input("input.ts");
 }
 
 /// `node:stream` with files, `process.stdin` and `process.stdout`.
 #[test]
 fn file_streams_match_node() {
-    run_with_input("file-streams");
+    run_with_input("file-streams.ts");
+    run_with_input("file-streams-required.js");
 }
 
-/// Runs `node/<name>.ts` in a folder of its own, with a line of input.
+/// Runs `node/<name>` in a folder of its own, with a line of input.
 fn run_with_input(name: &str) {
     use std::io::Write;
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tsc/node/{name}.ts"));
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/tsc/node/{name}"));
     let dir = std::env::temp_dir().join(format!("greent-node-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut greent = Command::new(env!("CARGO_BIN_EXE_greent"));
@@ -972,6 +973,7 @@ fn threads_give_what_they_return() {
 #[test]
 fn channels_pass_values_between_threads() {
     run("channels");
+    run("channels-in-order");
 }
 
 /// `Atomics` and `SharedArrayBuffer`.

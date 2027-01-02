@@ -1,0 +1,27 @@
+true true 0 w null
+open number
+ready
+finish
+close 112 true true 112
+true true null r undefined Infinity 0
+r open
+r ready
+data string 50
+data string 50
+data string 12
+end 112
+r close true true
+<Buffer 6c 6c 6f 20 77 6f>
+ENOENT open true
+ended
+116
+piped 116
+pipeline undefined 116
+true true true
+destroyed helZZ wo
+ERR_INVALID_ARG_TYPE The "start" argument must be of type number. Received type string ('x')
+ERR_OUT_OF_RANGE The value of "start" is out of range. It must be <= "end" (here: 2). Received 5
+ERR_INVALID_ARG_TYPE The "path" argument must be of type string or an instance of Buffer or URL. Received type number (5.5)
+4
+ENOENT true
+[ 'one', 'tw' ]

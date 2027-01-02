@@ -465,7 +465,7 @@ function __protoAbove(c: unknown): unknown {
   const name = typeof c === "string" ? c.slice(3) : __functionName(c);
   if (typeof c === "string" && c.startsWith("above")) return __protoNamed("Object");
   if (name === "Buffer") return __protoNamed("Uint8Array");
-  if (name.endsWith("Array") && name.length > 5) return __protoNamed("TypedArray");
+  if (name.endsWith("Array") && name.length > 5 && name !== "TypedArray" && (typeof c === "string" || __isNative(c))) return __protoNamed("TypedArray");
   if (name.endsWith("Error") && name.length > 5 && (typeof c === "string" || __isNative(c))) return __protoNamed("Error");
   return __protoNamed("Object");
 }

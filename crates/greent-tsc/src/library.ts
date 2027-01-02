@@ -1731,6 +1731,7 @@ function __functionName(f: unknown): string {
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("name")) return __text(own.__get("name"));
   for (const n of __natives) if (n[1] === f) return n[0];
+  //%5 if (__fnName(f) === "%bound") return __askBound(f, 0);
   return __fnName(f);
 }
 // Whether a function has a property that the program did not give it.
@@ -2448,6 +2449,7 @@ function __lostThis(): any { throw new TypeError("`this` in a static method of a
 function __functionLength(f: unknown): number {
   //%q const own = __ownOf(f);
   //%q if (own !== null && own.__has("length")) return __valueToNumber(own.__get("length"));
+  //%5 if (__fnName(f) === "%bound") return __askBound(f, 1);
   return __fnLength(f);
 }
 
@@ -2485,8 +2487,16 @@ function __callThis(f: unknown, t: unknown, a: unknown[]): any {
   return __call(f, a);
 }
 function __bindThis(f: unknown, t: unknown, first: unknown[]): (...a: any[]) => any {
-  return (...a: any[]): any => __callThis(f, t, [...first, ...a]);
+  return (...a: any[]): any => {
+    //%5 if (a.length === 2 && a[0] === __boundAsk) return a[1] === 0 ? "bound " + __functionName(f) : Math.max(0, __functionLength(f) - first.length);
+    return __callThis(f, t, [...first, ...a]);
+  };
 }
+// A function that `bind` made tells its name if it is called with this and 0,
+// and its length with this and 1. The name that the compiler knows for it is
+// `%bound`; see `names.rs`.
+//%5 const __boundAsk: unknown[] = [];
+//%5 function __askBound(f: unknown, what: number): any { return __call(f, [__boundAsk, what]); }
 //%5 // `xs.map(f, t)`, where a class of the program has a `map`, too.
 //%5 function __hasEach(o: unknown): boolean { const n = __kind(o) === 7 && !__isRecord(o) ? __typeName(o) : ""; return Array.isArray(o) || n === "Map" || n === "Set" || n.endsWith("Array"); }
 //%5 function __each_forEach(o: any, f: any, t: any): any { return __hasEach(o) ? o.forEach(__bindThis(f, t, [])) : o.forEach(f, t); }
@@ -5475,8 +5485,12 @@ function __siteOf(name: string): string {
 }
 // An iterator has some of the methods of arrays, too.
 function __iteratorIn(x: unknown): __Each | null { return __kind(x) === 7 && x instanceof __Iterator ? new __Each(x) : null; }
+function __noMethod(x: unknown, name: string): TypeError {
+  const kind = __kind(x);
+  return new TypeError(kind < 2 ? "Cannot read properties of " + (kind === 0 ? "null" : "undefined") + " (reading '" + name + "')" : __siteOf(name) + " is not a function");
+}
 function __listOf(x: unknown, name: string): unknown[] {
-  if (__kind(x) !== 6) throw new TypeError(__siteOf(name) + " is not a function");
+  if (__kind(x) !== 6) throw __noMethod(x, name);
   return x as unknown[];
 }
 // How often `repeat` repeats.
@@ -5540,7 +5554,7 @@ function __arrayLikeOf(x: unknown): any {
   return out;
 }
 function __stringOf(x: unknown, name: string): string {
-  if (typeof x !== "string") throw new TypeError(__siteOf(name) + " is not a function");
+  if (typeof x !== "string") throw __noMethod(x, name);
   return x;
 }
 function __flatten(list: unknown[], depth: number): unknown[] {
@@ -5694,15 +5708,15 @@ function __any_matchAll(x: unknown, a: unknown[]): unknown {
   for (const m of __re_matchAll(s, of instanceof RegExp ? of : new RegExp(of === undefined ? "" : __text(of), "g"))) out.push(m);
   return __iterate(out);
 }
-function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toFixed") + " is not a function"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
-function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toPrecision") + " is not a function"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
-function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw new TypeError(__siteOf("toExponential") + " is not a function"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
+function __any_toFixed(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw __noMethod(x, "toFixed"); return a.length > 0 ? x.toFixed(__asNumber(a[0])) : x.toFixed(); }
+function __any_toPrecision(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw __noMethod(x, "toPrecision"); return a.length > 0 ? x.toPrecision(__asNumber(a[0])) : x.toPrecision(); }
+function __any_toExponential(x: unknown, a: unknown[]): unknown { if (typeof x !== "number") throw __noMethod(x, "toExponential"); return a.length > 0 ? x.toExponential(__asNumber(a[0])) : x.toExponential(); }
 function __any_toString(x: unknown, a: unknown[]): unknown { if (typeof x === "number" && a.length > 0) return x.toString(__asNumber(a[0])); return __text(x); }
 function __any_valueOf(x: unknown, a: unknown[]): unknown { return x; }
 function __any_hasOwnProperty(x: unknown, a: unknown[]): unknown { return __hasKey(x, __textAt(a, 0)); }
-function __any_call(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("call") + " is not a function"); return __callThis(x, a[0], a.slice(1)); }
-function __any_bind(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("bind") + " is not a function"); return __bindThis(x, a[0], a.slice(1)); }
-function __any_apply(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw new TypeError(__siteOf("apply") + " is not a function"); return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
+function __any_call(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw __noMethod(x, "call"); return __callThis(x, a[0], a.slice(1)); }
+function __any_bind(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw __noMethod(x, "bind"); return __bindThis(x, a[0], a.slice(1)); }
+function __any_apply(x: unknown, a: unknown[]): unknown { if (typeof x !== "function") throw __noMethod(x, "apply"); return __callThis(x, a[0], a.length > 1 ? __itemsOf(a[1]) : []); }
 // `a` is the key and the value.
 // Arrays have room for all of their elements, also for holes.
 function __notFar(more: number): void { if (more > 100000000) throw new RangeError("an array with a gap of " + more + " elements is not supported yet"); }
@@ -6495,7 +6509,7 @@ function __JSON_parse(text: string, reviver?: (key: string, value: unknown) => u
 }
 
 // What it writes is in one array (`json.rs`).
-function __onlyValue(x: unknown): Record<string, unknown> { const of: Record<string, unknown> = {}; of[""] = x; return of; }
+function __onlyValue(x: unknown): unknown { const of: Record<string, unknown> = {}; of[""] = x; return of; }
 class __JsonWriter {
   gap: string = "";
   indent: string = "\n";
@@ -6675,6 +6689,9 @@ class __Loop {
   made: number = 0;
   now: number = performance.now();
   rejected: __Awaited[] = [];
+  // The async function that the last job went on with. While it runs, nothing
+  // else is on the stack but the loop.
+  top: __Awaited | null = null;
   // Of `process.nextTick`. All of them run, then all jobs, and again.
   ticks: (() => void)[] = [];
   ticking: boolean = true;
@@ -6958,6 +6975,16 @@ class __Awaited {
   //%4 made: boolean = false;
 
   __any(): unknown { return undefined; }
+  // Whether it is settled, for one that takes its value at once.
+  __now(): boolean {
+    //%4 if (this.made) return true;
+    //%4 if (this.home !== __here()) return false;
+    //%4 __lock(this.home.at + 236);
+    const settled = this.state !== 0;
+    //%4 __unlock(this.home.at + 236);
+    if (settled) (this.root ?? this).handled = true;
+    return settled;
+  }
   // Runs `job` as a job once this is settled.
   __on(job: () => void): void {
     //%K job = __kept(job);
@@ -7108,9 +7135,13 @@ class Promise<T> extends __Awaited {
   // got to an `await` (resume.rs).
   __start(body: () => boolean): void { this.__body = body; this.__step(); }
   __returned(v: T | Promise<T>): void { this.__result = v; }
-  __wait(p: __Awaited): void {
-    if (this.__go === null) this.__go = () => this.__step();
+  // Whether it has to leave. It can go on if the event loop called it, and
+  // the job that would go on is the next one.
+  __wait(p: __Awaited): boolean {
+    if (__loop.top === this && __loop.at >= __loop.jobs.length && p.__now()) return false;
+    if (this.__go === null) this.__go = () => { __loop.top = this; this.__step(); };
     p.__on(this.__go);
+    return true;
   }
   __step(): void {
     const body = this.__body;
@@ -7235,6 +7266,7 @@ function __promises<E>(xs: Iterable<E>): __Awaited[] {
 }
 // `await` outside functions.
 function __await_now<T>(p: Promise<T>): T {
+  if (__loop.at >= __loop.jobs.length && (!__loop.ticking || __loop.ticks.length === 0) && p.__now()) { __loop.ticking = false; return p.__taken(); }
   let done = false;
   p.__on(() => { done = true; });
   while (!done) if (!__loop.step()) throw new Error("unsettled top-level await");
@@ -7342,7 +7374,7 @@ class AsyncGenerator<T, R = any, N = any> {
     if (this.how === 1) { this.how = 0; throw this.error; }
     return this.input as N;
   }
-  __wait(p: __Awaited): void { p.__on(() => this.__step()); }
+  __wait(p: __Awaited): boolean { p.__on(() => this.__step()); return true; }
   __ask(how: number, input: N | undefined, extra: unknown): Promise<IteratorResult<T, R>> {
     const a = new __Asked<T, R, N>(how, input, extra);
     this.asked.push(a);
@@ -9392,6 +9424,17 @@ class RegExpMatchArray extends __Iterable<string> {
   toJSON(): unknown { return this.items; }
 }
 type RegExpExecArray = RegExpMatchArray;
+// A match as a list that takes anything (`twice.rs`).
+//%r function __matchList(x: any): any {
+//%r   if (!(x instanceof RegExpMatchArray)) return x;
+//%r   const out: any[] = [], named: Record<string, unknown> = {};
+//%r   for (const i of x.items) out.push(i);
+//%r   named["index"] = x.index;
+//%r   named["input"] = x.input;
+//%r   named["groups"] = x.groups;
+//%r   __onLists.set(out, named);
+//%r   return out;
+//%r }
 // `[]` in `const [, a, b] = r.exec(s) ?? []`.
 function __noMatch(): RegExpMatchArray {
   const m = new RegExp("").exec("")!;
@@ -10560,6 +10603,7 @@ class __NoModule extends Error {
   code: string = "MODULE_NOT_FOUND";
 }
 // A function of one of Node's modules that is not there yet.
+function __lacksNow(name: string): any { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }
 function __lacks(name: string): any { return (...a: any[]): any => { throw new Error("`" + name + "` is not supported by greent-tsc yet"); }; }
 // What `import()` gives for a file of CommonJS or a module of Node.
 function __asModule(x: any): any {
