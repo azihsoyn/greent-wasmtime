@@ -273,6 +273,7 @@ fn map_set_match_node() {
     run("map-set");
     run("map-numbers");
     run("map-strides");
+    run("int-uses");
 }
 
 /// Return types that are not written, rest parameters and `**`.

@@ -218,6 +218,7 @@ mod import_meta;
 mod import_types;
 mod infer;
 mod init_calls;
+mod int_uses;
 mod js_enums;
 mod json;
 mod set_protos;
