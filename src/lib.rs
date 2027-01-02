@@ -35,5 +35,5 @@ pub use wasmtime;
 pub use greent_wasi;
 pub use embed::{
     Aside, ConfigHook, Embedder, End, ExecutorKind, GlobalIndex, Globals, Host, InstanceGlobals, OnTrap, Options, Outcome, Program, RunHandle, Stopped,
-    Trapped, block_on, blocking, run,
+    Trapped, block_on, blocking, blocking_briefly, run,
 };

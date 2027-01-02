@@ -227,6 +227,10 @@ struct Shared {
     gc_pauses: AtomicUsize,
     /// Worker threads that have not ended (`Executor::shutdown`).
     live_workers: AtomicUsize,
+    /// Workers inside `in_place`, and how many calls of it still to refuse
+    /// after one that took long.
+    in_place: AtomicUsize,
+    refuse: AtomicU32,
     /// Whether a task put in an empty runnext may skip waking a sleeper
     /// (`Executor::defer_wakes`), and whether one did since the last tick.
     lazy_wake: AtomicBool,
@@ -806,6 +810,47 @@ pub fn set_green(target: Option<HandoffTarget>) {
     }
 }
 
+/// An `in_place` call that takes this long held up its worker for too long,
+/// and the next `REFUSE` ones are refused.
+const LONG_CALL: Duration = Duration::from_millis(1);
+const REFUSE: u32 = 64;
+
+/// Runs `f`, which may block for a short time, on the calling worker. Gives it
+/// back off greent workers, when no other worker would be left for the other
+/// tasks, and for a while after a call that took long.
+pub(crate) fn in_place<R, F: FnOnce() -> R>(f: F) -> Result<R, F> {
+    struct Inside<'a>(&'a AtomicUsize);
+    impl Drop for Inside<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let Some(ctx) = current_ctx() else { return Err(f) };
+    let exec = &ctx.exec;
+    let refuse = exec.refuse.load(Ordering::Relaxed);
+    if refuse > 0 {
+        exec.refuse.store(refuse - 1, Ordering::Relaxed);
+        return Err(f);
+    }
+    let before = exec.in_place.fetch_add(1, Ordering::Relaxed);
+    let inside = Inside(&exec.in_place);
+    if before + 1 >= exec.stealers.len() {
+        return Err(f);
+    }
+    // What this worker was about to run goes to another one.
+    if !exec.runnext[ctx.id].is_empty() || !exec.stealers[ctx.id].is_empty() {
+        ctx.deferred_wake.set(false);
+        exec.wake_one();
+    }
+    let start = Instant::now();
+    let r = f();
+    drop(inside);
+    if start.elapsed() >= LONG_CALL {
+        exec.refuse.store(REFUSE, Ordering::Relaxed);
+    }
+    Ok(r)
+}
+
 /// Whether tasks wait for a worker, seen from one. False off greent workers.
 pub(crate) fn others_wait() -> bool {
     current_ctx().is_some_and(|ctx| ctx.exec.has_visible_work())
@@ -1153,6 +1198,8 @@ impl Executor {
             guest_bytes_released: AtomicU64::new(0),
             gc_pauses: AtomicUsize::new(0),
             live_workers: AtomicUsize::new(0),
+            in_place: AtomicUsize::new(0),
+            refuse: AtomicU32::new(0),
             lazy_wake: AtomicBool::new(false),
             lazy_alone: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
