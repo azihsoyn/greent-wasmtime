@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index 0876a3bb..0a5cb274 100644
+index 0876a3bb..c11bb8bf 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
 @@ -584,6 +584,9 @@ pub fn write_field_at_addr(
@@ -106,6 +106,20 @@ index 0876a3bb..0a5cb274 100644
  /// greent patch: with a generational heap, after `new_val` was stored at
  /// `field_addr`: if it is a young object and the field is in the old part,
  /// mark the field's card, so that a collection of the young part finds it.
+@@ -639,7 +729,12 @@ fn mark_card(
+     let young = builder
+         .ins()
+         .icmp_imm_u(IntCC::UnsignedLessThan, less_one, last);
+-    let both = builder.ins().band(old, young);
++    // Experiment: every store into an old object, whatever it stores.
++    let both = if x_barrier("c") {
++        old
++    } else {
++        builder.ins().band(old, young)
++    };
+     let mark = builder.create_block();
+     let done = builder.create_block();
+     builder.set_cold_block(mark);
 diff --git a/crates/cranelift/src/func_environ/gc/copying.rs b/crates/cranelift/src/func_environ/gc/copying.rs
 index 216b59da..78b71075 100644
 --- a/crates/cranelift/src/func_environ/gc/copying.rs

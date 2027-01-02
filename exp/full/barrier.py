@@ -14,7 +14,7 @@ def one(w,a,x):
     if not m and o.returncode: print("FAILED",a,x,o.stderr[-200:]); sys.exit(1)
     return float(m[1]) if m else t
 # compile once into the cache, per form
-F={"-":"","again":"","w":"w","o":"o"}
+F={"-":"","again":"","c":"c"}
 for n,w,a in P:
     r={k:[] for k in F}
     for i in range(R+1):
