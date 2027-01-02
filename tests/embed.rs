@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use greent_wasmtime::greent_wasi::WasiCtxBuilder;
 use greent_wasmtime::wasmtime::{Caller, Linker, Val};
-use greent_wasmtime::{ConfigHook, Embedder, End, GlobalIndex, Host, InstanceGlobals, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, run};
+use greent_wasmtime::{ConfigHook, Embedder, End, GlobalIndex, Host, InstanceGlobals, OnTrap, Options, Program, RunHandle, Trapped, block_on, blocking, blocking_briefly, run};
 
 /// Generous bound for "returns promptly" (the machine may be loaded).
 const PROMPT: Duration = Duration::from_secs(3);
@@ -107,6 +107,9 @@ impl Embedder for Test {
         })?;
         linker.func_wrap("test", "sleep", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
             blocking(&mut caller, || std::thread::sleep(SLEEP))
+        })?;
+        linker.func_wrap("test", "sleep_briefly", |mut caller: Caller<'_, Host>| -> greent_wasmtime::wasmtime::Result<()> {
+            blocking_briefly(&mut caller, || std::thread::sleep(SLEEP))
         })?;
         // Wakes the thread waiting at address 8 from the host, retrying until
         // it has started waiting.
@@ -1018,10 +1021,22 @@ fn call_aside_reads_memory_written_by_main() {
 
 #[test]
 fn blocking_parks_only_the_green_thread() {
+    five_sleeps_overlap("sleep", 1);
+}
+
+/// Calls that turn out to be long leave a worker for the other threads.
+#[test]
+fn blocking_briefly_leaves_a_worker() {
+    for workers in [1, 2, 4] {
+        five_sleeps_overlap("sleep_briefly", workers);
+    }
+}
+
+fn five_sleeps_overlap(sleep: &str, workers: usize) {
     const SLEEPERS: i32 = 4;
     let wat = module(&format!(
         r#"
-  (import "test" "sleep" (func $sleep))
+  (import "test" "{sleep}" (func $sleep))
   (func (export "wasi_thread_start") (param $tid i32) (param $arg i32)
     (call $sleep)
     (call $finished))
@@ -1034,13 +1049,13 @@ fn blocking_parks_only_the_green_thread() {
     (call $wait_count (i32.const {SLEEPERS})))
 "#
     ));
-    let program = Program::new(&options(1), wat.as_bytes()).unwrap();
+    let program = Program::new(&options(workers), wat.as_bytes()).unwrap();
     let (test, _log) = Test::new(OnTrap::Exit);
     let started = Instant::now();
     let out = run(&program, test, Thread::main(), WasiCtxBuilder::new(), "main", &[]).unwrap();
     let elapsed = started.elapsed();
     assert!(matches!(out.end, End::Returned), "{:?}", out.end);
-    // Five sleeps on one worker: in sequence they would take 5 x SLEEP.
+    // In sequence on one worker they would take 5 x SLEEP.
     assert!(elapsed >= SLEEP && elapsed < SLEEP * 2, "took {elapsed:?}");
 }
 

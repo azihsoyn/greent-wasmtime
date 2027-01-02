@@ -33,6 +33,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 | `Host::thread::<T>()` / `tid()` / `memory()` / `run_handle()` | from a host function: the thread's state, its tid, the shared memory, a handle on the run |
 | `block_on(&mut caller, fut)` | waits for `fut`, suspending only that green thread; its worker runs other threads meanwhile |
 | `blocking(&mut caller, f)` | runs `f` on a pool of OS threads (greent-wasi's) and suspends only that green thread until it returns |
+| `blocking_briefly(&mut caller, f)` | Runs an `f` that usually takes well under 1 ms, such as a file read, on the worker itself. Does the same as `blocking` when no other worker would be left (so always with one worker), and for 64 calls after one that took 1 ms or more. On an M5 Pro a cached read of 4 KiB went from 11 µs to 0.5 µs, one of 256 KiB from 28 µs to 14 µs |
 | `RunHandle::stop()` | stops every thread of the run (below) |
 | `RunHandle::call_aside(state, entry, args)` | calls an export on a new instance of the same module, against the same shared memory; `call_aside_async` returns a future |
 

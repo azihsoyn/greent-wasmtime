@@ -1579,3 +1579,20 @@ pub fn blocking<R: Send + 'static>(
 ) -> wasmtime::Result<R> {
     block_on(caller, greent_wasi::blocking::run(f))
 }
+
+/// [`blocking`] for an `f` that usually takes well under a millisecond, such as
+/// a read of a regular file: runs it on the worker itself, which saves handing
+/// it to another thread and the result back. Other green threads run on the
+/// other workers meanwhile. Goes to the pool as [`blocking`] does when no other
+/// worker would be left, and for the next calls after one that took a
+/// millisecond or more. A stopped run traps only once an `f` on the worker has
+/// returned.
+pub fn blocking_briefly<R: Send + 'static>(
+    caller: &mut Caller<'_, Host>,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> wasmtime::Result<R> {
+    match outside_wasm(caller, |_| crate::executor::in_place(f)) {
+        Ok(r) => Ok(r),
+        Err(f) => blocking(caller, f),
+    }
+}

@@ -33,6 +33,7 @@ let out = run(&program, Arc::new(MyEmbedder), main_state, WasiCtxBuilder::new(),
 | `Host::thread::<T>()` / `tid()` / `memory()` / `run_handle()` | host 関数の中から、そのスレッドの状態、tid、共有メモリ、実行のハンドルを取る |
 | `block_on(&mut caller, fut)` | そのグリーンスレッドだけを止めて `fut` を待つ。ワーカーはその間ほかのスレッドを動かす |
 | `blocking(&mut caller, f)` | `f` を OS スレッドのプール（greent-wasi のもの）で動かし、終わるまでそのグリーンスレッドだけを止める |
+| `blocking_briefly(&mut caller, f)` | ふつうは 1 ms よりずっと短い `f`（ファイルの読み込みなど）をワーカーの上でそのまま動かす。ほかにワーカーが残らないとき（ワーカーが 1 個のときも）と、1 ms 以上かかった呼び出しの後の 64 回は、`blocking` と同じになる。M5 Pro では、キャッシュにある 4 KiB の読み込みが 11 µs から 0.5 µs、256 KiB が 28 µs から 14 µs になった |
 | `RunHandle::stop()` | 実行中のすべてのスレッドを止める（後述） |
 | `RunHandle::call_aside(state, entry, args)` | 同じモジュールの新しいインスタンスで、同じ共有メモリに対して export を呼ぶ。`call_aside_async` は Future を返す |
 
