@@ -75,23 +75,32 @@ impl<'a> Compiler<'a> {
         let f = format!("__{of}_{}", name.sym);
         self.signed(c.span, &f)?;
         if !self.fns.contains_key(&f) && !self.generics.contains_key(&f) {
-            // Where no text gets in the program, a call of what a text does
-            // not have either: an error when it runs.
-            if self.in_javascript && !func.name.starts_with("__") && !super::by_name::of_primitive(&name.sym) {
-                func.emit("drop");
-                for a in &c.args {
-                    self.effect(func, &a.expr)?;
+            if !super::by_name::of_primitive(&name.sym) {
+                if let Some(ty) = self.missing_method(func, c, name)? {
+                    return Ok(ty);
                 }
-                let shown = match &c.callee {
-                    ast::Callee::Expr(f) => super::by_name::shown(f),
-                    _ => None,
-                };
-                let text = super::records::text(&shown.unwrap_or_else(|| name.sym.to_string()), name.span);
-                return self.expr(func, &super::this::call("__notThere", vec![text], name.span));
             }
             return self.err(name.span, format!("{} has no method `{}` yet", self.tn(ty), name.sym));
         }
         self.library_call(func, c.span, &f, ty, c.args.clone(), None)
+    }
+
+    /// Where no text gets in the program, a call of what a text does not have
+    /// either: an error when it runs.
+    fn missing_method(&mut self, func: &mut Func, c: &ast::CallExpr, name: &ast::IdentName) -> R<Option<Ty>> {
+        if !self.in_javascript || func.name.starts_with("__") {
+            return Ok(None);
+        }
+        func.emit("drop");
+        for a in &c.args {
+            self.effect(func, &a.expr)?;
+        }
+        let shown = match &c.callee {
+            ast::Callee::Expr(f) => super::by_name::shown(f),
+            _ => None,
+        };
+        let text = super::records::text(&shown.unwrap_or_else(|| name.sym.to_string()), name.span);
+        self.expr(func, &super::this::call("__notThere", vec![text], name.span)).map(Some)
     }
 
     /// A method of the number or boolean on the stack.
@@ -102,6 +111,10 @@ impl<'a> Compiler<'a> {
                 Ok(Ty::Str)
             }
             ("valueOf", 0) => Ok(ty),
+            _ if ty == Ty::Bool && !matches!(&*name.sym, "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toLocaleString") => match self.missing_method(func, c, name)? {
+                Some(ty) => Ok(ty),
+                None => self.err(name.span, format!("boolean has no method `{}` yet", name.sym)),
+            },
             _ if ty == Ty::Bool => self.err(name.span, format!("boolean has no method `{}` yet", name.sym)),
             _ => {
                 if ty == Ty::Int {

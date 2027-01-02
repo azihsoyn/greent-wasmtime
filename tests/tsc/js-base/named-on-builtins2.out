@@ -1,0 +1,40 @@
+Map(1) { 1 => 2, foo: 5, bar: 'b' } [ Map(1) { 1 => 2, foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Set(0) { foo: 5, bar: 'b' } [ Set(0) { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Promise { 1, foo: 5, bar: 'b' } [ Promise { 1, foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Promise { <pending>, foo: 5, bar: 'b' } [ Promise { <pending>, foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+/a/g { foo: 5, bar: 'b' } [ /a/g { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+1970-01-01T00:00:00.000Z { foo: 5, bar: 'b' } [ 1970-01-01T00:00:00.000Z { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } "1970-01-01T00:00:00.000Z" true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Object [Generator] { foo: 5, bar: 'b' } [ Object [Generator] { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+WeakMap { <items unknown>, foo: 5, bar: 'b' } [ WeakMap { <items unknown>, foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Object [Array Iterator] { foo: 5, bar: 'b' } [ Object [Array Iterator] { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]
+Map(0) { foo: 5, bar: 'b' } [ Map(0) { foo: 5, bar: 'b' } ]
+foo
+bar
+{ foo: 5, bar: 'b' } {"foo":5,"bar":"b"} true [ [ 'foo', 5 ], [ 'bar', 'b' ] ]

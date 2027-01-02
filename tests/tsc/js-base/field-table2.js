@@ -1,0 +1,1 @@
+class R { #a; _add(p) { const r = { p }; this._$refs[p] = r; return r; } _$refs = {}; _al = {}; g(x) { return this._$refs[x] || this._al[x]; } } const r = new R(); r._add("/"); console.log(r.g("/"), Object.hasOwn(r._$refs, "/")); function each(refs) { for (const p of Object.keys(refs)) console.log(refs[p]); } each(r._$refs); delete r._$refs["/"]; each(r._$refs);

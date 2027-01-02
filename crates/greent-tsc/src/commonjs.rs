@@ -901,6 +901,23 @@ impl VisitMut for Hiding {
     }
 }
 
+/// The same for the variables of functions, before a wrapper that runs such a
+/// function once becomes what it does (`wrappers.rs`): they would be those of
+/// the file.
+pub(super) fn own_exports(m: &mut ast::Module) {
+    struct Own;
+    impl VisitMut for Own {
+        fn visit_mut_function(&mut self, f: &mut ast::Function) {
+            let (own, given) = (super::nested::bound(f), super::nested::bound(&mut f.params));
+            if own.contains("exports") && !given.contains("exports") {
+                f.visit_mut_with(&mut Rename("exports", "exports%1"));
+            }
+            f.visit_mut_children_with(self);
+        }
+    }
+    m.visit_mut_with(&mut Own);
+}
+
 /// What a file with `require` or `module.exports` is like.
 pub(super) struct Made {
     /// The imports that may never run.

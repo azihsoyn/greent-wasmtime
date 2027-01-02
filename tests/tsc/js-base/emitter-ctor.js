@@ -1,0 +1,1 @@
+var E = require("events"); function ctor() { } ctor.prototype = E.prototype; function K() { } K.prototype = new ctor(); K.prototype.r = function () { this.removeAllListeners(); this.on("a", console.log); return this.emit("a", 1); }; console.log(new K().r());

@@ -1,6 +1,7 @@
 // `EventEmitter.prototype` for objects that are no instances of the class: what
 // they listen to is in their own `_events`, or in that of what they are made
-// from.
+// from. An instance of the class has them in the class, whose own methods do the
+// work then, also where the program gave it another method of that name.
 function $$emitter_check(f) {
   if (typeof f === "function") return;
   const e = new TypeError("The \"listener\" argument must be of type function. Received " + $$emitter_received(f));
@@ -58,6 +59,7 @@ function $$emitter_list(of, name, own) {
   return own ? list.map((f) => f.listener || f) : list;
 }
 function $$emitter_remove(name, f) {
+  if (__ofEmitter(this)) return this.removeListener$own !== undefined ? this.removeListener$own(name, f) : (__nextPlain(), this.removeListener(name, f));
   $$emitter_check(f);
   const events = this._events, all = events === undefined ? undefined : events[name];
   if (all === undefined) return this;
@@ -76,14 +78,24 @@ function $$emitter_remove(name, f) {
   }
   return this;
 }
-function $$emitter_on(name, f) { return $$emitter_add(this, name, f, false); }
+function $$emitter_on(name, f) {
+  if (__ofEmitter(this)) return this.on$own !== undefined ? this.on$own(name, f) : (__nextPlain(), this.on(name, f));
+  return $$emitter_add(this, name, f, false);
+}
 const $$emitter_proto = {
   _events: undefined,
   _eventsCount: 0,
   _maxListeners: undefined,
-  setMaxListeners: function setMaxListeners(n) { this._maxListeners = n; return this; },
-  getMaxListeners: function getMaxListeners() { return this._maxListeners === undefined ? 10 : this._maxListeners; },
+  setMaxListeners: function setMaxListeners(n) {
+    if (__ofEmitter(this)) return (__nextPlain(), this.setMaxListeners(n));
+    this._maxListeners = n; return this;
+  },
+  getMaxListeners: function getMaxListeners() {
+    if (__ofEmitter(this)) return (__nextPlain(), this.getMaxListeners());
+    return this._maxListeners === undefined ? 10 : this._maxListeners;
+  },
   emit: function emit(name, ...args) {
+    if (__ofEmitter(this)) return this.emit$own !== undefined ? this.emit$own(name, ...args) : (__nextPlain(), this.emit(name, ...args));
     const events = this._events, all = events === undefined ? undefined : events[name];
     if (all === undefined) {
       if (name !== "error") return false;
@@ -100,12 +112,22 @@ const $$emitter_proto = {
   },
   addListener: $$emitter_on,
   on: $$emitter_on,
-  prependListener: function prependListener(name, f) { return $$emitter_add(this, name, f, true); },
-  once: function once(name, f) { this.on(name, $$emitter_once(this, name, f)); return this; },
-  prependOnceListener: function prependOnceListener(name, f) { this.prependListener(name, $$emitter_once(this, name, f)); return this; },
+  prependListener: function prependListener(name, f) {
+    if (__ofEmitter(this)) return (__nextPlain(), this.prependListener(name, f));
+    return $$emitter_add(this, name, f, true);
+  },
+  once: function once(name, f) {
+    if (__ofEmitter(this)) return this.once$own !== undefined ? this.once$own(name, f) : (__nextPlain(), this.once(name, f));
+    this.on(name, $$emitter_once(this, name, f)); return this;
+  },
+  prependOnceListener: function prependOnceListener(name, f) {
+    if (__ofEmitter(this)) return (__nextPlain(), this.prependOnceListener(name, f));
+    this.prependListener(name, $$emitter_once(this, name, f)); return this;
+  },
   removeListener: $$emitter_remove,
   off: $$emitter_remove,
   removeAllListeners: function removeAllListeners(...names) {
+    if (__ofEmitter(this)) return this.removeAllListeners$own !== undefined ? this.removeAllListeners$own(...names) : (__nextPlain(), this.removeAllListeners(...names));
     const events = this._events;
     if (events === undefined) return this;
     if (events.removeListener === undefined) {
@@ -129,13 +151,23 @@ const $$emitter_proto = {
     for (let i = all.length - 1; i >= 0; i--) this.removeListener(names[0], all[i]);
     return this;
   },
-  listeners: function listeners(name) { return $$emitter_list(this, name, true); },
-  rawListeners: function rawListeners(name) { return $$emitter_list(this, name, false); },
+  listeners: function listeners(name) {
+    if (__ofEmitter(this)) return (__nextPlain(), this.listeners(name));
+    return $$emitter_list(this, name, true);
+  },
+  rawListeners: function rawListeners(name) {
+    if (__ofEmitter(this)) return (__nextPlain(), this.rawListeners(name));
+    return $$emitter_list(this, name, false);
+  },
   listenerCount: function listenerCount(name, f) {
+    if (__ofEmitter(this)) return this.listenerCount$own !== undefined ? this.listenerCount$own(name, f) : (__nextPlain(), this.listenerCount(name, f));
     const all = $$emitter_list(this, name, false);
     return f === undefined || f === null ? all.length : all.filter((g) => g === f || g.listener === f).length;
   },
-  eventNames: function eventNames() { return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : []; },
+  eventNames: function eventNames() {
+    if (__ofEmitter(this)) return (__nextPlain(), this.eventNames());
+    return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
+  },
 };
 function $$emitter_is(x) {
   for (let p = x, n = 0; (typeof p === "object" || typeof p === "function") && p !== null && n < 1000; n++) {

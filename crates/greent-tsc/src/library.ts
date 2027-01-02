@@ -2122,7 +2122,16 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 function __nativeAbove(p: unknown): unknown {
 //%5   const first = p;
 //%5   if (__isRecord(p) && (p as Record<string, unknown>).__plainAt === __protosAt) return undefined;
-//%5   while (__isRecord(p) && !__bases.has(p)) p = (p as Record<string, unknown>).__under;
+//%5   while (!__bases.has(p)) {
+//%5     if (__isRecord(p)) p = (p as Record<string, unknown>).__under;
+//%5     else {
+//%5       // `function F() {} F.prototype = EventEmitter.prototype; C.prototype = new F()`.
+//%5       // What `new EventEmitter()` is has listeners, which all would share.
+//%5       const more = __plains.size > 0 && __kind(p) === 7 ? __moreFor(p) : undefined;
+//%5       if (more === undefined || more.__above === undefined) break;
+//%5       p = more.__above;
+//%5     }
+//%5   }
 //%5   const out = __exotic.has(p) ? undefined : __bases.get(p);
 //%5   if (out === undefined) for (let at: unknown = first; __isRecord(at); at = (at as Record<string, unknown>).__under) (at as Record<string, unknown>).__plainAt = __protosAt;
 //%5   return out;
@@ -2194,6 +2203,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return __above(x, key);
 //%5 }
 //%5 // Whether the program's prototype of such an instance has that.
+//%5 function __ownErrorName(name: string): boolean { return " Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError ".includes(" " + name + " "); }
 //%5 function __above(x: unknown, key: string): boolean {
 //%5   if (__kind(x) === 5) { const own = __ownOf(x); return own !== null && own.__has(key); }
 //%5   if (__kind(x) < 6 || __isRecord(x)) return false;
@@ -2202,7 +2212,8 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   if (more === undefined) return false;
 //%5   if (more.__has(key)) return true;
 //%5   if (more.__above === undefined) return false;
-//%5   if (key === "message" && x instanceof Error && x.message !== "") return false;
+//%5   // And what it stored in a field that errors have here.
+//%5   if (x instanceof Error && (key === "message" ? x.message !== "" : key === "name" ? !__ownErrorName(x.name) : key !== "stack" && __fieldOf(x, key) !== undefined)) return false;
 //%5   for (let at: unknown = more.__above; !__bases.has(at);) {
 //%5     if (__isRecord(at)) {
 //%5       if ((at as Record<string, unknown>).__has(key)) return true;
@@ -2365,6 +2376,7 @@ function __takeThis(): any {
   __this = undefined;
   return t;
 }
+function __noOwnMethod(x: unknown, key: string): void { throw new TypeError("`" + key + "` of one " + (__kind(x) === 6 ? "Array" : __typeName(x)) + " cannot be replaced yet"); }
 function __giveThis(f: unknown, t: unknown): void {
   //%p if (__isFnProxy(f)) { __this = t; return; }
   if (__kind(f) === 5 && (__fnKind(f) & 262144) !== 0) __this = t;
@@ -3665,6 +3677,7 @@ class __Inspector {
     //%r //%3 if (named !== undefined) for (const p of __symbolSlots(named)) onX.push(p[0]);
     //%r if (name === "RegExp" && onX.length > 0 && level <= this.most) return __text(x) + " " + this.value(named, level);
     if (name === "RegExp") return __text(x);
+    //%r if (name === "Date" && onX.length > 0 && level <= this.most) return __text(__ownJson(x) ?? "Invalid Date") + " " + this.value(named, level);
     if (name === "Date") return __text(__ownJson(x) ?? "Invalid Date");
     //%u if (x instanceof URL || x instanceof URLSearchParams) return this.url(x, level);
     if (name === "RegExpMatchArray") {
@@ -3742,6 +3755,13 @@ class __Inspector {
       return this.joined(out, 2, name, "{", "}", level);
     }
     //%k if (kind === 7) { const own = __ownInspect(x, level); if (own !== null) return own; }
+    //%r if (onX.length > 0 && __shownShort(name)) {
+    //%r   // `X { 1 }` and `X {}` with what is in the table.
+    //%r   __onLists.delete(x);
+    //%r   const short = this.value(x, level), more = this.value(named, level);
+    //%r   __onLists.set(x, named);
+    //%r   return short.endsWith("{}") ? short.slice(0, -2) + more : short.slice(0, -2) + "," + more.slice(1);
+    //%r }
     if (name === "WeakMap" || name === "WeakSet") return name + " { <items unknown> }";
     if (name === "__ArrayValues") return "Object [Array Iterator] {}";
     if (name === "__Letters") return "Object [String Iterator] {}";
@@ -3798,6 +3818,7 @@ class __Inspector {
     //%t //%3 if (symbols.some((p) => p[0] === "@@:Symbol.toStringTag")) tag = "";
     //%t //%z if (tag !== "" && name === "__Record" && __underName(x) !== "") open = __underName(x) + (tag === __underName(x) ? " {" : " [" + tag + "] {"); else
     //%t if (tag !== "" && tag !== __ownTitle(name)) open = __objectName(name) + " [" + tag + "] {";
+    //%r if (kind === 7) for (const k of onX) if (!__isSymbolKey(k)) pairs.push([k, __onList(x, k)]);
     const fields: number[] = [];
     //%3 const got: string[] = [], hows: string[] = [];
     if (kind === 7 && name !== "__Record" && name !== "Map" && name !== "Set")
@@ -4923,6 +4944,14 @@ function __giveProtoTo(f: any, p: any): any {
   f.prototype = p;
   return p;
 }
+// For `node/plain_emitter.js`: whether `x` is an instance of the class.
+function __ofEmitter(x: unknown): boolean {
+  //%5 return __kind(x) === 7 && !__isRecord(x);
+  return false;
+}
+function __nextPlain(): void {
+  //%5 __plainly = true;
+}
 function __protoIn(f: any): any {
   //%5 if (__plains.has(f)) return __plains.get(f);
   //%5 if (__kind(f) === 5 && !__opens(f)) { const own = __ownOf(f); if (own === null || !own.__has("prototype")) return __classNumber(f) < 0 ? f.prototype : __prototype(f); }
@@ -5545,9 +5574,13 @@ function __pushTo(x: any, v: unknown): void { x.push(v); }
 function __setMember(x: unknown, key: string, a: unknown[]): unknown { return __any___put(x, [key, a[0]]); }
 //%r // The properties with names that the program gave its arrays.
 //%r function __isNumbers(name: string): boolean { return name === "Buffer" || (name.endsWith("Array") && " Uint8Array Uint8ClampedArray Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array ".includes(" " + name + " ")); }
-//%r function __opaque(x: unknown): boolean { const name = __typeName(x); return __isNumbers(name) || name === "RegExp" || name === "Map" || name === "Set" || name === "Promise" || name === "Date"; }
+//%r // Objects whose properties with names are in a table of their own: those of
+//%r // the language, whose types have only what the language gives them.
+//%r function __opaque(x: unknown): boolean { return __kind(x) === 7 && !__isRecord(x) && !(x instanceof __Symbol); }
 //%r const __onLists: WeakMap<any, any> = new WeakMap<any, any>();
-//%r function __putOnList(x: any, key: string, v: unknown): void { let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
+//%r let __anyOn = false;
+//%r function __shownShort(name: string): boolean { return " WeakMap WeakSet Promise Generator AsyncGenerator __ArrayValues __Letters ".includes(" " + name + " "); }
+//%r function __putOnList(x: any, key: string, v: unknown): void { __anyOn = true; let t = __onLists.get(x); if (t === undefined) { const o: Record<string, unknown> = {}; t = o; __onLists.set(x, o); } (t as Record<string, unknown>).__put(key, v); }
 //%r function __onList(x: any, key: string): unknown { const t = __onLists.get(x); return t === undefined ? undefined : (t as Record<string, unknown>).__get(key); }
 //%d // `x[i]` for an `i` that is `NaN` or below 0, which programs can store in.
 //%d function __belowList(x: unknown, i: number): unknown { return __onList(x, __text(i)); }
@@ -5579,7 +5612,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
     //%g }
   }
   //%r if (__opaque(x)) { __putOnList(x, key, a[0]); return undefined; }
-  throw new TypeError("cannot add property " + key + ": the object has only those of its type");
+  throw new TypeError("cannot add property " + key + ": the object has only those of its type" + (__kind(x) === 7 ? ", " + __typeName(x) : ""));
 }
 //%6 // `late_accessors.rs`: the names whose every use asks for getters.
 //%6 const __lateNames = "";
@@ -5922,6 +5955,7 @@ function __property(x: unknown, key: string): unknown {
   //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && key !== "size" && !key.startsWith("@") && !__ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofCollection(key);
   //%5 if (x instanceof __Prototype && !x.__plain && key !== "constructor" && __ofObject(key) && (__typeNamed(x.__of) === "Map" || __typeNamed(x.__of) === "Set")) return __ofAll(key);
   //%5 if (x instanceof __Prototype && !x.__plain && __kind(x.__of) === 5 && " Writable Readable Duplex Transform PassThrough ".includes(" " + __functionName(x.__of) + " ") && " pipe unpipe write end destroy read push pause resume cork uncork ".includes(" " + key + " ")) return __ofStreams(__functionName(x.__of) === "Writable" ? "Writable" : "Readable", key);
+  //%p //%f if (x instanceof __Prototype && key.endsWith("Slice") && (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) === "Buffer") return (from?: any, to?: any): any => { const t: any = __takeThis(); return new Buffer(t.buffer as ArrayBuffer, t.byteOffset as number, t.byteLength as number).toString(key.slice(0, -5), from, to); };
   //%p if (x instanceof __Prototype && !x.__plain && key !== "constructor") throw new TypeError("`" + key + "` of the prototype of `" + (typeof x.__of === "string" ? x.__of.slice(3) : __functionName(x.__of)) + "` is not supported yet");
   //%5 if (__overHere(x, key)) return __overRead(x, key);
   const kind = __kind(x);
@@ -5953,7 +5987,7 @@ function __property(x: unknown, key: string): unknown {
       const items = name === "RegExpMatchArray" || name === "RegExpIndicesArray" ? __fieldOf(x, "items") : __ownItems(x);
       if (__kind(items) === 6) return key === "length" ? __size(items) : __small(key) < __size(items) ? __valueAt(items, __small(key)) : undefined;
     }
-    //%r if (__opaque(x) && __fieldOf(x, key) === undefined) return __onList(x, key);
+    //%r if (__anyOn && __opaque(x) && __fieldOf(x, key) === undefined) { const t = __onLists.get(x); if (t !== undefined && (t as Record<string, unknown>).__has(key)) return (t as Record<string, unknown>).__get(key); }
     //%g const more = __fieldOf(x, key) === undefined ? __moreOf(x) : undefined;
     //%g if (more !== undefined && (key !== "stack" || !(x instanceof Error))) return __tableGet(more, key);
     if (key === "stack" && x instanceof Error) return x.stack;
@@ -6326,9 +6360,9 @@ class __JsonWriter {
     //%z if (!asked && __isRecord(x) && (x as Record<string, unknown>).__under !== undefined) { const f: any = __property(x, "toJSON"); if (typeof f === "function") { x = __callThis(f, x, [key]); asked = true; } }
     if (!asked && __kind(x) === 7) x = __ownJson(x);
     //%R if (__isArguments(x)) x = __argumentsRecord(x);
-    //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     const f = this.replace;
     if (f !== null) x = f(key, x);
+    //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     if (typeof x === "string") { __outQuoted(x); return true; }
     if (typeof x === "number") { if (x - x === 0) __outNumber(x); else __outText("null"); return true; }
     if (typeof x === "boolean") { __outText(x ? "true" : "false"); return true; }
@@ -6373,6 +6407,7 @@ class __JsonWriter {
       //%g const more = __moreOf(x);
       //%g if (more !== undefined) for (const p of __pairs(more)) if (this.entry(p[0], p[1], any)) any = true;
     }
+    //%r if (__anyOn && kind !== 6 && this.only === null) { const named = __onLists.get(x); if (named !== undefined) for (const p of __pairs(named)) if (this.entry(p[0], p[1], any)) any = true; }
     this.indent = outer;
     this.inside.pop();
     this.names.pop();
@@ -6403,6 +6438,7 @@ function __JSON_stringify(x: unknown, replacer?: ((key: string, value: unknown) 
   if (typeof replacer === "function") w.replace = replacer;
   else if (replacer !== null && replacer !== undefined) w.only = replacer.map(k => "" + k);
   const at = __outAt();
+  //%r if (!__anyOn)
   if (w.gap === "" && w.replace === null && w.only === null) {
     const quick = __jsonQuick(x);
     if (quick === 1) return __outTake(at);
@@ -10358,6 +10394,7 @@ class __NoImport extends Error {
 }
 // The options of an error, which can be anything in JavaScript.
 function __causeOf(o: unknown): { cause?: unknown } | undefined { const of: any = o; return __kind(o) === 7 && "cause" in of ? { cause: of.cause } : undefined; }
+function __noSuchImport(name: unknown): any { __unsupported("`import()` of a name that is only known as the program runs: " + __text(name)); return undefined; }
 function __noImport(name: string): any { throw new __NoImport("Cannot find " + (name.startsWith(".") || name.startsWith("/") ? "module" : "package") + " '" + name + "'"); }
 function __noModule(name: unknown): any { throw new __NoModule("Cannot find module '" + __text(name) + "'"); }
 

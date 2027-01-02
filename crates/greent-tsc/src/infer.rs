@@ -407,8 +407,8 @@ impl Infer {
     /// where the program declares no such name.
     fn give(&mut self, name: &str, member: &str, args: &[ast::ExprOrSpread]) {
         // These take values of any type.
-        const ANY_VALUE: [&str; 14] =
-            ["__giveProto", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array", "Proxy"];
+        const ANY_VALUE: [&str; 15] =
+            ["__giveProto", "__member", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Object", "JSON", "console", "structuredClone", "Reflect", "Array", "Proxy"];
         if ANY_VALUE.contains(&name) && (name, member) != ("Array", "from") {
             return;
         }

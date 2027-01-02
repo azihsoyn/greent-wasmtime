@@ -1,0 +1,5 @@
+true true false function
+9
+[ 1, 2 ] [ 'then', '__q' ]
+{ value: 1, done: false } function true
+awaited 9

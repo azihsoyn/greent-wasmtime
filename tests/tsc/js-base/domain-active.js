@@ -1,0 +1,1 @@
+const d = require("domain"), { create } = require("domain"); const x = create(); console.log(d.active === undefined || d.active === null); x.run(() => console.log(d.active === x)); d.active = null; import("domain").then((m) => console.log(typeof m.default.create));

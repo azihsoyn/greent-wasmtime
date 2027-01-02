@@ -16,9 +16,14 @@ use super::{strip, Compiler, Func, Kind, Sig, Slot, Ty, R};
 #[derive(Default)]
 pub(super) struct Dynamic {
     members: BTreeSet<(String, usize)>,
-    members_made: BTreeSet<(String, usize)>,
+    /// Those of them that change a list (`CHANGE`).
+    changing: BTreeSet<(String, usize)>,
+    /// Those of them that are not made yet.
+    members_left: BTreeSet<(String, usize)>,
     /// For the methods of arrays, the first array type that has none yet.
     arrays_made: std::collections::BTreeMap<(String, usize), usize>,
+    /// How many members and types of arrays there were when all were made.
+    arrays_done: (usize, usize),
     /// The numbers of arguments that functions are called with, and for each
     /// how many of them are there: one for no function, and then the first
     /// function types.
@@ -32,6 +37,17 @@ pub(super) struct Dynamic {
     site_ids: std::collections::HashMap<String, usize>,
     classes_put: usize,
     arrays_put: usize,
+}
+
+impl Dynamic {
+    fn member(&mut self, name: &str, n: usize) {
+        if self.members.insert((name.to_string(), n)) {
+            self.members_left.insert((name.to_string(), n));
+            if CHANGE.contains(&name) {
+                self.changing.insert((name.to_string(), n));
+            }
+        }
+    }
 }
 
 /// For a number of arguments: they are in an array, as one was spread.
@@ -158,7 +174,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, span, "__iterate", unknown, Vec::new(), None);
         }
         let n = self.any_args(func, span, args)?;
-        self.dynamic.members.insert((name.to_string(), n));
+        self.dynamic.member(name, n);
         self.views = true;
         self.site(func, span);
         func.emit(&format!("call $dm_{}_{n}", super::names::inside(&name)));
@@ -223,7 +239,7 @@ impl<'a> Compiler<'a> {
                 self.impure(func);
                 self.views = true;
                 func.emit(&format!("call $dm_{}_0", super::names::inside(&get)));
-                self.dynamic.members.insert((get, 0));
+                self.dynamic.member(&get, 0);
                 return Ok(unknown);
             }
             ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
@@ -820,22 +836,27 @@ impl<'a> Compiler<'a> {
 
     /// Makes one function that is wanted and not there; `false` if all are.
     pub(super) fn dynamic_step(&mut self, out: &mut String) -> R<bool> {
-        if let Some((name, n)) = self.dynamic.members.difference(&self.dynamic.members_made).next().cloned() {
-            self.dynamic.members_made.insert((name.clone(), n));
+        if let Some((name, n)) = self.dynamic.members_left.pop_first() {
             out.push_str(&self.any_member_func(&name, n)?);
             return Ok(true);
         }
         let first = super::typed::STORES.len();
         let arrays = self.arrays.borrow().len();
-        let next = self.dynamic.members.iter().filter(|(name, _)| CHANGE.contains(&&**name)).find_map(|of| {
-            let k = self.dynamic.arrays_made.get(of).copied().unwrap_or(first);
-            (k < arrays).then(|| (of.clone(), k))
-        });
+        let sizes = (self.dynamic.changing.len(), arrays);
+        let next = if self.dynamic.arrays_done == sizes {
+            None
+        } else {
+            self.dynamic.changing.iter().find_map(|of| {
+                let k = self.dynamic.arrays_made.get(of).copied().unwrap_or(first);
+                (k < arrays).then(|| (of.clone(), k))
+            })
+        };
         if let Some(((name, n), k)) = next {
             self.dynamic.arrays_made.insert((name.clone(), n), k + 1);
             out.push_str(&self.array_member_func(&name, n, k)?);
             return Ok(true);
         }
+        self.dynamic.arrays_done = sizes;
         let types = self.fn_types.borrow().len();
         // First the one for no function, then one for each type.
         let next = self.dynamic.calls.iter().map(|n| (*n, self.dynamic.calls_made.get(n).copied().unwrap_or(0))).find(|(_, made)| *made <= types);
@@ -965,6 +986,8 @@ impl<'a> Compiler<'a> {
         let mut tables = Vec::new();
         // Those with a getter for what is called.
         let mut getters = Vec::new();
+        // Those of the library whose method an instance cannot replace.
+        let mut refused = Vec::new();
         let (mut held, builtin) = (Vec::new(), !name.starts_with("__") && self.decls.contains_key(&format!("__any_{name}")));
         for c in 0..self.classes.len() {
             // It has no instances of its own.
@@ -986,6 +1009,10 @@ impl<'a> Compiler<'a> {
                         values.extend(self.method_of_any(c, p)?.map(|m| (c, m)));
                     }
                     None if matches!(self.field(c, name), Some((_, Ty::Fn(_)))) => accessors.push((c, p)),
+                    // The calls of known objects would not find it.
+                    None if name.starts_with("set.") && super::own_methods::LIBRARY.contains(&self.classes[c].generic.as_ref().map_or(&*self.classes[c].name, |g| &*g.0)) && (self.classes[c].methods.contains_key(p) || self.classes[c].generic_methods.contains_key(p) || matches!((&*self.classes[c].name, p), ("Date", "valueOf" | "toString" | "toJSON"))) && !self.classes[c].methods.contains_key(&format!("{p}$own")) => {
+                        refused.push(c)
+                    }
                     None if self.field(c, super::grown::MORE).is_some() => tables.push((c, p)),
                     None => {}
                 },
@@ -1006,6 +1033,19 @@ impl<'a> Compiler<'a> {
                     held.push(c)
                 }
                 _ => {}
+            }
+        }
+        let of_lists = name.strip_prefix("set.").filter(|p| super::by_name::methods("Array", true).contains(p));
+        if of_lists.is_some() || !refused.is_empty() {
+            for c in refused {
+                func.emit(&format!("local.get $p_x\nref.test (ref ${})\nif", self.cname(c)));
+                self.refuses(&mut func, name)?;
+                func.emit("end");
+            }
+            if of_lists.is_some() {
+                func.emit("local.get $p_x\ncall $v_length\ni32.const 0\ni32.ge_s\nlocal.get $p_x\nref.test (ref $S)\ni32.eqz\ni32.and\nif");
+                self.refuses(&mut func, name)?;
+                func.emit("end");
             }
         }
         if name == "get.length" {
@@ -1122,6 +1162,21 @@ impl<'a> Compiler<'a> {
                     let unknown = self.unknown();
                     let on = self.piece_arg(&mut func, 0, unknown)?;
                     vec![arg(ast::Expr::Call(call(ident("__text"), vec![arg(ident(&on))])))]
+                } else if n > 0 && name.starts_with("set") && !name.contains('.') && self.library_class(Ty::Obj(c), "Date").is_some() {
+                    // What a date is set to becomes a number.
+                    let (unknown, mut args) = (self.unknown(), Vec::new());
+                    for i in 0..n.min(sig.params.len()) {
+                        let v = self.piece_arg(&mut func, i, unknown)?;
+                        let number = call_expr("__valueToNumber", &v);
+                        // One that is not given: the list of arguments ends before it.
+                        let given = ast::BinExpr { span: DUMMY_SP, op: ast::BinaryOp::EqEqEq, left: Box::new(ident(&v)), right: Box::new(ident("undefined")) };
+                        args.push(arg(if i == 0 {
+                            number
+                        } else {
+                            ast::Expr::Cond(ast::CondExpr { span: DUMMY_SP, test: Box::new(ast::Expr::Bin(given)), cons: Box::new(ident("undefined")), alt: Box::new(number) })
+                        }));
+                    }
+                    args
                 } else {
                     {
                         let key = format!("{}.{name}", self.classes[c].name);
@@ -1187,7 +1242,7 @@ impl<'a> Compiler<'a> {
             }
             for c in getters {
                 let get = format!("get.{name}");
-                self.dynamic.members.insert((get.clone(), 0));
+                self.dynamic.member(&get, 0);
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
                 func.scopes.push(Default::default());
                 self.piece_list(&mut func, 0)?;
@@ -1360,6 +1415,15 @@ impl<'a> Compiler<'a> {
             func.emit("end\nend");
             func.scopes.pop();
         }
+        Ok(())
+    }
+
+    /// Throws for `x.push = f`, which this does not support yet.
+    fn refuses(&mut self, func: &mut Func, name: &str) -> R<()> {
+        let unknown = self.unknown();
+        func.emit("local.get $p_x");
+        let key = super::records::text(name.trim_start_matches("set."), DUMMY_SP);
+        self.library_call(func, DUMMY_SP, "__noOwnMethod", unknown, vec![arg(key)], None)?;
         Ok(())
     }
 

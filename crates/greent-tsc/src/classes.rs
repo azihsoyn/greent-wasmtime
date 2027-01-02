@@ -49,7 +49,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn is_opaque(&self, c: usize) -> bool {
         let class = &self.classes[c];
         let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
-        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp") || super::grown::TYPED.contains(&name)
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp" | "Generator" | "AsyncGenerator" | "WeakMap" | "WeakSet" | "WeakRef" | "ArrayBuffer" | "DataView") || super::grown::TYPED.contains(&name)
     }
 
     pub(super) fn wt(&self, ty: Ty) -> String {
@@ -3208,6 +3208,16 @@ local.set $x
                 let args = vec![ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Call(text)) }];
                 on_text = Some(ast::CallExpr { args, ..c.clone() });
             }
+        }
+        // What a date is set to becomes a number: `date.setHours("14")`.
+        if p.sym.starts_with("set") && !c.span.is_dummy() && self.loose_arrays(func) && self.library_class(obj, "Date").is_some() && c.args.iter().all(|a| a.spread.is_none()) {
+            let mut args = c.args.clone();
+            for a in &mut args {
+                if !matches!(self.type_aside(func, &a.expr)?, Ty::Num | Ty::Int) {
+                    a.expr = Box::new(super::this::call("__valueToNumber", vec![(*a.expr).clone()], a.expr.span()));
+                }
+            }
+            on_text = Some(ast::CallExpr { args, ..c.clone() });
         }
         let c = on_text.as_ref().unwrap_or(c);
         // These also take what is no array.

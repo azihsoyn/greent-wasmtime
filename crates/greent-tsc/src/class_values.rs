@@ -806,7 +806,7 @@ impl Values {
         if let Some(c) = i.sym.strip_suffix(MARK) {
             return Some(c.to_string());
         }
-        (KNOWN.contains(&&*i.sym) && !self.declared.contains(&*i.sym)).then(|| i.sym.to_string())
+        ((KNOWN.contains(&&*i.sym) || super::intl::is_class(&i.sym)) && !self.declared.contains(&*i.sym)).then(|| i.sym.to_string())
     }
 
     /// Whether `e` can only be a class by its value.
@@ -1026,7 +1026,7 @@ impl VisitMut for Named<'_> {
     fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
         if let Some(n) = i.sym.strip_prefix("$C").and_then(|n| n.parse::<usize>().ok()) {
             i.sym = self.0[n].as_str().into();
-        } else if self.0.iter().any(|n| **n == *i.sym) && !super::undeclared::of_node(&i.sym) && !KNOWN.contains(&&*i.sym) {
+        } else if self.0.iter().any(|n| **n == *i.sym) && !super::undeclared::of_node(&i.sym) && !KNOWN.contains(&&*i.sym) && !super::intl::is_class(&i.sym) {
             // A parameter here would hide the class of the program.
             i.sym = format!("{}$in", i.sym).into();
         }
@@ -1194,7 +1194,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         };
         let _ = writeln!(text, "const __class{n}: any = ({}): any => ({make});", takes.join(", "));
         let _ = writeln!(is, "case {n}: return {test};");
-        numbers.push((shown(name), length + FIRST * (n + 1)));
+        numbers.push((name.strip_prefix("__Intl_").map_or_else(|| shown(name), String::from), length + FIRST * (n + 1)));
         let prototype = if reflects && prototypes { format!(" case \"prototype\": return __prototype(__class{n});") } else { String::new() };
         if line.is_empty() {
             // `TypeError` extends `Error`.
@@ -1304,6 +1304,7 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
         "Uint8Array" => known(k, "x instanceof Uint8Array && __typeName(x) !== \"Buffer\""),
         k => known(k, &format!("x instanceof {k}")),
     }).collect();
+    last.extend(used.iter().filter(|u| super::intl::is_class(u)).map(|u| known(u, &format!("x instanceof {u}"))));
     // One of the language that the program does not name is not `Error`.
     let others = "[\"TypeError\", \"RangeError\", \"SyntaxError\", \"ReferenceError\", \"URIError\", \"EvalError\", \"AggregateError\", \"DOMException\"]";
     last += &known("Error", &format!("x instanceof Error && !{others}.includes(__className(x))"));

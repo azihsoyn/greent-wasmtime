@@ -1,0 +1,2 @@
+const t = Object.getPrototypeOf(Uint8Array.prototype); const g = (k) => Object.getOwnPropertyDescriptor(t, k).get; const a = g(Symbol.toStringTag), b = g("buffer"), c = g("byteOffset"), d = g("byteLength"), e = g("length"); const u = new Uint8Array([1, 2, 3]), s = u.subarray(1);
+console.log(a.call(u), a.call([]), a.call(new Float64Array(1)), b.call(u) === u.buffer, c.call(s), d.call(s), e.call(s)); try { d.call({}); } catch (x) { console.log(x.name); }

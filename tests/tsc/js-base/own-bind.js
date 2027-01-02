@@ -1,0 +1,1 @@
+class D { bind(f) { return [f, this.q]; } call(a) { return ["c", a]; } apply(a) { return ["a", a]; } constructor() { this.q = 2; } } const d = new D(); console.log(d.bind(3), d.call(1), d.apply(5)); const o = [{ bind: (x) => x, call: (y) => -y }][0]; console.log(o.bind(1), o.call(4));

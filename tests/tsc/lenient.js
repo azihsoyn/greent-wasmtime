@@ -1,7 +1,7 @@
 // A program with a function that greent-tsc cannot compile. It ends when it
 // gets there, and nothing can catch that.
 function load(name) {
-  return import("./" + name);
+  return new Intl.DurationFormat(name);
 }
 console.log("before");
 try {

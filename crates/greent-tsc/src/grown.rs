@@ -853,6 +853,39 @@ pub(super) fn on_lists(files: &[Vec<ast::Stmt>]) -> (bool, bool) {
     (any, odd)
 }
 
+/// Whether a program stores properties with names in values that are not its
+/// own `this`. On the base these can be objects of the language:
+/// `promise.cancel = f`, `Object.assign(map, { a })`.
+pub(super) fn on_others(files: &[Vec<ast::Stmt>]) -> bool {
+    struct Others(bool);
+    impl Visit for Others {
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) = &a.left {
+                let own = match plain(&m.obj) {
+                    ast::Expr::This(_) => true,
+                    ast::Expr::Ident(i) => matches!(&*i.sym, "exports" | "module"),
+                    ast::Expr::Member(o) => matches!(&o.prop, ast::MemberProp::Ident(p) if matches!(&*p.sym, "prototype" | "exports")),
+                    _ => false,
+                };
+                let named = match &m.prop {
+                    ast::MemberProp::Ident(p) => !matches!(&*p.sym, "length" | "lastIndex" | "prototype"),
+                    ast::MemberProp::Computed(c) => matches!(plain(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))),
+                    ast::MemberProp::PrivateName(_) => false,
+                };
+                self.0 |= !own && named;
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            self.0 |= super::is_member(&c.callee, "Object", "assign");
+            c.visit_children_with(self);
+        }
+    }
+    let mut found = Others(false);
+    files.iter().for_each(|f| f.visit_with(&mut found));
+    found.0
+}
+
 /// Variables that start below 0, and the names in the indices that something
 /// is stored at.
 #[derive(Default)]

@@ -204,9 +204,20 @@ pub(super) fn grows(o: &ast::ObjectLit, stored: Option<&HashSet<Option<String>>>
     methods && (used.0.iter().any(|x| !own.contains(x)) || stored.is_some_and(|s| s.iter().any(|x| x.as_ref().is_none_or(|x| !own.contains(x)))))
 }
 
+/// Puts `first`, which finds the parameters, before the others: after what
+/// takes the `this`, as `(x = new Box()) => ...` calls something that has its own.
+pub(super) fn put_first(stmts: &mut Vec<ast::Stmt>, first: Vec<ast::Stmt>) {
+    let word = |s: &ast::Stmt| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))));
+    let words = stmts.iter().take_while(|s| word(s)).count();
+    let takes = |s: &ast::Stmt| matches!(s, ast::Stmt::Decl(ast::Decl::Var(v)) if matches!(&v.decls[..], [d] if matches!(d.init.as_deref(), Some(ast::Expr::Call(c)) if matches!(&c.callee, ast::Callee::Expr(f) if f.is_ident_ref_to("__takeThis")))));
+    let at = if stmts.get(words).is_some_and(takes) { words + 1 } else { 0 };
+    stmts.splice(at..at, first);
+}
+
 /// Whether a function uses its `this`.
 pub(super) fn takes(f: &ast::Function) -> bool {
     let mut found = Found(false);
+    f.params.visit_with(&mut found);
     f.body.visit_with(&mut found);
     found.0
 }
@@ -267,6 +278,7 @@ impl Taken {
         self.at.insert(span.lo.0);
         let Some(body) = &mut f.body else { return };
         body.stmts.visit_mut_with(&mut Named);
+        f.params.visit_mut_with(&mut Named);
         if f.is_generator {
             // Its body only starts at its first `next()`, so another one
             // around it takes the `this`.

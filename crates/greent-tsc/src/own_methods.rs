@@ -18,6 +18,40 @@ use super::this::call;
 /// What the name of the method of the class ends with.
 pub(super) const OWN: &str = "%own";
 
+/// The classes of the library whose methods are called directly.
+pub(super) const LIBRARY: [&str; 5] = ["Date", "Map", "Set", "RegExp", "Promise"];
+
+/// `date.getTimezoneOffset = f`: the library's `Date` looks in the table of
+/// the instance first, for the methods that the program replaces.
+/// What the language calls itself is not one of them.
+pub(super) fn of_dates(library: String, body: &[ast::ModuleItem]) -> String {
+    let mut stored = Stored::default();
+    body.iter().for_each(|i| i.visit_with(&mut stored));
+    let Some((before, rest)) = library.split_once("\nclass Date {\n") else { return library };
+    let Some((class, after)) = rest.split_once("\n}\n") else { return library.clone() };
+    let mut found = false;
+    let mut lines = Vec::new();
+    for l in class.lines() {
+        // `  m(a: T, b?: T): T { ... }`
+        let parts = l.strip_prefix("  ").and_then(|l| l.split_once('(')).filter(|(n, _)| !matches!(*n, "constructor" | "valueOf" | "toString" | "toJSON") && stored.names.contains(*n));
+        let Some((name, (params, _))) = parts.and_then(|(n, l)| Some((n, l.split_once(')')?))) else {
+            lines.push(l.to_string());
+            continue;
+        };
+        found = true;
+        let given = params.split(", ").filter(|p| !p.is_empty()).map(|p| p.split([':', '?']).next().unwrap_or_default()).collect::<Vec<_>>().join(", ");
+        let returns = l.split_once("): ").and_then(|(_, l)| l.split_once(" {")).map_or("any", |l| l.0);
+        lines.push(format!("  {name}({params}): {returns} {{ const f: any = __tableGet(this.__more, \"{name}\"); if (f === undefined) return this.{name}$own({given}); __giveThis(f, this); return f({given}); }}"));
+        lines.push(l.replacen(name, &format!("{name}$own"), 1));
+    }
+    if !found {
+        return library;
+    }
+    // The library knows the time as the first field.
+    let class = lines.join("\n").replacen("  __time: number;\n", "  __time: number;\n  declare __more?: Record<string, unknown>;\n", 1);
+    format!("{before}\nclass Date {{\n{class}\n}}\n{after}")
+}
+
 #[derive(Clone, Default)]
 struct Class {
     parent: Option<String>,

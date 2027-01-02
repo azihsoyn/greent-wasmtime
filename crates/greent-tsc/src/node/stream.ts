@@ -154,6 +154,7 @@ export type ReadableOptions = Common & {
 // What streams were before there was a `Readable`: `util.inherits(X, Stream)`
 // gives a class that emits "data" itself.
 export class Stream extends EventEmitter {
+  static get default(): any { return Stream; }
   pipe<T>(to: T, options?: { end?: boolean }): T {
     passes(this, to, options?.end ?? true);
     return to;

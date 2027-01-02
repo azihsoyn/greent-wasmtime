@@ -1,0 +1,3 @@
+5 true foo,then2 Map(1) { 1 => 2, foo: 5, then2: [Function (anonymous)] }
+undefined
+6
