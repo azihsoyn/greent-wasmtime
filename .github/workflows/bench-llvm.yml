@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -46,11 +46,6 @@ jobs:
           cd "$GITHUB_WORKSPACE/greent"
           git submodule update --init --depth 1 vendor/wasmtime-src
           cargo build --release --locked --bin greent
-          cp target/release/greent "$RUNNER_TEMP/base"
-          echo "BASE=$RUNNER_TEMP/base" >> "$GITHUB_ENV"
-          git -C vendor/wasmtime-src apply "$GITHUB_WORKSPACE/exp/scale/final-vendor.patch"
-          git apply "$GITHUB_WORKSPACE/exp/scale/final.patch"
-          cargo build --release --locked --bin greent
           cargo build --release --locked -p greent-tsc
           echo "GREENT=$PWD/target/release/greent" >> "$GITHUB_ENV"
           echo "TSC=$PWD/target/release/greent-tsc" >> "$GITHUB_ENV"
@@ -60,7 +55,11 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/prof"
-          python3 exp/scale/again.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
+          go version
+          (cd exp/map && go build -o "$RUNNER_TEMP/map-go" map.go)
+          for p in map mapi; do "$TSC" exp/map/$p.ts -o exp/map/$p.wasm; done
+          export MAPGO="$RUNNER_TEMP/map-go"
+          python3 exp/map/map.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
