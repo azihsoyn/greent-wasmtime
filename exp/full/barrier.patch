@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index 0876a3bb..208ee3b3 100644
+index 0876a3bb..0a5cb274 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
 @@ -584,6 +584,9 @@ pub fn write_field_at_addr(
@@ -12,7 +12,7 @@ index 0876a3bb..208ee3b3 100644
                  gc_compiler(func_env)?.translate_write_gc_reference(
                      func_env,
                      builder,
-@@ -613,6 +616,78 @@ pub fn write_field_at_addr(
+@@ -613,6 +616,93 @@ pub fn write_field_at_addr(
      Ok(())
  }
  
@@ -41,11 +41,26 @@ index 0876a3bb..208ee3b3 100644
 +    field_addr: ir::Value,
 +    flags: ir::MemFlagsData,
 +) -> WasmResult<()> {
-+    if !func_env.tunables.generational_gc || !x_barrier("w") {
++    if !func_env.tunables.generational_gc || !(x_barrier("w") || x_barrier("o")) {
 +        return Ok(());
 +    }
++    let done = builder.create_block();
++    if x_barrier("o") {
++        // Only objects that were there when marking began: all are old.
++        let base = func_env.get_gc_heap_base(builder)?;
++        let offset = builder.ins().isub(field_addr, base);
++        let old = builder.ins().icmp_imm_u(
++            IntCC::UnsignedGreaterThanOrEqual,
++            offset,
++            i64::from(wasmtime_environ::copying::YOUNG_MAX),
++        );
++        let check = builder.create_block();
++        builder.ins().brif(old, check, &[], done, &[]);
++        builder.seal_block(check);
++        builder.switch_to_block(check);
++    }
 +    let (cards, flag) = x_running(func_env, builder)?;
-+    let (slow, done) = (builder.create_block(), builder.create_block());
++    let slow = builder.create_block();
 +    builder.set_cold_block(slow);
 +    builder.ins().brif(flag, slow, &[], done, &[]);
 +    builder.seal_block(slow);
