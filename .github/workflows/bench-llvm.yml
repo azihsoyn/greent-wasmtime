@@ -57,9 +57,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/prof"
           go version
           (cd exp/map && go build -o "$RUNNER_TEMP/map-go" map.go)
-          for p in map mapi; do "$TSC" exp/map/$p.ts -o exp/map/$p.wasm; done
+          (cd exp/map && go build -o "$RUNNER_TEMP/map-go-small" map-small.go)
+          for p in mapi mapk mapi-small mapk-small; do "$TSC" exp/map/$p.ts -o exp/map/$p.wasm; done
           export MAPGO="$RUNNER_TEMP/map-go"
-          python3 exp/map/map.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
+          python3 exp/map/find.py 2>&1 | tee "$RUNNER_TEMP/prof/inl.log"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
