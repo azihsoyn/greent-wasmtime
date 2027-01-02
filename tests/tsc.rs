@@ -271,6 +271,8 @@ fn reduce_matches_node() {
 #[test]
 fn map_set_match_node() {
     run("map-set");
+    run("map-numbers");
+    run("map-strides");
 }
 
 /// Return types that are not written, rest parameters and `**`.

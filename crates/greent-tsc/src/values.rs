@@ -303,7 +303,7 @@ impl<'a> Compiler<'a> {
             func.code.push_str(&one.map_or_else(|| Self::join_code(left, ty).to_string(), |to| self.convert(left, to)));
         } else {
             func.emit(&format!("local.get {x}"));
-            if l != left {
+            if l != left && l != Ty::Opt {
                 self.from_union(func, left);
             }
             func.code.push_str(&one.map_or_else(|| Self::join_code(left, ty).to_string(), |to| self.convert(left, to)));

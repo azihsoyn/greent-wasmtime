@@ -92,6 +92,32 @@ impl Compiler<'_> {
             && matches!(self.type_aside(func, obj), Ok(Ty::Arr(k)) if self.elem(k) == Ty::Num && k >= super::typed::STORES.len())
     }
 
+    /// `m.get(k)` with a `Map<K, number>`, where an `Opt` is asked for: the
+    /// number without a box.
+    pub(super) fn map_number(&mut self, func: &mut Func, e: &ast::Expr) -> R<Option<Ty>> {
+        let ast::Expr::Call(c) = e else { return Ok(None) };
+        let (ast::Callee::Expr(f), [key @ ast::ExprOrSpread { spread: None, .. }], None) = (&c.callee, &c.args[..], &c.type_args) else { return Ok(None) };
+        let ast::Expr::Member(m) = super::strip(f) else { return Ok(None) };
+        if !matches!(&m.prop, ast::MemberProp::Ident(i) if &*i.sym == "get") || func.name.starts_with("__") {
+            return Ok(None);
+        }
+        let Ok(Ty::Obj(map)) = self.type_aside(func, &m.obj) else { return Ok(None) };
+        let Some((name, of)) = &self.classes[map].generic else { return Ok(None) };
+        let (&[k, v], "Map") = (&of[..], name.as_str()) else { return Ok(None) };
+        // A class of the program that extends this one can have its own `get`.
+        if v != Ty::Num || !matches!(k, Ty::Num | Ty::Str) || self.classes.iter().any(|c| c.parent == Some(map)) {
+            return Ok(None);
+        }
+        let given = self.type_aside(func, &key.expr)?;
+        if given != k && !(given == Ty::Int && k == Ty::Num) {
+            return Ok(None);
+        }
+        let helper = if k == Ty::Str { "__textNumberIn" } else { "__numberIn" };
+        let args = vec![super::records::arg((*m.obj).clone()), key.clone()];
+        let ty = self.call(func, &ast::CallExpr { callee: ast::Callee::Expr(Box::new(super::records::ident(helper, c.span))), args, ..c.clone() })?;
+        Ok(Some(ty))
+    }
+
     pub(super) fn aside_opt(&mut self, func: &mut Func, e: &ast::Expr) -> R<(Ty, String)> {
         func.opt = id(e);
         self.aside(func, e)

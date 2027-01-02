@@ -4068,7 +4068,8 @@ impl<'a> Compiler<'a> {
         if opt && matches!(e, ast::Expr::Paren(_)) {
             func.opt = opt::id(e);
         }
-        let mut r = self.expr_in(func, e);
+        let number = if opt && !self.in_javascript { self.map_number(func, e).transpose() } else { None };
+        let mut r = number.unwrap_or_else(|| self.expr_in(func, e));
         if let (Ok(Ty::Opt), false) = (&r, opt) {
             r = Ok(self.boxed(func, Ty::Opt));
         }
@@ -5402,7 +5403,12 @@ impl<'a> Compiler<'a> {
                 // `(c ? f() : xs[i]) ?? y`
                 self.missing_in(func, &b.left, records::Missing::Undefined);
             }
+            if !self.in_javascript && strip(&b.left).is_call() {
+                func.opt = opt::id(&b.left);
+            }
             let (l, now) = self.expr_raw(func, &b.left)?;
+            // An `Opt` that is not `undefined` is a number.
+            let now = if l == Ty::Opt && !self.in_javascript { Ty::Num } else { now };
             // Not for a read that comes later.
             func.missing = records::Missing::Trap;
             return self.logical_value(func, b, (l, now), hint, missing);
