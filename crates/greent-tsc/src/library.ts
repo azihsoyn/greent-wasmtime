@@ -1965,6 +1965,97 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   const c: any = __overRead(x, "constructor"), species: any = __property(c, "@@:Symbol.species"), of: any = species === undefined ? c : species;
 //%5   return of === null || __isNativeList(of) ? items : __filledList(of, items);
 //%5 }
+//%5 // The functions that settle a promise of the class `c` of the program.
+//%5 class __Capability {
+//%5   promise: any = undefined;
+//%5   resolve: any = undefined;
+//%5   reject: any = undefined;
+//%5   constructor(c: any) {
+//%5     const run = (a: any, b: any): void => {
+//%5       if (this.resolve !== undefined || this.reject !== undefined) throw new TypeError("Promise executor has already been invoked with non-undefined arguments");
+//%5       this.resolve = a;
+//%5       this.reject = b;
+//%5     };
+//%5     this.promise = __construct(c, [run]);
+//%5     if (__kind(this.resolve) !== 5 || __kind(this.reject) !== 5) throw new TypeError("Promise resolve or reject function is not callable");
+//%5   }
+//%5 }
+//%5 function __isNativePromise(c: any): boolean { return c === __nativeNamed("Promise"); }
+//%5 // The class of what `then` of `x` makes.
+//%5 function __promiseClass(x: any): any {
+//%5   const c: any = __above(x, "constructor") ? __overRead(x, "constructor") : undefined, species: any = c === undefined ? undefined : __property(c, "@@:Symbol.species");
+//%5   return species === undefined || species === null ? c === undefined || species === null ? __nativeNamed("Promise") : c : species;
+//%5 }
+//%5 function __thenAs(x: any, f: any, g: any, then: (a: any, b: any) => any): any {
+//%5   const c: any = __promiseClass(x), ok: any = __kind(f) === 5 ? f : undefined, bad: any = __kind(g) === 5 ? g : undefined;
+//%5   if (__isNativePromise(c)) return then(ok, bad);
+//%5   const to = new __Capability(c);
+//%5   then((v: any): void => {
+//%5     let got: any = v;
+//%5     try { if (ok !== undefined) got = ok(v); } catch (e) { to.reject(e); return; }
+//%5     to.resolve(got);
+//%5   }, (e: any): void => {
+//%5     if (bad === undefined) { to.reject(e); return; }
+//%5     let got: any = undefined;
+//%5     try { got = bad(e); } catch (again) { to.reject(again); return; }
+//%5     to.resolve(got);
+//%5   });
+//%5   return to.promise;
+//%5 }
+//%5 function __resolvedAs(c: any, x: any): any {
+//%5   if (x instanceof __Awaited && (__above(x, "constructor") ? __overRead(x, "constructor") : __nativeNamed("Promise")) === c) return x;
+//%5   if (__isNativePromise(c)) return Promise.resolve(x);
+//%5   const to = new __Capability(c);
+//%5   to.resolve(x);
+//%5   return to.promise;
+//%5 }
+//%5 function __callThen(x: any, a: any, b: any): any { return __above(x, "then") ? __overCall(x, "then", [a, b]) : x.then(a, b); }
+//%5 function __finallyAs(x: any, f: any): any {
+//%5   if (__kind(f) !== 5) return __callThen(x, f, f);
+//%5   const c: any = __promiseClass(x);
+//%5   const ok = (v: any): any => { const p: any = __resolvedAs(c, f()); return p.then((): any => v); };
+//%5   const bad = (e: any): any => { const p: any = __resolvedAs(c, f()); return p.then((): any => { throw e; }); };
+//%5   return __callThen(x, ok, bad);
+//%5 }
+//%5 // `C.resolve(x)` and the like of a class that extends `Promise`. `how` is 0
+//%5 // for `all`, 1 for `allSettled`, 2 for `any` and 3 for `race`.
+//%5 function __manyAs(c: any, all: any, how: number): any {
+//%5   const to = new __Capability(c), out: any[] = [];
+//%5   let left = 1;
+//%5   const done = (): void => {
+//%5     left--;
+//%5     if (left > 0) return;
+//%5     if (how === 2) to.reject(new AggregateError(out, "All promises were rejected")); else if (how < 2) to.resolve(out);
+//%5   };
+//%5   try {
+//%5     const resolve: any = __property(c, "resolve");
+//%5     if (__kind(resolve) !== 5) throw new TypeError("Promise resolve or reject function is not callable");
+//%5     let i = 0;
+//%5     for (const x of all) {
+//%5       const at = i++, p: any = __callThis(resolve, c, [x]);
+//%5       let once = false;
+//%5       left++;
+//%5       const put = (v: any): void => { if (once) return; once = true; out[at] = v; done(); };
+//%5       if (how < 3) out.push(undefined);
+//%5       const ok: any = how === 0 ? put : how === 1 ? (v: any): void => { const o: any = { status: "fulfilled", value: v }; put(o); } : to.resolve;
+//%5       const bad: any = how === 2 ? put : how === 1 ? (e: any): void => { const o: any = { status: "rejected", reason: e }; put(o); } : to.reject;
+//%5       p.then(ok, bad);
+//%5     }
+//%5     done();
+//%5   } catch (e) { to.reject(e); }
+//%5   return to.promise;
+//%5 }
+//%5 function __makesPromises(c: any): void {
+//%5   const own = (name: string, f: any): void => { __titled(f, name); __define(c, name, { value: f, writable: true, enumerable: false, configurable: true }); };
+//%5   own("resolve", (x: any): any => { const of: any = __takeThis(); return __resolvedAs(of, x); });
+//%5   own("reject", (e: any): any => { const of: any = __takeThis(); const to = new __Capability(of); to.reject(e); return to.promise; });
+//%5   own("all", (x: any): any => { const of: any = __takeThis(); return __manyAs(of, x, 0); });
+//%5   own("allSettled", (x: any): any => { const of: any = __takeThis(); return __manyAs(of, x, 1); });
+//%5   own("any", (x: any): any => { const of: any = __takeThis(); return __manyAs(of, x, 2); });
+//%5   own("race", (x: any): any => { const of: any = __takeThis(); return __manyAs(of, x, 3); });
+//%5   own("withResolvers", (): any => { const of: any = __takeThis(); const to = new __Capability(of); const o: any = { promise: to.promise, resolve: to.resolve, reject: to.reject }; return o; });
+//%5   own("try", (f: any, ...a: any[]): any => { const of: any = __takeThis(); const to = new __Capability(of); try { to.resolve(f(...a)); } catch (e) { to.reject(e); } return to.promise; });
+//%5 }
 //%5 function __classLink(c: any, derived: boolean, parent: any, name: string): any {
 //%5   const p: any = __ownProto(c);
 //%5   __madeByClass.set(c, true);
@@ -1976,6 +2067,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5       __setProto(p, __protoOfParent(parent));
 //%5       __setProto(c, parent);
 //%5       if (__functionName(parent) === "Array" && __isNative(parent)) __makesLists(c);
+//%5       if (__functionName(parent) === "Promise" && __isNative(parent)) __makesPromises(c);
 //%5     }
 //%5   }
 //%5   return p;
@@ -3668,7 +3760,15 @@ class __Inspector {
 
   object(x: unknown, kind: number, level: number): string {
     //%R if (__isArguments(x)) return "[Arguments] " + this.value(__argumentsRecord(x), level);
-    //%W if (x instanceof __Wrapped) { const v = x.__v; return "[" + (typeof v === "string" ? "String" : typeof v === "number" ? "Number" : typeof v === "symbol" ? "Symbol" : "Boolean") + ": " + this.value(v, level) + "]"; }
+    //%W if (x instanceof __Wrapped) {
+    //%W   const v = x.__v, of = typeof v === "string" ? "String" : typeof v === "number" ? "Number" : typeof v === "symbol" ? "Symbol" : "Boolean";
+    //%W   let title = "";
+    //%W   //%5 const made = __typeName(x), shown = __bridgedName(x, made); if (made.includes("$b") && shown !== of) title = " (" + shown + ")";
+    //%W   const text = "[" + of + title + ": " + this.value(v, level) + "]", own: Record<string, unknown> = {};
+    //%W   //%g const grown = __moreOf(x);
+    //%W   //%g if (grown !== undefined) for (const k of grown.__keys()) own[k] = grown.__get(k);
+    //%W   return __namesOf(own).length === 0 ? text : text + " " + this.value(own, level);
+    //%W }
     let name = __typeName(x);
     //%5 if (kind === 7) name = __bridgedName(x, name);
     const size = __size(x), out: string[] = [];
@@ -3774,6 +3874,21 @@ class __Inspector {
       this.indent -= 2;
       return this.joined(out, 3, name, "{", "}", level);
     }
+    //%5 // `C [Promise] { 7, tag: "c" }`
+    //%5 if (kind === 7 && __typeName(x).startsWith("Promise$b")) {
+    //%5   if (level > this.most) return "[" + name + "]";
+    //%5   const state = __valueAt(x, 0);
+    //%5   this.seen.push(x);
+    //%5   this.indent += 2;
+    //%5   let at = 7;
+    //%5   //%4 at = 10;
+    //%5   out.push(state === 0 ? "<pending>" : state === 1 ? this.value(__valueAt(x, at), level + 1) : "<rejected> " + this.value(__valueAt(x, 1), level + 1));
+    //%5   const grown = __moreOf(x);
+    //%5   if (grown !== undefined) for (const k of grown.__keys()) out.push(this.key(k) + ": " + this.value(grown.__get(k), level + 1));
+    //%5   this.indent -= 2;
+    //%5   this.seen.pop();
+    //%5   return this.joined(out, out.length, name === "Promise" ? name : name + " [Promise]", "{", "}", level);
+    //%5 }
     if (name === "Promise") {
       const state = __valueAt(x, 0);
       if (state === 0) return "Promise { <pending> }";
@@ -4193,6 +4308,7 @@ function __Object_getOwnPropertyNames(x: unknown): string[] {
   const out = __namesOf(x);
   if (x instanceof Error) { const own = __errorKeys(x); return own.concat(out.filter(k => !own.includes(k))); }
   if (__kind(x) === 6) out.push("length");
+  //%W if (x instanceof __WrappedText) out.splice((x.__v as string).length, 0, "length");
   return out;
 }
 interface PropertyDescriptor { value?: any; writable?: boolean; get?: () => any; set?: (v: any) => void; enumerable?: boolean; configurable?: boolean }
@@ -4785,6 +4901,12 @@ function __keysOf(x: unknown): string[] {
   //%p // Without a call of any getter.
   //%p if (__isRecord(x) && (x as Record<string, unknown>).__special) return (x as Record<string, unknown>).__keys();
   if (__typeName(x) === "__Record") return __pairs(x).map(p => p[0]);
+  //%W if (x instanceof __Wrapped) {
+  //%W   const own = typeof x.__v === "string" ? __keysOfText(x.__v) : [];
+  //%W   //%g const grown = __moreOf(x);
+  //%W   //%g if (grown !== undefined) for (const k of grown.__keys()) own.push(k);
+  //%W   return own;
+  //%W }
   //%r const named = __onLists.get(x);
   //%a if (x instanceof __Typed) x = __ownItems(x);
   //%1 if (x instanceof __BigTyped) x = __ownItems(x);
@@ -4967,6 +5089,8 @@ function __noOtherClass(name: string): any { throw new Error("a class cannot be 
 function __setProto(x: unknown, p: unknown): any {
   //%b if (__isRecord(x)) (x as Record<string, unknown>).__bare = p === null;
   //%z if (__kind(p) !== 0 && __kind(p) < 5) throw new TypeError("Object prototype may only be an Object or null: " + __text(p));
+  if (__kind(x) < 2) throw new TypeError("Object.setPrototypeOf called on null or undefined");
+  if (__kind(x) < 5) return x;
   //%5 if (__kind(x) >= 6 && !__isRecord(x) && (__protoOf(x, __constructorOf(x)) === p || __putProto(x, p))) return x;
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
   //%5 if (__isRecord(x) && (x as Record<string, unknown>).__plainAt !== 0) __protosAt++;
@@ -4995,7 +5119,54 @@ function __noExtends(): any { throw new TypeError("a class that is only known wh
 //%W   toJSON(): unknown { return this.__v; }
 //%W   get length(): number | undefined { const v = this.__v; return typeof v === "string" ? v.length : undefined; }
 //%W }
+//%W class __WrappedText extends __Wrapped {
+//%W   constructor(v: string) { super(v); }
+//%W   get __s(): any { return this.__v; }
+//%W   [Symbol.iterator](): Iterator<string> { return (this.__v as string)[Symbol.iterator](); }
+//%W   concat(...a: any[]): any { return this.__s.concat(...a); }
+//%W   charAt(a?: any): any { return this.__s.charAt(a); }
+//%W   charCodeAt(a?: any): any { return this.__s.charCodeAt(a); }
+//%W   codePointAt(a?: any): any { return this.__s.codePointAt(a); }
+//%W   at(a?: any): any { return this.__s.at(a); }
+//%W   endsWith(a?: any, b?: any): any { return this.__s.endsWith(a, b); }
+//%W   includes(a?: any, b?: any): any { return this.__s.includes(a, b); }
+//%W   indexOf(a?: any, b?: any): any { return this.__s.indexOf(a, b); }
+//%W   lastIndexOf(a?: any, b?: any): any { return this.__s.lastIndexOf(a, b); }
+//%W   localeCompare(a?: any): any { return this.__s.localeCompare(a); }
+//%W   match(a?: any): any { return this.__s.match(a); }
+//%W   matchAll(a?: any): any { return this.__s.matchAll(a); }
+//%W   padEnd(a?: any, b?: any): any { return this.__s.padEnd(a, b); }
+//%W   padStart(a?: any, b?: any): any { return this.__s.padStart(a, b); }
+//%W   repeat(a?: any): any { return this.__s.repeat(a); }
+//%W   replace(a?: any, b?: any): any { return this.__s.replace(a, b); }
+//%W   replaceAll(a?: any, b?: any): any { return this.__s.replaceAll(a, b); }
+//%W   search(a?: any): any { return this.__s.search(a); }
+//%W   slice(a?: any, b?: any): any { return this.__s.slice(a, b); }
+//%W   split(a?: any, b?: any): any { return this.__s.split(a, b); }
+//%W   startsWith(a?: any, b?: any): any { return this.__s.startsWith(a, b); }
+//%W   substr(a?: any, b?: any): any { return this.__s.substr(a, b); }
+//%W   substring(a?: any, b?: any): any { return this.__s.substring(a, b); }
+//%W   toLocaleLowerCase(): any { return this.__s.toLocaleLowerCase(); }
+//%W   toLocaleUpperCase(): any { return this.__s.toLocaleUpperCase(); }
+//%W   toLowerCase(): any { return this.__s.toLowerCase(); }
+//%W   toUpperCase(): any { return this.__s.toUpperCase(); }
+//%W   trim(): any { return this.__s.trim(); }
+//%W   trimEnd(): any { return this.__s.trimEnd(); }
+//%W   trimStart(): any { return this.__s.trimStart(); }
+//%W   isWellFormed(): any { return this.__s.isWellFormed(); }
+//%W   toWellFormed(): any { return this.__s.toWellFormed(); }
+//%W }
+//%W class __WrappedNumber extends __Wrapped {
+//%W   constructor(v: number) { super(v); }
+//%W   get __n(): number { return this.__v as number; }
+//%W   toFixed(a?: any): string { return a === undefined ? this.__n.toFixed() : this.__n.toFixed(Number(a)); }
+//%W   toPrecision(a?: any): string { return a === undefined ? this.__n.toString() : this.__n.toPrecision(Number(a)); }
+//%W   toExponential(a?: any): string { return a === undefined ? this.__n.toExponential() : this.__n.toExponential(Number(a)); }
+//%W   toString(a?: any): string { return a === undefined ? this.__n.toString() : this.__n.toString(Number(a)); }
+//%W }
 function __wrapped(v: unknown): any {
+  //%W if (typeof v === "string") return new __WrappedText(v);
+  //%W if (typeof v === "number") return new __WrappedNumber(v);
   //%W if (true) return new __Wrapped(v);
   return v;
 }
@@ -5972,6 +6143,7 @@ function __property(x: unknown, key: string): unknown {
   //%5 if (kind === 5 && key === "prototype" && __opens(x)) return __ownProto(x);
   //%p if (kind === 5 && key === "prototype" && __isNative(x) && __functionHas(x, key)) { const p = __classMember(__classNumber(x), key); return p === undefined ? __prototype(x) : p; }
   //%5 if (kind === 5 && (key === "apply" || key === "call" || key === "bind") && __classMember(__classNumber(x), key) === undefined) return __ofFunction(x, key);
+  //%W if (x instanceof __WrappedText && __isIndex(key)) { const s = x.__v as string; return __small(key) < s.length ? s.charAt(__small(key)) : undefined; }
   if (kind === 5) return key === "name" ? __functionName(x) : key === "length" ? __functionLength(x) : __classMember(__classNumber(x), key);
   if (typeof x === "string") return __isIndex(key) && __small(key) < x.length ? x.charAt(__small(key)) : undefined;
   //%r if (kind === 6 && !__isIndex(key)) return __onList(x, key);
@@ -6300,27 +6472,30 @@ function __jsonAs<T>(text: string): T {
   return __JSON_parse(text) as T;
 }
 
-function __revive(key: string, x: unknown, f: (key: string, value: unknown) => unknown): unknown {
+function __revive(key: string, x: unknown, f: (key: string, value: unknown) => unknown, of: unknown): unknown {
   if (__isRecord(x)) {
     const r = x as Record<string, unknown>;
     for (const k of r.__keys()) {
-      const v = __revive(k, r.__get(k), f);
+      const v = __revive(k, r.__get(k), f, x);
       if (v === undefined) r.__remove(k); else r.__put(k, v);
     }
   } else if (__kind(x) === 6) {
     const a = x as unknown[];
-    for (let i = 0; i < a.length; i++) a[i] = __revive("" + i, a[i], f);
+    for (let i = 0; i < a.length; i++) a[i] = __revive("" + i, a[i], f, x);
   }
+  //%5 return __callThis(f, of, [key, x]);
   return f(key, x);
 }
 
 function __JSON_parse(text: string, reviver?: (key: string, value: unknown) => unknown): unknown {
   const p = new __JsonParser(text), v = p.value();
   if (p.next() >= 0) throw new SyntaxError("Unexpected non-whitespace character after JSON" + p.where(p.at).slice(8));
-  return reviver === undefined ? v : __revive("", v, reviver);
+  if (reviver === undefined) return v;
+  return __revive("", v, reviver, __onlyValue(v));
 }
 
 // What it writes is in one array (`json.rs`).
+function __onlyValue(x: unknown): Record<string, unknown> { const of: Record<string, unknown> = {}; of[""] = x; return of; }
 class __JsonWriter {
   gap: string = "";
   indent: string = "\n";
@@ -6361,6 +6536,7 @@ class __JsonWriter {
     if (!asked && __kind(x) === 7) x = __ownJson(x);
     //%R if (__isArguments(x)) x = __argumentsRecord(x);
     const f = this.replace;
+    //%5 if (f !== null) { const at = this.inside.length; x = __callThis(f, at > 0 ? this.inside[at - 1] : __onlyValue(given), [key, x]); } else
     if (f !== null) x = f(key, x);
     //%n if (x instanceof __BigInt) throw new TypeError("Do not know how to serialize a BigInt");
     if (typeof x === "string") { __outQuoted(x); return true; }
@@ -7034,7 +7210,10 @@ function __promise_as<T>(p: __Awaited): Promise<T> {
   //%4 __unlock(p.home.at + 236);
   return out;
 }
-//%h function __thenable(v: any): boolean { return v !== null && typeof v === "object" && !(v instanceof __Awaited) && typeof v.then === "function"; }
+//%h function __thenable(v: any): boolean { return v !== null && typeof v === "object" && (!(v instanceof __Awaited) || __ownPromise(v)) && typeof v.then === "function"; }
+//%h // Whether its class is one of the program that extends `Promise`, where `await`
+//%h // and the like call its `then`.
+//%h function __ownPromise(v: any): boolean { const name = __typeName(v); return name !== "Promise" && name !== "__Awaited"; }
 //%h function __follow<T>(v: any, p: Promise<T>): void {
 //%h   let once = false;
 //%h   try {

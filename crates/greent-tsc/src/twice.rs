@@ -3,6 +3,7 @@
 //! - `var f = g;` where the same function or file also has `function f() {}`.
 //!   There is one variable, which has the function until then: `f = g;`.
 //! - `(a.b) = c`, which is `a.b = c`.
+//! - `const f = (() => {});` without the parentheses.
 
 use std::collections::HashSet;
 
@@ -22,6 +23,14 @@ impl VisitMut for Targets {
             _ => return,
         };
         *t = to;
+    }
+    fn visit_mut_var_declarator(&mut self, d: &mut ast::VarDeclarator) {
+        d.visit_mut_children_with(self);
+        if let Some(e) = &mut d.init {
+            if e.is_paren() && matches!(super::strip(e), ast::Expr::Arrow(_) | ast::Expr::Fn(_)) {
+                *e = Box::new(super::strip(e).clone());
+            }
+        }
     }
     fn visit_mut_function(&mut self, f: &mut ast::Function) {
         if let Some(b) = &mut f.body {

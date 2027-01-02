@@ -338,6 +338,7 @@ function __describe(x: unknown, k: unknown): any {
   //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
   if (x instanceof Error && key === "stack") { const of: any = { get: () => x.stack, set: (v: any) => { const o: any = x; o.stack = v; }, enumerable: false, configurable: true }; return of; }
   if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
+  if (x instanceof RegExp && key === "lastIndex") { const of: any = { value: x.lastIndex, writable: true, enumerable: false, configurable: false }; return of; }
   const view = x instanceof __Prototype ? __ofViews(x, key) : undefined;
   if (view !== undefined) return view;
   if (!__hasKey(x, key)) return undefined;

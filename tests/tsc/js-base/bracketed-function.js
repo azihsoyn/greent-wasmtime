@@ -1,0 +1,2 @@
+function mk() { const ex = ((res, rej) => { ex.state = "pending"; ex.resolve = (d) => { if (ex.state !== "pending") return; ex.result = d; const ok = (v) => { ex.state = "fulfilled"; return v; }; return res(d instanceof Promise ? d : Promise.resolve(d).then(ok)); }; }); return ex; }
+const e = mk(); const p = new Promise(e); console.log(e.state); e.resolve(5); p.then((v) => console.log(v, e.state));

@@ -1,0 +1,1 @@
+const n = new Number(5); console.log(n + 1, n.toFixed(2), n, typeof n, n == 5, Object.prototype.toString.call(n)); const b = new Boolean(false); console.log(!!b, b.valueOf(), JSON.stringify([n, b, new String("q")]));

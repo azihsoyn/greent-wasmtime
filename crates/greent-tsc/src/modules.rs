@@ -872,6 +872,7 @@ fn constant<'s>(s: &'s ast::Stmt, name: &str) -> Option<&'s ast::Expr> {
 /// `based`: a file on the common base (`base.rs`), whose classes are functions.
 fn begin(module: &mut ast::Module, based: bool) {
     super::twice::rewrite(module);
+    super::file_arguments::rewrite(module);
     if based {
         super::added_files::rewrite(module);
     }
@@ -2797,7 +2798,8 @@ impl Joiner<'_> {
             let own = |text: String, re: &str| text.replace(&format!("{re}.pattern/*own*/"), &format!("__ownPattern({re})"));
             library_text = own(own(library_text.replace("//%4 ", ""), "re"), "this");
         }
-        if keys.0.contains("then") {
+        let promises = body.iter().any(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) if matches!(c.class.super_class.as_deref(), Some(ast::Expr::Ident(i)) if &*i.sym == "Promise")));
+        if keys.0.contains("then") || promises {
             library_text = library_text.replace("//%h ", "");
         }
         let atomics = super::typed::atomics(&wanted);

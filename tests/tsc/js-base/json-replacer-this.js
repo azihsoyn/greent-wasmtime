@@ -1,0 +1,1 @@
+const o = { date: new Date(0), l: [new Date(5)] }; console.log(JSON.stringify(o, function (k, v) { const x = this[k]; return x instanceof Date ? "D" + x.toISOString() + typeof v : v; })); const f = function (k, v) { return k === "" ? v : this[k] instanceof Date ? 1 : 2; }; console.log(JSON.stringify(o, f));

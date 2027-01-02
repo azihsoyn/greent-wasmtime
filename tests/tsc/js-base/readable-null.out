@@ -1,0 +1,6 @@
+[ 'encoding' ] null 65536
+[ 'length' ] null 65536
+[ 'end' ] null 65536
+[ 'read' ] null 65536
+[ 'highWaterMark', 'encoding' ] null 65536
+[ 'destroy', 'signal' ] null 65536

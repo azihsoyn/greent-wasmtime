@@ -407,18 +407,17 @@ fn iterator(x: ast::Expr, own: ast::Expr, span: Span) -> ast::Expr {
     ast::Expr::Paren(ast::ParenExpr { span, expr: Box::new(either) })
 }
 
-/// `Function("return this")()`
 /// The arguments of `new Function(a, text)` and `Function(a, text)`.
 pub(super) fn made_function(e: &ast::Expr) -> Option<&[ast::ExprOrSpread]> {
     let is = |f: &ast::Expr| matches!(f, ast::Expr::Ident(i) if &*i.sym == "Function");
-    let args = match super::strip(e) {
-        ast::Expr::New(n) if is(&n.callee) => n.args.as_deref().unwrap_or_default(),
-        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if is(f) => args,
-        _ => return None,
-    };
-    args.iter().all(|a| a.spread.is_none()).then_some(args)
+    match super::strip(e) {
+        ast::Expr::New(n) if is(&n.callee) => Some(n.args.as_deref().unwrap_or_default()),
+        ast::Expr::Call(ast::CallExpr { callee: ast::Callee::Expr(f), args, .. }) if is(f) => Some(args),
+        _ => None,
+    }
 }
 
+/// `Function("return this")()`
 pub(super) fn all_globals(e: &ast::Expr) -> bool {
     let ast::Expr::Call(c) = super::strip(e) else { return false };
     let ast::Callee::Expr(f) = &c.callee else { return false };
@@ -661,7 +660,7 @@ impl VisitMut for Looked<'_> {
                 }
             }
         }
-        if let Some(args) = made_function(e).filter(|_| !self.own.contains("Function")) {
+        if let Some(args) = made_function(e).filter(|a| a.iter().all(|a| a.spread.is_none()) && !self.own.contains("Function")) {
             let args = args.iter().map(|a| (*a.expr).clone()).collect();
             *e = super::this::call("__noFunction", args, e.span());
         }
