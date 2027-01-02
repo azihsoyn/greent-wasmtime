@@ -1,5 +1,5 @@
 diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
-index 0876a3bb..c11bb8bf 100644
+index 0876a3bb..880a50af 100644
 --- a/crates/cranelift/src/func_environ/gc.rs
 +++ b/crates/cranelift/src/func_environ/gc.rs
 @@ -584,6 +584,9 @@ pub fn write_field_at_addr(
@@ -106,11 +106,27 @@ index 0876a3bb..c11bb8bf 100644
  /// greent patch: with a generational heap, after `new_val` was stored at
  /// `field_addr`: if it is a young object and the field is in the old part,
  /// mark the field's card, so that a collection of the young part finds it.
-@@ -639,7 +729,12 @@ fn mark_card(
-     let young = builder
-         .ins()
-         .icmp_imm_u(IntCC::UnsignedLessThan, less_one, last);
+@@ -636,10 +726,25 @@ fn mark_card(
+     // Null wraps around.
+     let less_one = builder.ins().iadd_imm_s(new_val, -1);
+     let last = i64::from(YOUNG_MAX - 1);
+-    let young = builder
+-        .ins()
+-        .icmp_imm_u(IntCC::UnsignedLessThan, less_one, last);
 -    let both = builder.ins().band(old, young);
++    // Experiment: the bound is in memory, so that a collection beside the
++    // program can have every store into an old object marked.
++    let young = if x_barrier("l") {
++        let at = -5 * i32::try_from(CARD_TABLE_SIZE).unwrap();
++        let last = builder
++            .ins()
++            .load(ir::types::I32, ir::MemFlagsData::trusted(), base, at);
++        builder.ins().icmp(IntCC::UnsignedLessThan, less_one, last)
++    } else {
++        builder
++            .ins()
++            .icmp_imm_u(IntCC::UnsignedLessThan, less_one, last)
++    };
 +    // Experiment: every store into an old object, whatever it stores.
 +    let both = if x_barrier("c") {
 +        old
@@ -134,3 +150,21 @@ index 216b59da..78b71075 100644
      }
  
      fn translate_write_gc_reference(
+diff --git a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+index 2f894909..624c2805 100644
+--- a/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
++++ b/crates/wasmtime/src/runtime/vm/gc/enabled/shared_heap.rs
+@@ -301,6 +301,13 @@ impl SharedGcHeapInner {
+         // Two equal semi-spaces, as the copying collector lays out a heap of
+         // its own (`round_down_heap_capacity`).
+         let len = u64::try_from(mmap.len() - start)?.min(MAX_LEN) & !(2 * u64::from(ALIGN) - 1);
++        if generational {
++            // Experiment: the bound `mark_card` compares with; no old object
++            // is in card 0, so its entry is free.
++            assert!(start == 5 * CARD_TABLE_SIZE as usize);
++            // SAFETY: nobody else has the mapping yet.
++            unsafe { mmap.as_mut_ptr().cast::<u32>().write(YOUNG_MAX - 1) };
++        }
+         Ok(Arc::new(Self {
+             mmap,
+             start,

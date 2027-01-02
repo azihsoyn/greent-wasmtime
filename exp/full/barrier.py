@@ -14,12 +14,12 @@ def one(w,a,x):
     if not m and o.returncode: print("FAILED",a,x,o.stderr[-200:]); sys.exit(1)
     return float(m[1]) if m else t
 # compile once into the cache, per form
-F={"-":"","again":"","c":"c"}
+F={"-":"","again":"","l":"l"}
 for n,w,a in P:
     r={k:[] for k in F}
     for i in range(R+1):
         for k,x in F.items():
-            os.environ["XDG_CACHE_HOME"]=os.environ["RUNNER_TEMP"]+"/cache-"+(x or "none")
+            os.environ["HOME"]=os.environ["XDG_CACHE_HOME"]=os.environ["RUNNER_TEMP"]+"/cache-"+(x or "none")
             v=one(w,a,x)
             if i: r[k].append(v)
     b=st.median(r["-"]); print(f"{n:9}{w} "+"  ".join(f"{k} {100*(st.median(v)/b-1):+5.1f}%" for k,v in r.items() if k!="-")+f"   ({b:.4g})",flush=True)
