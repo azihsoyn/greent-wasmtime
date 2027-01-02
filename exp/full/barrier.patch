@@ -1,0 +1,107 @@
+diff --git a/crates/cranelift/src/func_environ/gc.rs b/crates/cranelift/src/func_environ/gc.rs
+index 0876a3bb..208ee3b3 100644
+--- a/crates/cranelift/src/func_environ/gc.rs
++++ b/crates/cranelift/src/func_environ/gc.rs
+@@ -584,6 +584,9 @@ pub fn write_field_at_addr(
+             | WasmHeapTopType::Any
+             | WasmHeapTopType::Exn
+             | WasmHeapTopType::Waitqueue => {
++                if initialized == Initialized::Yes && r.heap_type.is_vmgcref_type_and_not_i31() {
++                    x_before_store(func_env, builder, field_addr, flags)?;
++                }
+                 gc_compiler(func_env)?.translate_write_gc_reference(
+                     func_env,
+                     builder,
+@@ -613,6 +616,78 @@ pub fn write_field_at_addr(
+     Ok(())
+ }
+ 
++fn x_barrier(which: &str) -> bool {
++    static X: std::sync::LazyLock<String> =
++        std::sync::LazyLock::new(|| std::env::var("GREENT_X_BARRIER").unwrap_or_default());
++    X.contains(which)
++}
++
++/// Experiment: whether a collection runs beside the program. The card of the
++/// heap's first bytes is never marked, so it serves as the flag.
++fn x_running(
++    func_env: &mut FuncEnvironment<'_>,
++    builder: &mut FunctionBuilder<'_>,
++) -> WasmResult<(ir::Value, ir::Value)> {
++    let base = func_env.get_gc_heap_base(builder)?;
++    let cards = builder.ins().iadd_imm_s(base, -i64::from(wasmtime_environ::copying::CARD_TABLE_SIZE));
++    let flag = builder.ins().uload8(ir::types::I32, ir::MemFlagsData::trusted(), cards, 0);
++    Ok((cards, flag))
++}
++
++/// Experiment: what marking beside the program needs before each store.
++fn x_before_store(
++    func_env: &mut FuncEnvironment<'_>,
++    builder: &mut FunctionBuilder<'_>,
++    field_addr: ir::Value,
++    flags: ir::MemFlagsData,
++) -> WasmResult<()> {
++    if !func_env.tunables.generational_gc || !x_barrier("w") {
++        return Ok(());
++    }
++    let (cards, flag) = x_running(func_env, builder)?;
++    let (slow, done) = (builder.create_block(), builder.create_block());
++    builder.set_cold_block(slow);
++    builder.ins().brif(flag, slow, &[], done, &[]);
++    builder.seal_block(slow);
++    builder.switch_to_block(slow);
++    let was = builder.ins().load(ir::types::I32, flags, field_addr, 0);
++    let at = builder.ins().uextend(ir::types::I64, was);
++    let at = builder.ins().ushr_imm_u(at, 9);
++    let at = builder.ins().iadd(cards, at);
++    builder.ins().istore8(ir::MemFlagsData::trusted(), flag, at, 0);
++    builder.ins().jump(done, &[]);
++    builder.seal_block(done);
++    builder.switch_to_block(done);
++    Ok(())
++}
++
++/// Experiment: what moving objects beside the program needs after each load.
++fn x_after_load(
++    func_env: &mut FuncEnvironment<'_>,
++    builder: &mut FunctionBuilder<'_>,
++    gc_ref: ir::Value,
++) -> WasmResult<ir::Value> {
++    if !func_env.tunables.generational_gc || !x_barrier("r") {
++        return Ok(gc_ref);
++    }
++    let (_, flag) = x_running(func_env, builder)?;
++    let (slow, done) = (builder.create_block(), builder.create_block());
++    let moved = builder.append_block_param(done, ir::types::I32);
++    builder.declare_value_needs_stack_map(moved);
++    builder.set_cold_block(slow);
++    builder.ins().brif(flag, slow, &[], done, &[gc_ref.into()]);
++    builder.seal_block(slow);
++    builder.switch_to_block(slow);
++    let base = func_env.get_gc_heap_base(builder)?;
++    let at = builder.ins().uextend(ir::types::I64, gc_ref);
++    let at = builder.ins().iadd(base, at);
++    let to = builder.ins().load(ir::types::I32, ir::MemFlagsData::trusted(), at, 0);
++    builder.ins().jump(done, &[to.into()]);
++    builder.seal_block(done);
++    builder.switch_to_block(done);
++    Ok(moved)
++}
++
+ /// greent patch: with a generational heap, after `new_val` was stored at
+ /// `field_addr`: if it is a young object and the field is in the old part,
+ /// mark the field's card, so that a collection of the young part finds it.
+diff --git a/crates/cranelift/src/func_environ/gc/copying.rs b/crates/cranelift/src/func_environ/gc/copying.rs
+index 216b59da..78b71075 100644
+--- a/crates/cranelift/src/func_environ/gc/copying.rs
++++ b/crates/cranelift/src/func_environ/gc/copying.rs
+@@ -388,7 +388,8 @@ impl GcCompiler for CopyingCompiler {
+ 
+         // No read barrier needed for the copying collector, but we do need
+         // stack maps so the collector can find and relocate roots.
+-        unbarriered_load_gc_ref(builder, ty.heap_type, src, flags)
++        let v = unbarriered_load_gc_ref(builder, ty.heap_type, src, flags)?;
++        x_after_load(func_env, builder, v)
+     }
+ 
+     fn translate_write_gc_reference(
