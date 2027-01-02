@@ -8,7 +8,7 @@ def one(c,env={}):
     return float(m[1]),m[2]
 for size in ("","-small"):
     for m in ("rand","get","map"):
-        F={"now":[G,"--workers","1",D+f"mapi{size}.wasm"],"nohash":[G,"--workers","1",D+f"maph{size}.wasm"],"onearray":[G,"--workers","1",D+f"mapk{size}.wasm"],"go":[os.environ["MAPGO"]+size]}
+        F={"now":[G,"--workers","1",D+f"mapi{size}.wasm"],"nohash":[G,"--workers","1",D+f"maph{size}.wasm"],"nobox":[G,"--workers","1",D+f"mapo{size}.wasm"],"go":[os.environ["MAPGO"]+size]}
         r={k:[] for k in F}; s=set()
         for _ in range(R):
             for k,c in F.items():
