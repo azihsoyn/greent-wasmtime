@@ -1256,6 +1256,7 @@ impl Joiner<'_> {
         }
         let typed = name != "library.ts" && !name.starts_with("node:");
         if typed {
+            super::int_uses::rewrite(&mut module);
             super::own_name::rewrite(&mut module);
         }
         let mut simpler = desugar::File::default();
