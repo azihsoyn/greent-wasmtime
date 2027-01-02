@@ -16,9 +16,14 @@ use super::{strip, Compiler, Func, Kind, Sig, Slot, Ty, R};
 #[derive(Default)]
 pub(super) struct Dynamic {
     members: BTreeSet<(String, usize)>,
-    members_made: BTreeSet<(String, usize)>,
+    /// Those of them that change a list (`CHANGE`).
+    changing: BTreeSet<(String, usize)>,
+    /// Those of them that are not made yet.
+    members_left: BTreeSet<(String, usize)>,
     /// For the methods of arrays, the first array type that has none yet.
     arrays_made: std::collections::BTreeMap<(String, usize), usize>,
+    /// How many members and types of arrays there were when all were made.
+    arrays_done: (usize, usize),
     /// The numbers of arguments that functions are called with, and for each
     /// how many of them are there: one for no function, and then the first
     /// function types.
@@ -32,6 +37,17 @@ pub(super) struct Dynamic {
     site_ids: std::collections::HashMap<String, usize>,
     classes_put: usize,
     arrays_put: usize,
+}
+
+impl Dynamic {
+    fn member(&mut self, name: &str, n: usize) {
+        if self.members.insert((name.to_string(), n)) {
+            self.members_left.insert((name.to_string(), n));
+            if CHANGE.contains(&name) {
+                self.changing.insert((name.to_string(), n));
+            }
+        }
+    }
 }
 
 /// For a number of arguments: they are in an array, as one was spread.
@@ -158,7 +174,7 @@ impl<'a> Compiler<'a> {
             return self.library_call(func, span, "__iterate", unknown, Vec::new(), None);
         }
         let n = self.any_args(func, span, args)?;
-        self.dynamic.members.insert((name.to_string(), n));
+        self.dynamic.member(name, n);
         self.views = true;
         self.site(func, span);
         func.emit(&format!("call $dm_{}_{n}", super::names::inside(&name)));
@@ -223,7 +239,7 @@ impl<'a> Compiler<'a> {
                 self.impure(func);
                 self.views = true;
                 func.emit(&format!("call $dm_{}_0", super::names::inside(&get)));
-                self.dynamic.members.insert((get, 0));
+                self.dynamic.member(&get, 0);
                 return Ok(unknown);
             }
             ast::MemberProp::Computed(c) if !matches!(strip(&c.expr), ast::Expr::Lit(ast::Lit::Str(_))) => {
@@ -820,22 +836,27 @@ impl<'a> Compiler<'a> {
 
     /// Makes one function that is wanted and not there; `false` if all are.
     pub(super) fn dynamic_step(&mut self, out: &mut String) -> R<bool> {
-        if let Some((name, n)) = self.dynamic.members.difference(&self.dynamic.members_made).next().cloned() {
-            self.dynamic.members_made.insert((name.clone(), n));
+        if let Some((name, n)) = self.dynamic.members_left.pop_first() {
             out.push_str(&self.any_member_func(&name, n)?);
             return Ok(true);
         }
         let first = super::typed::STORES.len();
         let arrays = self.arrays.borrow().len();
-        let next = self.dynamic.members.iter().filter(|(name, _)| CHANGE.contains(&&**name)).find_map(|of| {
-            let k = self.dynamic.arrays_made.get(of).copied().unwrap_or(first);
-            (k < arrays).then(|| (of.clone(), k))
-        });
+        let sizes = (self.dynamic.changing.len(), arrays);
+        let next = if self.dynamic.arrays_done == sizes {
+            None
+        } else {
+            self.dynamic.changing.iter().find_map(|of| {
+                let k = self.dynamic.arrays_made.get(of).copied().unwrap_or(first);
+                (k < arrays).then(|| (of.clone(), k))
+            })
+        };
         if let Some(((name, n), k)) = next {
             self.dynamic.arrays_made.insert((name.clone(), n), k + 1);
             out.push_str(&self.array_member_func(&name, n, k)?);
             return Ok(true);
         }
+        self.dynamic.arrays_done = sizes;
         let types = self.fn_types.borrow().len();
         // First the one for no function, then one for each type.
         let next = self.dynamic.calls.iter().map(|n| (*n, self.dynamic.calls_made.get(n).copied().unwrap_or(0))).find(|(_, made)| *made <= types);
@@ -1221,7 +1242,7 @@ impl<'a> Compiler<'a> {
             }
             for c in getters {
                 let get = format!("get.{name}");
-                self.dynamic.members.insert((get.clone(), 0));
+                self.dynamic.member(&get, 0);
                 func.emit(&format!("local.get $id\ni32.const {c}\ni32.eq\nif"));
                 func.scopes.push(Default::default());
                 self.piece_list(&mut func, 0)?;

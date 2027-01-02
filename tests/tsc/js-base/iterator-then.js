@@ -1,0 +1,2 @@
+const gen = function* () { yield 1; yield 2; }; function mk(...a) { const it = gen.apply(this, a); it.then = (f) => f(9); it.__q = true; return it; }
+const it = mk(); console.log(it.__q, "__q" in it, "zz" in it, typeof it.then); it.then(console.log); console.log([...it], Object.keys(it)); const j = mk(); console.log(j.next(), typeof j[Symbol.iterator], j.__q); async function f() { const v = await mk(); console.log("awaited", v); } f();

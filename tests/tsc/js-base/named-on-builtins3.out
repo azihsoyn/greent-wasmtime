@@ -1,0 +1,12 @@
+1 true undefined
+c undefined
+tu undefined
+3 /x/ { k: 3 }
+true function [ 1 ]
+9
+3 Uint8Array(2) [ 0, 0, foo: 3 ]
+undefined Map(0) {}
+3
+4 Set(1) { 1, 'x y': 4 }
+E
+1 0

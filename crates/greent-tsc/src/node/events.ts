@@ -7,6 +7,8 @@ class Entry {
 }
 
 export class EventEmitter {
+  // `(await import("events")).default`
+  static get default(): any { return EventEmitter; }
   #all: Map<string, Entry[]> = new Map<string, Entry[]>();
   #most: number = 10;
   #add(name: string, f: Listener, once: boolean, first: boolean): this {
@@ -96,6 +98,15 @@ export class EventEmitter {
     return f === undefined || f === null ? all.length : all.filter((e) => e.f === f).length;
   }
   listeners(name: string): Listener[] { return (this.#all.get(name) ?? []).map((e) => e.f); }
+  // What `once` was given is in a function that takes itself away.
+  rawListeners(name: string): Listener[] {
+    return (this.#all.get(name) ?? []).map((e): Listener => {
+      if (!e.once) return e.f;
+      const f: any = (...args: any[]): any => { if (!(this.#all.get(name) ?? []).includes(e)) return undefined; this.#spent = e; this.removeListener(name, e.f); this.#spent = null; const g = e.f; __giveThis(g, this); return g(...args); };
+      f.listener = e.f;
+      return f;
+    });
+  }
   // Symbols come last.
   eventNames(): string[] {
     const all = [...this.#all.keys()];

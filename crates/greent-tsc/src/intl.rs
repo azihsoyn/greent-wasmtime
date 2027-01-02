@@ -185,6 +185,11 @@ impl VisitMut for Rewrite {
     }
 }
 
+/// Whether `name` is what `Intl.x` became, where `x` is a class that is here.
+pub(super) fn is_class(name: &str) -> bool {
+    name.strip_prefix("__Intl_").is_some_and(|n| CLASSES.iter().any(|c| c.0 == n))
+}
+
 /// Whether a name of `intl.ts` is one of `names`.
 pub(super) fn wanted(names: &HashSet<String>) -> bool {
     names.iter().any(|n| n.starts_with("__Intl_") || n == "__toLocale" || n == "__localeCompare")

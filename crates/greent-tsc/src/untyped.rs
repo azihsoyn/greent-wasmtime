@@ -336,6 +336,8 @@ pub(super) fn add_types(files: &mut [Vec<ast::Stmt>], outside: Option<&HashSet<S
     // A program can have methods with these names.
     let mut own = Own(HashSet::new());
     files.iter().for_each(|f| f.visit_with(&mut own));
+    // Also those of Node's classes, such as `domain.bind(f)`.
+    own.0.extend(["call", "apply", "bind"].into_iter().filter(|n| of_node.shapes.values().any(|c| c.0.contains_key(*n))).map(String::from));
     let mut extended = Extended(HashSet::new());
     super::base::once(files);
     super::asked_patterns::rewrite(files);
@@ -1238,7 +1240,7 @@ impl Types {
         first.extend(self.params_apart(f.params.iter_mut().map(|p| &mut p.pat)));
         if let Some(b) = &mut f.body {
             self.vars(&params, &mut b.stmts);
-            b.stmts.splice(0..0, first);
+            super::this::put_first(&mut b.stmts, first);
         }
         f.params.iter_mut().for_each(|p| self.param(&mut p.pat));
         let mut returns = Returns::default();
@@ -1296,6 +1298,19 @@ impl Types {
                 key: ast::PropName::Ident(ast::IdentName::new(x.into(), c.span)),
                 ..Default::default()
             }));
+        }
+        // Those that the class declares come first, as each object has them in
+        // that order. Their values can store in the others.
+        let declared = |m: &ast::ClassMember| matches!(m, ast::ClassMember::ClassProp(p) if !p.is_static);
+        if let Some(last) = c.body.iter().rposition(declared) {
+            let mut uses = ThisNow(false);
+            c.body.iter().filter(|m| declared(m) || matches!(m, ast::ClassMember::PrivateProp(p) if !p.is_static)).for_each(|m| m.visit_with(&mut uses));
+            for f in &mut fields {
+                if let ast::ClassMember::ClassProp(p) = f {
+                    p.declare |= uses.0;
+                }
+            }
+            c.body.splice(last + 1..last + 1, std::mem::take(&mut fields));
         }
         let line = name.map(|n| self.grown.chain(n).join(",")).unwrap_or_default();
         let own = name.is_some_and(|n| self.grown.own.contains(n));
@@ -1399,7 +1414,7 @@ impl Types {
                 let first = self.defaults(f.function.params.iter_mut().map(|p| &mut p.pat));
                 if let Some(b) = &mut f.function.body {
                     self.vars(&params, &mut b.stmts);
-                    b.stmts.splice(0..0, first);
+                    super::this::put_first(&mut b.stmts, first);
                 }
                 f.function.visit_mut_children_with(self);
             }
@@ -1627,6 +1642,18 @@ struct Plainer {
     bare: HashSet<u32>,
 }
 
+/// Whether an expression uses `this` when it is evaluated.
+struct ThisNow(bool);
+
+impl Visit for ThisNow {
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.0 = true;
+    }
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+}
+
 /// Finds the names that a program declares, also those of members.
 struct Own(HashSet<String>);
 
@@ -1728,9 +1755,6 @@ impl VisitMut for Arguments {
 pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::FunctionBody>, span: Span) -> Result<ast::Pat, Vec<ast::Pat>> {
     let mut found = Arguments(false);
     let Some(body) = body else { return Err(params) };
-    if params.iter().any(|p| matches!(p, ast::Pat::Rest(_))) {
-        return Err(params);
-    }
     body.visit_mut_with(&mut found);
     if !found.0 {
         return Err(params);
@@ -1747,13 +1771,20 @@ pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::Funct
                 let test = Box::new(ast::Expr::Bin(ast::BinExpr { span, op: ast::BinaryOp::EqEqEq, left: given.clone(), right: undefined }));
                 (*a.left, Box::new(ast::Expr::Cond(ast::CondExpr { span, test, cons: a.right, alt: given })))
             }
+            // `...r` is what is left of them.
+            ast::Pat::Rest(r) => {
+                let slice = ast::MemberProp::Ident(ast::IdentName::new("slice".into(), span));
+                let callee = ast::Callee::Expr(Box::new(ast::Expr::Member(ast::MemberExpr { span, obj: Box::new(ast::Expr::Ident(args.clone())), prop: slice })));
+                let from = ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value: i as f64, raw: None }))) };
+                (*r.arg, Box::new(ast::Expr::Call(ast::CallExpr { span, callee, args: vec![from], ..Default::default() })))
+            }
             p => (p, given),
         };
         decls.push(ast::VarDeclarator { span: name.span(), name, init: Some(init), definite: false });
     }
     if !decls.is_empty() {
         let v = ast::VarDecl { span, kind: ast::VarDeclKind::Var, decls, ..Default::default() };
-        body.stmts.insert(0, ast::Stmt::Decl(ast::Decl::Var(Box::new(v))));
+        super::this::put_first(&mut body.stmts, vec![ast::Stmt::Decl(ast::Decl::Var(Box::new(v)))]);
     }
     Ok(ast::Pat::Rest(ast::RestPat { span, dot3_token: span, arg: Box::new(ast::Pat::Ident(args.into())), type_ann: any_array(span) }))
 }
@@ -1761,7 +1792,7 @@ pub(super) fn with_arguments(params: Vec<ast::Pat>, body: &mut Option<ast::Funct
 /// Puts statements before the body of a function.
 fn before(f: &mut ast::ArrowExpr, mut first: Vec<ast::Stmt>) {
     match &mut *f.body {
-        ast::ArrowFunctionBody::FunctionBody(b) => drop(b.stmts.splice(0..0, first)),
+        ast::ArrowFunctionBody::FunctionBody(b) => super::this::put_first(&mut b.stmts, first),
         ast::ArrowFunctionBody::Expr(e) => {
             first.push(ast::Stmt::Return(ast::ReturnStmt { span: f.span, arg: Some(e.clone()) }));
             *f.body = ast::ArrowFunctionBody::FunctionBody(ast::FunctionBody { span: f.span, stmts: first, ..Default::default() });

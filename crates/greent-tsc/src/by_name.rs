@@ -409,7 +409,7 @@ fn iterator(x: ast::Expr, own: ast::Expr, span: Span) -> ast::Expr {
 
 /// `Function("return this")()`
 /// The arguments of `new Function(a, text)` and `Function(a, text)`.
-fn made_function(e: &ast::Expr) -> Option<&[ast::ExprOrSpread]> {
+pub(super) fn made_function(e: &ast::Expr) -> Option<&[ast::ExprOrSpread]> {
     let is = |f: &ast::Expr| matches!(f, ast::Expr::Ident(i) if &*i.sym == "Function");
     let args = match super::strip(e) {
         ast::Expr::New(n) if is(&n.callee) => n.args.as_deref().unwrap_or_default(),
@@ -419,7 +419,7 @@ fn made_function(e: &ast::Expr) -> Option<&[ast::ExprOrSpread]> {
     args.iter().all(|a| a.spread.is_none()).then_some(args)
 }
 
-fn all_globals(e: &ast::Expr) -> bool {
+pub(super) fn all_globals(e: &ast::Expr) -> bool {
     let ast::Expr::Call(c) = super::strip(e) else { return false };
     let ast::Callee::Expr(f) = &c.callee else { return false };
     let (f, args) = match super::strip(f) {

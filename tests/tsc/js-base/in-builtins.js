@@ -1,0 +1,1 @@
+const q = [new Uint8Array(2), new Map([[1, 2]]), new Set(), new Date(0), /x/g, new ArrayBuffer(3), new DataView(new ArrayBuffer(3)), Promise.resolve()]; for (const x of q) console.log("length" in x, "byteLength" in x, "buffer" in x, "size" in x, "flags" in x, "then" in x, "source" in x, "lastIndex" in x, "BYTES_PER_ELEMENT" in x, "constructor" in x, "toString" in x, "nope" in x);

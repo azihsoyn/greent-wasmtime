@@ -49,7 +49,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn is_opaque(&self, c: usize) -> bool {
         let class = &self.classes[c];
         let name = class.generic.as_ref().map_or(&*class.name, |g| &*g.0);
-        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp") || super::grown::TYPED.contains(&name)
+        matches!(name, "Promise" | "Map" | "Set" | "Date" | "RegExp" | "Generator" | "AsyncGenerator" | "WeakMap" | "WeakSet" | "WeakRef" | "ArrayBuffer" | "DataView") || super::grown::TYPED.contains(&name)
     }
 
     pub(super) fn wt(&self, ty: Ty) -> String {

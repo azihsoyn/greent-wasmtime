@@ -1589,7 +1589,8 @@ impl<'a> Compiler<'a> {
 
     fn has_own_key(&mut self, func: &mut Func, b: &ast::BinExpr) -> R<Ty> {
         let mut ty = self.expr(func, &b.right)?;
-        if matches!(ty, Ty::Obj(c) if self.field(c, super::grown::MORE).is_some()) && self.loose_arrays(func) {
+        let kept = |me: &Self, c: usize| me.field(c, super::grown::MORE).is_some() || me.is_opaque(c) && me.decls.contains_key("__putOnList");
+        if matches!(ty, Ty::Obj(c) if kept(self, c)) && self.loose_arrays(func) {
             let unknown = self.unknown();
             self.coerce(func, b.span, unknown, ty)?;
             ty = unknown;
@@ -1656,7 +1657,9 @@ impl<'a> Compiler<'a> {
         if let (ast::Expr::Lit(ast::Lit::Str(s)), false) = (strip(&b.left), func.name.starts_with("__")) {
             let name = s.value.to_string_lossy();
             let on = |c: usize| self.classes[c].object.is_none() && !self.classes[c].name.starts_with("__") && self.classes[c].methods.contains_key(&*name) || self.has_accessor(c, &format!("get.{name}"));
-            let ids: Vec<Ty> = (0..self.classes.len()).filter(|c| self.record_value(Ty::Obj(*c)).is_none() && self.field(*c, &name).is_none() && on(*c)).map(Ty::Obj).collect();
+            // What a class of the library has as a field is a getter in JavaScript.
+            let kept = |c: usize| self.is_opaque(c) && self.field(c, &name).is_some() && matches!(&*name, "length" | "buffer" | "byteOffset" | "byteLength" | "source" | "flags" | "lastIndex");
+            let ids: Vec<Ty> = (0..self.classes.len()).filter(|c| self.record_value(Ty::Obj(*c)).is_none() && (self.field(*c, &name).is_none() && on(*c) || kept(*c))).map(Ty::Obj).collect();
             if !ids.is_empty() && (self.is_unknown(ty) || ty == Ty::Any) {
                 let unknown = self.unknown();
                 self.coerce(func, b.span, unknown, ty)?;
@@ -1743,7 +1746,7 @@ impl<'a> Compiler<'a> {
     /// Whether a class of the language that `c` is or extends has the field
     /// `name` for its own use: `Object.keys(new Date())` is empty.
     fn kept_inside(&self, c: usize, name: &str) -> bool {
-        const CLASSES: [&str; 12] = ["Date", "ArrayBuffer", "SharedArrayBuffer", "DataView", "TextEncoder", "TextDecoder", "EventTarget", "AbortSignal", "AbortController", "AggregateError", "WeakRef", "__Symbol"];
+        const CLASSES: [&str; 13] = ["AsyncGenerator", "Date", "ArrayBuffer", "SharedArrayBuffer", "DataView", "TextEncoder", "TextDecoder", "EventTarget", "AbortSignal", "AbortController", "AggregateError", "WeakRef", "__Symbol"];
         let mut at = Some(c);
         while let Some(c) = at {
             let k = &self.classes[c];

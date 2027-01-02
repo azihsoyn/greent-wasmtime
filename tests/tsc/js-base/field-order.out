@@ -1,0 +1,5 @@
+R { a: 1, b: 2, c: undefined, d: 2, q: 1 } T { a: 1, b: 2, c: undefined, d: 2, q: 1, x: 2, y: 1 } [
+  'a', 'b', 'c',
+  'd', 'q', 'x',
+  'y'
+]

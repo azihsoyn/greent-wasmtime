@@ -1,0 +1,1 @@
+class R { a = 1; constructor() { this.q = 1; this.b = 2; } b = 3; c; static z = 1; d = this.a + 1; } class T extends R { constructor() { super(); this.y = 1; this.x = 2; } x = 5; } console.log(new R(), new T(), Object.keys(new T()));

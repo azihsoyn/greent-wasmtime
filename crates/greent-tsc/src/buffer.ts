@@ -115,6 +115,13 @@ class Buffer extends Uint8Array {
     else for (let i = from; i < to; i++) out += String.fromCharCode(e === "ascii" ? this[i] & 127 : this[i]);
     return out;
   }
+  hexSlice(start?: number, end?: number): string { return this.toString("hex", start, end); }
+  utf8Slice(start?: number, end?: number): string { return this.toString("utf8", start, end); }
+  latin1Slice(start?: number, end?: number): string { return this.toString("latin1", start, end); }
+  asciiSlice(start?: number, end?: number): string { return this.toString("ascii", start, end); }
+  ucs2Slice(start?: number, end?: number): string { return this.toString("ucs2", start, end); }
+  base64Slice(start?: number, end?: number): string { return this.toString("base64", start, end); }
+  base64urlSlice(start?: number, end?: number): string { return this.toString("base64url", start, end); }
   map(f: (x: number, i: number, all: Uint8Array) => number): Buffer {
     const out = new Buffer(this.length);
     for (let i = 0; i < this.length; i++) out[i] = f(this[i], i, this);

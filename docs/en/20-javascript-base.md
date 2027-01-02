@@ -58,6 +58,17 @@ Steps 1 to 3 are done, and the first part of step 4. The base is now the default
 | TypeScript tests (848 programs) | all the same as Node | all the same as Node |
 | The packages of the first six sets (129) | 116 | 118 |
 
+Further sets of 20 that were new. For each, the choice and the programs were written before trying, and they were counted once without changing the compiler. The aim is 16.
+
+| | New | After fixes |
+| --- | --- | --- |
+| The eleventh set | 14 | 20 |
+| The twelfth set | 10 | 20 |
+| The thirteenth set | 12 | not fixed yet |
+
+- The thirteenth set first counted 11. The program for `short-unique-id` printed a random order, which differs between two runs of Node, so that part was changed and counted again
+- Functions made from text (`new Function("a", "return a")`) are run by a small evaluator in the program (`node/evaluator.js`). Only programs that use it are larger, by about 2 MB
+
 - **Classes that stay on the fast path** (`certain.rs`): those at the top of a file whose name is only used in `new`, `instanceof`, `extends` and for static members of their own, if all classes that inheritance connects are like that. If any file looks at prototypes or `constructor`, or stores over a method, they go to the base
 - **Shapes** (`__Shape`): records that got the same names in the same order share one list of names. Where a name is in a shape is remembered, so a read along the prototypes takes one comparison for each level. Records that are used as dictionaries have a list of their own
 

@@ -338,6 +338,8 @@ function __describe(x: unknown, k: unknown): any {
   //%6 if (late !== undefined && late.__special && late.__has(key)) return __describe(late, key);
   if (x instanceof Error && key === "stack") { const of: any = { get: () => x.stack, set: (v: any) => { const o: any = x; o.stack = v; }, enumerable: false, configurable: true }; return of; }
   if (x instanceof Error && __errorKeys(x).includes(key)) { const of: any = { value: __property(x, key), writable: true, enumerable: false, configurable: true }; return of; }
+  const view = x instanceof __Prototype ? __ofViews(x, key) : undefined;
+  if (view !== undefined) return view;
   if (!__hasKey(x, key)) return undefined;
   const d = __isRecord(x) ? (x as Record<string, unknown>).__defined(key) : null;
   const out: any = {};
@@ -351,6 +353,21 @@ function __describe(x: unknown, k: unknown): any {
   out.enumerable = d === null || d.__shown;
   out.configurable = d === null || d.__again;
   return out;
+}
+// The getters in the prototype of all typed arrays.
+function __ofViews(p: __Prototype, key: string): any {
+  if (typeof p.__of !== "string" || !p.__of.endsWith("TypedArray")) return undefined;
+  const tag = key === "@@:Symbol.toStringTag" || key === "@toStringTag";
+  if (!tag && key !== "buffer" && key !== "byteLength" && key !== "byteOffset" && key !== "length") return undefined;
+  const get = (): any => {
+    const t: any = __takeThis();
+    const name = __typedTag(t);
+    if (tag) return name;
+    if (name === undefined) throw new TypeError("Receiver is not a typed array");
+    return key === "buffer" ? t.buffer : key === "byteLength" ? t.byteLength : key === "byteOffset" ? t.byteOffset : t.length;
+  };
+  const of: any = { get, set: undefined, enumerable: false, configurable: true };
+  return of;
 }
 function __describeAll(x: unknown): unknown {
   const out: any = {};

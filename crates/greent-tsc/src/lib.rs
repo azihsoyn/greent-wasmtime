@@ -187,6 +187,8 @@ mod static_this;
 mod static_values;
 mod spread_this;
 mod strings;
+mod slots;
+mod added_files;
 mod symbols;
 mod system;
 mod reads;
@@ -548,7 +550,11 @@ fn compile_module(cm: &SourceMap, module: &ast::Module, needs: &modules::Needs, 
             quick_json: false,
             primitives: false,
             in_javascript: false,
-            javascript: needs.javascript.clone(),
+            javascript: {
+                let mut files = needs.javascript.clone();
+                files.sort_by_key(|f| f.lo);
+                files
+            },
             own: needs.own.clone(),
             bare_literals: &needs.bare,
             functions: needs.functions.0.clone(),
@@ -1851,7 +1857,7 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let mut out = String::new();
+        let mut out = Text::again();
         out.push_str(RUNTIME);
         out.push_str("(tag $int_overflow)\n(tag $exc (param eqref))\n");
         out.push_str(&globals);
@@ -1893,7 +1899,7 @@ impl<'a> Compiler<'a> {
                 read += 1;
                 continue;
             }
-            let Some(name) = self.library.iter().find(|n| !done.contains(*n)).cloned() else {
+            let Some(name) = (if self.library.len() == done.len() { None } else { self.library.difference(&done).next().cloned() }) else {
                 // What nothing catches is printed.
                 const THROW: &str = "throw $exc";
                 searched = searched.min(out.len());
@@ -1974,7 +1980,7 @@ impl<'a> Compiler<'a> {
         }
         // Types last: arrays are added as they are met.
         self.unfinished = (self.types(), self.strings.clone());
-        Ok(out)
+        Ok(out.give())
     }
 
     /// The whole text, with the functions `out` of the last compile.
@@ -2049,7 +2055,23 @@ impl<'a> Compiler<'a> {
         // `const User = s.object(...)`, where the type of `s` is not known
         // either: that comes first.
         let mut seen = BTreeSet::new();
-        while let Some(name) = { let mut early = self.used_early.borrow_mut(); early.retain(|n| !seen.contains(n)); early.pop_first() } {
+        // Those that need another one are tried again when more are known: a
+        // compile for each of them would take long.
+        let (mut failed, mut more) = (Vec::new(), false);
+        loop {
+            let next = { let mut early = self.used_early.borrow_mut(); early.retain(|n| !seen.contains(n)); early.pop_first() };
+            let name = match next {
+                Some(name) => name,
+                None if more && !failed.is_empty() => {
+                    for n in std::mem::take(&mut failed) {
+                        seen.remove(&n);
+                        self.used_early.borrow_mut().insert(n);
+                    }
+                    more = false;
+                    continue;
+                }
+                None => break,
+            };
             seen.insert(name.clone());
             let d = self.top_vars[&name];
             let got = match (self.binding(&d.name), &d.init) {
@@ -2099,6 +2121,10 @@ impl<'a> Compiler<'a> {
                 (Ok(_), None) => self.err(d.span, format!("`{name}` needs a type")),
                 (Err(e), _) => Err(e),
             };
+            match &got {
+                Ok((ty, _)) if !ty.nullish() && *ty != Ty::Void => more = true,
+                _ => failed.push(name.clone()),
+            }
             self.found_type(&name, d.span, got, &mut first);
         }
         for name in self.asked_returns.take() {
@@ -2782,7 +2808,9 @@ impl<'a> Compiler<'a> {
         let before = self.in_javascript;
         if !self.javascript.is_empty() && !span.is_dummy() {
             let span = modules::original(span);
-            self.in_javascript = self.javascript.iter().any(|f| f.contains(span));
+            // The files are in order, and none is in another.
+            let after = self.javascript.partition_point(|f| f.lo <= span.lo);
+            self.in_javascript = after > 0 && self.javascript[after - 1].contains(span);
         }
         before
     }
@@ -6341,8 +6369,55 @@ fn f64_text(v: f64) -> String {
     }
 }
 
+thread_local! {
+    /// The memory of the last `Text`.
+    static LAST_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// A text that grows to many megabytes in each compile of a program, and that
+/// has the memory of the one before.
+struct Text(String);
+
+impl Text {
+    fn again() -> Text {
+        let mut text = LAST_TEXT.take();
+        text.clear();
+        Text(text)
+    }
+
+    fn give(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Text {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        LAST_TEXT.set(std::mem::take(&mut self.0));
+    }
+}
+
 fn escape(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+        out.push('\\');
+        out.push(DIGITS[usize::from(b >> 4)].into());
+        out.push(DIGITS[usize::from(b & 15)].into());
+    }
+    out
 }
 
 impl Compiler<'_> {
@@ -6355,16 +6430,15 @@ impl Compiler<'_> {
             let _ = write!(out, " (result {})", self.wt(func.ret));
         }
         out.push('\n');
-        for (l, ty) in &func.locals {
-            let _ = writeln!(out, "(local {l} {})", self.wt(*ty));
-        }
-        for (l, ty) in &func.raw_locals {
+        let locals = func.locals.iter().map(|(l, ty)| (l.clone(), self.wt(*ty).to_string()));
+        let (locals, code) = slots::share(locals.chain(func.raw_locals.iter().cloned()).collect(), self.typed_marks(func));
+        for (l, ty) in &locals {
             let _ = writeln!(out, "(local {l} {ty})");
         }
         if func.kind == Kind::Int {
             out.push_str("(local $t64 i64) (local $ta i32) (local $tb i32)\n");
         }
-        out.push_str(&self.typed_marks(func));
+        out.push_str(&code);
         out.push_str(")\n");
         out
     }

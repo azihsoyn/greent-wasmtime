@@ -1,0 +1,1 @@
+class R { constructor() { this.q = 1; } _add(p) { const r = { p }; this._$refs[p] = r; this._root$Ref ??= r; return r; } _$refs = {}; _root$Ref = null; toJSON = () => this.values(); values() { return Object.keys(this._$refs); } } const r = new R(); r._add("/"); console.log(JSON.stringify(r));

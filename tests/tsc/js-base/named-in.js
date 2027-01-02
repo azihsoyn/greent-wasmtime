@@ -1,0 +1,1 @@
+function* g() { yield 1; } const it = g(); it.a = 1; console.log("a" in it, "b" in it, "next" in it, Symbol.iterator in it); const m = new Map(); console.log("size" in m, "zz" in m, "get" in m); const d = new Date(0); console.log("getTime" in d, "q" in d);

@@ -29,6 +29,7 @@ function ran(args: string[]): string[] {
 }
 
 export class Process {
+  get default(): any { return process; }
   // As in Node, the program that runs it comes first.
   argv: string[] = ["greent", ...ran(strings(false))];
   env: Record<string, string | undefined> = environ();

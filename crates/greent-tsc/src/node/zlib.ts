@@ -295,7 +295,7 @@ function codesOf(lengths: Int32Array): Int32Array {
 }
 
 const LENGTH_CODE: Uint8Array = new Uint8Array(259);
-for (let i = 0; i < 29; i++) for (let n = LENGTHS[i]; n < (i === 28 ? 259 : LENGTHS[i + 1]); n++) LENGTH_CODE[n] = i;
+for (let i = 0; i < 29; i++) for (let n: number = +LENGTHS[i]; n < (i === 28 ? 259 : LENGTHS[i + 1]); n++) LENGTH_CODE[n] = i;
 LENGTH_CODE[258] = 28;
 function distanceCode(d: number): number {
   let low = 0, high = 29;

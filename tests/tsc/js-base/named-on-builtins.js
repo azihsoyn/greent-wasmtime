@@ -1,0 +1,1 @@
+const mk = (...a) => [new Map([[1, 2]]), 1][0]; const l = [1]; const ll = [l, 2][0]; ll.foo = 1; const x = mk(); x.foo = 5; x.then2 = () => 6; console.log(x.foo, "foo" in x, Object.keys(x).join(), x); delete x.foo; console.log(x.foo); console.log(x.then2());

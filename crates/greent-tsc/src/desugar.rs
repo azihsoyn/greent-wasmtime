@@ -973,7 +973,7 @@ impl File {
             if f.is_generator && !first.is_empty() {
                 first.push(stmt(string(super::resume::BEGINS, f.span)));
             }
-            b.stmts.splice(0..0, first);
+            super::this::put_first(&mut b.stmts, first);
         }
     }
 }
@@ -1520,7 +1520,7 @@ impl VisitMut for File {
                     body
                 }
             };
-            body.stmts.splice(0..0, first);
+            super::this::put_first(&mut body.stmts, first);
             *a.body = ast::ArrowFunctionBody::FunctionBody(body);
         }
         a.visit_mut_children_with(self);
