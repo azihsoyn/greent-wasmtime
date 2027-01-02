@@ -1,0 +1,2 @@
+A(2) [Uint8Array] [ 0, 0 ] E(1) [Float64Array] [ 0 ] B(1) [Map] { 1 => 2 } C(1) [Set] { 1 } G(2) [ 1, 2 ] { a: A(1) [Uint8Array] [ 0 ] } [ E(2) [Float64Array] [ 0, 0 ] ]
+A(0) [Uint8Array] [] B(0) [Map] {} <Buffer 61>

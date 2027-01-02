@@ -533,6 +533,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether functions made of an `any` are around others (`give`).
+    /// Whether function `n` makes an `any` one of a type.
+    pub(super) fn is_given(&self, n: usize) -> bool {
+        self.given.contains(&n)
+    }
+
     pub(super) fn wraps_given(&self) -> bool {
         !self.given.is_empty()
     }
@@ -1356,6 +1361,7 @@ impl<'a> Compiler<'a> {
     fn fn_number(&mut self, wasm_name: String) -> usize {
         self.fn_table.iter().position(|f| *f == wasm_name).unwrap_or_else(|| {
             self.fn_table.push(wasm_name);
+            self.spec.many_functions |= self.fn_table.len() > 10_000;
             self.fn_table.len() - 1
         })
     }

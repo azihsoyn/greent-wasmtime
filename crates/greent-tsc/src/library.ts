@@ -13,22 +13,33 @@ const __near: __I32 = __I32(4096);
 // one record, which changes it.
 class __Shape {
   names: string[];
-  id: number = 0;
+  __id: number = 0;
   // The shapes with one name more: first a few, then by name.
   keys: string[] = [];
   to: __Shape[] = [];
   more: Map<string, __Shape> | null = null;
+  // Where each name is, if there are many and one was looked for.
+  places: Map<string, number> | null = null;
   // What it was made from, for `__shapeNear`.
   from: __Shape | null = null;
   constructor(names: string[]) { this.names = names; }
 }
+function __placeOf(s: __Shape, key: string): number {
+  let places = s.places;
+  if (places === null) {
+    places = new Map<string, number>();
+    for (let i = 0; i < s.names.length; i++) places.set(s.names[i], i);
+    s.places = places;
+  }
+  return places.get(key) ?? -1;
+}
 let __shapes = 1;
-function __noNames(): __Shape { const s = new __Shape([]); s.id = 1; return s; }
+function __noNames(): __Shape { const s = new __Shape([]); s.__id = 1; return s; }
 const __rootShape: __Shape = __noNames();
 // `s` with the name `key`, which it does not have. Programs that use records as
 // dictionaries make too many: those records have names of their own.
 function __shapeWith(s: __Shape, key: string): __Shape {
-  if (s.id === 0) { s.names.push(key); return s; }
+  if (s.__id === 0) { s.names.push(key); return s; }
   //%o if (true) { const all = s.names.slice(); all.push(key); return new __Shape(all); }
   const keys = s.keys;
   for (let i = 0; i < keys.length; i++) if (keys[i] === key) return s.to[i];
@@ -37,9 +48,9 @@ function __shapeWith(s: __Shape, key: string): __Shape {
   const names = s.names.slice();
   names.push(key);
   const out = new __Shape(names);
-  if (__shapes >= 16383 || (more !== null && more.size >= (s.id === 1 ? 1024 : 64))) return out;
+  if (__shapes >= 16383 || (more !== null && more.size >= (s.__id === 1 ? 1024 : 64))) return out;
   __shapes++;
-  out.id = __shapes;
+  out.__id = __shapes | 0;
   out.from = s;
   if (keys.length < 6) { s.to.push(out); keys.push(key); return out; }
   if (more === null) { const m = new Map<string, __Shape>(); m.set(key, out); s.more = m; } else more.set(key, out);
@@ -49,18 +60,63 @@ function __shapeWith(s: __Shape, key: string): __Shape {
 //%5 const __nexts: __Shape[] = [];
 //%5 function __shapeNear(s: __Shape, key: string, name: number): __Shape {
 //%5   if (__nexts.length === 0) for (let i = 0; i < 1024; i++) __nexts.push(__rootShape);
-//%5   const slot = ((s.id * 7) ^ name) & 1023, known = __nexts[slot], names = known.names;
+//%5   const slot = ((s.__id * 7) ^ name) & 1023, known = __nexts[slot], names = known.names;
 //%5   if (known.from === s && names[names.length - 1] === key) return known;
 //%5   const out = __shapeWith(s, key);
 //%5   if (out.from === s) __nexts[slot] = out;
 //%5   return out;
+//%5 }
+// The shape of records that have their names in a map.
+const __mapShape: __Shape = new __Shape([]);
+//%5 // What reading a name of an object with a shape finds; see `quick.rs`.
+//%5 class __Cell {
+//%5   __c_shape: __Shape;
+//%5   __c_name: number;
+//%5   // Where it is in the object; or -1, and `__c_value` is what a prototype has,
+//%5   // or undefined if none has it; or -2, and that is the function of a getter;
+//%5   // or -3, and that is what the object `__c_under` itself has.
+//%5   __c_at: number;
+//%5   __c_under: unknown;
+//%5   __c_epoch: number;
+//%5   __c_value: unknown;
+//%5   constructor(shape: __Shape, name: number, at: number, under: unknown, value: unknown) { this.__c_shape = shape; this.__c_name = name | 0; this.__c_at = at | 0; this.__c_under = under; this.__c_epoch = __epoch | 0; this.__c_value = value; }
+//%5 }
+//%5 // Goes up with each change of an object that a cell was made from, other
+//%5 // than the one that has the shape.
+//%5 let __epoch = 0;
+//%5 const __cells: __Cell[] = new Array<__Cell>(4096).fill(new __Cell(new __Shape([]), 0, 0, undefined, undefined));
+//%5 function __keepCell(s: __Shape, name: number, at: number, under: unknown, value: unknown): void {
+//%5   if (s.__id === 0 || name === 0) return;
+//%5   __cells[((s.__id * 37 + name) | 0) & 4095] = new __Cell(s, name, at, under, value);
+//%5 }
+//%5 // The shapes of the literals in the program, by their numbers.
+//%5 const __kinds: (__Shape | null)[] = [];
+//%5 function __recordOf(kind: number, names: string, items: unknown[]): Record<string, unknown> {
+//%5   while (__kinds.length <= kind) __kinds.push(null);
+//%5   let s = __kinds[kind];
+//%5   if (s === null) {
+//%5     s = __rootShape;
+//%5     for (const n of names.split("\n")) s = __shapeWith(s, n);
+//%5     if (s.__id !== 0) __kinds[kind] = s;
+//%5   }
+//%5   const o: Record<string, unknown> = {};
+//%5   o.__shape = s;
+//%5   o.__items = items;
+//%5   return o;
+//%5 }
+//%5 function __keepAbove(r: unknown, name: number, v: unknown): void {
+//%5   const o = r as Record<string, unknown>;
+//%5   if (!(v instanceof __Defined)) __keepCell(o.__shape, name, -1, o.__under, v);
+//%5   else if (!v.__accessor()) __keepCell(o.__shape, name, -1, o.__under, v.__v);
+//%5   //%6 else if (true) return;
+//%5   else if (__kind(v.__get) === 5) __keepCell(o.__shape, name, -2, o.__under, v.__get);
 //%5 }
 // Where the names of shapes are, by the numbers of both: one number that has
 // the shape, the name, and the place plus 1, where 0 is that it has no such
 // name.
 const __found: __I32 = __I32(8192);
 function __placeIn(s: __Shape, key: string, name: number): number {
-  const id = s.id | 0, n = name | 0, want = (id << 12) | n, slot = (want ^ (id << 5)) & 8191;
+  const id = s.__id | 0, n = name | 0, want = (id << 12) | n, slot = (want ^ (id << 5)) & 8191;
   if (id !== 0 && n !== 0) {
     const e = __found[slot] | 0;
     if (e >> 5 === want) return (e & 31) - 1;
@@ -1824,6 +1880,14 @@ function __givenPrototype(f: unknown): unknown {
   throw new TypeError("the prototype of a function that is no class is not supported yet");
 }
 function __isInstance(x: unknown, f: unknown): boolean {
+  //%5 if (__isRecord(x)) {
+  //%5   const p = __plainProto(f);
+  //%5   if (p !== null) {
+  //%5     let up: unknown = (x as Record<string, unknown>).__under;
+  //%5     while (__isRecord(up)) { if (up === p) return true; up = (up as Record<string, unknown>).__under; }
+  //%5     if (up === undefined || up === null) return false;
+  //%5   }
+  //%5 }
   const n = __classNumber(f);
   if (n < 0 && __kind(f) !== 5) throw new TypeError("Right-hand side of 'instanceof' is not callable");
   //%p x = __unproxied(x);
@@ -1965,6 +2029,49 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5   return p;
 //%5 }
 //%5 function __constructOpen(f: unknown, a: unknown[]): any { return __constructFrom(f, a, f); }
+//%5 // Keeps what the function `f` itself has as `key` in a cell.
+//%5 function __ownSeen(f: unknown, key: string, name: number): void {
+//%5   const t = __isFnProxy(f) ? null : __ownOf(f);
+//%5   if (t === null || t.__map !== null) return;
+//%5   //%w if (t.__behind !== null || t.__late !== null) return;
+//%5   const i = __placeIn(t.__shape, key, name);
+//%5   if (i < 0) return;
+//%5   const v = t.__items[i];
+//%5   if (!(v instanceof __Defined)) __keepCell(t.__shape, name, i, undefined, undefined);
+//%5   else if (!v.__accessor()) { t.__isUnder = true; __keepCell(t.__shape, name, -3, t, v.__v); }
+//%5 }
+//%5 // The prototype of `f` if `new f` makes a plain object with it, and `f` does
+//%5 // not say itself what its instances are; or null. Kept in a cell with a
+//%5 // name of its own.
+//%5 function __plainProto(f: unknown): unknown {
+//%5   const own = __kind(f) === 5 ? __ownOf(f) : null;
+//%5   if (own === null) return null;
+//%5   const s = own.__shape, c = __cells[((s.__id * 37 + 5000) | 0) & 4095];
+//%5   if (c.__c_shape === s && c.__c_name === 5000 && c.__c_under === own && c.__c_epoch === __epoch) return c.__c_value;
+//%5   if (!__opens(f) || __isFnProxy(f)) return null;
+//%5   for (let g: unknown = f; __kind(g) === 5;) { const t = __ownOf(g); if (t === null) break; t.__isUnder = true; if (t.__has("@@:Symbol.hasInstance")) return null; g = t.__under; }
+//%5   const p: unknown = __ownProto(f);
+//%5   if (!__isRecord(p) || (__bases.size > 0 && __nativeAbove(p) !== undefined)) return null;
+//%5   __keepCell(own.__shape, 5000, -3, own, p);
+//%5   return p;
+//%5 }
+//%5 // `new f(...)`: the new object, if it is a plain one, as the `this` of the
+//%5 // next function; or undefined.
+//%5 function __newBegun(f: unknown): any {
+//%5   const p = __plainProto(f);
+//%5   if (p === null) return undefined;
+//%5   const o: Record<string, unknown> = {};
+//%5   o.__under = p;
+//%5   __giveThis(f, o);
+//%5   __target = f;
+//%5   return o;
+//%5 }
+//%5 function __newEnded(o: unknown, r: unknown): any { __target = undefined; return r === undefined || __kind(r) < 5 ? o : r; }
+//%5 function __new0(f: any): any { const o: any = __newBegun(f); if (o === undefined) return __construct(f, []); return __newEnded(o, f()); }
+//%5 function __new1(f: any, a: any): any { const o: any = __newBegun(f); if (o === undefined) return __construct(f, [a]); return __newEnded(o, f(a)); }
+//%5 function __new2(f: any, a: any, b: any): any { const o: any = __newBegun(f); if (o === undefined) return __construct(f, [a, b]); return __newEnded(o, f(a, b)); }
+//%5 function __new3(f: any, a: any, b: any, c: any): any { const o: any = __newBegun(f); if (o === undefined) return __construct(f, [a, b, c]); return __newEnded(o, f(a, b, c)); }
+//%5 function __new4(f: any, a: any, b: any, c: any, d: any): any { const o: any = __newBegun(f); if (o === undefined) return __construct(f, [a, b, c, d]); return __newEnded(o, f(a, b, c, d)); }
 //%5 function __constructFrom(f: unknown, a: unknown[], made: unknown): any {
 //%5   const p: unknown = __ownProto(made), native = __bases.size === 0 ? undefined : __nativeAbove(p);
 //%5   const o: any = native === undefined ? __plainObject() : __construct(native, []);
@@ -2227,6 +2334,7 @@ function __isInstance(x: unknown, f: unknown): boolean {
 //%5 const __bases: Map<unknown, unknown> = new Map<unknown, unknown>();
 //%5 function __baseOf(c: unknown, b: unknown, plain?: unknown): void {
 //%5   __protosAt++;
+//%5   __epoch = (__epoch + 1) | 0;
 //%5   __bases.set(c, b);
 //%5   if (__isNative(c) && !__functionName(c).endsWith("Error") && !__functionName(c).startsWith("Event")) __exotic.add(__prototype(c));
 //%5   if (plain !== undefined) __plains.set(c, plain);
@@ -3867,7 +3975,9 @@ class __Inspector {
     const all = __ownItems(x);
     if (all !== x) {
       // Of a class without a name.
-      const n = __size(all), sized = name === "" ? "" : name + "(" + n + ")";
+      const n = __size(all);
+      let sized = name === "" ? "" : name + "(" + n + ")";
+      //%a if (x instanceof __Typed && name !== "" && name !== "Buffer" && name !== x.__called()) sized += " [" + x.__called() + "]";
       if (name !== "ArrayBuffer" && name !== "SharedArrayBuffer") {
         //%r if (onX.length > 0 && __isNumbers(name)) {
         //%r   if (level > this.most) return "[" + name + "]";
@@ -3894,7 +4004,7 @@ class __Inspector {
         //%M   this.indent -= 2;
         //%M   return this.joined(out, out.length, sized, "[", "]", level);
         //%M }
-        if (n === 0) return name === "" ? "[]" : name + "(0) []";
+        if (n === 0) return name === "" ? "[]" : sized + " []";
         if (level > this.most) return "[" + name + "]";
         this.indent += 2;
         for (let i = 0; i < n && i < 100/*items*/; i++) out.push(this.value(__valueAt(all, i), level + 1));
@@ -4637,6 +4747,8 @@ class __Record<V> {
   //%z __under: unknown = undefined;
   // `__protosAt` when it was seen that no class of the language is above it.
   //%5 __plainAt: number = 0;
+  // Whether cells have what was found in it or above it (`__nearFound`).
+  //%5 __isUnder: boolean = false;
   // The prototype of the instance that has this table.
   //%5 __above: unknown = undefined;
   // What the constructor of the class that has this table takes first.
@@ -4678,6 +4790,7 @@ class __Record<V> {
   //%p __shown(): string[] { return this.__every().filter(k => { const d = this.__defined(k); return d === null || d.__shown; }); }
   __at(key: string): number {
     const names = this.__shape.names;
+    if (names.length > 8 && this.__shape.__id !== 0) return __placeOf(this.__shape, key);
     for (let i = 0; i < names.length; i++) if (names[i] === key) return i;
     return -1;
   }
@@ -4717,13 +4830,17 @@ class __Record<V> {
   // none, or if it is not a plain value.
   __putNear(key: string, name: number, value: V): boolean {
     //%p if (this.__special) return false;
+    //%5 if (this.__isUnder) __epoch = (__epoch + 1) | 0;
     const map = this.__map, at = __near[name];
     if (map === null) {
       const i = __placeIn(this.__shape, key, name);
+      //%5 if (i >= 0) __keepCell(this.__shape, name, i, undefined, undefined);
       if (i >= 0) { this.__items[i] = value; return true; }
       //%5 //%w if (this.__behind !== null || this.__late !== null) return false;
-      //%5 if (this.__closed || this.__items.length >= 8 || !__freeAbove(this.__under, key, name)) return false;
-      //%5 this.__shape = __shapeNear(this.__shape, key, name);
+      //%5 if (this.__closed || this.__items.length >= 64 || !__freeAbove(this.__under, key, name)) return false;
+      //%5 const before = this.__shape;
+      //%5 this.__shape = __shapeNear(before, key, name);
+      //%5 if (this.__items.length < 63 && !this.__isUnder && this.__shape.__id !== 0) __keepCell(before, name | 4096, -1, this.__under, this.__shape);
       //%5 this.__items.push(value);
       //%5 if (true) return true;
       return false;
@@ -4739,6 +4856,7 @@ class __Record<V> {
     return true;
   }
   __put(key: string, value: V): V {
+    //%5 if (this.__isUnder) __epoch = (__epoch + 1) | 0;
     //%w const late = this.__late, taken = this.__taken;
     //%w if (late !== null && taken !== null && !taken.includes(key)) return late.__put(key, value);
     //%p if (this.__closed) __noNew(key);
@@ -4750,17 +4868,18 @@ class __Record<V> {
     const i = this.__at(key);
     if (i >= 0) { this.__items[i] = value; return value; }
     const items = this.__items;
-    // A prototype with many methods stays small.
-    if (items.length < 8 || (items.length < 30 && __isMethod(value))) { this.__shape = __shapeWith(this.__shape, key); items.push(value); return value; }
+    // A prototype with many methods stays small, and an object that got more
+    // by names in the program.
+    if (items.length < 8 || (items.length < 30 && __isMethod(value)) || (items.length > 8 && items.length < 64 && this.__shape.__id !== 0)) { this.__shape = __shapeWith(this.__shape, key); items.push(value); return value; }
     const names = this.__shape.names;
-    const all = new Map<string, V>(), table = new __Table<string>(names.length < 9 ? 16 : 64);
+    const all = new Map<string, V>(), table = new __Table<string>(names.length < 9 ? 16 : names.length < 31 ? 64 : 256);
     for (let k = 0; k < names.length; k++) table.add(names[k], __hash(names[k]));
     table.add(key, __hash(key));
     items.push(value);
     all.__table = table;
     all.__items = items;
     this.__map = all;
-    this.__shape = __rootShape;
+    this.__shape = __mapShape;
     this.__items = [];
     return value;
   }
@@ -4770,6 +4889,7 @@ class __Record<V> {
     return map !== null ? map.has(key) : this.__at(key) >= 0;
   }
   __remove(key: string): boolean {
+    //%5 if (this.__isUnder) __epoch = (__epoch + 1) | 0;
     //%p if (this.__closed) __noNew(key);
     //%p const d = this.__defined(key);
     //%p if (d !== null && !d.__again) throw new TypeError("Cannot delete property '" + key + "' of #<Object>");
@@ -4893,21 +5013,25 @@ function __isMethod(v: unknown): boolean { return __kind(v) === 5; }
 //%5     //%w if (o.__behind !== null || o.__late !== null) return __notNear;
 //%5     if (map === null) {
 //%5       const i = __placeIn(o.__shape, key, name);
-//%5       if (i >= 0) { const v = o.__items[i]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5       if (i >= 0) { const v = o.__items[i]; if (at !== r) __keepAbove(r, name, v); else if (!(v instanceof __Defined)) __keepCell(o.__shape, name, i, undefined, undefined); else if (!v.__accessor()) { o.__isUnder = true; __keepCell(o.__shape, name, -3, o, v.__v); } return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
 //%5     } else {
 //%5       const table = map.__table;
 //%5       let e = __near[name] | 0;
 //%5       if (!(e < table.used && table.hashes[e] >= 0 && table.keys[e] === key)) e = table.find(key, __hash(key)) | 0;
-//%5       if (e >= 0) { __near[name] = e; const v = map.__items[e]; return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
+//%5       if (e >= 0) { __near[name] = e; const v = map.__items[e]; if (at !== r) __keepAbove(r, name, v); return o.__special && v instanceof __Defined ? __definedFor(v, r) : v; }
 //%5     }
 //%5     at = o.__under;
+//%5     if (__isRecord(at)) (at as Record<string, unknown>).__isUnder = true;
 //%5   }
-//%5   return at === undefined ? undefined : __notNear;
+//%5   if (at !== undefined) return __notNear;
+//%5   if (__isRecord(r)) __keepAbove(r, name, undefined);
+//%5   return undefined;
 //%5 }
 //%5 // Whether nothing there says what storing a new property does.
 //%5 function __freeAbove(up: unknown, key: string, name: number): boolean {
 //%5   while (__isRecord(up)) {
 //%5     const o = up as Record<string, unknown>;
+//%5     o.__isUnder = true;
 //%5     //%w if (o.__behind !== null || o.__late !== null) return false;
 //%5     if (o.__special && (o.__map !== null ? o.__has(key) : __placeIn(o.__shape, key, name) >= 0)) return false;
 //%5     up = o.__under;
@@ -5151,6 +5275,7 @@ function __setProto(x: unknown, p: unknown): any {
   if (__kind(x) < 2) throw new TypeError("Object.setPrototypeOf called on null or undefined");
   if (__kind(x) < 5) return x;
   //%5 if (__kind(x) >= 6 && !__isRecord(x) && (__protoOf(x, __constructorOf(x)) === p || __putProto(x, p))) return x;
+  //%5 __epoch = (__epoch + 1) | 0;
   //%z if (__kind(x) === 5 && __classNumber(x) < 0) { if (__ownOf(x) === null) { const t: Record<string, unknown> = {}; __setFnTable(x, t); } const own = __ownOf(x); if (own !== null) own.__under = p; return x; }
   //%5 if (__isRecord(x) && (x as Record<string, unknown>).__plainAt !== 0) __protosAt++;
   //%z if (__isRecord(x)) { (x as Record<string, unknown>).__under = p; return x; }
@@ -5905,6 +6030,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w function __protoHere(x: unknown, of: unknown): void {
 //%w   const more = __moreOf(x), t = __protoMakers.get(of);
 //%w   if (more === undefined || t === undefined || more.__behind === null) return;
+//%w   //%5 __epoch = (__epoch + 1) | 0;
 //%w   if (t.__behind === null) t.__behind = more.__behind;
 //%w   if (t.__behind === more.__behind) more.__behind = t;
 //%w }
@@ -5914,6 +6040,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w   if (old !== undefined) return old;
 //%w   const at = line.indexOf(","), name = at < 0 ? line : line.slice(0, at), t = __protoTable(name);
 //%w   __protoNames.set(t, name);
+//%w   //%5 __epoch = (__epoch + 1) | 0;
 //%w   if (at >= 0) t.__behind = __protoLine(line.slice(at + 1));
 //%w   __protoLines.set(line, t);
 //%w   return t;
@@ -5935,6 +6062,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w function __moreOn(line: string, x: unknown): Record<string, unknown> { const t: Record<string, unknown> = {}; return __moreTo(t, line, x); }
 //%w function __moreTo(t: Record<string, unknown> | undefined, line: string, x: unknown): Record<string, unknown> {
 //%w   if (t === undefined) return __moreOn(line, x);
+//%w   //%5 __epoch = (__epoch + 1) | 0;
 //%w   t.__behind = __protoLine(line);
 //%w //%6 t.__self = x;
 //%w   return t;
@@ -5943,6 +6071,7 @@ function __setNamed(x: unknown, key: string, a: unknown[]): unknown {
 //%w // class has already.
 //%w function __protoOpen(name: string, p: any, taken: string[]): void {
 //%w   const own: Record<string, unknown> = p instanceof __Proxy ? p.__t : p;
+//%w   //%5 __epoch = (__epoch + 1) | 0;
 //%w   own.__late = __protoTable(name);
 //%w   own.__taken = taken;
 //%w }
@@ -7623,6 +7752,8 @@ abstract class __Typed extends __Iterable<number> {
   length: number = 0;
   __num(i: number): number { throw new Error("no elements"); }
   __items(): number[] { return []; }
+  // Its name in the language.
+  __called(): string { return ""; }
   get buffer(): ArrayBuffer { throw new Error("no buffer"); }
   //%x get byteOffset(): number { return 0; }
   // The bytes of an element that is an integer, or 0, and an element with these

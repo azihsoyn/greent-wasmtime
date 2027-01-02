@@ -66,7 +66,7 @@ const OF_LISTS: [&str; 32] = [
 
 /// Classes of the library (without the `__`) whose objects a program never has
 /// as values.
-const INNER: [&str; 11] = ["Awaited", "Inbox", "Inspector", "JsonParser", "JsonWriter", "Loop", "Pattern", "Shared", "Sleeper", "Table", "Template"];
+const INNER: [&str; 13] = ["Awaited", "Cell", "Shape", "Inbox", "Inspector", "JsonParser", "JsonWriter", "Loop", "Pattern", "Shared", "Sleeper", "Table", "Template"];
 
 /// The methods that change an array, so they are called on the array itself.
 const CHANGE: [&str; 8] = ["fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
@@ -101,15 +101,26 @@ impl<'a> Compiler<'a> {
         func.code.push_str(&right.1);
         self.coerce(func, span, unknown, right.0)?;
         self.bind_local(func, "%r", unknown);
+        let quick = name == "__plus" && !func.name.starts_with("__");
+        if quick {
+            let (l, r) = (func.local("%l").expect("just bound").0, func.local("%r").expect("just bound").0);
+            func.emit(&format!("local.get {l}\nref.test (ref $Num)\nlocal.get {r}\nref.test (ref $Num)\ni32.and\nif (result eqref)"));
+            func.emit(&format!("local.get {l}\nref.cast (ref $Num)\nstruct.get $Num 0\nlocal.get {r}\nref.cast (ref $Num)\nstruct.get $Num 0\nf64.add\nstruct.new $Num\nelse"));
+        }
         let mut args = vec![arg(ident("%l")), arg(ident("%r"))];
         args.extend(op.map(|value| arg(ast::Expr::Lit(ast::Lit::Num(ast::Number { span, value, raw: None })))));
         let r = self.call(func, &ast::CallExpr { span, callee: ast::Callee::Expr(Box::new(ident(name))), args, ..Default::default() });
         func.scopes.pop();
+        if quick {
+            self.coerce(func, span, unknown, r?)?;
+            func.emit("end");
+            return Ok(unknown);
+        }
         r
     }
 
     /// An array literal of anything.
-    fn any_array(&mut self, func: &mut Func, span: Span, args: &[ast::ExprOrSpread]) -> R<()> {
+    pub(super) fn any_array(&mut self, func: &mut Func, span: Span, args: &[ast::ExprOrSpread]) -> R<()> {
         let unknown = self.unknown();
         let list = self.array(unknown);
         let elems = args.iter().cloned().map(Some).collect();
@@ -205,8 +216,12 @@ impl<'a> Compiler<'a> {
         let name = format!("%t{}", func.label_ids);
         func.label_ids += 1;
         self.bind_local(func, &name, unknown);
+        // Most functions that are no methods take none.
+        let asks = self.asks_this(&f.replace("local.get ", ""));
+        func.emit(&format!("{asks}if"));
         func.emit(&format!("local.get {f}"));
         self.library_call(func, span, "__giveThis", ty, vec![arg(ident(&name))], None)?;
+        func.emit("end");
         func.scopes.pop();
         Ok(())
     }
@@ -793,10 +808,14 @@ impl<'a> Compiler<'a> {
     /// The number of `name` in `__near` and `__found` of the library, or 0 if
     /// there are too many.
     fn near(&self, name: &str) -> ast::ExprOrSpread {
+        arg(ast::Expr::Lit(ast::Lit::Num((self.near_number(name) as f64).into())))
+    }
+
+    /// The number of a name in the program; 0 if there are too many.
+    fn near_number(&self, name: &str) -> usize {
         let mut names = self.near_names.borrow_mut();
         let next = names.len() + 1;
-        let n = *names.entry(name.to_string()).or_insert(if next < 4096 { next } else { 0 });
-        arg(ast::Expr::Lit(ast::Lit::Num((n as f64).into())))
+        *names.entry(name.to_string()).or_insert(if next < 4096 { next } else { 0 })
     }
 
     /// Pushes argument `i` as a `ty`, and binds it: gives its name.
@@ -823,7 +842,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Returns what is on the stack.
-    fn piece_return(&mut self, func: &mut Func, ty: Ty) -> R<()> {
+    pub(super) fn piece_return(&mut self, func: &mut Func, ty: Ty) -> R<()> {
         if ty == Ty::Void {
             func.emit("global.get $undef");
         } else {
@@ -926,9 +945,44 @@ impl<'a> Compiler<'a> {
         Ok(args)
     }
 
+    /// Whether `$dm_<name>_<n>` asks a record first (`record_first`).
+    fn in_records(&self, name: &str, n: usize) -> bool {
+        let p = name.strip_prefix("get.").or_else(|| name.strip_prefix("set.")).unwrap_or(name);
+        self.decls.contains_key("__overHere") && n != LIST && !name.starts_with("__") && !p.starts_with('@') && !p.contains('.') && !super::infer::OF_ALL.contains(&p)
+    }
+
+    /// `$dm_<name>_<n>`, which tries a quick way (`quick.rs`) before it calls
+    /// `$dm_<name>_<n>_slow`: a small function keeps few registers.
+    fn quick_member_func(&mut self, name: &str, n: usize) -> R<Option<String>> {
+        let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
+        let number = if self.in_records(name, n) { self.near_number(place.unwrap_or(name)) } else { 0 };
+        if number == 0 {
+            return Ok(None);
+        }
+        let shown = format!("dm_{}_{n}", super::names::inside(&name));
+        let (mut func, params) = self.piece(&shown, n);
+        let has = match place {
+            Some(_) if name.starts_with("get.") => self.quick_get(&mut func, number)?,
+            Some(_) => self.quick_set(&mut func, number)?,
+            None => self.quick_method(&mut func, number, n)?,
+        };
+        if !has {
+            return Ok(None);
+        }
+        if !name.starts_with("set.") && self.own_properties() {
+            self.quick_own(&mut func, place.unwrap_or(name), number)?;
+        }
+        func.emit(&format!("local.get $p_x{}\ncall ${shown}_slow", passed(n)));
+        Ok(Some(self.render("", &shown, &params, &func)))
+    }
+
     /// `$dm_<name>_<n>`.
     fn any_member_func(&mut self, name: &str, n: usize) -> R<String> {
-        let shown = format!("dm_{}_{n}", super::names::inside(&name));
+        let mut shown = format!("dm_{}_{n}", super::names::inside(&name));
+        let quick = self.quick_member_func(name, n)?;
+        if quick.is_some() {
+            shown += "_slow";
+        }
         let (mut func, params) = self.piece(&shown, n);
         self.views = true;
         func.raw_locals.push(("$id".into(), "i32".into()));
@@ -964,6 +1018,7 @@ impl<'a> Compiler<'a> {
         }
         if name == "__put" && n == 2 {
             self.list_store(&mut func);
+            self.typed_store_any(&mut func);
         }
         if let (true, Some(&c)) = (OF_LISTS.contains(&name), self.class_ids.get("RegExpMatchArray")) {
             // A match is an array.
@@ -1331,7 +1386,7 @@ impl<'a> Compiler<'a> {
         let ty = self.call(&mut func, &last)?;
         self.piece_return(&mut func, ty)?;
         func.emit("unreachable");
-        Ok(self.render("", &shown, &params, &func))
+        Ok(quick.unwrap_or_default() + &self.render("", &shown, &params, &func))
     }
 
     /// Stores in an element that `x` has, if it is of a class that extends
@@ -1361,7 +1416,7 @@ impl<'a> Compiler<'a> {
     fn record_first(&mut self, func: &mut Func, name: &str, n: usize) -> R<()> {
         let place = name.strip_prefix("get.").or_else(|| name.strip_prefix("set."));
         let p = place.unwrap_or(name);
-        if !self.decls.contains_key("__overHere") || n == LIST || name.starts_with("__") || p.starts_with('@') || p.contains('.') || super::infer::OF_ALL.contains(&p) {
+        if !self.in_records(name, n) {
             return Ok(());
         }
         let unknown = self.unknown();

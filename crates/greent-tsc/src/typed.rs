@@ -300,6 +300,60 @@ impl<'a> Compiler<'a> {
         Element { kind, class, of: of.into(), index: index.into(), var: None }
     }
 
+    /// The class of each kind, and the code for the array of its elements and
+    /// the place in it of element `at` of `v`, a value of any type. It is only
+    /// for an `at` that `direct` allows, which the other code asks.
+    fn typed_of_any(&self, v: &str, at: &str) -> Vec<(usize, String, String, String)> {
+        let of = |c: usize| {
+            let (kind, _) = self.typed_kind(Ty::Obj(c))?;
+            let k = &self.classes[c];
+            (k.name == KINDS[kind].name && self.field(c, "direct").is_some()).then(|| {
+                let n = self.cname(c);
+                let v = format!("local.get {v}\nref.cast (ref ${n})\n");
+                let place = format!("{v}{}\n{v}{}\nlocal.get {at}\ni32.add\n", self.typed_field(c, "data"), self.typed_field(c, "start"));
+                (kind, n, format!("local.get {at}\n{v}{}\ni32.lt_u\n", self.typed_field(c, "direct")), place)
+            })
+        };
+        (0..self.classes.len()).filter_map(of).collect()
+    }
+
+    /// Part of `$v_at`: an element of a typed array `v` as an unknown value.
+    pub(super) fn typed_read_any(&self, v: &str, at: &str) -> String {
+        let mut out = String::new();
+        for (kind, n, direct, place) in self.typed_of_any(v, at) {
+            let number = if Self::item(kind) == Ty::Int { "\nf64.convert_i32_s" } else { "" };
+            out += &format!("local.get {v}\nref.test (ref ${n})\nif\n{direct}if\n{place}{}{number}\nstruct.new $Num\ni32.const 1\nreturn\nend\nend\n", KINDS[kind].read);
+        }
+        out
+    }
+
+    /// The start of a store in element `$p_a0` of any value `$p_x`: that of a
+    /// number in a typed array.
+    pub(super) fn typed_store_any(&mut self, func: &mut Func) {
+        let (x, i) = (func.temp(Ty::Num), func.temp(Ty::Int));
+        let all = self.typed_of_any("$p_x", &i);
+        if all.is_empty() {
+            return;
+        }
+        func.emit("block $slow\nlocal.get $p_a0\nref.test (ref $Num)\nlocal.get $p_a1\nref.test (ref $Num)\ni32.and\ni32.eqz\nbr_if $slow");
+        func.emit(&format!("local.get $p_a0\nref.cast (ref $Num)\nstruct.get $Num 0\nlocal.tee {x}\ni32.trunc_sat_f64_s\nlocal.tee {i}\nf64.convert_i32_s\nlocal.get {x}\nf64.ne\nbr_if $slow"));
+        func.emit(&format!("local.get $p_a1\nref.cast (ref $Num)\nstruct.get $Num 0\nlocal.set {x}"));
+        for (kind, n, direct, place) in all {
+            func.emit(&format!("local.get $p_x\nref.test (ref ${n})\nif\n{direct}i32.eqz\nbr_if $slow"));
+            let k = &KINDS[kind];
+            let value = if kind >= 7 {
+                format!("local.get {x}\n{}", k.write)
+            } else {
+                // Numbers that an i64 holds keep their lowest bits.
+                let most = if k.name == "Uint8ClampedArray" { format!("local.get {x}\ni32.trunc_sat_f64_u\nf64.convert_i32_u\nlocal.get {x}\nf64.eq\nlocal.get {x}\nf64.const 255\nf64.le\ni32.and") } else { format!("local.get {x}\nf64.abs\nf64.const 9007199254740992\nf64.lt") };
+                func.emit(&format!("{most}\ni32.eqz\nbr_if $slow"));
+                format!("local.get {x}\ni64.trunc_sat_f64_s\ni32.wrap_i64")
+            };
+            func.emit(&format!("{place}{value}\narray.set {}\nglobal.get $undef\nreturn\nend", array_name(k.store)));
+        }
+        func.emit("end");
+    }
+
     /// Whether the index is below the length.
     pub(super) fn typed_inside(&self, e: &Element) -> String {
         format!("local.get {}\nlocal.get {}\n{}\ni32.lt_u\n", e.index, e.of, self.typed_field(e.class, "length"))

@@ -85,7 +85,7 @@ fn as_text(e: ast::Expr, span: Span) -> ast::Expr {
 
 /// Whether it names one of the fields that the class of records has.
 pub(super) fn own_field(p: &ast::MemberProp) -> bool {
-    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__shape" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__above" | "__level" | "__env" | "__self" | "__up" | "__plainAt"))
+    matches!(p, ast::MemberProp::Ident(p) if matches!(&*p.sym, "__map" | "__shape" | "__items" | "__proxied_of" | "__proxied_by" | "__special" | "__isUnder" | "__closed" | "__bare" | "__behind" | "__late" | "__taken" | "__under" | "__above" | "__level" | "__env" | "__self" | "__up" | "__plainAt"))
 }
 
 fn literal_key(k: &ast::PropName, span: Span) -> Option<ast::Expr> {
@@ -1355,6 +1355,11 @@ impl<'a> Compiler<'a> {
         self.impure(func);
         let name = self.classes[self.wasm_class(c)].name.clone();
         self.spec.made.insert(name.clone());
+        if !self.bare_literals.contains(&o.span.lo.0) {
+            if let Some(got) = self.quick_literal(func, o, ty)? {
+                return Ok(got);
+            }
+        }
         func.emit(&format!("call $new_{name}"));
         func.scopes.push(HashMap::new());
         let of = format!("%r{}", func.label_ids);

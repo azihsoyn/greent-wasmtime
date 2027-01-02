@@ -1,0 +1,5 @@
+const fs = [function () { return this?.n ?? "none"; }, () => 1, (...a) => a.length, function (...a) { return this?.n + a.length; }, function (a, b) { return arguments.length + String(this?.n); }, String, Math.max, [].map.bind([1]), new Proxy(function () { return "p" + this?.n; }, {}), new Proxy(() => 2, {}), function () { "use strict"; return typeof this; }.bind(3)];
+const run = (f, o) => { o.f = f; const a = []; for (const g of [() => o.f(), () => o.f(1, 2), () => f(), () => (0, o.f)(1), () => f.call(o), () => f.apply(o, [1, 2, 3])]) { try { a.push(String(g())); } catch (e) { a.push(e.name); } } return a.join("|"); };
+for (const f of fs) console.log(run(f, { n: 7 }));
+function outer() { const inner = () => this.n; return inner() + plain(); } function plain() { "use strict"; return this === undefined ? "none" : "leak"; } console.log({ n: 1, outer }.outer(), plain());
+const o = { n: 2, a() { return b.b() + this.n; } }, b = { n: 3, b() { return this.n * 10; } }; console.log(o.a(), [o][0].a());

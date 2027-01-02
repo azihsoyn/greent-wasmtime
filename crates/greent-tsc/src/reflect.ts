@@ -416,6 +416,7 @@ function __protoNew(c: unknown, base: unknown, name: string): unknown {
   //%w   const t: Record<string, unknown> = {}, above = __lateOf(under);
   //%w   t.__behind = above === null ? __protoTable(name) : above;
   //%w   own.__late = t;
+  //%w   //%5 __epoch = (__epoch + 1) | 0;
   //%w   own.__taken = from.__taken;
   //%w }
   return p;
@@ -428,6 +429,7 @@ function __protoNew(c: unknown, base: unknown, name: string): unknown {
 //%w function __protoOn(x: unknown, of: any): void {
 //%w   const more = __moreOf(x), late = __lateOf(__prototype(of.f));
 //%w   if (more !== undefined && late !== null) more.__behind = late;
+//%w   //%5 __epoch = (__epoch + 1) | 0;
 //%w }
 // The prototype of a class of the language is kept by its name, as there may be
 // no value for the class.

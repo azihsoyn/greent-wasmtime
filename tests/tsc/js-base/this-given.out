@@ -1,0 +1,13 @@
+7|7|none|none|7|7
+1|1|1|1|1|1
+0|2|0|1|0|3
+7|9|NaN|NaN|7|10
+07|27|0undefined|1undefined|07|37
+|1||1||1
+-Infinity|2|-Infinity|1|-Infinity|3
+TypeError|TypeError|TypeError|TypeError|TypeError|TypeError
+p7|p7|pundefined|pundefined|p7|p7
+2|2|2|2|2|2
+number|number|number|number|number|number
+1none none
+32 32

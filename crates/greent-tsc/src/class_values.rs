@@ -1159,7 +1159,12 @@ pub(super) fn replace(files: &mut [Vec<ast::Stmt>], shown: impl Fn(&str) -> Stri
             gives.push("...r".into());
         }
         let (make, test) = match &**name {
-            "String" | "Number" | "Boolean" if line.is_empty() => (format!("{name}(a0)"), "false"),
+            // `String()` is not `String(undefined)`.
+            "String" | "Number" if line.is_empty() => {
+                takes = vec!["...r: any[]".into()];
+                (format!("r.length === 0 ? {} : {name}(r[0])", if name.as_str() == "String" { "\"\"" } else { "0" }), "false")
+            }
+            "Boolean" if line.is_empty() => ("Boolean(a0)".into(), "false"),
             "Symbol" if line.is_empty() => ("Symbol(a0)".into(), "false"),
             "BigInt" if line.is_empty() => ("BigInt(a0)".into(), "false"),
             "Buffer" if line.is_empty() => ("Buffer.__new(a0, a1)".into(), ""),
