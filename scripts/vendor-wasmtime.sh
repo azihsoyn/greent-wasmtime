@@ -436,4 +436,7 @@ apply . wasmtime-quick-start.patch
 # Leave out extensions whose upper half nothing uses (GREENT_CRANELIFT_LOW_BITS),
 # and compute before a check what the program does (GREENT_CRANELIFT_KEEP_PLACE).
 apply . cranelift-low-bits.patch
+# The threads stopped for a shared heap's collection share it, and get the young
+# chunks they had before it back.
+apply . wasmtime-gc-together.patch
 echo "vendored wasmtime $WASMTIME_REV into $dst"

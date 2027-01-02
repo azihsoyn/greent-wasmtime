@@ -232,6 +232,7 @@ fn run_with(
             Box::new(move |on| component.set_gc_safepoints(on)) as SafepointPatcher
         });
         let gate = Arc::new(GcGate::with_safepoints(engine.clone(), patch));
+        gate.set_helpers(&heap);
         heap.set_stop_the_world(gate.clone());
         store.set_shared_gc_heap(&heap)?;
         // The component's store runs on tokio and blocks its thread for a

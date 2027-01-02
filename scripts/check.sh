@@ -339,6 +339,18 @@ for g in component-spawn-gc-many component-spawn-gc-live shared-struct-handles; 
     echo "FAIL $g GREENT_GENERATIONAL_GC=false:"; show "$out"
   fi
 done
+# Every small collection is shared with the stopped threads from the first
+# object (GREENT_GC_ALONE=0), also with more threads than workers.
+for g in component-spawn-gc-many component-spawn-gc-live; do
+  for w in 2 4; do
+    runs=$((runs + 1))
+    out=$(GREENT_GC_ALONE=0 GREENT_GC_YOUNG=262144 run --workers $w guests/wat/$g.wat)
+    if [ $? -ne 0 ]; then
+      fails=$((fails + 1))
+      echo "FAIL $g GREENT_GC_ALONE=0 GREENT_GC_YOUNG=262144 workers=$w:"; show "$out"
+    fi
+  done
+done
 # A parallel thread uses the libcalls of the instance the component's store
 # owns: memory waits and notifies, bulk memory, and a shared table.
 runs=$((runs + 1))
